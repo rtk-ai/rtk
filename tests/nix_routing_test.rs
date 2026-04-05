@@ -1,9 +1,9 @@
-//! `rtk nix` filters the stdout of `nix search`, forwards its stderr, and
-//! passes everything else through: other subcommands, `--json` and `-v`. Stubs
-//! `nix` on PATH with a script that replays real nix output (2.36; the
-//! progress lines are nix 2.35's). One test, so the stubs are never written
-//! while another thread of this binary forks (an executable open for writing
-//! cannot be run).
+//! `rtk nix` compacts the stdout of `nix search` and of every other
+//! subcommand, forwards search stderr, and passes a search with `--json` or
+//! `-v` through untouched. Stubs `nix` on PATH with a script that replays real
+//! nix output, mixing in the progress lines older nix releases print. One
+//! test, so the stubs are never written while another thread of this binary
+//! forks (an executable open for writing cannot be run).
 
 #![cfg(unix)]
 
@@ -82,14 +82,26 @@ fn rtk_nix(args: &[&str], stdin: &str) -> std::process::Output {
 }
 
 #[test]
-fn search_is_filtered_everything_else_passes_through() {
+fn search_is_filtered_and_build_output_is_compacted() {
+    // A failed build: the plan header, the batched store list, the error with
+    // its indented detail and the `nix log` hint survive; the hashes shorten.
     let out = rtk_nix(&["build", "--no-link", "-f", "."], "");
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
     assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
-        read("build_fail_stderr.txt"),
-        "builder log and `nix log` hint must pass through"
+        String::from_utf8_lossy(&out.stdout),
+        r"this derivation will be built:
+  (1 paths)
+building '/nix/store/k6dfzqj...-x.drv'...
+error: Cannot build '/nix/store/k6dfzqj...-x.drv'.
+Reason: builder failed with exit code 1.
+Output paths:
+/nix/store/fcpi541...-x
+Last 1 log lines:
+> hello.c:2:18: error: unknown type name strng
+For full logs, run:
+nix log /nix/store/k6dfzqj...-x.drv
+"
     );
 
     let out = rtk_nix(&["search", "git+file:///repo", "demo", "--json"], "");

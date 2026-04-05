@@ -4429,14 +4429,18 @@ mod tests {
         }
     }
 
-    /// Only `nix search` is filtered: build, shell and eval output (builder logs,
-    /// inner commands, error locations) must reach the agent as nix printed it.
+    /// Every listed nix subcommand is rewritten, with or without global flags
+    /// in front of it; `nix -- <subcommand>` and unknown words stay raw.
     #[test]
-    fn test_rewrite_nix_search_only() {
+    fn test_rewrite_nix_subcommands() {
         for command in [
             "nix --offline search nixpkgs jq",
             "nix -L search nixpkgs jq",
             "nix search nixpkgs jq",
+            "nix build nixpkgs#hello",
+            "nix eval --expr 1",
+            "nix flake show",
+            "nix shell nixpkgs#cargo -c cargo build",
         ] {
             assert_eq!(
                 rewrite_command_no_prefixes(command, &[]),
@@ -4444,14 +4448,7 @@ mod tests {
                 "{command}"
             );
         }
-        for command in [
-            "nix build nixpkgs#hello",
-            "nix eval --expr 1",
-            "nix flake show",
-            "nix searchx",
-            "nix -- search nixpkgs jq",
-            "nix shell nixpkgs#cargo -c cargo build",
-        ] {
+        for command in ["nix searchx", "nix -- search nixpkgs jq", "nix doctor"] {
             assert_eq!(
                 rewrite_command_no_prefixes(command, &[]),
                 None,
