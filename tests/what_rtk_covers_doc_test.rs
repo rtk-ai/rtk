@@ -211,6 +211,7 @@ const UNDOCUMENTED: &[&str] = &[
     "sqlfluff",
     "swift",
     "systemctl",
+    "test",
     "tofu",
     "tree",
     "trunk",
