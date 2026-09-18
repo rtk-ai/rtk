@@ -3,11 +3,12 @@
 //! no longer matches rtk. The archive comes from the GitHub release of rtk's own version; it must
 //! match that release's `checksums.txt` and report that version before it replaces anything.
 
+use crate::core::child_command::ChildCommand;
 use crate::core::{http, process, user_dirs};
 use crate::llm_proxy::PROXY_BIN;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 const RELEASES: &str = "https://github.com/rtk-ai/rtk/releases/download";
@@ -88,7 +89,7 @@ fn noticed_version_in(bin: &Path, cache: Option<&Path>, timeout: Duration) -> Op
 
 fn reported_version_within(bin: &Path, timeout: Duration) -> Option<String> {
     // nosemgrep: dynamic-command-execution — the rtk-proxy rtk's own locator found, or the one it just verified against checksums.txt, run for --version only
-    let mut command = Command::new(bin);
+    let mut command = ChildCommand::new(bin);
     command.arg("--version");
     let text = crate::core::utils::first_line_within(command, timeout)?;
     let mut words = text.split_whitespace();
@@ -363,7 +364,7 @@ fn unpack_verified(
             "{asset} does not match the checksum published with rtk {version}; nothing was installed"
         );
     }
-    let status = Command::new("tar")
+    let status = ChildCommand::new("tar")
         .arg("--no-same-owner")
         .arg("-xf")
         .arg(&archive)
@@ -694,7 +695,7 @@ mod tests {
                 std::fs::write(src.join(name), name).expect("write licence");
             }
             let out = root.join(ASSET);
-            let status = Command::new("tar")
+            let status = std::process::Command::new("tar")
                 .arg("-czf")
                 .arg(&out)
                 .arg("-C")

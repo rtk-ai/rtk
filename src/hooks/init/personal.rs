@@ -3,6 +3,8 @@
 //! file is written in a git repository that does not already ignore it, its
 //! pattern goes into the global git excludes file.
 
+#[cfg(not(test))]
+use crate::core::child_command::ChildCommand;
 use anyhow::{Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -164,7 +166,7 @@ pub(super) fn tracked_by_git(_path: &Path) -> bool {
 
 #[cfg(not(test))]
 fn git(dir: &Path, args: &[&str]) -> Option<crate::core::stream::CaptureResult> {
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = ChildCommand::new("git");
     cmd.args(["-c", "core.fsmonitor=false"])
         .args(args)
         .current_dir(dir);
