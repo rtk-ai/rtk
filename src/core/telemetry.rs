@@ -346,7 +346,7 @@ fn has_builtin_rule(cmd: &str) -> bool {
 }
 
 fn defer_reason(cmd: &str) -> &'static str {
-    if crate::discover::lexer::contains_unattestable_construct(cmd) {
+    if crate::core::cmdline::lexer::contains_unattestable_construct(cmd) {
         UNATTESTABLE
     } else if command_program(cmd) == Some(RTK) {
         ALREADY_RTK

@@ -7,6 +7,7 @@ pub mod ask;
 pub mod call_context;
 #[cfg(feature = "engine")]
 pub mod classify;
+pub mod cmdline;
 pub mod config;
 pub mod constants;
 pub mod db;
