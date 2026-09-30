@@ -1085,12 +1085,12 @@ enum Commands {
     /// 1 - nothing printed, no rewrite (no RTK equivalent, nothing left to
     /// rewrite, a command excluded in config, a construct RTK does not
     /// rewrite such as `$(...)` or a file redirect, a deny rule matched
-    /// inside a shell wrapper's script, or an ask seen only once a line
-    /// continuation is joined): run the command unchanged.
+    /// inside a shell wrapper's script or not ruled out there, or an ask seen
+    /// only once a line continuation is joined): run the command unchanged.
     ///
-    /// 2 - a deny matched (checked before anything else). Nothing printed: a
-    /// deny rule, defer to the agent's own deny. A message printed: an rtk
-    /// pipeline rule denied or routed the command, block it with that message.
+    /// 2 - a deny matched (checked before anything else). Nothing printed: the
+    /// hook defers to the agent's own deny. RTK's pipeline rules are applied by
+    /// `rtk hook claude`, not by `rtk rewrite`.
     ///
     /// 3 - rewrite printed, an ask rule matched or allow rules do not cover
     /// every command, including when there are no rules at all: use the
