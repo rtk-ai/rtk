@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// outer command of a substitution has to be one bash looks up on `PATH`, which
 /// is what `sink` is for.
 const STUBS: &[&str] = &[
-    "cargo", "cat", "diff", "git", "grep", "ls", "rm", "sink", "tail", "tee",
+    "cargo", "cat", "diff", "git", "grep", "ls", "printenv", "rm", "sink", "tail", "tee",
 ];
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
@@ -164,6 +164,7 @@ impl Oracle {
                 ),
             )
             .env("RTK_ORACLE_LOG", &log)
+            .env_remove("X")
             .output()
             .expect("run bash");
         fs::read_to_string(&log)
@@ -331,5 +332,28 @@ fn the_oracle_is_quiet_when_nothing_really_changed() {
         oracle.trace("git status && cargo build"),
         oracle.trace("rtk git status && rtk cargo build"),
         "wrapping a command is what a rewrite is for"
+    );
+}
+
+#[test]
+fn the_oracle_detects_a_changed_assignment_value() {
+    let Some(oracle) = Oracle::new() else {
+        return;
+    };
+    let printenv = oracle.bin.join("printenv");
+    write_stub(
+        &printenv,
+        "#!/usr/bin/env bash\nprintf '%s\\t%s\\t%s\\n' printenv \"$PWD\" \"${A-unset}\" >> \"$RTK_ORACLE_LOG\"\n",
+    );
+
+    let original = "A=${X:- git status x } printenv A";
+    let changed = "A=${X:- rtk git status x } printenv A";
+    assert_eq!(oracle.rewrite(original), original);
+    let before = oracle.trace(original);
+    assert!(!before.is_empty(), "the printenv stub must be reached");
+    assert_ne!(
+        before,
+        oracle.trace(changed),
+        "the assignment value changed"
     );
 }

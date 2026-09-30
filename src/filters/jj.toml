@@ -5,7 +5,7 @@ description = "Compact Jujutsu (jj) log output — strip blank lines, truncate"
 # Also exclude diff-bearing `jj log` flags (`-p`, `--patch`, `-s`, `--summary`,
 # `--stat`, `--git`, `--color-words`, `--name-only`, `--types`, `--tool`)
 # so patches and file summaries pass through unfiltered.
-match_command = "^jj\\s+log(\\s.*)?$"
+match_command = "^jj[ \\t\\n]+log(?:[ \\t\\n].*)?$"
 exclude_command = "\\s(?:(?:-p|--patch|-s|--summary|--stat|--git|--color-words|--name-only|--types)(?:\\s|$)|--tool(?:=|\\s|$))"
 strip_ansi = true
 strip_lines_matching = [
