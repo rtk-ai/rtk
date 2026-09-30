@@ -49,7 +49,7 @@ Command segmentation, word splitting and quote scanning live in `core/cmdline/le
 `rtk discover` reads Claude Code JSONL session files. Each file contains `tool_use`/`tool_result` pairs for every command the LLM ran. The module:
 
 1. Extracts commands from the JSONL (via `SessionProvider` trait — currently only Claude Code)
-2. Splits compound commands using the same lexer-based tokenization
+2. Splits compound commands where the rewrite does: both read the line through `read_grammar`, so a `[[ ]]` expression, an arithmetic command and a `case` pattern hold no command of their own
 3. Classifies each command against the same rules used for live rewriting
 4. Aggregates results: which commands could have been rewritten, estimated token savings, adoption rate
 
@@ -66,7 +66,7 @@ The classification logic is shared between discover and rewrite — same pattern
 - Any name bash assigns (`foo=bar`, `foo+=x`), a newline ending a word as a blank does
 - Chained: `A="x y" B=1 env git status`
 
-Arrays, command substitutions, backticks and line continuations in a value can hold blanks in ways the reader cannot attest. For uncertain values, lowercase assignments are not peeled as env prefixes, so the line is left alone rather than edited inside the value; the older uppercase `NAME=value` form retains its first-blank treatment. `${...}` parameter expansions are kept together as a word, including blanks, so the command after one remains visible.
+`words()` reads array literals and `${...}` parameter expansions as word text, including their blanks. Command substitutions, backticks and line continuations can still leave an assignment boundary uncertain; in those cases lowercase assignments are not peeled as env prefixes, so the line is left alone rather than edited inside the value. The older uppercase `NAME=value` form retains its first-blank treatment.
 
 `classify_command()` looks past the prefix to match the underlying command against rules, and the rewrite's walk peels it as a layer. Only the command after it is edited, so the prefix stays exactly as written.
 
