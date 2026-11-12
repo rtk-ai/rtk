@@ -13,7 +13,8 @@
 //! holds the terminal in raw mode restores the terminal before rtk exits.
 
 use anyhow::{Context, Result};
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 #[cfg(feature = "engine")]
 const NAV_HINT: &str = "  ↑/↓ choose · enter confirm · esc cancel";
