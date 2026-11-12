@@ -339,10 +339,16 @@ fn command_program(cmd: &str) -> Option<&str> {
 }
 
 fn has_builtin_rule(cmd: &str) -> bool {
-    use crate::discover::registry::{Classification, classify_command, split_command_chain};
-    split_command_chain(cmd)
+    use crate::core::cmdline::lexer::JoinedLine;
+    use crate::discover::registry::{Classification, classify_command, split_command_chain_parts};
+    split_command_chain_parts(&JoinedLine::of(cmd))
         .into_iter()
-        .any(|part| matches!(classify_command(part), Classification::Supported { .. }))
+        .any(|part| {
+            matches!(
+                classify_command(part.text),
+                Classification::Supported { .. }
+            )
+        })
 }
 
 fn defer_reason(cmd: &str) -> &'static str {
