@@ -24,6 +24,7 @@ type AgentProbe = (&'static str, fn() -> bool);
 /// Every agent owns its own probe inside `src/hooks/init/`.
 const AGENT_PROBES: &[AgentProbe] = &[
     ("gemini", super::init::gemini::is_configured),
+    ("codewhale", super::init::codewhale::is_configured),
     ("codex", super::init::codex::is_configured),
     ("cursor", super::init::cursor::is_configured),
     ("vibe", super::init::vibe::is_configured),
