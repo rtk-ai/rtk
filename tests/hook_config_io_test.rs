@@ -354,13 +354,17 @@ fn gemini_global_settings_fail_closed_on_read_and_parse_errors() {
 
     fs::remove_file(&global).expect("remove global Gemini settings");
     let missing = sandbox.gemini("git push origin main");
-    assert_eq!(missing["decision"], "allow");
+    assert_eq!(missing["decision"], "ask_user");
 
     fs::write(&global, "\n").expect("write empty global Gemini settings");
     let empty = sandbox.gemini("git push origin main");
-    assert_eq!(empty["decision"], "allow");
+    assert_eq!(empty["decision"], "ask_user");
 
-    fs::remove_file(&global).expect("remove empty global Gemini settings");
+    fs::write(&global, r#"{"security":{"folderTrust":{"enabled":false}}}"#)
+        .expect("disable folder trust");
+    assert_eq!(sandbox.gemini("git push origin main")["decision"], "allow");
+
+    fs::remove_file(&global).expect("remove global Gemini settings");
     fs::create_dir(&global).expect("make global Gemini settings unreadable");
     let unreadable = sandbox.gemini("git push origin main");
     assert_eq!(unreadable["decision"], "ask_user");
