@@ -1045,7 +1045,7 @@ mod version_floor {
                     "{hook} on {version} warned: {stderr:?}"
                 );
                 assert!(
-                    calls.lines().any(|call| call == "rewrite git status"),
+                    calls.lines().any(|call| call == "rewrite -- git status"),
                     "{hook} on {version} did not call rtk rewrite: {calls:?}"
                 );
                 assert!(

@@ -310,7 +310,7 @@ Mutates `args["command"]` in place and returns no directive, so on Hermes v2026.
 
 ```python
 result = subprocess.run(
-    ["rtk", "rewrite", command], shell=False, stdin=subprocess.DEVNULL,
+    ["rtk", "rewrite", "--", command], shell=False, stdin=subprocess.DEVNULL,
     capture_output=True, text=True, timeout=_rewrite_timeout(),
 )
 rewritten = result.stdout.strip()
