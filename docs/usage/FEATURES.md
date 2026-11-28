@@ -519,7 +519,7 @@ rtk git pull [args...]
 rtk git branch [args...]    # Supports -d, -D, -m, etc.
 ```
 
-Shows the current branch, local branches and remote branches compactly.
+Shows the current branch and the local branches. `-a` adds the remote branches, compacted, and `-r` lists only the remote branches.
 
 ---
 
