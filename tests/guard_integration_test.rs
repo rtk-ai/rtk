@@ -357,6 +357,29 @@ fn git_branch_plain_listing_leaves_out_remote_only_refs() {
 }
 
 #[test]
+fn git_branch_verbose_listing_leaves_out_remote_only_refs() {
+    // `-v` reaches the same list path as a plain `git branch`, so the listing stays local.
+    let dir = init_git_repo();
+    git_in_dir(
+        dir.path(),
+        &["update-ref", "refs/remotes/origin/only-upstream", "HEAD"],
+    );
+
+    let (stdout, _, code) = rtk_output_in_dir(dir.path(), &["git", "branch", "-v"]);
+    let raw = git(dir.path())
+        .args(["branch", "-v"])
+        .output()
+        .expect("spawn git");
+
+    assert_eq!(code, Some(0));
+    assert!(
+        !stdout.contains("only-upstream"),
+        "a verbose listing is local only: {stdout:?}"
+    );
+    assert_eq!(stdout, String::from_utf8_lossy(&raw.stdout));
+}
+
+#[test]
 fn git_log_malformed_digit_run_propagates_real_git_error() {
     // "-5x" isn't a valid git log limit; real git rejects it outright ("fatal: '5x': not an
     // integer", verified against git 2.51). run_log's internal limit-parsing for this
