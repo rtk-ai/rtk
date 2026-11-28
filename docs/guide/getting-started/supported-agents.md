@@ -18,7 +18,7 @@ All rewrite logic lives in the RTK binary (`rtk rewrite`). Agent hooks are thin 
 ```
 Agent runs "cargo test"
   -> Hook intercepts (PreToolUse / plugin event)
-  -> Calls rtk rewrite "cargo test"
+  -> Calls rtk rewrite -- "cargo test"
   -> Returns "rtk cargo test"
   -> Agent executes filtered command
   -> LLM reads the condensed output
