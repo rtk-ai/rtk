@@ -16,7 +16,7 @@ This page is for people who build an agent harness and want the rewrite step ins
 | Exit | Stdout | Meaning | What your host should do |
 |------|--------|---------|--------------------------|
 | 0 | rewritten command | Rewrite, and Claude Code allow rules cover every command in it | Run the rewritten command |
-| 1 | empty | No RTK equivalent, or a Claude Code deny rule matched inside a shell wrapper's script (`bash -c '…'`) | Run the original command |
+| 1 | empty | No RTK equivalent, a Claude Code deny rule matched inside a shell wrapper's script (`bash -c '…'`), or a deny or ask seen only once a line continuation is joined | Run the original command |
 | 2 | empty | A Claude Code deny rule matched | Your call. The rule comes from Claude Code's settings, so the usual choice is to run the original command and let your own policy decide |
 | 3 | rewritten command | Rewrite, with an "ask" rule matched, allow rules covering only part of the command, a shell wrapper (`bash -c '…'`), a settings file that cannot be parsed, or no rule matched at all | Run the rewritten command |
 

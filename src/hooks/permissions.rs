@@ -28,7 +28,9 @@ pub enum PermissionVerdict {
     Ask,
     /// No rule matched — default to ask (matches Claude Code's least-privilege default).
     Default,
-    /// A deny rule matched inside a shell wrapper's script — RTK neither rewrites nor decides.
+    /// A deny rule matched inside a shell wrapper's script, or joining a line
+    /// continuation shows what the line as written does not — RTK neither
+    /// rewrites nor decides.
     Defer,
 }
 
@@ -269,13 +271,17 @@ pub(crate) fn check_command_with_rules_and_prefixes(
     if bash_joined == cmd && space_joined == cmd {
         return verdict;
     }
-    let denied_once_joined = [bash_joined.as_str(), space_joined.as_ref()]
+    let ruled_once_joined = [bash_joined.as_str(), space_joined.as_ref()]
         .into_iter()
         .any(|joined| {
-            verdict_with_rules(joined, deny_rules, &[], &[], transparent_prefixes)
-                == PermissionVerdict::Deny
+            match verdict_with_rules(joined, deny_rules, ask_rules, &[], transparent_prefixes) {
+                PermissionVerdict::Defer | PermissionVerdict::Deny => true,
+                // A line that already asks keeps its verdict.
+                PermissionVerdict::Ask => verdict != PermissionVerdict::Ask,
+                _ => false,
+            }
         });
-    if denied_once_joined {
+    if ruled_once_joined {
         PermissionVerdict::Defer
     } else {
         verdict
@@ -2589,6 +2595,8 @@ mod tests {
         for cmd in [
             "D=1 \\\na1=x git push origin main",
             "D=\"a b\" \\\nx=1 git push origin main",
+            "git status && b\\\nash -c 'git push origin main'",
+            "git status; x\\\n=1 git push origin main",
             "x=1 git\\\npush origin main",
             "x=1 git push\\\r\norigin main",
         ] {
@@ -2613,6 +2621,38 @@ mod tests {
                 "{cmd:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_ask_rule_reads_past_a_line_continuation_the_rewrite_joins() {
+        let ask = vec!["git push:*".to_string()];
+        let allow = vec!["*".to_string()];
+        for cmd in [
+            "D=1 \\\na1=x git push origin main",
+            "x=1 git push\\\r\norigin main",
+        ] {
+            for allow in [&allow[..], &[]] {
+                assert_eq!(
+                    check_command_with_rules(cmd, &[], &ask, allow),
+                    PermissionVerdict::Defer,
+                    "{cmd:?}"
+                );
+            }
+        }
+        assert_eq!(
+            check_command_with_rules("git push \\\norigin main", &[], &ask, &allow),
+            PermissionVerdict::Ask
+        );
+        assert_eq!(
+            check_command_with_rules("D=1 \\\na1=x git status", &[], &ask, &allow),
+            PermissionVerdict::Allow
+        );
+        // A shell wrapper only a joined reading shows is not auto-allowed,
+        // with no ask rule either.
+        assert_eq!(
+            check_command_with_rules("git status; ba\\\nsh -c 'git log'", &[], &[], &allow),
+            PermissionVerdict::Defer
+        );
     }
 
     #[test]
