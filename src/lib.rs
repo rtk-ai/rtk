@@ -1098,7 +1098,7 @@ enum Commands {
     /// Compare the rewrite with the original: a command already in RTK form can
     /// come back as itself under 0 or 3.
     ///
-    /// Exit 3 is still a rewrite, so `REWRITTEN=$(rtk rewrite "$CMD") || exit 0` drops it.
+    /// Exit 3 is still a rewrite, so `REWRITTEN=$(rtk rewrite -- "$CMD") || exit 0` drops it.
     ///
     /// See hooks/claude/rtk-rewrite.sh in the RTK repository for reference handling.
     Rewrite {
