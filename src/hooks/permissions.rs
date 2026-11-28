@@ -28,9 +28,9 @@ pub enum PermissionVerdict {
     Ask,
     /// No rule matched — default to ask (matches Claude Code's least-privilege default).
     Default,
-    /// A deny rule matched inside a shell wrapper's script, or joining a line
-    /// continuation shows what the line as written does not — RTK neither
-    /// rewrites nor decides.
+    /// A deny rule matched inside a shell wrapper's script, or a deny or ask
+    /// seen only once a line continuation is joined — RTK neither rewrites nor
+    /// decides.
     Defer,
 }
 
@@ -263,16 +263,16 @@ pub(crate) fn check_command_with_rules_and_prefixes(
         allow_rules,
         transparent_prefixes,
     );
-    if verdict == PermissionVerdict::Deny || !cmd.contains('\\') {
+    if matches!(verdict, PermissionVerdict::Defer | PermissionVerdict::Deny) || !cmd.contains('\\')
+    {
         return verdict;
     }
+    // Bash deletes a continuation; the rewrite replaces it with a space.
     let bash_joined = cmd.replace("\\\n", "");
     let space_joined = registry::collapse_line_continuations(cmd);
-    if bash_joined == cmd && space_joined == cmd {
-        return verdict;
-    }
     let ruled_once_joined = [bash_joined.as_str(), space_joined.as_ref()]
         .into_iter()
+        .filter(|joined| *joined != cmd)
         .any(|joined| {
             match verdict_with_rules(joined, deny_rules, ask_rules, &[], transparent_prefixes) {
                 PermissionVerdict::Defer | PermissionVerdict::Deny => true,
@@ -2631,9 +2631,9 @@ mod tests {
             "D=1 \\\na1=x git push origin main",
             "x=1 git push\\\r\norigin main",
         ] {
-            for allow in [&allow[..], &[]] {
+            for allow_rules in [&allow[..], &[]] {
                 assert_eq!(
-                    check_command_with_rules(cmd, &[], &ask, allow),
+                    check_command_with_rules(cmd, &[], &ask, allow_rules),
                     PermissionVerdict::Defer,
                     "{cmd:?}"
                 );
