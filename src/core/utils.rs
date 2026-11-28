@@ -360,15 +360,66 @@ mod owner_only_tests {
 }
 
 /// Build a Command for Ruby tools, auto-detecting bundle exec.
-/// Uses `bundle exec <tool>` when a Gemfile exists (transitive deps like rake
-/// won't appear in the Gemfile but still need bundler for version isolation).
+/// Use the same bundle discovery inputs as Bundler, keeping the caller's
+/// working directory so arguments such as `-f ../Rakefile` still resolve.
 pub fn ruby_exec(tool: &str) -> Command {
-    if std::path::Path::new("Gemfile").exists() {
+    let explicit_gemfile = user_env::var_os("BUNDLE_GEMFILE").is_some_and(|file| !file.is_empty());
+    let discovered_gemfile = || {
+        user_dirs::working_dir().is_some_and(|dir| {
+            user_dirs::ancestors(&dir).any(|ancestor| {
+                ancestor.join("gems.rb").is_file() || ancestor.join("Gemfile").is_file()
+            })
+        })
+    };
+    if explicit_gemfile || discovered_gemfile() {
         let mut c = Command::new("bundle");
         c.arg("exec").arg(tool);
         return c;
     }
     Command::new(tool)
+}
+
+#[cfg(test)]
+mod ruby_exec_tests {
+    use super::{ruby_exec, test_isolation, user_env};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn uses_bundle_from_nested_directory() {
+        let root = test_isolation::tempdir();
+        let nested = root.path().join("lib").join("tasks");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(root.path().join("Gemfile"), "").unwrap();
+        let _entered = test_isolation::enter(&nested);
+
+        let command = ruby_exec("rake");
+        assert_eq!(command.get_program(), OsStr::new("bundle"));
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["exec", "rake"]);
+    }
+
+    #[test]
+    fn uses_bundle_with_explicit_gemfile() {
+        let root = test_isolation::tempdir();
+        std::fs::write(root.path().join("Project.gemfile"), "").unwrap();
+        let _entered = test_isolation::enter(root.path());
+
+        user_env::with_vars(&[("BUNDLE_GEMFILE", Some("Project.gemfile"))], || {
+            let command = ruby_exec("rspec");
+            assert_eq!(command.get_program(), OsStr::new("bundle"));
+            assert_eq!(command.get_args().collect::<Vec<_>>(), ["exec", "rspec"]);
+        });
+    }
+
+    #[test]
+    fn uses_tool_directly_without_a_bundle() {
+        let root = test_isolation::tempdir();
+        let _entered = test_isolation::enter(root.path());
+        user_env::with_vars(&[("BUNDLE_GEMFILE", Some(""))], || {
+            let command = ruby_exec("rubocop");
+            assert_eq!(command.get_program(), OsStr::new("rubocop"));
+            assert_eq!(command.get_args().len(), 0);
+        });
+    }
 }
 
 /// Count whitespace-delimited tokens in text. Used by filter tests to verify
