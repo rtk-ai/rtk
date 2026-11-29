@@ -245,8 +245,9 @@ pub(super) fn patch_agents_md(path: &Path, rtk_md_ref: &str, ctx: InitContext) -
     Ok(true)
 }
 
-/// A reference must occupy a whole trimmed line (#4650). A BOM-prefixed
-/// first line is still a reference -- editors on Windows prepend U+FEFF.
+/// A reference occupies a whole line once U+FEFF characters at the start of
+/// the line (a BOM some Windows editors prepend) and then the surrounding
+/// whitespace are removed.
 pub(super) fn normalize_reference_line(line: &str) -> &str {
     line.trim_start_matches('\u{FEFF}').trim()
 }
@@ -534,6 +535,45 @@ mod tests {
             "user prose was rewritten: {content}"
         );
         assert!(content.contains(&format!("\n{absolute}\n")));
+    }
+
+    #[test]
+    fn test_migration_ignores_absolute_ref_mentioned_in_prose() {
+        let temp = TempDir::new().expect("create temp dir");
+        let agents_md = temp.path().join("AGENTS.md");
+        let absolute = "@/home/user/.codex/RTK.md";
+        fs::write(
+            &agents_md,
+            format!("rules\n@RTK.md\nWe used {absolute} before.\n"),
+        )
+        .expect("write AGENTS.md");
+
+        let migrated =
+            patch_agents_md(&agents_md, absolute, InitContext::default()).expect("patch AGENTS.md");
+
+        assert!(migrated);
+        assert_eq!(
+            fs::read_to_string(&agents_md).expect("read AGENTS.md"),
+            format!("rules\n{absolute}\nWe used {absolute} before.\n")
+        );
+    }
+
+    #[test]
+    fn test_migration_skipped_when_absolute_line_present() {
+        let temp = TempDir::new().expect("create temp dir");
+        let agents_md = temp.path().join("AGENTS.md");
+        let absolute = "@/home/user/.codex/RTK.md";
+        let content = format!("@RTK.md\n{absolute}\n");
+        fs::write(&agents_md, &content).expect("write AGENTS.md");
+
+        let migrated =
+            patch_agents_md(&agents_md, absolute, InitContext::default()).expect("patch AGENTS.md");
+
+        assert!(!migrated);
+        assert_eq!(
+            fs::read_to_string(&agents_md).expect("read AGENTS.md"),
+            content
+        );
     }
 
     #[test]

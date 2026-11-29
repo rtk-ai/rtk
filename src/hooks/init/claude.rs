@@ -1,7 +1,6 @@
 //! Claude Code: the default `rtk init` flow -- settings.json hook registration, RTK.md and
 //! CLAUDE.md patching, legacy-hook migration -- plus the `--claude-md` injection mode.
 
-use super::agents_md::has_rtk_reference;
 use super::*;
 use crate::core::user_dirs;
 use crate::hooks::constants::{
@@ -83,8 +82,11 @@ fn patch_claude_md(path: &Path, ctx: InitContext) -> Result<bool> {
         }
     }
 
-    // Check if @RTK.md already present
-    if has_rtk_reference(&content, &[RTK_MD_REF]) {
+    // Check if @RTK.md already present. A substring, not the whole-line check
+    // AGENTS.md uses: Claude Code also imports an @RTK.md inside a sentence or
+    // a list item. The substring also accepts forms Claude skips, such as
+    // `Read @RTK.md.` or inline code.
+    if content.contains(RTK_MD_REF) {
         if verbose > 0 {
             eprintln!("@RTK.md reference already present in CLAUDE.md");
         }
@@ -1035,24 +1037,17 @@ mod tests {
     use crate::core::test_isolation;
 
     #[test]
-    fn test_patch_claude_md_adds_reference_when_only_prose_mentions_it() {
-        // #5206: a mention in prose must not be mistaken for a whole-line ref.
-        let temp = TempDir::new().unwrap();
+    fn test_patch_claude_md_keeps_an_import_in_a_list_item() {
+        // Claude Code imports `- @RTK.md`; a second reference line is not needed.
+        let temp = test_isolation::tempdir();
         let claude_md = temp.path().join(CLAUDE_MD);
-        fs::write(&claude_md, "Read @RTK.md for details.\n").unwrap();
+        fs::write(&claude_md, "# Mine\n\n- @RTK.md\n").expect("write CLAUDE.md");
 
-        // Return value signals old-block migration only; the assertion below
-        // is what fails if the whole-line gate is reverted.
-        patch_claude_md(&claude_md, InitContext::default()).unwrap();
+        patch_claude_md(&claude_md, InitContext::default()).expect("patch CLAUDE.md");
 
-        let content = fs::read_to_string(&claude_md).unwrap();
-        assert!(
-            content.lines().any(|line| line == RTK_MD_REF),
-            "no standalone reference line: {content}"
-        );
-        assert!(
-            content.starts_with("Read @RTK.md for details."),
-            "prose was rewritten: {content}"
+        assert_eq!(
+            fs::read_to_string(&claude_md).expect("read CLAUDE.md"),
+            "# Mine\n\n- @RTK.md\n"
         );
     }
 
