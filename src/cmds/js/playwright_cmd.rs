@@ -1,5 +1,6 @@
 //! Filters Playwright E2E test output to show only failures.
 
+use crate::core::arg_tokenizer::{self, Dialect, Flag, Grammar, ValueSpec};
 use crate::core::shell::{display_args, with_args};
 use crate::core::stream::exec_capture;
 use crate::core::tracking;
@@ -11,7 +12,7 @@ use std::sync::LazyLock;
 
 use crate::parser::{
     FormatMode, OutputParser, ParseResult, TestFailure, TestResult, TokenFormatter,
-    emit_degradation_warning, emit_passthrough_warning, truncate_passthrough,
+    emit_degradation_warning, emit_passthrough_warning, truncate_output, truncate_passthrough,
 };
 
 /// Matches real Playwright JSON reporter output (suites → specs → tests → results)
@@ -20,6 +21,8 @@ struct PlaywrightJsonOutput {
     stats: PlaywrightStats,
     #[serde(default)]
     suites: Vec<PlaywrightSuite>,
+    #[serde(default)]
+    errors: Vec<PlaywrightError>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -35,6 +38,7 @@ struct PlaywrightStats {
 /// File-level or describe-level suite
 #[derive(Debug, Deserialize)]
 struct PlaywrightSuite {
+    #[serde(default)]
     title: String,
     #[serde(default)]
     file: Option<String>,
@@ -74,6 +78,9 @@ struct PlaywrightAttempt {
     /// Error details (array in Playwright >= v1.30)
     #[serde(default)]
     errors: Vec<PlaywrightError>,
+    /// Singular error detail present on some Playwright versions
+    #[serde(default)]
+    error: Option<PlaywrightError>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,17 +96,41 @@ impl OutputParser for PlaywrightParser {
     type Output = TestResult;
 
     fn parse(input: &str) -> ParseResult<TestResult> {
-        // Tier 1: Try JSON parsing
-        match serde_json::from_str::<PlaywrightJsonOutput>(input) {
+        // Tier 1: Try JSON parsing (with extraction fallback for noisy stdout)
+        let json_result = serde_json::from_str::<PlaywrightJsonOutput>(input)
+            .or_else(|err| extract_playwright_json(input).ok_or(err));
+
+        match json_result {
             Ok(json) => {
                 let mut failures = Vec::new();
                 let mut total = 0;
                 collect_test_results(&json.suites, &mut total, &mut failures);
 
+                for err in &json.errors {
+                    let msg = if err.message.trim().is_empty() {
+                        "Playwright error".to_string()
+                    } else {
+                        err.message.clone()
+                    };
+                    failures.push(TestFailure {
+                        test_name: "Playwright error".to_string(),
+                        file_path: String::new(),
+                        error_message: msg,
+                        stack_trace: None,
+                    });
+                }
+
+                let failed = if json.stats.unexpected == 0 && !json.errors.is_empty() {
+                    json.errors.len()
+                } else {
+                    json.stats.unexpected
+                };
+                total = total.max(json.stats.expected + failed + json.stats.skipped);
+
                 let result = TestResult {
                     total,
                     passed: json.stats.expected,
-                    failed: json.stats.unexpected,
+                    failed,
                     skipped: json.stats.skipped,
                     duration_ms: Some(json.stats.duration as u64),
                     failures,
@@ -121,6 +152,92 @@ impl OutputParser for PlaywrightParser {
             }
         }
     }
+}
+
+fn extract_balanced_json_object(input: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escape_next = false;
+
+    for (byte_offset, ch) in input.char_indices() {
+        if escape_next {
+            escape_next = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_string => escape_next = true,
+            '"' => in_string = !in_string,
+            '{' if !in_string => depth += 1,
+            '}' if !in_string => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&input[..byte_offset + ch.len_utf8()]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn try_parse_json_candidates(
+    input: &str,
+    starts: impl Iterator<Item = usize>,
+    unclosed_budget: &mut usize,
+) -> Option<PlaywrightJsonOutput> {
+    let mut skip_until = 0usize;
+    for start in starts {
+        if start < skip_until {
+            continue;
+        }
+        if let Some(candidate) = extract_balanced_json_object(&input[start..]) {
+            skip_until = start + candidate.len();
+            if candidate.contains("\"stats\"")
+                && let Ok(parsed) = serde_json::from_str::<PlaywrightJsonOutput>(candidate)
+            {
+                return Some(parsed);
+            }
+        } else {
+            if *unclosed_budget == 0 {
+                break;
+            }
+            *unclosed_budget -= 1;
+        }
+    }
+    None
+}
+
+fn extract_playwright_json(input: &str) -> Option<PlaywrightJsonOutput> {
+    if !input.contains("\"stats\"") {
+        return None;
+    }
+
+    let mut unclosed_budget = 8usize;
+
+    // 1. Scan line-start `{` positions first so non-JSON prefixes, prior JSON
+    //    log lines, and trailing teardown logs around the report are skipped.
+    let mut line_start = 0usize;
+    let line_starts = input.split_inclusive('\n').filter_map(|line| {
+        let cur = line_start;
+        line_start += line.len();
+        let trimmed = line.trim_start();
+        trimmed
+            .starts_with('{')
+            .then_some(cur + line.len() - trimmed.len())
+    });
+    if let Some(parsed) = try_parse_json_candidates(input, line_starts, &mut unclosed_budget) {
+        return Some(parsed);
+    }
+
+    // 2. Fallback for inline prefixes before `{` (e.g. ANSI sequences or `ready {...}`):
+    //    try any `{` followed by a JSON object key without re-entering closed objects.
+    let inline_starts = input.match_indices('{').filter_map(|(pos, _)| {
+        input[pos + 1..]
+            .trim_start()
+            .starts_with('"')
+            .then_some(pos)
+    });
+    try_parse_json_candidates(input, inline_starts, &mut unclosed_budget)
 }
 
 fn collect_test_results(
@@ -145,7 +262,7 @@ fn collect_test_results(
                             .iter()
                             .find(|r| r.status == "failed" || r.status == "timedOut")
                     })
-                    .and_then(|r| r.errors.first())
+                    .and_then(|r| r.errors.first().or(r.error.as_ref()))
                     .map(|e| e.message.clone())
                     .unwrap_or_else(|| "Test failed".to_string());
 
@@ -236,6 +353,162 @@ fn extract_failures_regex(output: &str) -> Vec<TestFailure> {
     failures
 }
 
+/// Value-taking flags of `playwright test` (Commander.js / POSIX dialect) so
+/// `--reporter` passed as another option's value (e.g. `--grep --reporter`)
+/// is not mistaken for an explicit `--reporter` flag.
+const PLAYWRIGHT_TEST_VALUE_FLAGS: &[Flag] = &[
+    Flag::pair("c", "config").takes(ValueSpec::value()),
+    Flag::pair("g", "grep").takes(ValueSpec::value()),
+    Flag::long("grep-invert").takes(ValueSpec::value()),
+    Flag::long("max-failures").takes(ValueSpec::value()),
+    Flag::long("output").takes(ValueSpec::value()),
+    Flag::long("project").takes(ValueSpec::value()),
+    Flag::long("repeat-each").takes(ValueSpec::value()),
+    Flag::long("reporter").takes(ValueSpec::value()),
+    Flag::long("retries").takes(ValueSpec::value()),
+    Flag::long("shard").takes(ValueSpec::value()),
+    Flag::long("timeout").takes(ValueSpec::value()),
+    Flag::long("global-timeout").takes(ValueSpec::value()),
+    Flag::long("trace").takes(ValueSpec::value()),
+    Flag::long("tsconfig").takes(ValueSpec::value()),
+    Flag::long("ui-host").takes(ValueSpec::value()),
+    Flag::long("ui-port").takes(ValueSpec::value()),
+    Flag::long("update-source-method").takes(ValueSpec::value()),
+    Flag::pair("j", "workers").takes(ValueSpec::value()),
+];
+const PLAYWRIGHT_TEST_GRAMMAR: Grammar =
+    Grammar::new(Dialect::Posix, &[PLAYWRIGHT_TEST_VALUE_FLAGS]);
+
+struct PlaywrightInvocation {
+    args: Vec<String>,
+    passthrough: bool,
+}
+
+fn playwright_invocation(args: &[String]) -> PlaywrightInvocation {
+    let Some((first, rest)) = args.split_first() else {
+        return PlaywrightInvocation {
+            args: Vec::new(),
+            passthrough: true,
+        };
+    };
+    if first != "test" {
+        return PlaywrightInvocation {
+            args: args.to_vec(),
+            passthrough: true,
+        };
+    }
+
+    let tokens = arg_tokenizer::tokenize_grammar(rest, &PLAYWRIGHT_TEST_GRAMMAR);
+    let before = arg_tokenizer::before_dashdash(&tokens);
+    if arg_tokenizer::has_double_dash_flag(before, &PLAYWRIGHT_TEST_GRAMMAR, "reporter") {
+        return PlaywrightInvocation {
+            args: args.to_vec(),
+            passthrough: true,
+        };
+    }
+
+    let inject_at = arg_tokenizer::injection_point(&tokens, rest.len());
+    let mut effective = Vec::with_capacity(args.len() + 1);
+    effective.push(first.clone());
+    effective.extend_from_slice(&rest[..inject_at]);
+    effective.push("--reporter=json".to_string());
+    effective.extend_from_slice(&rest[inject_at..]);
+
+    PlaywrightInvocation {
+        args: effective,
+        passthrough: false,
+    }
+}
+
+struct FormattedPlaywrightOutput {
+    text: String,
+    truncated: bool,
+    is_parse_failure: bool,
+}
+
+fn format_explicit_passthrough(raw: &str, max_chars: usize) -> FormattedPlaywrightOutput {
+    let truncated = raw.chars().count() > max_chars;
+    FormattedPlaywrightOutput {
+        text: truncate_output(raw, max_chars),
+        truncated,
+        is_parse_failure: false,
+    }
+}
+
+fn format_playwright_output(
+    stdout: &str,
+    raw: &str,
+    passthrough_requested: bool,
+    verbose: u8,
+) -> FormattedPlaywrightOutput {
+    if passthrough_requested {
+        let max_chars = crate::core::config::limits().passthrough_max_chars;
+        return format_explicit_passthrough(raw, max_chars);
+    }
+
+    let parse_result = PlaywrightParser::parse(stdout);
+    let mode = FormatMode::from_verbosity(verbose);
+
+    match parse_result {
+        ParseResult::Full(data) => {
+            if verbose > 0 {
+                eprintln!("playwright test (Tier 1: Full JSON parse)");
+            }
+            FormattedPlaywrightOutput {
+                text: data.format(mode),
+                truncated: false,
+                is_parse_failure: false,
+            }
+        }
+        ParseResult::Degraded(data, warnings) => {
+            if verbose > 0 {
+                emit_degradation_warning("playwright", &warnings.join(", "));
+            }
+            FormattedPlaywrightOutput {
+                text: data.format(mode),
+                truncated: false,
+                is_parse_failure: false,
+            }
+        }
+        ParseResult::Passthrough(_) => {
+            emit_passthrough_warning("playwright", "All parsing tiers failed");
+            // Truncate the combined stdout+stderr (`raw`), not the parser's
+            // stdout-only truncated output — otherwise a stderr-only failure
+            // (empty stdout) shows nothing, and the guard has no way to
+            // recover content that was never in `filtered` to begin with.
+            let mut out = format_explicit_passthrough(
+                raw,
+                crate::core::config::limits().passthrough_max_chars,
+            );
+            out.is_parse_failure = true;
+            out
+        }
+    }
+}
+
+fn render_playwright_output_with_hints<F, T>(
+    formatted: &FormattedPlaywrightOutput,
+    raw: &str,
+    passthrough_requested: bool,
+    exit_code: i32,
+    force_hint: F,
+    tee_hint: T,
+) -> String
+where
+    F: FnOnce(&str, &str) -> Option<String>,
+    T: FnOnce(&str, &str, i32) -> Option<String>,
+{
+    let hint = if formatted.truncated {
+        force_hint(raw, "playwright")
+    } else if passthrough_requested {
+        None
+    } else {
+        tee_hint(raw, "playwright", exit_code)
+    };
+
+    crate::core::runner::emit_guarded(&formatted.text, hint.as_deref(), raw)
+}
+
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
 
@@ -260,65 +533,36 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
         }
     };
 
-    // Only inject --reporter=json for `playwright test` runs
-    let is_test = args.first().map(|a| a == "test").unwrap_or(false);
-    if is_test {
-        cmd.arg("test");
-        cmd.arg("--reporter=json");
-        // Strip user's --reporter to avoid conflicts with our forced JSON
-        for arg in &args[1..] {
-            if !arg.starts_with("--reporter") {
-                cmd.arg(arg);
-            }
-        }
-    } else {
-        for arg in args {
-            cmd.arg(arg);
-        }
-    }
+    let invocation = playwright_invocation(args);
+    cmd.args(&invocation.args);
 
     if verbose > 0 {
-        eprintln!("Running: playwright {}", args.join(" "));
+        eprintln!("Running: playwright {}", invocation.args.join(" "));
     }
 
     let result = exec_capture(&mut cmd)
         .context("Failed to run playwright (try: npm install -g playwright)")?;
 
-    let raw = format!("{}\n{}", result.stdout, result.stderr);
+    let raw =
+        if !result.stdout.is_empty() && !result.stderr.is_empty() && !result.stdout.ends_with('\n')
+        {
+            format!("{}\n{}", result.stdout, result.stderr)
+        } else {
+            result.combined()
+        };
 
-    // Parse output using PlaywrightParser
-    let parse_result = PlaywrightParser::parse(&result.stdout);
-    let mode = FormatMode::from_verbosity(verbose);
-    let tier = parse_result.tier();
-
-    let filtered = match parse_result {
-        ParseResult::Full(data) => {
-            if verbose > 0 {
-                eprintln!("playwright test (Tier 1: Full JSON parse)");
-            }
-            data.format(mode)
-        }
-        ParseResult::Degraded(data, warnings) => {
-            if verbose > 0 {
-                emit_degradation_warning("playwright", &warnings.join(", "));
-            }
-            data.format(mode)
-        }
-        ParseResult::Passthrough(_) => {
-            emit_passthrough_warning("playwright", "All parsing tiers failed");
-            // Truncate the combined stdout+stderr (`raw`), not the parser's
-            // stdout-only truncated output — otherwise a stderr-only failure
-            // (empty stdout) shows nothing, and the guard has no way to
-            // recover content that was never in `filtered` to begin with.
-            truncate_passthrough(&raw)
-        }
-    };
-
-    let hint = crate::core::tee::tee_and_hint(&raw, "playwright", result.exit_code);
-    let shown = crate::core::runner::emit_guarded(&filtered, hint.as_deref(), &raw);
+    let formatted = format_playwright_output(&result.stdout, &raw, invocation.passthrough, verbose);
+    let shown = render_playwright_output_with_hints(
+        &formatted,
+        &raw,
+        invocation.passthrough,
+        result.exit_code,
+        crate::core::tee::force_tee_hint,
+        crate::core::tee::tee_and_hint,
+    );
 
     let tracked = with_args("playwright", &display_args(args));
-    if tier == 3 {
+    if formatted.is_parse_failure {
         // Tier 3 is a genuine parse failure, not token savings — record it
         // as such instead of feeding it into the savings timer.
         tracking::record_parse_failure_silent(
@@ -326,6 +570,8 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
             "All parsing tiers failed",
             !shown.trim().is_empty(),
         );
+        timer.track_passthrough(&tracked, &tracking::passthrough_label(&tracked));
+    } else if invocation.passthrough {
         timer.track_passthrough(&tracked, &tracking::passthrough_label(&tracked));
     } else {
         timer.track(&tracked, &format!("rtk {tracked}"), &raw, &shown);
@@ -554,5 +800,290 @@ mod tests {
             shown.contains("[RTK:TEE]"),
             "tee hint must survive the guard"
         );
+    }
+
+    #[test]
+    fn test_playwright_parser_with_dotenv_and_console_prefix() {
+        let input = concat!(
+            "[dotenv@16.4.5] injecting env (5) from .env\n",
+            "console.log(\"booting {app}\")\n",
+            include_str!("../../../tests/fixtures/playwright_test_reporter_json_raw.json"),
+        );
+        let result = PlaywrightParser::parse(input);
+        assert_eq!(
+            result.tier(),
+            1,
+            "noisy stdout prefix must still parse Tier 1"
+        );
+        let data = result.unwrap();
+        assert_eq!(data.passed, 1);
+        assert_eq!(data.failed, 1);
+        assert_eq!(data.failures.len(), 1);
+        assert_eq!(data.failures[0].test_name, "fails");
+    }
+
+    #[test]
+    fn test_playwright_parser_with_json_log_line_and_trailing_logs() {
+        let input = concat!(
+            "{\"level\":\"info\",\"msg\":\"server listening\"}\n",
+            "warning: unclosed {\n",
+            include_str!("../../../tests/fixtures/playwright_test_reporter_json_raw.json"),
+            "\nglobalTeardown complete\n",
+        );
+        let result = PlaywrightParser::parse(input);
+        assert_eq!(
+            result.tier(),
+            1,
+            "must skip non-playwright JSON log and trailing text"
+        );
+        let data = result.unwrap();
+        assert_eq!(data.passed, 1);
+        assert_eq!(data.failed, 1);
+    }
+
+    #[test]
+    fn test_playwright_parser_with_inline_prefix_before_json() {
+        let input = r#"webServer ready {"stats":{"expected":2,"unexpected":0,"skipped":1,"duration":123.4},"suites":[]}"#;
+        let result = PlaywrightParser::parse(input);
+        assert_eq!(
+            result.tier(),
+            1,
+            "inline prefix before JSON must parse Tier 1"
+        );
+        let data = result.unwrap();
+        assert_eq!(data.passed, 2);
+        assert_eq!(data.skipped, 1);
+    }
+
+    #[test]
+    fn test_playwright_parser_with_top_level_errors() {
+        let input = r#"{
+            "config": {},
+            "suites": [],
+            "errors": [{"message": "SyntaxError: Unexpected token"}],
+            "stats": {"expected": 0, "unexpected": 0, "skipped": 0, "duration": 15.0}
+        }"#;
+        let result = PlaywrightParser::parse(input);
+        assert_eq!(result.tier(), 1);
+        let data = result.unwrap();
+        assert_eq!(data.failed, 1);
+        assert_eq!(data.failures.len(), 1);
+        assert!(
+            data.failures[0]
+                .error_message
+                .contains("SyntaxError: Unexpected token")
+        );
+    }
+
+    #[test]
+    fn test_playwright_test_grammar_matches_its_table() {
+        crate::core::arg_tokenizer::assert_takes_value_table(
+            &PLAYWRIGHT_TEST_GRAMMAR,
+            &[
+                (
+                    arg_tokenizer::TokenKind::Long,
+                    &[
+                        "config",
+                        "grep",
+                        "grep-invert",
+                        "max-failures",
+                        "output",
+                        "project",
+                        "repeat-each",
+                        "reporter",
+                        "retries",
+                        "shard",
+                        "timeout",
+                        "global-timeout",
+                        "trace",
+                        "tsconfig",
+                        "ui-host",
+                        "ui-port",
+                        "update-source-method",
+                        "workers",
+                    ],
+                    Some(ValueSpec::value()),
+                ),
+                (
+                    arg_tokenizer::TokenKind::Short,
+                    &["c", "g", "j"],
+                    Some(ValueSpec::value()),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_playwright_invocation_injects_json_by_default_and_before_dashdash() {
+        let to_args = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let plain = playwright_invocation(&to_args(&["test", "tests/e2e/foo.spec.ts"]));
+        assert!(!plain.passthrough);
+        assert_eq!(
+            plain.args,
+            to_args(&["test", "tests/e2e/foo.spec.ts", "--reporter=json"])
+        );
+
+        let grep_value = playwright_invocation(&to_args(&[
+            "test",
+            "--grep",
+            "--reporter",
+            "tests/e2e/foo.spec.ts",
+        ]));
+        assert!(!grep_value.passthrough);
+        assert_eq!(
+            grep_value.args,
+            to_args(&[
+                "test",
+                "--grep",
+                "--reporter",
+                "tests/e2e/foo.spec.ts",
+                "--reporter=json",
+            ])
+        );
+
+        let after_dd = playwright_invocation(&to_args(&[
+            "test",
+            "tests/e2e/foo.spec.ts",
+            "--",
+            "--reporter=list",
+        ]));
+        assert!(!after_dd.passthrough);
+        assert_eq!(
+            after_dd.args,
+            to_args(&[
+                "test",
+                "tests/e2e/foo.spec.ts",
+                "--reporter=json",
+                "--",
+                "--reporter=list",
+            ])
+        );
+    }
+
+    #[test]
+    fn test_playwright_invocation_preserves_explicit_reporter_and_non_test_subcommands() {
+        let to_args = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        for argv in [
+            vec!["test", "tests/e2e/foo.spec.ts", "--reporter=list"],
+            vec!["test", "tests/e2e/foo.spec.ts", "--reporter", "list"],
+            vec!["test", "--reporter=dot"],
+            vec!["show-report"],
+        ] {
+            let expected = to_args(&argv);
+            let inv = playwright_invocation(&expected);
+            assert!(inv.passthrough, "expected passthrough for {argv:?}");
+            assert_eq!(inv.args, expected);
+        }
+    }
+
+    #[test]
+    fn test_format_explicit_reporter_passthrough_and_truncation_hint() {
+        let short = "  ✓  1 foo.spec.ts:1:1 › passes (50ms)\n  1 passed (1.0s)\n";
+        let formatted = format_playwright_output(short, short, true, 0);
+        assert!(!formatted.is_parse_failure);
+        assert!(!formatted.truncated);
+        let rendered = render_playwright_output_with_hints(
+            &formatted,
+            short,
+            true,
+            1,
+            |_, _| panic!("force_tee_hint must not run when untruncated"),
+            |_, _, _| panic!("tee_and_hint must not run on explicit passthrough"),
+        );
+        assert_eq!(rendered, short);
+
+        let long = "  ✓  1 foo.spec.ts:1:1 › passes (50ms)\n".repeat(40);
+        let trunc = format_explicit_passthrough(&long, 120);
+        assert!(trunc.truncated);
+        assert!(!trunc.is_parse_failure);
+        let rendered_trunc = render_playwright_output_with_hints(
+            &trunc,
+            &long,
+            true,
+            0,
+            |raw, label| {
+                assert_eq!(raw, long);
+                assert_eq!(label, "playwright");
+                Some("[full output: rtk recall abc]".to_string())
+            },
+            |_, _, _| panic!("tee_and_hint must not override force_tee_hint"),
+        );
+        assert!(rendered_trunc.contains("[RTK:PASSTHROUGH] Output truncated"));
+        assert!(rendered_trunc.contains("[full output: rtk recall abc]"));
+    }
+
+    #[test]
+    fn test_playwright_parser_attempt_singular_error_fallback() {
+        let input = r#"{
+            "stats": {"expected": 0, "unexpected": 1, "skipped": 0, "duration": 200.0},
+            "suites": [{
+                "title": "a.spec.ts",
+                "specs": [{
+                    "title": "crashes",
+                    "ok": false,
+                    "tests": [{
+                        "status": "unexpected",
+                        "results": [{
+                            "status": "failed",
+                            "errors": [],
+                            "error": {"message": "Timeout 30000ms exceeded"}
+                        }]
+                    }]
+                }]
+            }]
+        }"#;
+        let result = PlaywrightParser::parse(input);
+        assert_eq!(result.tier(), 1);
+        let data = result.unwrap();
+        assert_eq!(data.failures[0].error_message, "Timeout 30000ms exceeded");
+    }
+
+    #[test]
+    fn test_playwright_parser_inline_prefix_before_real_fixture() {
+        let input = concat!(
+            "\x1b[0mwebServer ready ",
+            include_str!("../../../tests/fixtures/playwright_test_reporter_json_raw.json"),
+        );
+        let result = PlaywrightParser::parse(input);
+        assert_eq!(
+            result.tier(),
+            1,
+            "inline prefix before real deeply-nested fixture must parse Tier 1"
+        );
+        let data = result.unwrap();
+        assert_eq!(data.passed, 1);
+        assert_eq!(data.failed, 1);
+    }
+
+    #[test]
+    fn test_playwright_parser_unclosed_braces_and_many_stats_stays_linear() {
+        let input = format!("{}{}", "{ \"x\"\n".repeat(1000), "\"stats\"".repeat(10_000));
+        let result = PlaywrightParser::parse(&input);
+        assert_eq!(result.tier(), 3);
+    }
+
+    #[test]
+    fn test_parse_failure_truncated_on_zero_exit_preserves_recall_hint() {
+        let max_chars = crate::core::config::limits().passthrough_max_chars;
+        let long = "unparseable output line\n".repeat((max_chars / 20) + 20);
+        let formatted = format_playwright_output(&long, &long, false, 0);
+        assert!(formatted.is_parse_failure);
+        assert!(formatted.truncated);
+        let rendered = render_playwright_output_with_hints(
+            &formatted,
+            &long,
+            false,
+            0,
+            |raw, label| {
+                assert_eq!(raw, long);
+                assert_eq!(label, "playwright");
+                Some("[full output: rtk recall xyz]".to_string())
+            },
+            |_, _, _| panic!("tee_and_hint must not override truncated force_tee_hint"),
+        );
+        assert!(rendered.contains("[RTK:PASSTHROUGH] Output truncated"));
+        assert!(rendered.contains("[full output: rtk recall xyz]"));
     }
 }
