@@ -26,7 +26,6 @@ const AGENT_PROBES: &[fn() -> bool] = &[
     super::init::opencode::is_configured,
     super::init::codex::is_configured,
     super::init::droid::is_configured,
-    super::init::dsh::is_configured,
     super::init::trae::is_configured,
     super::init::hermes::is_configured,
     super::init::pi::is_configured,
@@ -278,6 +277,53 @@ mod tests {
             assert!(
                 marker.exists(),
                 "check_and_warn must warn and write marker when no agent is configured"
+            );
+        });
+    }
+
+    /// Kimi, Kilo Code, Cline and DSH are all `RulesOnly` agents: `rtk init`
+    /// writes them the same `RTK_BLOCK_START` marker into a project file with
+    /// no hook behind it. None of them has a probe in `AGENT_PROBES` (there is
+    /// nothing hook-shaped to probe for), so a project configured for one of
+    /// them must not silence the Claude Code missing-hook warning for a user
+    /// who has no hook installed at all.
+    #[test]
+    fn test_rules_only_agent_block_does_not_suppress_missing_hook_warning() {
+        let tmp = test_isolation::tempdir();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(home.join(".claude")).expect("create .claude");
+        std::fs::create_dir_all(&ws).expect("create ws");
+
+        test_isolation::with_root(&home, || {
+            let _entered = test_isolation::enter(&ws);
+            let marker = warn_marker_path().expect("marker path");
+
+            super::super::init::run_kimi_mode(super::super::init::InitContext::default())
+                .expect("install kimi block");
+            assert!(
+                !is_any_agent_configured(),
+                "a Kimi AGENTS.md block must not count as a configured hook/plugin"
+            );
+
+            check_and_warn();
+            assert!(
+                marker.exists(),
+                "check_and_warn must still warn with only a Kimi rules block present"
+            );
+            let _ = std::fs::remove_file(&marker);
+
+            super::super::init::run_dsh_mode(false, super::super::init::InitContext::default())
+                .expect("install dsh block");
+            assert!(
+                !is_any_agent_configured(),
+                "a DSH AGENTS.md block must not count as a configured hook/plugin"
+            );
+
+            check_and_warn();
+            assert!(
+                marker.exists(),
+                "check_and_warn must still warn with only a DSH rules block present"
             );
         });
     }
