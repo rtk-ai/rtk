@@ -623,13 +623,23 @@ fn strip_vibe_entry(content: &str, name: &str) -> Option<String> {
         sections.push((start, lines.len()));
     }
 
-    let target = sections
+    let &(start, section_end) = sections
         .iter()
         .find(|(start, end)| lines[*start..*end].iter().any(|l| l.contains(&needle)))?;
+    let mut end = section_end;
+    while end > start + 1 && {
+        let line = lines[end - 1].trim_start();
+        line.is_empty() || line.starts_with('#')
+    } {
+        end -= 1;
+    }
+    while end < section_end && lines[end].trim().is_empty() {
+        end += 1;
+    }
 
     let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
-    kept.extend(&lines[..target.0]);
-    kept.extend(&lines[target.1..]);
+    kept.extend(&lines[..start]);
+    kept.extend(&lines[end..]);
 
     let mut out = kept.join("\n");
     while out.contains("\n\n\n") {
@@ -658,6 +668,24 @@ pub fn is_configured() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_a_stale_entry_keeps_the_comment_above_the_next_one() {
+        let content = format!(
+            "[[hooks]]\nname = \"{VIBE_HOOK_NAME}\"\ntype = \"pre_tool\"\nmatch = \"bash\"\n\n# audit every call\n[[hooks]]\nname = \"audit\"\ncommand = \"audit\"\n"
+        );
+        let stripped = strip_vibe_entry(&content, VIBE_HOOK_NAME).expect("entry removed");
+        assert_eq!(
+            stripped,
+            "# audit every call\n[[hooks]]\nname = \"audit\"\ncommand = \"audit\"\n"
+        );
+
+        let last = format!("[[hooks]]\nname = \"{VIBE_HOOK_NAME}\"\n\n# kept at the end\n");
+        assert_eq!(
+            strip_vibe_entry(&last, VIBE_HOOK_NAME).expect("entry removed"),
+            "# kept at the end\n"
+        );
+    }
     use tempfile::TempDir;
 
     // Vibe tests
