@@ -363,7 +363,7 @@ mod owner_only_tests {
 /// Uses `bundle exec <tool>` when a Gemfile exists (transitive deps like rake
 /// won't appear in the Gemfile but still need bundler for version isolation).
 pub fn ruby_exec(tool: &str) -> Command {
-    if std::path::Path::new("Gemfile").exists() {
+    if user_dirs::in_working_dir("Gemfile").exists() {
         let mut c = resolved_command("bundle");
         c.arg("exec").arg(tool);
         return c;
@@ -1263,39 +1263,42 @@ mod tests {
 
     // ===== ruby_exec tests (issue #4497) =====
 
-    fn path_prepending_dir(dir: &std::path::Path) -> String {
+    /// Build a PATH string that includes `dir`, for handing to `which_in` or
+    /// `temp_env::with_var` without a second `var_os("PATH")` read in this file.
+    fn path_with_dir(dir: &std::path::Path) -> std::ffi::OsString {
         let original = std::env::var_os("PATH").unwrap_or_default();
-        let mut path = dir.as_os_str().to_owned();
-        path.push(if cfg!(windows) { ";" } else { ":" });
-        path.push(&original);
-        path.to_string_lossy().into_owned()
+        let mut new_path = std::ffi::OsString::from(dir.as_os_str());
+        new_path.push(if cfg!(windows) { ";" } else { ":" });
+        new_path.push(&original);
+        new_path
     }
 
     fn write_fake_ruby_tool(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
         #[cfg(windows)]
-        let path = dir.join(format!("{}.bat", name));
-        #[cfg(not(windows))]
-        let path = dir.join(name);
-        #[cfg(windows)]
-        std::fs::write(&path, "@echo off\r\nexit /b 0\r\n").expect("write fake tool");
+        {
+            let bat = dir.join(format!("{name}.bat"));
+            std::fs::write(&bat, "@echo off\r\nexit /b 0\r\n").expect("write fake tool");
+            // RubyGems also leaves an extensionless shim beside the .bat binstub.
+            std::fs::write(dir.join(name), "").expect("write extensionless shim");
+            bat
+        }
         #[cfg(not(windows))]
         {
+            let path = dir.join(name);
             std::fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write fake tool");
             set_owner_only(&path, 0o755);
+            path
         }
-        path
     }
 
     #[test]
     fn test_ruby_exec_resolves_tool_without_gemfile() {
-        assert!(
-            !std::path::Path::new("Gemfile").exists(),
-            "test assumes no Gemfile in the project root"
-        );
+        let project = test_isolation::tempdir();
+        let _entered = test_isolation::enter(project.path());
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let tool_name = "rtk-ruby-exec-fake-rake";
-        write_fake_ruby_tool(temp_dir.path(), tool_name);
-        let search_path = path_prepending_dir(temp_dir.path());
+        let fake_tool = write_fake_ruby_tool(temp_dir.path(), tool_name);
+        let search_path = path_with_dir(temp_dir.path());
         temp_env::with_var("PATH", Some(&search_path), || {
             let cmd = ruby_exec(tool_name);
             let resolved = resolve_binary(tool_name).expect("fake tool on PATH");
@@ -1303,6 +1306,11 @@ mod tests {
                 cmd.get_program(),
                 resolved.as_os_str(),
                 "ruby_exec should use PATHEXT-aware resolution"
+            );
+            assert_eq!(
+                cmd.get_program(),
+                fake_tool.as_os_str(),
+                "resolved program should be the fake tool written for the test"
             );
             assert!(
                 resolved.is_absolute(),
@@ -1313,32 +1321,16 @@ mod tests {
                 "ruby_exec without Gemfile should not prepend bundle exec args"
             );
         });
-        #[cfg(windows)]
-        assert!(
-            temp_dir
-                .path()
-                .join(format!("{}.bat", tool_name))
-                .is_file(),
-            "Windows RubyGems binstub uses .bat (not run on CI Linux)"
-        );
     }
-
-    static RUBY_EXEC_GEMFILE_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
 
     #[test]
     fn test_ruby_exec_resolves_bundle_when_gemfile_present() {
-        let _lock = RUBY_EXEC_GEMFILE_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let project = test_isolation::tempdir();
+        std::fs::write(project.path().join("Gemfile"), "# test fixture\n").expect("write Gemfile");
+        let _entered = test_isolation::enter(project.path());
         let temp_bin = tempfile::tempdir().expect("tempdir");
         write_fake_ruby_tool(temp_bin.path(), "bundle");
-        let gemfile = std::path::Path::new("Gemfile");
-        let created_gemfile = !gemfile.exists();
-        if created_gemfile {
-            std::fs::write(gemfile, "# test fixture\n").expect("write Gemfile");
-        }
-        let search_path = path_prepending_dir(temp_bin.path());
+        let search_path = path_with_dir(temp_bin.path());
         temp_env::with_var("PATH", Some(&search_path), || {
             let cmd = ruby_exec("rake");
             let bundle = resolve_binary("bundle").expect("fake bundle on PATH");
@@ -1349,9 +1341,6 @@ mod tests {
                 .collect();
             assert_eq!(args, ["exec", "rake"]);
         });
-        if created_gemfile {
-            let _ = std::fs::remove_file(gemfile);
-        }
     }
 
     // ===== tool_exists tests (issue #212) =====
@@ -1448,15 +1437,6 @@ mod tests {
             fs::write(&cmd_path, "@echo off\r\necho fake-tool-output\r\n")
                 .expect("failed to create .cmd wrapper");
             cmd_path
-        }
-
-        /// Build a PATH string that includes the temp dir
-        fn path_with_dir(dir: &std::path::Path) -> std::ffi::OsString {
-            let original = std::env::var_os("PATH").unwrap_or_default();
-            let mut new_path = std::ffi::OsString::from(dir.as_os_str());
-            new_path.push(";");
-            new_path.push(&original);
-            new_path
         }
 
         #[test]
