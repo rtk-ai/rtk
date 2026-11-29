@@ -220,10 +220,10 @@ pub fn agent_coverage_lines(
         let plan = crate::hooks::init::plan_with(profile, resolved);
         let lines = plan.skipped_lines();
         if lines.is_empty() {
-            println!(
+            out.push(format!(
                 "{}: every position of this pipeline is served",
                 profile.name
-            );
+            ));
             continue;
         }
         out.extend(lines);
@@ -2265,6 +2265,31 @@ pub fn run_methods_list() -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn validate_reports_each_agent_in_the_order_given() {
+        let resolved = crate::core::pipeline_config::load_candidate(
+            "[pipeline]\nextends = \"rtk:posthook\"\n",
+            "test.toml",
+        )
+        .resolved;
+        let mut unknown = false;
+        let lines = super::agent_coverage_lines(
+            &resolved,
+            &["codex".to_string(), "claude-code".to_string()],
+            &mut unknown,
+        );
+        assert!(!unknown);
+        let codex = lines
+            .iter()
+            .position(|l| l.contains("does not run on Codex"))
+            .expect("Codex gap");
+        let claude = lines
+            .iter()
+            .position(|l| l == "Claude Code: every position of this pipeline is served")
+            .expect("Claude Code line");
+        assert!(codex < claude, "{lines:?}");
+    }
+
     use rtk_engine::pipeline::{
         BUILTIN_NAMES, Scope, SourceFile, ValidateCtx, builtin_text, has_errors, parse, resolve,
         validate,

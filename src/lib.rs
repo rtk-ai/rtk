@@ -1127,6 +1127,7 @@ enum PipelineCommands {
     Validate {
         #[arg(
             long,
+            value_delimiter = ',',
             help = "Also report what each named agent cannot serve (`all` for every agent)"
         )]
         agent: Vec<String>,
@@ -4368,6 +4369,28 @@ mod tests {
     fn test_try_parse_valid_git_status() {
         let result = try_parse_cli_from(["rtk", "git", "status"]);
         assert!(result.is_ok(), "git status should parse successfully");
+    }
+
+    #[test]
+    #[cfg(feature = "engine")]
+    fn pipeline_validate_takes_agents_comma_separated_or_repeated() {
+        for args in [
+            vec!["rtk", "pipeline", "validate", "--agent", "codex,vibe"],
+            vec![
+                "rtk", "pipeline", "validate", "--agent", "codex", "--agent", "vibe",
+            ],
+        ] {
+            let cli = try_parse_cli_from(args.clone()).unwrap();
+            match cli.command {
+                Commands::Pipeline { command } => match *command {
+                    PipelineCommands::Validate { agent } => {
+                        assert_eq!(agent, ["codex", "vibe"], "{args:?}")
+                    }
+                    _ => panic!("Expected pipeline validate"),
+                },
+                _ => panic!("Expected Pipeline command"),
+            }
+        }
     }
 
     #[test]
