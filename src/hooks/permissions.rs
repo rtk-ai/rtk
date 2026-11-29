@@ -28,8 +28,8 @@ pub enum PermissionVerdict {
     Ask,
     /// No rule matched — default to ask (matches Claude Code's least-privilege default).
     Default,
-    /// A deny rule matched inside a shell wrapper's script, or a deny or ask
-    /// seen only once a line continuation is joined — RTK neither rewrites nor
+    /// A deny rule matched inside a shell wrapper's script, or an ask seen
+    /// only once a line continuation is joined — RTK neither rewrites nor
     /// decides.
     Defer,
 }
@@ -270,16 +270,21 @@ pub(crate) fn check_command_with_rules_and_prefixes(
     // Bash deletes a continuation; the rewrite replaces it with a space.
     let bash_joined = cmd.replace("\\\n", "");
     let space_joined = registry::collapse_line_continuations(cmd);
-    let ruled_once_joined = [bash_joined.as_str(), space_joined.as_ref()]
+    let joined_verdicts: Vec<PermissionVerdict> = [bash_joined.as_str(), space_joined.as_ref()]
         .into_iter()
         .filter(|joined| *joined != cmd)
-        .any(|joined| {
-            match verdict_with_rules(joined, deny_rules, ask_rules, &[], transparent_prefixes) {
-                PermissionVerdict::Defer | PermissionVerdict::Deny => true,
-                // A line that already asks keeps its verdict.
-                PermissionVerdict::Ask => verdict != PermissionVerdict::Ask,
-                _ => false,
-            }
+        .map(|joined| verdict_with_rules(joined, deny_rules, ask_rules, &[], transparent_prefixes))
+        .collect();
+    if joined_verdicts.contains(&PermissionVerdict::Deny) {
+        return PermissionVerdict::Deny;
+    }
+    let ruled_once_joined = joined_verdicts
+        .iter()
+        .any(|joined_verdict| match joined_verdict {
+            PermissionVerdict::Defer => true,
+            // A line that already asks keeps its verdict.
+            PermissionVerdict::Ask => verdict != PermissionVerdict::Ask,
+            _ => false,
         });
     if ruled_once_joined {
         PermissionVerdict::Defer
@@ -2595,7 +2600,6 @@ mod tests {
         for cmd in [
             "D=1 \\\na1=x git push origin main",
             "D=\"a b\" \\\nx=1 git push origin main",
-            "git status && b\\\nash -c 'git push origin main'",
             "git status; x\\\n=1 git push origin main",
             "x=1 git\\\npush origin main",
             "x=1 git push\\\r\norigin main",
@@ -2606,10 +2610,25 @@ mod tests {
             );
             assert_eq!(
                 check_command_with_rules(cmd, &deny, &[], &allow),
-                PermissionVerdict::Defer,
+                PermissionVerdict::Deny,
                 "{cmd:?}"
             );
         }
+        let cmd = "git status && b\\\nash -c 'git push origin main'";
+        assert!(registry::rewrite_command(cmd, &[], &[]).is_some());
+        assert_eq!(
+            check_command_with_rules(cmd, &deny, &[], &allow),
+            PermissionVerdict::Defer
+        );
+        assert_eq!(
+            check_command_with_rules(
+                "git commit -m x && D=1 \\\na1=x git push origin main",
+                &deny,
+                &["git commit:*".to_string()],
+                &allow
+            ),
+            PermissionVerdict::Deny
+        );
         for cmd in [
             "D=1 \\\na1=x git status",
             "x=1 git log \\\n--oneline",
