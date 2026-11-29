@@ -230,17 +230,19 @@ const DROID_TOOLS: &[(&str, Subject)] = &[
 ];
 
 const VIBE_TOOLS: &[(&str, Subject)] = &[
-    ("read_file", Subject::Read),
-    ("write_file", Subject::Write),
-    ("edit", Subject::Edit),
+    ("file_system.read_file", Subject::Read),
+    ("skill.read", Subject::Read),
+    ("file_system.write_file", Subject::Write),
+    ("file_system.edit", Subject::Edit),
+    ("file_system.search_replace", Subject::Edit),
     ("bash", Subject::Shell),
     ("file_system.bash", Subject::Shell),
+    ("process.start", Subject::Shell),
     ("powershell", Subject::Shell),
     ("git_bash", Subject::Shell),
-    ("grep", Subject::Search),
-    ("web_search", Subject::Web),
-    ("web_fetch", Subject::Web),
-    ("task", Subject::Subagent),
+    ("connector_web_search.web_search", Subject::Web),
+    ("connector_web_search.open_url", Subject::Web),
+    ("agents.spawn", Subject::Subagent),
 ];
 
 const OPENCODE_TOOLS: &[(&str, Subject)] = &[
@@ -1174,7 +1176,7 @@ pub fn matcher_for(profile: &HarnessProfile, subjects: &[Subject]) -> MatcherPla
     let mcp_token = match profile.mcp {
         McpNaming::DoubleUnderscore => Some("mcp__.*"),
         McpNaming::ColonPrefix => Some("MCP:.*"),
-        McpNaming::DotServer => None,
+        McpNaming::DotServer => Some("mcp_.*"),
     };
     let mut served: Vec<Subject> = Vec::new();
     let mut unserved: Vec<Subject> = Vec::new();
@@ -1253,7 +1255,9 @@ impl HarnessProfile {
             McpNaming::DoubleUnderscore => tool_name.starts_with("mcp__"),
             McpNaming::ColonPrefix => tool_name.starts_with("MCP:"),
             McpNaming::DotServer => {
-                tool_name.contains('.') && !self.tool_names.iter().any(|(n, _)| *n == tool_name)
+                tool_name.starts_with("mcp_")
+                    && tool_name.contains('.')
+                    && !self.tool_names.iter().any(|(n, _)| *n == tool_name)
             }
         }
     }
@@ -1269,7 +1273,11 @@ impl HarnessProfile {
                 .next()
                 .unwrap_or(""),
             McpNaming::ColonPrefix => return None,
-            McpNaming::DotServer => tool_name.split('.').next().unwrap_or(""),
+            McpNaming::DotServer => tool_name
+                .strip_prefix("mcp_")?
+                .split('.')
+                .next()
+                .unwrap_or(""),
         };
         (!server.is_empty()).then_some(server)
     }
@@ -1503,10 +1511,16 @@ mod tests {
         assert_eq!(cursor.mcp_server("MCP:create_issue"), None);
 
         let vibe = profile("vibe").unwrap();
-        assert_eq!(vibe.map_tool("linear.create_issue"), Subject::Mcp);
-        assert_eq!(vibe.mcp_server("linear.create_issue"), Some("linear"));
+        assert_eq!(vibe.map_tool("mcp_linear.create_issue"), Subject::Mcp);
+        assert_eq!(vibe.mcp_server("mcp_linear.create_issue"), Some("linear"));
         assert_eq!(vibe.map_tool("file_system.bash"), Subject::Shell);
-        assert_eq!(vibe.map_tool("bash"), Subject::Shell);
+        assert_eq!(vibe.map_tool("process.start"), Subject::Shell);
+        assert_eq!(vibe.map_tool("file_system.read_file"), Subject::Read);
+        assert_eq!(vibe.map_tool("file_system.edit"), Subject::Edit);
+        for builtin in ["agents.list", "process.output", "connector_slack.send"] {
+            assert!(!vibe.is_mcp_tool(builtin), "{builtin}");
+            assert_eq!(vibe.mcp_server(builtin), None, "{builtin}");
+        }
     }
 
     #[test]
@@ -1691,7 +1705,7 @@ mod tests {
             got("vibe"),
             vec![(
                 "pre_tool",
-                "re:^(?:bash|file_system\\.bash|powershell|git_bash)$".to_string()
+                "re:^(?:bash|file_system\\.bash|process\\.start|powershell|git_bash)$".to_string()
             )]
         );
         assert_eq!(
@@ -1749,9 +1763,7 @@ mod tests {
         let claude = matcher("claude-code").unwrap();
         assert!(claude.starts_with("^(?:ToolSearch|") && claude.ends_with("|mcp__.*)$"));
         assert_eq!(matcher("cursor").as_deref(), Some("MCP:.*"));
-        assert_eq!(matcher("vibe"), None);
-        let (_, skipped) = plan_hooks(profile("vibe").unwrap(), &used, false);
-        assert_eq!(skipped[0].subject, Some(Subject::Mcp));
+        assert_eq!(matcher("vibe").as_deref(), Some("re:^(?:mcp_.*)$"));
     }
 
     #[test]

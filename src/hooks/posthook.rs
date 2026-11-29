@@ -1928,7 +1928,7 @@ mod tests {
         let out = compress_text(
             &test_config(),
             &posthook_pipeline(),
-            "vibe",
+            "opencode",
             "grep",
             &json!({ "pattern": "fn item", "path": "src" }),
             &matches,
@@ -1942,7 +1942,7 @@ mod tests {
                 &test_config(),
                 &posthook_pipeline(),
                 "vibe",
-                "edit",
+                "file_system.edit",
                 &json!({ "file_path": "a.rs" }),
                 &matches,
                 0,

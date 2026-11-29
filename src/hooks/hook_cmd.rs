@@ -4069,20 +4069,28 @@ mod tests {
 
         #[test]
         fn vibe_denies_and_passes_through_in_its_own_dialect() {
-            let out = with_pipeline(DENY_CURL, || run_vibe_inner(&vibe_input("bash", "curl x")))
-                .expect("a deny is emitted");
+            let out = with_pipeline(DENY_CURL, || {
+                run_vibe_inner(&vibe_input("file_system.bash", "curl x"))
+            })
+            .expect("a deny is emitted");
             let v: Value = serde_json::from_str(&out).unwrap();
             assert_eq!(v["decision"], "deny");
             assert_eq!(v["reason"], "no curl: curl x");
 
+            let out = with_pipeline(DENY_CURL, || {
+                run_vibe_inner(&vibe_input("process.start", "curl x"))
+            })
+            .expect("a background command is gated too");
+            assert!(out.contains("no curl: curl x"));
+
             let out = with_pipeline(KEEP_DIFFS, || {
-                run_vibe_inner(&vibe_input("bash", "git diff"))
+                run_vibe_inner(&vibe_input("file_system.bash", "git diff"))
             });
             assert!(out.is_none());
 
             let edit = json!({
                 "hook_event_name": "pre_tool",
-                "tool_name": "edit",
+                "tool_name": "file_system.edit",
                 "tool_input": { "file_path": "/w/Cargo.lock", "old_string": "a", "new_string": "b" }
             })
             .to_string();
@@ -4090,15 +4098,48 @@ mod tests {
                 .expect("a deny is emitted");
             assert!(out.contains("do not hand-edit lockfiles"));
 
+            let write = json!({
+                "hook_event_name": "pre_tool",
+                "tool_name": "file_system.write_file",
+                "tool_input": { "file_path": "/w/Cargo.lock", "content": "" }
+            })
+            .to_string();
+            let out = with_pipeline(DENY_LOCKFILE_WRITE, || run_vibe_inner(&write))
+                .expect("a deny is emitted");
+            assert!(out.contains("do not write lockfiles"));
+
             let mcp = json!({
                 "hook_event_name": "pre_tool",
-                "tool_name": "payments.charge",
+                "tool_name": "mcp_payments.charge",
                 "tool_input": { "amount": 3 }
             })
             .to_string();
             let out =
                 with_pipeline(DENY_SERVER, || run_vibe_inner(&mcp)).expect("a deny is emitted");
             assert!(out.contains("payments is off limits"));
+        }
+
+        #[test]
+        fn a_vibe_builtin_is_never_taken_for_an_mcp_tool() {
+            let no_mcp = "[[hook.before_tool.mcp]]\nname = \"no-mcp\"\naction = \"deny\"\nmessage = \"no mcp\"\n";
+            let read = json!({
+                "hook_event_name": "pre_tool",
+                "tool_name": "file_system.read_file",
+                "tool_input": { "file_path": "/w/src/main.rs" }
+            })
+            .to_string();
+            assert_eq!(with_pipeline(no_mcp, || run_vibe_inner(&read)), None);
+            let mcp = json!({
+                "hook_event_name": "pre_tool",
+                "tool_name": "mcp_linear.create_issue",
+                "tool_input": {}
+            })
+            .to_string();
+            assert!(
+                with_pipeline(no_mcp, || run_vibe_inner(&mcp))
+                    .expect("an MCP call is denied")
+                    .contains("no mcp")
+            );
         }
 
         const SESSION_DIRECTIVE: &str = "[[directive]]\nname = \"greeting\"\ntext = \"Prefer rtk commands.\"\nchannel = \"session_start\"\n";

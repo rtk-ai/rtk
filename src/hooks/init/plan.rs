@@ -127,7 +127,10 @@ mod tests {
             vibe.tool_entries(),
             vec![(
                 "pre_tool",
-                Some("re:^(?:bash|file_system\\.bash|powershell|git_bash)$".to_string())
+                Some(
+                    "re:^(?:bash|file_system\\.bash|process\\.start|powershell|git_bash)$"
+                        .to_string()
+                )
             )]
         );
     }
@@ -236,7 +239,7 @@ mod tests {
         );
         assert_eq!(
             matcher("vibe"),
-            "re:^(?:edit|bash|file_system\\.bash|powershell|git_bash)$"
+            "re:^(?:file_system\\.edit|file_system\\.search_replace|bash|file_system\\.bash|process\\.start|powershell|git_bash)$"
         );
         let cursor = plan_with(harness::profile("cursor").unwrap(), &resolved);
         assert_eq!(cursor.tool_entries()[0].1.as_deref(), Some("Shell"));
