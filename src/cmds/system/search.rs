@@ -903,7 +903,7 @@ pub fn run(
 
     if reads_piped_stdin {
         if engine == Engine::Grep
-            && !grep_supports_flags(&["-n", "-H", "-I", "--null", "--line-buffered"])
+            && !grep_supports_flags(&[engine.parse_flags(), &["--line-buffered"]].concat())
         {
             return passthrough(&timer, engine, args, &real_cmd, true, false);
         }
@@ -930,7 +930,7 @@ pub fn run(
         return passthrough(&timer, engine, args, &real_cmd, false, false);
     }
 
-    // BusyBox/non-GNU grep rejects RTK's injected parse aids (`--null`, `-I`) with
+    // BusyBox/non-GNU grep rejects RTK's injected parse aids (BusyBox: `--null`) with
     // exit 2 and no stdout; fall back to the agent's original command verbatim (#5192).
     if engine == Engine::Grep
         && exit_code == 2
