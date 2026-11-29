@@ -237,7 +237,9 @@ fn vitest_invocation(args: &[String]) -> TestInvocation {
 }
 
 fn jest_invocation(args: &[String]) -> TestInvocation {
-    // Only a leading `run` is a subcommand; later it can be a flag value (`-t run`).
+    // jest has no `run` subcommand and would read a leading `run` as a path
+    // pattern; rtk drops it by the same convention as the `jest run` rewrite
+    // rule. A later `run` is forwarded: a flag value (`-t run`) or a pattern.
     let args = match args.split_first() {
         Some((first, rest)) if first == "run" => rest,
         _ => args,
@@ -476,6 +478,16 @@ mod tests {
             invocation.args,
             args(&["--no-watch", "--json", "-t", "run"])
         );
+
+        // Only the raw first argument is checked, before skipped flags are removed.
+        let invocation = jest_invocation(&args(&["--watch", "run"]));
+
+        assert_eq!(invocation.args, args(&["--no-watch", "--json", "run"]));
+
+        // Only the first leading `run` is dropped, not every leading `run`.
+        let invocation = jest_invocation(&args(&["run", "run"]));
+
+        assert_eq!(invocation.args, args(&["--no-watch", "--json", "run"]));
     }
 
     #[test]
