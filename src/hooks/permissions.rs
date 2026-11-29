@@ -28,7 +28,9 @@ pub enum PermissionVerdict {
     Ask,
     /// No rule matched — default to ask (matches Claude Code's least-privilege default).
     Default,
-    /// A deny rule matched inside a shell wrapper's script — RTK neither rewrites nor decides.
+    /// A deny rule matched inside a shell wrapper's script, or an ask seen
+    /// only once a line continuation is joined — RTK neither rewrites nor
+    /// decides.
     Defer,
 }
 
@@ -248,6 +250,50 @@ pub(crate) fn check_command_with_rules(
 /// `check_command_with_rules` with the `transparent_prefixes` the rewrite
 /// strips, so a wrapper behind one of them is gated where the rewrite reaches it.
 pub(crate) fn check_command_with_rules_and_prefixes(
+    cmd: &str,
+    deny_rules: &[String],
+    ask_rules: &[String],
+    allow_rules: &[String],
+    transparent_prefixes: &[String],
+) -> PermissionVerdict {
+    let verdict = verdict_with_rules(
+        cmd,
+        deny_rules,
+        ask_rules,
+        allow_rules,
+        transparent_prefixes,
+    );
+    if matches!(verdict, PermissionVerdict::Defer | PermissionVerdict::Deny) || !cmd.contains('\\')
+    {
+        return verdict;
+    }
+    // Bash deletes a continuation; the rewrite replaces it with a space.
+    let bash_joined = cmd.replace("\\\n", "");
+    let space_joined = registry::collapse_line_continuations(cmd);
+    let joined_verdicts: Vec<PermissionVerdict> = [bash_joined.as_str(), space_joined.as_ref()]
+        .into_iter()
+        .filter(|joined| *joined != cmd)
+        .map(|joined| verdict_with_rules(joined, deny_rules, ask_rules, &[], transparent_prefixes))
+        .collect();
+    if joined_verdicts.contains(&PermissionVerdict::Deny) {
+        return PermissionVerdict::Deny;
+    }
+    let ruled_once_joined = joined_verdicts
+        .iter()
+        .any(|joined_verdict| match joined_verdict {
+            PermissionVerdict::Defer => true,
+            // A line that already asks keeps its verdict.
+            PermissionVerdict::Ask => verdict != PermissionVerdict::Ask,
+            _ => false,
+        });
+    if ruled_once_joined {
+        PermissionVerdict::Defer
+    } else {
+        verdict
+    }
+}
+
+fn verdict_with_rules(
     cmd: &str,
     deny_rules: &[String],
     ask_rules: &[String],
@@ -1661,6 +1707,54 @@ mod tests {
         );
     }
 
+    /// A quoted value is one word up to its closing quote, also where it ends
+    /// the statement: an assignment that is a whole statement runs nothing, so
+    /// the text inside its value is never a reading a rule matches.
+    #[test]
+    fn test_a_quoted_assignment_ending_its_statement_is_one_word() {
+        let deny = vec!["rm -rf *".to_string()];
+        let allow = vec!["*".to_string()];
+        for cmd in [
+            "MSG=\"chore: rm -rf build dir\"",
+            "MSG=\"chore: rm -rf build dir\" && git commit -m \"$MSG\"",
+            "MSG='chore: rm -rf build dir'; git status",
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Allow,
+                "{cmd:?}"
+            );
+        }
+        // The command behind a quoted assignment is still read.
+        assert_eq!(
+            check_command_with_rules("MSG=\"a b\" rm -rf build", &deny, &[], &allow),
+            PermissionVerdict::Deny
+        );
+    }
+
+    /// A value the word scan cannot read, or reads differently from a first look, must not
+    /// hide the command behind it: the deny rule for `curl` fires for each of these, as it does
+    /// for a plain `A=1 curl x`.
+    #[test]
+    fn test_an_assignment_value_does_not_hide_the_command_behind_it_from_a_deny_rule() {
+        let deny = vec!["curl *".to_string()];
+        let allow = vec!["*".to_string()];
+        for cmd in [
+            "A=$${ curl x",
+            "A=$(( 1 + 2 )) curl x",
+            "A=$(echo hi) curl x",
+            "A=1 B=\\${ curl x",
+            "A=\\${ curl x",
+            "env A=\\${ curl x",
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Deny,
+                "{cmd}"
+            );
+        }
+    }
+
     /// Each assignment is a prefix of its own, so an ordinary line that sets
     /// many variables before its command stays well inside the cap: no
     /// prompt where develop answered allow.
@@ -2603,6 +2697,87 @@ mod tests {
                 &allow
             ),
             PermissionVerdict::Ask
+        );
+    }
+
+    #[test]
+    fn test_deny_rule_reads_past_a_line_continuation_the_rewrite_joins() {
+        let deny = vec!["git push:*".to_string()];
+        let allow = vec!["*".to_string()];
+        for cmd in [
+            "D=1 \\\na1=x git push origin main",
+            "D=\"a b\" \\\nx=1 git push origin main",
+            "git status; x\\\n=1 git push origin main",
+            "x=1 git\\\npush origin main",
+            "x=1 git push\\\r\norigin main",
+        ] {
+            assert!(
+                registry::rewrite_command(cmd, &[], &[]).is_some(),
+                "{cmd:?}"
+            );
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Deny,
+                "{cmd:?}"
+            );
+        }
+        let cmd = "git status && b\\\nash -c 'git push origin main'";
+        assert!(registry::rewrite_command(cmd, &[], &[]).is_some());
+        assert_eq!(
+            check_command_with_rules(cmd, &deny, &[], &allow),
+            PermissionVerdict::Defer
+        );
+        assert_eq!(
+            check_command_with_rules(
+                "git commit -m x && D=1 \\\na1=x git push origin main",
+                &deny,
+                &["git commit:*".to_string()],
+                &allow
+            ),
+            PermissionVerdict::Deny
+        );
+        for cmd in [
+            "D=1 \\\na1=x git status",
+            "x=1 git log \\\n--oneline",
+            "echo 'git \\\npush'",
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Allow,
+                "{cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ask_rule_reads_past_a_line_continuation_the_rewrite_joins() {
+        let ask = vec!["git push:*".to_string()];
+        let allow = vec!["*".to_string()];
+        for cmd in [
+            "D=1 \\\na1=x git push origin main",
+            "x=1 git push\\\r\norigin main",
+        ] {
+            for allow_rules in [&allow[..], &[]] {
+                assert_eq!(
+                    check_command_with_rules(cmd, &[], &ask, allow_rules),
+                    PermissionVerdict::Defer,
+                    "{cmd:?}"
+                );
+            }
+        }
+        assert_eq!(
+            check_command_with_rules("git push \\\norigin main", &[], &ask, &allow),
+            PermissionVerdict::Ask
+        );
+        assert_eq!(
+            check_command_with_rules("D=1 \\\na1=x git status", &[], &ask, &allow),
+            PermissionVerdict::Allow
+        );
+        // A shell wrapper only a joined reading shows is not auto-allowed,
+        // with no ask rule either.
+        assert_eq!(
+            check_command_with_rules("git status; ba\\\nsh -c 'git log'", &[], &[], &allow),
+            PermissionVerdict::Defer
         );
     }
 
