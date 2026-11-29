@@ -33,7 +33,7 @@ pub(crate) fn response_for(agent: &str) -> Option<String> {
     let keepalive = base_url(agent).and_then(|(setting, url)| ensure_proxy_at(&setting, &url));
     if let Some(message) = keepalive
         .as_deref()
-        .filter(|_| !matches!(agent, "claude-code" | "codex"))
+        .filter(|_| !matches!(agent, "claude-code" | "codex" | "vibe"))
     {
         let _ = writeln!(std::io::stderr(), "{message}");
     }
@@ -113,6 +113,16 @@ pub(crate) fn encode(
                     "hookEventName": crate::hooks::constants::SESSION_START_KEY,
                     "additionalContext": context,
                 });
+            }
+            Some(payload)
+        }
+        ("vibe", message, context) => {
+            let mut payload = json!({});
+            if let Some(message) = message {
+                payload["system_message"] = json!(message);
+            }
+            if let Some(context) = context {
+                payload["hook_specific_output"] = json!({ "additional_context": context });
             }
             Some(payload)
         }
@@ -922,7 +932,14 @@ mod tests {
             encode(profile("antigravity"), None, Some("be terse")).unwrap(),
             json!({ "injectSteps": [{ "systemMessage": "be terse" }] })
         );
-        assert_eq!(encode(profile("vibe"), None, Some("be terse")), None);
+        assert_eq!(
+            encode(profile("vibe"), None, Some("be terse")).unwrap(),
+            json!({ "hook_specific_output": { "additional_context": "be terse" } })
+        );
+        assert_eq!(
+            encode(profile("vibe"), Some("started"), None).unwrap(),
+            json!({ "system_message": "started" })
+        );
         assert_eq!(encode(profile("cursor"), None, None), None);
     }
 }

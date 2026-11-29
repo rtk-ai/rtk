@@ -3,7 +3,7 @@
 use super::*;
 use crate::hooks::constants::{
     VIBE_BASH_MATCH, VIBE_DIR, VIBE_HOOK_COMMAND, VIBE_HOOK_NAME, VIBE_HOOKS_FILE,
-    VIBE_POSTHOOK_NAME, VIBE_PROMPT_FILE, VIBE_PROMPTS_SUBDIR,
+    VIBE_POSTHOOK_NAME, VIBE_PROMPT_FILE, VIBE_PROMPTS_SUBDIR, VIBE_SESSION_START_NAME,
 };
 
 // Vibe integration
@@ -127,8 +127,82 @@ const VIBE_SPEC: super::proxy_onramp::OnrampSpec = super::proxy_onramp::OnrampSp
 };
 
 #[cfg(feature = "engine")]
+const VIBE_SPEC_SESSION_START: super::proxy_onramp::OnrampSpec = super::proxy_onramp::OnrampSpec {
+    autostart_option: Some(
+        "session_start hook — start it automatically when a Vibe session begins (recommended)",
+    ),
+    autostart_done: "hooks.toml: session_start hook registered — the proxy starts with each session",
+    autostart_persistence: "session_start autostart",
+    ..VIBE_SPEC
+};
+
+const VIBE_SESSION_START: &str = "session_start";
+
+#[cfg(feature = "engine")]
+const SESSION_START_SINCE: (u32, u32, u32) = (3, 1, 1);
+
+#[cfg(feature = "engine")]
+fn supports_session_start(version_output: Option<&str>) -> bool {
+    version_output
+        .and_then(|out| {
+            out.split_whitespace().find_map(|word| {
+                let mut parts = word.trim_start_matches('v').split('.');
+                let major = parts.next()?.parse::<u32>().ok()?;
+                let minor = parts.next()?.parse::<u32>().ok()?;
+                let patch = parts
+                    .next()?
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse::<u32>()
+                    .ok()?;
+                Some((major, minor, patch))
+            })
+        })
+        .is_some_and(|version| version >= SESSION_START_SINCE)
+}
+
+#[cfg(feature = "engine")]
+fn installed_vibe_version() -> Option<String> {
+    if !crate::core::utils::tool_exists("vibe") {
+        return None;
+    }
+    let output = std::process::Command::new("vibe")
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[cfg(feature = "engine")]
+fn gate_session_start(
+    mut entries: Vec<super::plan::Entry>,
+    mut notes: Vec<String>,
+    version_output: Option<&str>,
+) -> (Vec<super::plan::Entry>, Vec<String>) {
+    if supports_session_start(version_output)
+        || !entries
+            .iter()
+            .any(|(event, _)| *event == VIBE_SESSION_START)
+    {
+        return (entries, notes);
+    }
+    entries.retain(|(event, _)| *event != VIBE_SESSION_START);
+    let found = version_output.filter(|out| !out.is_empty()).map_or_else(
+        || "vibe not found".to_string(),
+        |out| format!("found {out}"),
+    );
+    notes.push(format!(
+        "pipeline: the session_start hook needs Mistral Vibe 3.1.1 or later ({found}): session directives are not delivered and the daemon keep-alive runs from pre_tool"
+    ));
+    (entries, notes)
+}
+
+#[cfg(feature = "engine")]
 struct VibeOnramp {
     config_path: PathBuf,
+    hooks_path: PathBuf,
+    session_start: bool,
 }
 
 #[cfg(feature = "engine")]
@@ -145,7 +219,11 @@ impl VibeOnramp {
 #[cfg(feature = "engine")]
 impl super::proxy_onramp::ProxyOnramp for VibeOnramp {
     fn spec(&self) -> &'static super::proxy_onramp::OnrampSpec {
-        &VIBE_SPEC
+        if self.session_start {
+            &VIBE_SPEC_SESSION_START
+        } else {
+            &VIBE_SPEC
+        }
     }
 
     fn current_target(&self) -> Result<Option<String>> {
@@ -153,7 +231,12 @@ impl super::proxy_onramp::ProxyOnramp for VibeOnramp {
     }
 
     fn autostart_present(&self) -> Result<bool> {
-        Ok(false)
+        if !self.session_start || !self.hooks_path.exists() {
+            return Ok(false);
+        }
+        let text = fs::read_to_string(&self.hooks_path)
+            .with_context(|| format!("Failed to read {}", self.hooks_path.display()))?;
+        Ok(vibe_hooks_toml_has_entry(&text, VIBE_SESSION_START_NAME))
     }
 
     fn manual_line(&self, base_url: &str) -> String {
@@ -162,7 +245,7 @@ impl super::proxy_onramp::ProxyOnramp for VibeOnramp {
         )
     }
 
-    fn write(&self, base_url: &str, _autostart: bool) -> Result<Vec<String>> {
+    fn write(&self, base_url: &str, autostart: bool) -> Result<Vec<String>> {
         let updated = set_mistral_api_base(&self.text()?, base_url)?;
         let backup = backup_and_atomic_write(&self.config_path, &updated)?;
         let mut lines = vec![format!(
@@ -170,6 +253,15 @@ impl super::proxy_onramp::ProxyOnramp for VibeOnramp {
         )];
         if let Some(path) = backup {
             lines.push(format!("  Backup: {}", path.display()));
+        }
+        if autostart && self.session_start {
+            patch_vibe_hooks_toml(
+                &self.hooks_path,
+                &[(VIBE_SESSION_START, None)],
+                PatchMode::Auto,
+                InitContext::default(),
+            )?;
+            lines.push(format!("  {}", VIBE_SPEC_SESSION_START.autostart_done));
         }
         Ok(lines)
     }
@@ -208,6 +300,14 @@ fn run_vibe_mode_at(
     }
 
     let hooks_path = vibe_dir.join(VIBE_HOOKS_FILE);
+    #[cfg(feature = "engine")]
+    let vibe_version = installed_vibe_version();
+    #[cfg(feature = "engine")]
+    let (entries, skipped) = {
+        let (entries, skipped) = vibe_entries();
+        gate_session_start(entries, skipped, vibe_version.as_deref())
+    };
+    #[cfg(not(feature = "engine"))]
     let (entries, skipped) = vibe_entries();
     let hook_outcome = patch_vibe_hooks_toml(&hooks_path, &entries, patch_mode, ctx)?;
 
@@ -253,6 +353,8 @@ fn run_vibe_mode_at(
     if should_offer_onramp(dry_run, hook_outcome) {
         let onramp = VibeOnramp {
             config_path: vibe_dir.join(VIBE_CONFIG_FILE),
+            hooks_path: hooks_path.clone(),
+            session_start: supports_session_start(vibe_version.as_deref()),
         };
         if let Err(e) = super::proxy_onramp::offer_proxy_onramp(&onramp, patch_mode, ctx) {
             eprintln!("  [warn] proxy on-ramp skipped: {e}");
@@ -279,10 +381,10 @@ fn legacy_vibe_entries() -> Vec<(&'static str, Option<String>)> {
 }
 
 fn vibe_hook_name(event: &str) -> &'static str {
-    if event == "post_tool" {
-        VIBE_POSTHOOK_NAME
-    } else {
-        VIBE_HOOK_NAME
+    match event {
+        "post_tool" => VIBE_POSTHOOK_NAME,
+        VIBE_SESSION_START => VIBE_SESSION_START_NAME,
+        _ => VIBE_HOOK_NAME,
     }
 }
 
@@ -425,10 +527,10 @@ fn patch_vibe_hooks_toml(
 }
 
 fn vibe_hook_entry(event: &str, matcher: Option<&str>) -> String {
-    let description = if event == "post_tool" {
-        "Compress tool output through rtk before the model reads it."
-    } else {
-        "Rewrite bash commands through rtk to save tokens."
+    let description = match event {
+        "post_tool" => "Compress tool output through rtk before the model reads it.",
+        VIBE_SESSION_START => "Start the RTK daemon and add the pipeline's session directives.",
+        _ => "Rewrite bash commands through rtk to save tokens.",
     };
     format!(
         r#"[[hooks]]
@@ -586,7 +688,7 @@ fn uninstall_vibe_at(vibe_dir: &Path, ctx: InitContext) -> Result<Vec<String>> {
 /// section boundaries — anything else in the file is preserved verbatim.
 fn strip_vibe_rtk_entries(content: &str) -> Option<String> {
     let mut out: Option<String> = None;
-    for name in [VIBE_HOOK_NAME, VIBE_POSTHOOK_NAME] {
+    for name in [VIBE_HOOK_NAME, VIBE_POSTHOOK_NAME, VIBE_SESSION_START_NAME] {
         if let Some(stripped) = strip_vibe_entry(out.as_deref().unwrap_or(content), name) {
             out = Some(stripped);
         }
@@ -668,6 +770,80 @@ pub fn is_configured() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "engine")]
+    fn session_start_is_written_only_for_vibe_3_1_1_and_later() {
+        for out in ["vibe 3.1.5\n", "vibe 3.1.1", "vibe 3.2.0", "vibe 4.0.0"] {
+            assert!(supports_session_start(Some(out)), "{out}");
+        }
+        for out in ["vibe 3.1.0", "vibe 2.9.9", "vibe", "garbage"] {
+            assert!(!supports_session_start(Some(out)), "{out}");
+        }
+        assert!(!supports_session_start(None));
+
+        let entries = vec![
+            ("pre_tool", Some("re:^(?:bash)$".to_string())),
+            ("session_start", None),
+        ];
+        let (kept, notes) = gate_session_start(entries.clone(), Vec::new(), Some("vibe 3.1.0"));
+        assert_eq!(kept, vec![("pre_tool", Some("re:^(?:bash)$".to_string()))]);
+        assert!(
+            notes
+                .iter()
+                .any(|l| l.contains("3.1.1") && l.contains("3.1.0")),
+            "{notes:?}"
+        );
+        let (kept, notes) = gate_session_start(entries.clone(), Vec::new(), None);
+        assert_eq!(kept.len(), 1);
+        assert!(notes.iter().any(|l| l.contains("not found")), "{notes:?}");
+        let (kept, notes) = gate_session_start(entries.clone(), Vec::new(), Some("vibe 3.1.5"));
+        assert_eq!(kept, entries);
+        assert!(notes.is_empty());
+        let tool_only = vec![("pre_tool", None)];
+        let (kept, notes) = gate_session_start(tool_only.clone(), Vec::new(), None);
+        assert_eq!(kept, tool_only);
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn the_session_start_entry_has_its_own_name_and_goes_on_uninstall() {
+        let entry = vibe_hook_entry("session_start", None);
+        assert!(entry.contains("name = \"rtk-session-start\""), "{entry}");
+        assert!(entry.contains("type = \"session_start\""), "{entry}");
+        let content = format!(
+            "{}\n{entry}",
+            vibe_hook_entry("pre_tool", Some("re:^(?:bash)$"))
+        );
+        let left = strip_vibe_rtk_entries(&content).expect("entries removed");
+        assert!(!left.contains("rtk"), "{left}");
+    }
+
+    #[test]
+    #[cfg(feature = "engine")]
+    fn the_vibe_onramp_offers_session_start_where_vibe_has_it() {
+        use super::super::proxy_onramp::ProxyOnramp;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let onramp = |session_start| VibeOnramp {
+            config_path: dir.path().join("config.toml"),
+            hooks_path: dir.path().join("hooks.toml"),
+            session_start,
+        };
+        assert!(onramp(false).spec().autostart_option.is_none());
+        let with = onramp(true);
+        assert!(with.spec().autostart_option.is_some());
+        assert!(!with.autostart_present().expect("read hooks"));
+        let lines = with
+            .write("http://127.0.0.1:8080/mistral/v1", true)
+            .expect("write the route and the hook");
+        assert!(with.autostart_present().expect("read hooks"), "{lines:?}");
+        let hooks = fs::read_to_string(dir.path().join("hooks.toml")).expect("hooks.toml");
+        assert!(hooks.contains("type = \"session_start\""), "{hooks}");
+        with.write("http://127.0.0.1:8080/mistral/v1", true)
+            .expect("write again");
+        let again = fs::read_to_string(dir.path().join("hooks.toml")).expect("hooks.toml");
+        assert_eq!(again.matches("rtk-session-start").count(), 1, "{again}");
+    }
 
     #[test]
     fn replacing_a_stale_entry_keeps_the_comment_above_the_next_one() {
@@ -983,6 +1159,8 @@ mod proxy_provider_tests {
         let config_path = temp.path().join("config.toml");
         let onramp = VibeOnramp {
             config_path: config_path.clone(),
+            hooks_path: temp.path().join("hooks.toml"),
+            session_start: false,
         };
         assert_eq!(onramp.current_target().unwrap(), None);
         assert!(!onramp.autostart_present().unwrap());

@@ -672,15 +672,15 @@ pub static HARNESSES: &[HarnessProfile] = &[
         id: "vibe",
         name: "Mistral Vibe",
         docs: Some("https://docs.mistral.ai/vibe/code/cli/hooks"),
-        verified: Some("2026-10-23"),
+        verified: Some("2026-11-29"),
         runtime: HookRuntime::Native,
         evaluates: &[Event::BeforeTool, Event::AfterTool],
         events: &[BEFORE_REPLACE_INPUT, AFTER_REPLACE_OUTPUT],
         tool_names: VIBE_TOOLS,
         mcp: McpNaming::DotServer,
         unreachable: &[],
-        session_start: false,
-        directive_channels: &[Channel::AwarenessFile],
+        session_start: true,
+        directive_channels: &[Channel::AwarenessFile, Channel::SessionStart],
         base_url_config: Some(ConfigChannel::ProviderTable {
             file: ".vibe/config.toml",
             provider: "mistral",
@@ -690,7 +690,7 @@ pub static HARNESSES: &[HarnessProfile] = &[
             format: ConfigFormat::TomlTables,
             before_tool: Some("pre_tool"),
             after_tool: Some("post_tool"),
-            session_start: None,
+            session_start: Some("session_start"),
             user_prompt: None,
             matcher: MatcherStyle::RegexPrefixed,
         }),
@@ -1873,10 +1873,10 @@ mod tests {
                 without.push(h.id);
             }
         }
-        for id in ["claude-code", "cursor", "codex", "antigravity"] {
+        for id in ["claude-code", "cursor", "codex", "antigravity", "vibe"] {
             assert!(with.contains(&id), "{id}");
         }
-        for id in ["vibe", "kilocode", "opencode"] {
+        for id in ["kilocode", "opencode"] {
             assert!(without.contains(&id), "{id}");
         }
     }
@@ -1897,7 +1897,7 @@ mod tests {
         assert_eq!(name("antigravity"), Some("SessionStart"));
         assert_eq!(name("pi"), Some("session_start"));
         assert_eq!(name("hermes"), Some("on_session_start"));
-        assert_eq!(name("vibe"), None);
+        assert_eq!(name("vibe"), Some("session_start"));
     }
 
     #[test]

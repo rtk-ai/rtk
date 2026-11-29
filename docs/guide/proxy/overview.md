@@ -85,7 +85,7 @@ Say yes and it writes the agent's channel (above) and adds `extends = "rtk:proxy
 | **2. Background service** | `rtk llm-proxy service install` — a per-user service, independent of any agent |
 | **3. Neither** | Prints what to set by hand and leaves the agent's config untouched |
 
-Mistral Vibe has no session-start hook, so its menu offers the service and the manual line only; its keep-alive is described below.
+Mistral Vibe has a session-start hook from 3.1.1 on: `rtk init` reads `vibe --version` and offers it only there. On an older Vibe the menu offers the service and the manual line only; its keep-alive is described below.
 
 Choices 1 and 2 write `env.ANTHROPIC_BASE_URL` into `settings.json`. Setup also enables the `rtk:proxy` pipeline preset if needed, or prints the steps to add it manually when an existing pipeline needs your input.
 
@@ -111,7 +111,7 @@ If a listener at that address does not identify as RTK at `/health`, the keep-al
 |---|---|---|
 | Claude Code | `SessionStart` hook (`rtk hook claude`) | `systemMessage`, user-visible, never in model context |
 | Codex | `SessionStart` hook (`rtk hook codex`) | `systemMessage`, user-visible, never in model context |
-| Mistral Vibe | the `pre_tool` hook it already has (`rtk hook vibe`), at most once every five minutes | stderr |
+| Mistral Vibe | `session_start` hook on Vibe 3.1.1 and later; the `pre_tool` hook it already has (`rtk hook vibe`), at most once every five minutes | `system_message` at session start, user-visible, never in model context; stderr from `pre_tool` |
 
 Every failure path stays quiet rather than disrupting the session.
 

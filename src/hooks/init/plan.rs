@@ -145,13 +145,7 @@ mod tests {
         assert_eq!(event("codex"), Some("SessionStart"));
         assert_eq!(event("cursor"), Some("sessionStart"));
         assert_eq!(event("antigravity"), Some("SessionStart"));
-        assert_eq!(event("vibe"), None);
-        let vibe = plan_with(harness::profile("vibe").unwrap(), &resolved);
-        assert!(
-            vibe.skipped_lines()
-                .iter()
-                .any(|l| l.contains("the session_start directive"))
-        );
+        assert_eq!(event("vibe"), Some("session_start"));
         let codex = plan_with(harness::profile("codex").unwrap(), &resolved);
         assert_eq!(codex.entries().last(), Some(&("SessionStart", None)));
         let plain = plan_with(
@@ -168,12 +162,8 @@ mod tests {
         assert_eq!(codex.session_start_event(), Some("SessionStart"));
         assert!(codex.skipped.is_empty(), "{:?}", codex.skipped_lines());
         let vibe = plan_with_routed(harness::profile("vibe").unwrap(), &resolved, true);
-        assert_eq!(vibe.session_start_event(), None);
-        assert!(
-            vibe.skipped.is_empty(),
-            "the keep-alive is not a directive and must not be reported as unserved: {:?}",
-            vibe.skipped_lines()
-        );
+        assert_eq!(vibe.session_start_event(), Some("session_start"));
+        assert!(vibe.skipped.is_empty(), "{:?}", vibe.skipped_lines());
         let unrouted = plan_with_routed(harness::profile("codex").unwrap(), &resolved, false);
         assert_eq!(unrouted.session_start_event(), None);
     }

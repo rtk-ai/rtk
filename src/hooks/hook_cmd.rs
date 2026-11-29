@@ -602,15 +602,32 @@ pub fn run_vibe() -> Result<()> {
     run_vibe_from(read_stdin_limited)
 }
 
+#[cfg(feature = "engine")]
+const VIBE_SESSION_START: &str = "session_start";
+
+#[cfg(feature = "engine")]
+fn names_event(input: &str, name: &str) -> bool {
+    serde_json::from_str::<Value>(strip_leading_bom(input))
+        .ok()
+        .and_then(|v| {
+            v.get("hook_event_name")?
+                .as_str()
+                .map(|event| event == name)
+        })
+        .unwrap_or(false)
+}
+
 fn run_vibe_from(read_input: impl FnOnce() -> Result<String>) -> Result<()> {
+    let input = read_input()?;
     #[cfg(feature = "engine")]
-    if let Some(message) = crate::hooks::session_start::throttled_keepalive(
-        "vibe",
-        std::time::Duration::from_secs(300),
-    ) {
+    if !names_event(&input, VIBE_SESSION_START)
+        && let Some(message) = crate::hooks::session_start::throttled_keepalive(
+            "vibe",
+            std::time::Duration::from_secs(300),
+        )
+    {
         let _ = writeln!(io::stderr(), "{message}");
     }
-    let input = read_input()?;
     if let Some(output) = run_vibe_inner(&input) {
         let _ = writeln!(io::stdout(), "{output}");
     }
@@ -678,8 +695,15 @@ fn vibe_rewrite_json(rewritten: &str) -> String {
 #[cfg(feature = "engine")]
 fn vibe_pipeline(v: &Value) -> Option<agent_pipeline::Handled> {
     use agent_pipeline::{Gate, Handled};
-    if v.get("hook_event_name").and_then(Value::as_str) == Some("post_tool") {
-        return Some(vibe_posthook(v));
+    match v.get("hook_event_name").and_then(Value::as_str) {
+        Some("post_tool") => return Some(vibe_posthook(v)),
+        Some(VIBE_SESSION_START) => {
+            return Some(match crate::hooks::session_start::response_for("vibe") {
+                Some(output) => Handled::Emit(output),
+                None => Handled::Silent,
+            });
+        }
+        _ => {}
     }
     if !is_pre_tool_event(v, "pre_tool") {
         return None;
@@ -4202,6 +4226,16 @@ mod tests {
 
             let v = with_pipeline(SESSION_DIRECTIVE, antigravity_session_start);
             assert_eq!(v["injectSteps"][0]["systemMessage"], "Prefer rtk commands.");
+
+            let vibe = json!({ "session_id": "s", "hook_event_name": "session_start", "source": "startup" })
+                .to_string();
+            let out = with_pipeline(SESSION_DIRECTIVE, || run_vibe_inner(&vibe)).unwrap();
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(
+                v["hook_specific_output"]["additional_context"],
+                "Prefer rtk commands."
+            );
+            assert!(with_pipeline(DENY_CURL, || run_vibe_inner(&vibe)).is_none());
 
             assert!(with_pipeline(DENY_CURL, || run_codex_inner(&codex)).is_none());
             assert_eq!(with_pipeline(DENY_CURL, || run_cursor_inner(&cursor)), "{}");
