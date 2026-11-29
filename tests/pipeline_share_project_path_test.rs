@@ -2,6 +2,8 @@
 //! when the working directory is not spelled as the tracker records it. The
 //! tracker stores the canonical path; on Windows `current_dir()` never is one
 //! (`canonicalize` adds `\\?\`), and on Unix a symlinked directory is not.
+//! `rtk pipeline` is part of the full edition only.
+#![cfg(feature = "engine")]
 
 use std::path::{Path, PathBuf};
 
