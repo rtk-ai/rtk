@@ -617,7 +617,7 @@ pub static HARNESSES: &[HarnessProfile] = &[
         id: "codex",
         name: "Codex",
         docs: Some("https://learn.chatgpt.com/docs/hooks"),
-        verified: Some("2026-10-23"),
+        verified: Some("2026-11-29"),
         runtime: HookRuntime::Native,
         evaluates: &[Event::BeforeTool],
         events: &[BEFORE_REPLACE_INPUT_APPEND, AFTER_APPEND_ONLY],

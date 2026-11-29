@@ -3982,17 +3982,56 @@ mod tests {
             assert!(out.contains("rtk git status"));
         }
 
+        fn codex_patch(tool: &str, command: &str) -> String {
+            json!({
+                "session_id": "s",
+                "hook_event_name": PRE_TOOL_USE_KEY,
+                "cwd": "/w",
+                "tool_name": tool,
+                "tool_input": { "command": command },
+                "permission_mode": "default"
+            })
+            .to_string()
+        }
+
+        const LOCKFILE_PATCH: &str = "*** Begin Patch\n*** Update File: src/main.rs\n@@\n-a\n+b\n*** Update File: Cargo.lock\n@@\n-a\n+b\n*** End Patch";
+
         #[test]
-        fn codex_edit_rule_reaches_apply_patch_and_mcp_rule_reads_the_server() {
+        fn codex_edit_rule_reads_the_files_an_apply_patch_names() {
             let out = with_pipeline(DENY_LOCKFILE_EDIT, || {
-                run_codex_inner(&codex_tool(
-                    "apply_patch",
-                    json!({ "command": "*** Begin Patch", "file_path": "/w/Cargo.lock" }),
-                ))
+                run_codex_inner(&codex_patch("apply_patch", LOCKFILE_PATCH))
             })
             .expect("a deny is emitted");
             assert!(out.contains("do not hand-edit lockfiles"));
 
+            let added = "*** Begin Patch\n*** Add File: Cargo.lock\n+[[package]]\n*** End Patch";
+            let out = with_pipeline(DENY_LOCKFILE_WRITE, || {
+                run_codex_inner(&codex_patch("apply_patch", added))
+            })
+            .expect("a new file is a write");
+            assert!(out.contains("do not write lockfiles"));
+
+            let other = "*** Begin Patch\n*** Update File: src/main.rs\n@@\n-a\n+b\n*** End Patch";
+            assert!(
+                with_pipeline(DENY_LOCKFILE_EDIT, || {
+                    run_codex_inner(&codex_patch("apply_patch", other))
+                })
+                .is_none()
+            );
+        }
+
+        #[test]
+        fn codex_edit_rule_reads_a_patch_sent_through_the_shell() {
+            let heredoc = format!("apply_patch <<'EOF'\n{LOCKFILE_PATCH}\nEOF");
+            let out = with_pipeline(DENY_LOCKFILE_EDIT, || {
+                run_codex_inner(&codex_patch("Bash", &heredoc))
+            })
+            .expect("a deny is emitted");
+            assert!(out.contains("do not hand-edit lockfiles"));
+        }
+
+        #[test]
+        fn codex_mcp_rule_reads_the_server() {
             let out = with_pipeline(DENY_SERVER, || {
                 run_codex_inner(&codex_tool("mcp__payments__charge", json!({ "amount": 3 })))
             })

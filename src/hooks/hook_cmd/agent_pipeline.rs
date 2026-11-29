@@ -156,9 +156,21 @@ pub(super) fn gate(call: &ToolCall) -> Gate {
         return Gate::Continue;
     }
     let subject = call.profile.map_tool(call.tool_name);
+    let patch = call
+        .input
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|text| text.contains(PATCH_BEGIN));
     let gate = match subject {
         Subject::Read => read_gate(call),
-        Subject::Shell => shell_gate(call),
+        Subject::Shell => match patch.map(|text| patch_gate(call, text)) {
+            Some(stop @ Gate::Stop { .. }) => stop,
+            _ => shell_gate(call),
+        },
+        Subject::Edit | Subject::Write if call.input.get("file_path").is_none() => match patch {
+            Some(text) => patch_gate(call, text),
+            None => tool_gate(call, subject),
+        },
         Subject::Any if call.input.get("command").is_some() => shell_gate(call),
         Subject::Mcp if call.input.get("command").is_some() => {
             match tool_gate(call, Subject::Mcp) {
@@ -173,6 +185,51 @@ pub(super) fn gate(call: &ToolCall) -> Gate {
     };
     record(call, subject, &gate);
     gate
+}
+
+const PATCH_BEGIN: &str = "*** Begin Patch";
+const PATCH_FILES: &[(&str, Subject)] = &[
+    ("*** Add File: ", Subject::Write),
+    ("*** Update File: ", Subject::Edit),
+    ("*** Delete File: ", Subject::Edit),
+    ("*** Move to: ", Subject::Write),
+];
+
+fn patch_targets(text: &str) -> Vec<(Subject, &str)> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            PATCH_FILES.iter().find_map(|(header, subject)| {
+                line.strip_prefix(header)
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(|path| (*subject, path))
+            })
+        })
+        .collect()
+}
+
+fn patch_gate(call: &ToolCall, text: &str) -> Gate {
+    let cwd = call.event.get("cwd").and_then(Value::as_str);
+    for (subject, path) in patch_targets(text) {
+        let file_path = match cwd {
+            Some(dir) if !std::path::Path::new(path).is_absolute() => std::path::Path::new(dir)
+                .join(path)
+                .to_string_lossy()
+                .into_owned(),
+            _ => path.to_string(),
+        };
+        let file = ToolCall {
+            profile: call.profile,
+            tool_name: call.tool_name,
+            input: json!({ "file_path": file_path }),
+            event: call.event,
+        };
+        if let stop @ Gate::Stop { .. } = tool_gate(&file, subject) {
+            return stop;
+        }
+    }
+    Gate::Continue
 }
 
 fn read_gate(call: &ToolCall) -> Gate {
