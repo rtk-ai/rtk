@@ -669,7 +669,8 @@ Shows only failures. Supports all `cargo test` arguments.
 rtk cargo nextest [run|list|--lib] [args...]
 ```
 
-Filters `cargo nextest` output to show only failures.
+Filters `cargo nextest` output to show only failures. With `--message-format libtest-json` or
+`--message-format libtest-json-plus`, nextest's report and diagnostics pass through unchanged.
 
 ---
 
