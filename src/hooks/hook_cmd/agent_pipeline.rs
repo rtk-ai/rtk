@@ -160,6 +160,15 @@ pub(super) fn gate(call: &ToolCall) -> Gate {
         Subject::Read => read_gate(call),
         Subject::Shell => shell_gate(call),
         Subject::Any if call.input.get("command").is_some() => shell_gate(call),
+        Subject::Mcp if call.input.get("command").is_some() => {
+            match tool_gate(call, Subject::Mcp) {
+                Gate::Continue => match shell_gate(call) {
+                    gate @ (Gate::Stop { .. } | Gate::Leave { .. }) => gate,
+                    _ => Gate::Continue,
+                },
+                gate => gate,
+            }
+        }
         other => tool_gate(call, other),
     };
     record(call, subject, &gate);

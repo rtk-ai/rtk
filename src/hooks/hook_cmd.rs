@@ -4188,6 +4188,54 @@ mod tests {
         }
 
         #[test]
+        fn a_shell_rule_still_covers_an_mcp_tool_that_runs_a_command() {
+            use super::super::agent_pipeline::{Gate, gate_call};
+            let claude = rtk_engine::harness::profile("claude-code").unwrap();
+            let call = |tool: &str| {
+                json!({
+                    "hook_event_name": PRE_TOOL_USE_KEY,
+                    "tool_name": tool,
+                    "tool_input": { "command": "curl x" }
+                })
+            };
+            let shell = call("mcp__shell__run");
+            let gate = with_pipeline(DENY_CURL, || {
+                gate_call(
+                    claude,
+                    &shell,
+                    "mcp__shell__run",
+                    shell["tool_input"].clone(),
+                )
+            });
+            assert!(matches!(gate, Gate::Stop { ref message, .. } if message == "no curl: curl x"));
+
+            let both = format!("{DENY_SERVER}{DENY_CURL}");
+            let payments = call("mcp__payments__charge");
+            let gate = with_pipeline(&both, || {
+                gate_call(
+                    claude,
+                    &payments,
+                    "mcp__payments__charge",
+                    payments["tool_input"].clone(),
+                )
+            });
+            assert!(
+                matches!(gate, Gate::Stop { ref message, .. } if message == "payments is off limits")
+            );
+
+            let codex = rtk_engine::harness::profile("codex").unwrap();
+            let gate = with_pipeline(DENY_CURL, || {
+                gate_call(
+                    codex,
+                    &shell,
+                    "mcp__shell__run",
+                    shell["tool_input"].clone(),
+                )
+            });
+            assert!(matches!(gate, Gate::Stop { ref message, .. } if message == "no curl: curl x"));
+        }
+
+        #[test]
         fn the_same_file_denies_on_every_agent() {
             use super::super::agent_pipeline::{Gate, gate_call};
             let pipeline = DENY_CURL;
