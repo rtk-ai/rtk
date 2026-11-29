@@ -591,7 +591,10 @@ fn load_cursor_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
 // An unreadable or unparseable global file hides whether folderTrust is on, so
 // without the trust env it yields no rules at all rather than letting the
 // project file's apply. The env trusts the workspace whatever the global file
-// says, so with it set an unreadable global file changes nothing.
+// says, so with it set a parseable project file still applies. The project
+// file replaces the global one, so a global file rtk cannot read or parse only
+// matters when no parseable project file is found: then no rules load instead
+// of the global file's.
 fn gemini_settings() -> Option<Value> {
     gemini_settings_from(
         global_config(GEMINI_DIR, SETTINGS_JSON),
