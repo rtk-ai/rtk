@@ -110,7 +110,7 @@ If a listener at that address does not identify as RTK at `/health`, the keep-al
 | Agent | When it runs | How it reports |
 |---|---|---|
 | Claude Code | `SessionStart` hook (`rtk hook claude`) | `systemMessage`, user-visible, never in model context |
-| Codex | `SessionStart` hook (`rtk hook codex`) | stderr, and `additionalContext` when the daemon could not be started so the failure is visible |
+| Codex | `SessionStart` hook (`rtk hook codex`) | `systemMessage`, user-visible, never in model context |
 | Mistral Vibe | the `pre_tool` hook it already has (`rtk hook vibe`), at most once every five minutes | stderr |
 
 Every failure path stays quiet rather than disrupting the session.

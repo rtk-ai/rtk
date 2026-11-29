@@ -31,7 +31,10 @@ pub(super) fn run() {
 pub(crate) fn response_for(agent: &str) -> Option<String> {
     let profile = rtk_engine::harness::profile(agent)?;
     let keepalive = base_url(agent).and_then(|(setting, url)| ensure_proxy_at(&setting, &url));
-    if let Some(message) = keepalive.as_deref().filter(|_| agent != "claude-code") {
+    if let Some(message) = keepalive
+        .as_deref()
+        .filter(|_| !matches!(agent, "claude-code" | "codex"))
+    {
         let _ = writeln!(std::io::stderr(), "{message}");
     }
     let context = crate::core::pipeline_config::session_start_text(
@@ -100,7 +103,7 @@ pub(crate) fn encode(
     let context = context.filter(|_| profile.directive_channels.contains(&Channel::SessionStart));
     match (profile.id, keepalive, context) {
         (_, None, None) => None,
-        ("claude-code", message, context) => {
+        ("claude-code" | "codex", message, context) => {
             let mut payload = json!({});
             if let Some(message) = message {
                 payload["systemMessage"] = json!(message);
@@ -112,19 +115,6 @@ pub(crate) fn encode(
                 });
             }
             Some(payload)
-        }
-        ("codex", keepalive, context) => {
-            let text = [keepalive, context]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            Some(json!({
-                "hookSpecificOutput": {
-                    "hookEventName": crate::hooks::constants::SESSION_START_KEY,
-                    "additionalContext": text,
-                }
-            }))
         }
         ("cursor", _, Some(context)) => Some(json!({ "additional_context": context })),
         ("antigravity", _, Some(context)) => Some(json!({
@@ -916,13 +906,13 @@ mod tests {
         let codex = encode(profile("codex"), None, Some("be terse")).unwrap();
         assert_eq!(codex["hookSpecificOutput"]["hookEventName"], "SessionStart");
         assert_eq!(codex["hookSpecificOutput"]["additionalContext"], "be terse");
-        let codex = encode(profile("codex"), Some("started"), None).unwrap();
-        assert_eq!(codex["hookSpecificOutput"]["additionalContext"], "started");
-        let codex = encode(profile("codex"), Some("started"), Some("be terse")).unwrap();
         assert_eq!(
-            codex["hookSpecificOutput"]["additionalContext"],
-            "started\n\nbe terse"
+            encode(profile("codex"), Some("started"), None).unwrap(),
+            json!({ "systemMessage": "started" })
         );
+        let codex = encode(profile("codex"), Some("started"), Some("be terse")).unwrap();
+        assert_eq!(codex["systemMessage"], "started");
+        assert_eq!(codex["hookSpecificOutput"]["additionalContext"], "be terse");
 
         assert_eq!(
             encode(profile("cursor"), None, Some("be terse")).unwrap(),
