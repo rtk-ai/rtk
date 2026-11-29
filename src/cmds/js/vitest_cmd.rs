@@ -256,8 +256,7 @@ fn jest_invocation(args: &[String]) -> TestInvocation {
 }
 
 fn should_skip_jest_arg(arg: &str) -> bool {
-    arg == "run"
-        || arg.starts_with("--json")
+    arg.starts_with("--json")
         || arg.starts_with("--reporter")
         || arg.starts_with("--watch")
 }
@@ -465,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn test_jest_invocation_drops_run_json_reporter_and_watch_args() {
+    fn test_jest_invocation_keeps_run_and_drops_json_reporter_and_watch_args() {
         let invocation = jest_invocation(&args(&[
             "run",
             "--json",
@@ -478,7 +477,7 @@ mod tests {
 
         assert_eq!(
             invocation.args,
-            args(&["--no-watch", "--json", "-t", "adds", "src/a.test.js"])
+            args(&["--no-watch", "--json", "run", "-t", "adds", "src/a.test.js"])
         );
     }
 
