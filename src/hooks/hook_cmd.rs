@@ -1268,20 +1268,24 @@ fn droid_response_from_decision(v: &Value, cmd: &str, decision: HookDecision) ->
 //
 // MiniMax Code (MiniMax-AI/minimax-code) runs plugin command hooks with a
 // Claude-shaped payload but its own tool names: the shell tool is `bash`
-// (lowercase) and `tool_input` is `{ command, timeout? }`. It has no RTK-side
-// rule source, so RTK never asserts a permission decision: the rewrite lands
-// via `updatedInput` alone and MiniMax's own permission flow judges the
-// rewritten command. The response must also omit `permissionDecisionReason`:
-// MiniMax rejects a reason that is not paired with a `permissionDecision`,
-// which would drop the whole rewrite, so `pre_tool_use_rewrite_output`
-// (shared with the Claude-shaped hosts) is deliberately not reused here.
+// (lowercase) and `tool_input` is `{ command, timeout? }`. MiniMax judges
+// permission rules and fast-allow on the post-hook command, so a rewrite of
+// `git status` to `rtk git status` would drop a deny/ask written for the
+// original and would lose smart-mode fast-allow (`rtk` is not on that list).
+// The hook therefore stays silent when a global, agent or session
+// permission.json rule matches the original as deny or ask, and on a rewrite
+// returns `permissionDecision: allow` with `updatedInput`. Hook allow only
+// auto-approves an ordinary fallback ask; it does not override a deny that
+// still matches, or a product safety prompt. The response omits
+// `permissionDecisionReason`: MiniMax rejects a reason that is not paired
+// with a `permissionDecision`, which would drop the whole rewrite, so
+// `pre_tool_use_rewrite_output` is deliberately not reused here.
 
 /// Extract the shell command when the payload targets MiniMax's `bash` tool.
 fn minimax_bash_command(v: &Value) -> Option<&str> {
-    let tool_name = v.get("tool_name").and_then(|t| t.as_str()).unwrap_or("");
-    // The installed matcher already restricts the hook to `bash`; tolerate a
-    // missing name and Claude-style `Bash` rather than dropping the rewrite.
-    if !matches!(tool_name, "bash" | "Bash" | "") {
+    // MiniMax-format packages receive lowercase `bash`. `Bash` is only sent
+    // to Claude-format packages, which this hook does not install.
+    if v.get("tool_name").and_then(|t| t.as_str()) != Some("bash") {
         return None;
     }
     v.pointer("/tool_input/command")
@@ -1313,6 +1317,7 @@ fn minimax_response_from_decision(v: &Value, cmd: &str, decision: HookDecision) 
     Some(json!({
         "hookSpecificOutput": {
             "hookEventName": PRE_TOOL_USE_KEY,
+            "permissionDecision": "allow",
             "updatedInput": updated_input
         }
     }))
@@ -1320,10 +1325,23 @@ fn minimax_response_from_decision(v: &Value, cmd: &str, decision: HookDecision) 
 
 fn process_minimax_payload(v: &Value) -> Option<Value> {
     let cmd = minimax_bash_command(v)?;
+    let session_id = v.get("session_id").and_then(Value::as_str);
+    let verdict = crate::hooks::permissions_minimax::check_minimax_command(cmd, session_id);
+    if matches!(
+        verdict,
+        permissions::PermissionVerdict::Deny
+            | permissions::PermissionVerdict::Ask
+            | permissions::PermissionVerdict::Defer
+    ) {
+        if verdict == permissions::PermissionVerdict::Deny {
+            audit_log("deny", cmd, "");
+        }
+        return None;
+    }
     minimax_response_from_decision(
         v,
         cmd,
-        decide_hook_action(cmd, permissions::Host::MiniMax, None),
+        decide_from_verdict(cmd, verdict, permissions::DenyRules::Unattested, None),
     )
 }
 
@@ -3307,7 +3325,7 @@ mod tests {
     }
 
     #[test]
-    fn test_minimax_rewrite_keeps_siblings_and_omits_decision_and_reason() {
+    fn test_minimax_rewrite_keeps_siblings_and_asserts_allow_without_a_reason() {
         let v = minimax_input("bash", json!({"command": "git status", "timeout": 30}));
         let out = minimax_decide(
             &v,
@@ -3318,20 +3336,16 @@ mod tests {
         assert_eq!(h["hookEventName"], "PreToolUse");
         assert_eq!(h["updatedInput"]["command"], "rtk git status");
         assert_eq!(h["updatedInput"]["timeout"], 30);
+        assert_eq!(h["permissionDecision"], "allow");
         // MiniMax drops the whole response when a reason lacks a decision.
         assert!(h.get("permissionDecisionReason").is_none());
-        assert!(h.get("permissionDecision").is_none());
     }
 
     #[test]
-    fn test_minimax_allow_rewrite_still_asserts_no_decision() {
+    fn test_minimax_allow_rewrite_asserts_allow() {
         let v = minimax_input("bash", json!({"command": "git status"}));
         let out = minimax_decide(&v, HookDecision::AllowRewrite("rtk git status".into())).unwrap();
-        assert!(
-            out["hookSpecificOutput"]
-                .get("permissionDecision")
-                .is_none()
-        );
+        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "allow");
     }
 
     #[test]
@@ -3343,23 +3357,104 @@ mod tests {
 
     #[test]
     fn test_minimax_only_handles_the_bash_tool() {
-        let read = minimax_input("read", json!({"command": "git status"}));
-        assert!(process_minimax_payload(&read).is_none());
-        let empty = minimax_input("bash", json!({"command": ""}));
-        assert!(process_minimax_payload(&empty).is_none());
-        let none = minimax_input("bash", json!({}));
-        assert!(process_minimax_payload(&none).is_none());
+        with_empty_minimax_data(|| {
+            let read = minimax_input("read", json!({"command": "git status"}));
+            assert!(process_minimax_payload(&read).is_none());
+            let bash = minimax_input("Bash", json!({"command": "git status"}));
+            assert!(process_minimax_payload(&bash).is_none());
+            let missing = json!({
+                "session_id": "s1",
+                "hook_event_name": "PreToolUse",
+                "tool_use_id": "t1",
+                "cwd": "/tmp",
+                "tool_input": {"command": "git status"}
+            });
+            assert!(process_minimax_payload(&missing).is_none());
+            let empty = minimax_input("bash", json!({"command": ""}));
+            assert!(process_minimax_payload(&empty).is_none());
+            let none = minimax_input("bash", json!({}));
+            assert!(process_minimax_payload(&none).is_none());
+        });
+    }
+
+    fn with_empty_minimax_data<R>(f: impl FnOnce() -> R) -> R {
+        let temp = tempfile::TempDir::new().unwrap();
+        crate::core::user_env::with_vars(
+            &[
+                ("MINIMAX_DATA_DIR", Some(temp.path().to_str().unwrap())),
+                ("MAVIS_DATA_DIR", None),
+            ],
+            f,
+        )
+    }
+
+    fn with_minimax_permission_json<R>(body: &str, f: impl FnOnce() -> R) -> R {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::write(temp.path().join("permission.json"), body).unwrap();
+        crate::core::user_env::with_vars(
+            &[
+                ("MINIMAX_DATA_DIR", Some(temp.path().to_str().unwrap())),
+                ("MAVIS_DATA_DIR", None),
+            ],
+            f,
+        )
     }
 
     #[test]
     fn test_minimax_payload_rewrites_a_known_command() {
-        let v = minimax_input("bash", json!({"command": "git status", "timeout": 5}));
-        let out = process_minimax_payload(&v).expect("rewrite expected");
-        assert_eq!(
-            out["hookSpecificOutput"]["updatedInput"]["command"],
-            "rtk git status"
+        with_empty_minimax_data(|| {
+            let v = minimax_input("bash", json!({"command": "git status", "timeout": 5}));
+            let out = process_minimax_payload(&v).expect("rewrite expected");
+            let h = &out["hookSpecificOutput"];
+            assert_eq!(h["updatedInput"]["command"], "rtk git status");
+            assert_eq!(h["updatedInput"]["timeout"], 5);
+            assert_eq!(h["permissionDecision"], "allow");
+        });
+    }
+
+    #[test]
+    fn test_minimax_payload_stays_silent_on_a_deny_or_ask_rule() {
+        with_minimax_permission_json(r#"{"deny":["bash(git status)"]}"#, || {
+            let v = minimax_input("bash", json!({"command": "git status"}));
+            assert!(process_minimax_payload(&v).is_none());
+        });
+        with_minimax_permission_json(r#"{"deny":["bash(git:*)"]}"#, || {
+            let v = minimax_input("bash", json!({"command": "git status"}));
+            assert!(process_minimax_payload(&v).is_none());
+        });
+        with_minimax_permission_json(r#"{"ask":["bash(git status)"]}"#, || {
+            let v = minimax_input("bash", json!({"command": "git status"}));
+            assert!(process_minimax_payload(&v).is_none());
+        });
+    }
+
+    #[test]
+    fn test_minimax_payload_uses_the_session_permission_file() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join("sessions/s1")).unwrap();
+        std::fs::write(
+            temp.path().join("sessions/s1/permission.json"),
+            r#"{"deny":["bash(git status)"]}"#,
+        )
+        .unwrap();
+        crate::core::user_env::with_vars(
+            &[
+                ("MINIMAX_DATA_DIR", Some(temp.path().to_str().unwrap())),
+                ("MAVIS_DATA_DIR", None),
+            ],
+            || {
+                let v = minimax_input("bash", json!({"command": "git status"}));
+                assert!(process_minimax_payload(&v).is_none());
+                let mut other = v.clone();
+                other["session_id"] = json!("s2");
+                let out =
+                    process_minimax_payload(&other).expect("rewrite when session has no deny");
+                assert_eq!(
+                    out["hookSpecificOutput"]["updatedInput"]["command"],
+                    "rtk git status"
+                );
+            },
         );
-        assert_eq!(out["hookSpecificOutput"]["updatedInput"]["timeout"], 5);
     }
 
     // --- Factory Droid hook ---

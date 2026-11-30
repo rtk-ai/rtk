@@ -230,7 +230,8 @@ pub(crate) fn load_rules_for(host: Host) -> (Vec<String>, Vec<String>, Vec<Strin
         // execution rules after updatedInput. Do not interpret these hosts'
         // rules as Claude Bash patterns or borrow another host's settings.
         // No RTK-side match means Default, not an explicit Allow.
-        Host::Codex | Host::Trae | Host::Vibe | Host::MiniMax | Host::Antigravity => {
+        Host::MiniMax => super::permissions_minimax::load_minimax_rules_for_host(),
+        Host::Codex | Host::Trae | Host::Vibe | Host::Antigravity => {
             (Vec::new(), Vec::new(), Vec::new())
         }
         Host::OpenCode => (Vec::new(), Vec::new(), Vec::new()),

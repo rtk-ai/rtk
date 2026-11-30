@@ -7,6 +7,8 @@
 - `rtk-rewrite/hooks/hooks.json`: `PreToolUse`, matcher `bash` (MiniMax's native lowercase tool name), command `rtk hook minimax`
 - `rtk-rewrite/icon.png`: required by MiniMax's manifest schema
 
-The hook is the native `rtk hook minimax`; it replies with `hookSpecificOutput.updatedInput` and never a
-`permissionDecision`. Handlers that use `args`, `shell`, `if` or `async` are skipped by MiniMax, so none are set.
+The hook is the native `rtk hook minimax`. It stays silent when a deny or ask in MiniMax's
+`permission.json` (global, agent, or session) matches the original command, and otherwise replies
+with `hookSpecificOutput.updatedInput` plus `permissionDecision: allow`. Handlers that use `args`,
+`shell`, `if` or `async` are skipped by MiniMax, so none are set.
 Validate the package with `node tools/plugins/validate-plugin.mjs <dir>` from the minimax-code repo.
