@@ -1950,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "rtk"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "anyhow",
  "base16ct",
@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "rtk-engine"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "htmd",
  "regex",
@@ -2003,14 +2003,14 @@ dependencies = [
 
 [[package]]
 name = "rtk-plugin"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "rtk-engine",
 ]
 
 [[package]]
 name = "rtk-text"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "regex",
 ]

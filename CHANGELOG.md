@@ -5,6 +5,66 @@ All notable changes to rtk (Rust Token Killer) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0](https://github.com/rtk-ai/rtk/compare/v1.2.1...v1.3.0) (2026-11-30)
+
+
+### Features
+
+* add infra filters for terraform, nix, ansible, and opentofu ([29f09c3](https://github.com/rtk-ai/rtk/commit/29f09c3d820f4ca44a5eec56c0b89998af13731b))
+* **tracking:** measure recall output by invocation ([97e68d5](https://github.com/rtk-ai/rtk/commit/97e68d5358aa5d91d1540ea64df58c9688bcf83d))
+
+
+### Bug Fixes
+
+* **build:** parse combined filters as TOML table ([542218a](https://github.com/rtk-ai/rtk/commit/542218a6d687184ea068ed81d9c1ce11d27ca835))
+* **cargo:** strip ANSI codes before parsing install output ([5c61b87](https://github.com/rtk-ai/rtk/commit/5c61b87e7c735f6361af5ea5e3324b8649503789))
+* **db:** update rusqlite 0.42 API usage ([d50b5e9](https://github.com/rtk-ai/rtk/commit/d50b5e91f410ce0bb887c915700f7658aa439538))
+* **engine:** keep notebooks shunted and drop case folding from extension conditions ([36eb02f](https://github.com/rtk-ai/rtk/commit/36eb02fd4471b27573bbd6f5a8b0265b52e521cb))
+* **engine:** stop rtk:delegate-reads from shunting images and PDFs ([fe56be0](https://github.com/rtk-ai/rtk/commit/fe56be06916d8c83d8558a3b8d7d587728a56649))
+* **exit:** read an MSYS signal exit (signal &lt;&lt; 8) as 128 + signal on Windows ([273cca3](https://github.com/rtk-ai/rtk/commit/273cca38f8da294b7fb42ca3d25c45ef5870ec21))
+* **gain:** do not report an all-oversized tracker as empty ([4296122](https://github.com/rtk-ai/rtk/commit/429612250d03fe84490ec7143637eeaabb779fa2))
+* **gain:** mark the console-mode unsafe block for semgrep ([c43b5c4](https://github.com/rtk-ai/rtk/commit/c43b5c44945bbf861794e8d0683a14a5456004a8))
+* **gain:** mark the console-mode unsafe block for semgrep ([c52bc88](https://github.com/rtk-ai/rtk/commit/c52bc886eae7d81dbe6dfffa2387aab520bd1bd9))
+* **gain:** suppress ANSI on Windows consoles without VT support ([3bb94df](https://github.com/rtk-ai/rtk/commit/3bb94df166921d6d0853ceb062060180b54055cc))
+* **git:** keep status entries after a path that spells the clean-tree sentence ([3a0542e](https://github.com/rtk-ai/rtk/commit/3a0542ee36a6e63dd503fe9ce5c0b8253b5ca1b4))
+* **git:** list local branches only for a plain git branch ([1063056](https://github.com/rtk-ai/rtk/commit/106305634ccd2155752eff3b027f1a1d8ee9a229))
+* **git:** list local branches only for a plain git branch ([2f87498](https://github.com/rtk-ai/rtk/commit/2f87498278ffd8f8b992b54b067a1757363de13f))
+* **git:** preserve byte fidelity for bare blob shas and peeling syntax in git show ([#4823](https://github.com/rtk-ai/rtk/issues/4823)) ([ff474b0](https://github.com/rtk-ai/rtk/commit/ff474b0a7f6817417c710cbc9b8b9541e38e5be9))
+* **git:** print git diff errors verbatim ([801fbb4](https://github.com/rtk-ai/rtk/commit/801fbb465eae98082494fbd43e65de91634cca4e))
+* **hook:** fail closed on an unreadable Gemini global file only without the trust env ([68f2adc](https://github.com/rtk-ai/rtk/commit/68f2adccdd2e7898f9ca3a233bd20cb9eab4a5af))
+* **hook:** fail closed on unreadable Gemini settings ([2ffac49](https://github.com/rtk-ai/rtk/commit/2ffac491961a71382b9ebb14b2b14ad73383c1d8))
+* **hook:** pass `--` to rtk rewrite in every delegate ([f1d17e7](https://github.com/rtk-ai/rtk/commit/f1d17e7d332f4ed0c51d136be3c279b6512b2186))
+* **hook:** preserve excluded segments in swap chains ([5315347](https://github.com/rtk-ai/rtk/commit/5315347b56ef23534bb39972a0f08f7601e14670))
+* **hooks:** gate the rewrite hooks on 0.25.0, the release that added rtk rewrite ([dcd04c3](https://github.com/rtk-ai/rtk/commit/dcd04c3952913d3a573840683ea82b7205ce0fc3))
+* **hooks:** match the rtk binary name case-insensitively on Windows ([6edabc7](https://github.com/rtk-ai/rtk/commit/6edabc7912ffdd50cacb2c9d2bfd1e5fb926fefd))
+* **init:** close whole-line reference gaps in init/uninstall ([bce960f](https://github.com/rtk-ai/rtk/commit/bce960fcd3aae12d95e7b85079f330bb0ab9d7eb))
+* **init:** explain proxy Remote Control incompatibility ([c1afaa8](https://github.com/rtk-ai/rtk/commit/c1afaa80e0a66a38fb6f1bb9173f2591ae5124ec))
+* **init:** keep Claude's @RTK.md detection a substring match ([2531071](https://github.com/rtk-ai/rtk/commit/2531071379d2780ea53885f3e92205c04f56324f))
+* **init:** treat @RTK.md reference as a whole line ([443ff2a](https://github.com/rtk-ai/rtk/commit/443ff2acabd5d257e0d0f40dd7206097aef5a656))
+* **init:** treat @RTK.md reference as a whole line ([3fef01b](https://github.com/rtk-ai/rtk/commit/3fef01b0e2652885379e7b3aafa7b5d810e32803))
+* **install:** fix install bash script crashing when run on windows using git bash ([969ab4e](https://github.com/rtk-ai/rtk/commit/969ab4e95436137f77192ebaea743df619fbe107))
+* **install:** fix install script crashing when run on Windows with Git Bash ([e5e7c55](https://github.com/rtk-ai/rtk/commit/e5e7c55ac13aebf5d39c1ddf8e027c46ad2cdef4))
+* **jj:** scope the bundled filter to jj log ([8e79d00](https://github.com/rtk-ai/rtk/commit/8e79d00125dd913caca15f49e564f858aa68bb5f))
+* **make:** keep the end of the output, where the error is ([588bb76](https://github.com/rtk-ai/rtk/commit/588bb761f18e068b6800d816d8f7b95615f2b0c6))
+* **nix:** leave nix -- search to nix ([ca458b6](https://github.com/rtk-ai/rtk/commit/ca458b6241faee86501693ea201c8159e81fbb78))
+* **nix:** parse nix search's stdout only, count every result ([a8bf0f6](https://github.com/rtk-ai/rtk/commit/a8bf0f61a29a768c2ded7a631c3a188d1559781f))
+* parse-failure tracking, Windows tee path, passthrough output loss ([#3339](https://github.com/rtk-ai/rtk/issues/3339)) ([e87da19](https://github.com/rtk-ai/rtk/commit/e87da19b1a8df2bb2920b5de39e6bd4c09d919f5))
+* **parser:** preserve CRLF byte offsets during JSON extraction ([762708c](https://github.com/rtk-ai/rtk/commit/762708cd452bb91276a72ec5394ca7ce90e2a965))
+* **permissions:** deny the whole line when a joined reading hits a deny rule ([c50f11e](https://github.com/rtk-ai/rtk/commit/c50f11eafce6aa5c0d74c77ed1b10a9060641942))
+* **permissions:** keep a deny rule when a line continuation splits the command ([fef933b](https://github.com/rtk-ai/rtk/commit/fef933b24dbb357849271a8df1de27c6059a6d2f))
+* **permissions:** keep an ask rule when a line continuation splits the command ([495c064](https://github.com/rtk-ai/rtk/commit/495c0642c18a2f4d1d87e0162dcbe36cf20e8376))
+* **pipeline:** log no-op and unchanged rule decisions with reasons (fixes [#4839](https://github.com/rtk-ai/rtk/issues/4839)) ([895e1e1](https://github.com/rtk-ai/rtk/commit/895e1e1edde6a76aa1e68b08780e0b56413617ba))
+* **pipe:** support Windows drive paths and tee recovery hints in grep filter ([75d1249](https://github.com/rtk-ai/rtk/commit/75d12498271f88d00f8ea7a13daf4524d0f62046))
+* **pnpm:** drop only pnpm's update notifier, keep every other │ line ([b9e1344](https://github.com/rtk-ai/rtk/commit/b9e134452909a6a11df3cf34a147e2e379dd7c00))
+* **pnpm:** keep the failure reason when pnpm reports it on stdout ([2ee0e39](https://github.com/rtk-ai/rtk/commit/2ee0e396934636676c0cad9d5f430777f1d6acd6))
+* **proxy:** skip unused daemon for existing agent routes ([9a94ec1](https://github.com/rtk-ai/rtk/commit/9a94ec19463a957ecd8f22c89c15934a9c0bf9ec))
+* **proxy:** start the daemon when the base URL names it as localhost ([1ea751e](https://github.com/rtk-ai/rtk/commit/1ea751efb92a944434f6b20ebdcce308e6792245))
+* refresh once-a-day marker files on Windows ([74dd8fc](https://github.com/rtk-ai/rtk/commit/74dd8fce48ceaf1c844b3fa0d0eebeb0c01f47d7))
+* regressions found while testing the release candidate ([bf1d136](https://github.com/rtk-ai/rtk/commit/bf1d13668b3cf600f25c6db285b9cc86a04c13ca))
+* **search:** keep the filename prefix when -d read or -d skip follows -r ([16b02ac](https://github.com/rtk-ai/rtk/commit/16b02ac8fdd8b8ea6e4b7d178d08854b772b165e))
+* **search:** keep the filename prefix when -d read or -d skip follows -r ([644fcc7](https://github.com/rtk-ai/rtk/commit/644fcc7083c6c1d966369749af06f00c07a213b1))
+* **telemetry:** claim the daily ping in the send thread, not before it ([ef0b734](https://github.com/rtk-ai/rtk/commit/ef0b734b6b2f5df26267bf05d90d71b887658580))
+
 ## [1.2.1](https://github.com/rtk-ai/rtk/compare/v1.2.0...v1.2.1) (2026-11-19)
 
 
