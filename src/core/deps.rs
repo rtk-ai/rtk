@@ -4,8 +4,11 @@
 //! from the reviewed catalog with `rtk init -g --pipeline <name>`; no flag or
 //! variable answers for any other source. The recipe comes from the pipeline
 //! file: an exact package version or file whose hash rtk checks before
-//! anything runs. A pipeline from the reviewed catalog says so; any other
-//! source is installed at the user's own risk.
+//! anything runs. An npm recipe carries a lockfile that pins every package and
+//! is installed with `npm ci --ignore-scripts`; an install script runs only for
+//! a package the recipe names, after a yes in a terminal. pip installs wheels
+//! only. A pipeline from the reviewed catalog says so; any other source is
+//! installed at the user's own risk.
 //!
 //! What was accepted is stored with the install, and only that copy is ever
 //! started: when a call to an upstream linked with `dependency = "<name>"`
@@ -17,7 +20,7 @@
 use crate::core::user_dirs;
 use anyhow::{Context, Result};
 use rtk_engine::pipeline::{DependencyDef, Installer, Resolved, UpstreamDef};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -99,7 +102,15 @@ fn recipe_json(def: &DependencyDef) -> serde_json::Value {
             package,
             integrity,
             node,
-        }) => serde_json::json!({ "npm": package, "integrity": integrity, "node": node }),
+            lock,
+            scripts,
+        }) => serde_json::json!({
+            "npm": package,
+            "integrity": integrity,
+            "node": node,
+            "npm_lock": lock,
+            "scripts": scripts,
+        }),
         Some(Installer::Pip {
             requirements,
             python,
@@ -152,6 +163,13 @@ fn recipe_from_json(value: &serde_json::Value) -> Option<DependencyDef> {
                 .get("node")
                 .and_then(|v| v.as_u64())
                 .and_then(|n| u32::try_from(n).ok()),
+            lock: installer.get("npm_lock")?.as_str()?.to_string(),
+            scripts: installer
+                .get("scripts")?
+                .as_array()?
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
         }
     } else if let Some(items) = installer.get("pip").and_then(|v| v.as_array()) {
         Installer::Pip {
@@ -327,7 +345,19 @@ fn install_into(name: &str, dir: &Path, def: &DependencyDef) -> Result<()> {
             package,
             integrity,
             node,
-        }) => install_npm(name, &dir, package, integrity, *node)?,
+            lock,
+            scripts,
+        }) => install_npm(
+            name,
+            &dir,
+            &NpmRecipe {
+                package,
+                integrity,
+                node: *node,
+                lock,
+                scripts,
+            },
+        )?,
         Some(Installer::Pip {
             requirements,
             python,
@@ -350,84 +380,87 @@ fn install_into(name: &str, dir: &Path, def: &DependencyDef) -> Result<()> {
     Ok(())
 }
 
-fn install_npm(
-    name: &str,
-    dir: &Path,
-    package: &str,
-    integrity: &str,
-    min_node: Option<u32>,
-) -> Result<()> {
+fn install_npm(name: &str, dir: &Path, npm_def: &NpmRecipe) -> Result<()> {
+    let NpmRecipe {
+        package,
+        integrity,
+        node: min_node,
+        lock,
+        scripts,
+    } = *npm_def;
+    rtk_engine::pipeline::npm_lock_packages(lock, package, integrity)
+        .map_err(|reason| anyhow::anyhow!("the recipe's npm lock is not usable: {reason}"))?;
+    let (pkg_name, pkg_version) = package
+        .rsplit_once('@')
+        .with_context(|| format!("{package} names no version"))?;
     let (node, _) = find_node(min_node.unwrap_or(0)).with_context(|| node_missing(min_node))?;
     let bin = node.parent().context("node has no parent directory")?;
     let npm = bin.join(if cfg!(windows) { "npm.cmd" } else { "npm" });
     if !npm.is_file() {
         anyhow::bail!("npm not found next to {}", node.display());
     }
+    let own_name = format!("rtk-dependency-{name}");
+    let manifest = serde_json::json!({
+        "name": own_name,
+        "private": true,
+        "dependencies": { pkg_name: pkg_version },
+    });
     std::fs::write(
         dir.join("package.json"),
-        format!("{{\n  \"name\": \"rtk-dependency-{name}\",\n  \"private\": true\n}}\n"),
+        format!("{}\n", serde_json::to_string_pretty(&manifest)?),
     )
     .context("write package.json")?;
+    let mut locked: serde_json::Value =
+        serde_json::from_str(lock).context("read the recipe's npm lock")?;
+    locked["name"] = own_name.clone().into();
+    if let Some(top) = locked
+        .pointer_mut("/packages/")
+        .and_then(|v| v.as_object_mut())
+    {
+        top.insert("name".to_string(), own_name.into());
+    }
+    std::fs::write(
+        dir.join("package-lock.json"),
+        format!("{}\n", serde_json::to_string_pretty(&locked)?),
+    )
+    .context("write package-lock.json")?;
     let path = path_with(&[bin.to_path_buf()])?;
-    let out = command_for(&npm)?
-        .args(["pack", package, "--silent", "--pack-destination", "."])
-        .current_dir(dir)
-        .env("PATH", &path)
-        .stdin(Stdio::null())
-        .stderr(open_log(dir)?)
-        .output()
-        .with_context(|| format!("run {}", npm.display()))?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "npm could not download {package}; see {}",
-            dir.join(LOG).display()
-        );
-    }
-    let tarball = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or_default()
-        .to_string();
-    let plain = tarball.ends_with(".tgz")
-        && tarball
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
-    if !plain {
-        anyhow::bail!("npm pack gave an unexpected file name `{tarball}`");
-    }
-    let file = dir.join(&tarball);
-    let actual = format!("sha512-{}", base64(&hash_file::<Sha512>(&file)?));
-    if actual != integrity {
-        let _ = std::fs::remove_file(&file);
-        anyhow::bail!(
-            "{package} does not match the hash its pipeline declares (declared {integrity}, downloaded {actual}); nothing was installed"
-        );
-    }
-    let status = command_for(&npm)?
-        .args([
-            "install",
-            &format!("./{tarball}"),
-            "--no-audit",
-            "--no-fund",
-            "--loglevel=error",
-        ])
-        .current_dir(dir)
-        .env("PATH", &path)
-        .stdin(Stdio::null())
-        .stdout(open_log(dir)?)
-        .stderr(open_log(dir)?)
-        .status()
-        .with_context(|| format!("run {}", npm.display()))?;
-    let _ = std::fs::remove_file(&file);
-    if !status.success() {
-        anyhow::bail!(
-            "npm install {package} failed ({status}); see {}",
-            dir.join(LOG).display()
-        );
+    let npm_run = |args: &[&str], what: &str| -> Result<()> {
+        let status = command_for(&npm)?
+            .args(args)
+            .args(["--no-audit", "--no-fund", "--loglevel=error"])
+            .current_dir(dir)
+            .env("PATH", &path)
+            .stdin(Stdio::null())
+            .stdout(open_log(dir)?)
+            .stderr(open_log(dir)?)
+            .status()
+            .with_context(|| format!("run {}", npm.display()))?;
+        if !status.success() {
+            anyhow::bail!(
+                "{what} failed ({status}); a package may not match its locked hash, see {}",
+                dir.join(LOG).display()
+            );
+        }
+        Ok(())
+    };
+    npm_run(&["ci", "--ignore-scripts"], &format!("npm ci {package}"))?;
+    for script in scripts {
+        npm_run(
+            &["rebuild", script.as_str(), "--foreground-scripts"],
+            &format!("the install script of {script}"),
+        )?;
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct NpmRecipe<'a> {
+    package: &'a str,
+    integrity: &'a str,
+    node: Option<u32>,
+    lock: &'a str,
+    scripts: &'a [String],
 }
 
 fn install_pip(dir: &Path, requirements: &[String], min_python: Option<&str>) -> Result<()> {
@@ -465,6 +498,7 @@ fn install_pip(dir: &Path, requirements: &[String], min_python: Option<&str>) ->
             "pip",
             "install",
             "--require-hashes",
+            "--only-binary=:all:",
             "--no-input",
             "--disable-pip-version-check",
             "-r",
@@ -584,41 +618,8 @@ pub(crate) fn make_executable(_file: &Path) -> Result<()> {
     Ok(())
 }
 
-fn hash_file<D: Digest>(file: &Path) -> Result<Vec<u8>> {
-    let mut input =
-        std::fs::File::open(file).with_context(|| format!("open {}", file.display()))?;
-    let mut hasher = D::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = input
-            .read(&mut buf)
-            .with_context(|| format!("read {}", file.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hasher.finalize().to_vec())
-}
-
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        let digits = [18, 12, 6, 0].map(|shift| TABLE[((n >> shift) & 63) as usize] as char);
-        out.push(digits[0]);
-        out.push(digits[1]);
-        out.push(if chunk.len() > 1 { digits[2] } else { '=' });
-        out.push(if chunk.len() > 2 { digits[3] } else { '=' });
-    }
-    out
 }
 
 fn remove_inside_root(dir: &Path) -> Result<()> {
@@ -653,7 +654,7 @@ pub fn start(name: &str) -> Result<Started> {
     let log = open_log(&found.dir)?;
     let mut command = command_for(&program)?;
     command
-        .args(found.def.run.iter().skip(1))
+        .args(launch_args(&found.dir, &found.def))
         .current_dir(&found.dir)
         .env("PATH", path)
         .envs(&found.def.env)
@@ -704,6 +705,53 @@ fn resolve_program(found: &Installed) -> Result<(PathBuf, std::ffi::OsString)> {
         .find(|candidate| candidate.is_file())
         .map(|candidate| (candidate, path.clone()))
         .with_context(|| format!("{program} was not found"))
+}
+
+fn local_arg(dir: &Path, arg: &str) -> Option<PathBuf> {
+    let path = Path::new(arg);
+    let plain = !arg.is_empty()
+        && !arg.starts_with('-')
+        && path.is_relative()
+        && path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    let candidate = dir.join(path);
+    (plain && candidate.is_file()).then_some(candidate)
+}
+
+fn launch_args(dir: &Path, def: &DependencyDef) -> Vec<std::ffi::OsString> {
+    def.run
+        .iter()
+        .skip(1)
+        .map(|arg| {
+            local_arg(dir, arg)
+                .map(PathBuf::into_os_string)
+                .unwrap_or_else(|| arg.into())
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn local_paths(dir: &Path, def: &DependencyDef) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(program) = def.run.first() {
+        let found = if program.contains('/') {
+            local_arg(dir, program)
+        } else {
+            [
+                dir.to_path_buf(),
+                dir.join("bin"),
+                venv_bin(dir),
+                dir.join("node_modules").join(".bin"),
+            ]
+            .into_iter()
+            .map(|d| d.join(program))
+            .find(|candidate| candidate.is_file())
+        };
+        out.extend(found);
+    }
+    out.extend(def.run.iter().skip(1).filter_map(|arg| local_arg(dir, arg)));
+    out
 }
 
 fn venv_bin(dir: &Path) -> PathBuf {
@@ -789,19 +837,15 @@ fn read_pid(dir: &Path) -> Option<u32> {
 }
 
 fn ours_running(dir: &Path, def: &DependencyDef) -> bool {
-    read_pid(dir).is_some_and(|pid| runs(pid, def))
+    read_pid(dir).is_some_and(|pid| runs(pid, dir, def))
 }
 
 #[cfg(unix)]
-fn runs(pid: u32, def: &DependencyDef) -> bool {
-    let Some(program) = def
-        .run
-        .first()
-        .and_then(|p| Path::new(p).file_name())
-        .and_then(|n| n.to_str())
-    else {
+fn runs(pid: u32, dir: &Path, def: &DependencyDef) -> bool {
+    let anchors = local_paths(dir, def);
+    if anchors.is_empty() {
         return false;
-    };
+    }
     let Ok(out) = crate::core::utils::resolved_command("ps")
         .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
         .stdin(Stdio::null())
@@ -813,16 +857,13 @@ fn runs(pid: u32, def: &DependencyDef) -> bool {
     let line = String::from_utf8_lossy(&out.stdout);
     out.status.success()
         && !line.contains("<defunct>")
-        && line.contains(program)
-        && def
-            .run
+        && anchors
             .iter()
-            .skip(1)
-            .all(|arg| arg.is_empty() || line.contains(arg.as_str()))
+            .any(|path| line.contains(path.to_string_lossy().as_ref()))
 }
 
 #[cfg(windows)]
-fn runs(pid: u32, _def: &DependencyDef) -> bool {
+fn runs(pid: u32, _dir: &Path, _def: &DependencyDef) -> bool {
     pid_alive(pid)
 }
 
@@ -836,7 +877,7 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn runs(_pid: u32, _def: &DependencyDef) -> bool {
+fn runs(_pid: u32, _dir: &Path, _def: &DependencyDef) -> bool {
     false
 }
 
@@ -896,7 +937,7 @@ pub fn stop(name: &str) -> Result<bool> {
 }
 
 fn stop_installed(name: &str, found: &Installed) -> Result<bool> {
-    let Some(pid) = read_pid(&found.dir).filter(|pid| runs(*pid, &found.def)) else {
+    let Some(pid) = read_pid(&found.dir).filter(|pid| runs(*pid, &found.dir, &found.def)) else {
         let _ = std::fs::remove_file(found.dir.join(PID));
         return Ok(false);
     };
@@ -904,14 +945,14 @@ fn stop_installed(name: &str, found: &Installed) -> Result<bool> {
         (false, Duration::from_secs(3)),
         (true, Duration::from_secs(1)),
     ] {
-        if !terminate(pid, force) && runs(pid, &found.def) {
+        if !terminate(pid, force) && runs(pid, &found.dir, &found.def) {
             anyhow::bail!("could not stop {name} (process {pid})");
         }
         let deadline = Instant::now() + wait;
-        while runs(pid, &found.def) && Instant::now() < deadline {
+        while runs(pid, &found.dir, &found.def) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
         }
-        if !runs(pid, &found.def) {
+        if !runs(pid, &found.dir, &found.def) {
             let _ = std::fs::remove_file(found.dir.join(PID));
             return Ok(true);
         }
@@ -1163,11 +1204,41 @@ pub fn recipe_lines(name: &str, def: &DependencyDef) -> Vec<String> {
         None => out.push(name.to_string()),
     }
     match &def.installer {
-        Some(Installer::Npm { package, node, .. }) => {
+        Some(Installer::Npm {
+            package,
+            integrity,
+            node,
+            lock,
+            scripts,
+        }) => {
+            let locked = rtk_engine::pipeline::npm_lock_packages(lock, package, integrity)
+                .unwrap_or_default();
             out.push(format!(
-                "  installs: npm {} (its sha512 is checked before anything runs; npm picks the package's own dependencies)",
-                clean(package)
+                "  installs: {} npm packages, each pinned by the sha512 in the pipeline file and checked before anything runs:",
+                locked.len()
             ));
+            for chunk in locked.chunks(4) {
+                let names: Vec<String> = chunk
+                    .iter()
+                    .map(|p| format!("{}@{}", clean(&p.name), clean(&p.version)))
+                    .collect();
+                out.push(format!("    {}", names.join(", ")));
+            }
+            let skipped: Vec<String> = locked
+                .iter()
+                .filter(|p| p.install_script && !scripts.contains(&p.name))
+                .map(|p| clean(&p.name))
+                .collect();
+            if !skipped.is_empty() {
+                out.push(format!("  install scripts not run: {}", skipped.join(", ")));
+            }
+            if !scripts.is_empty() {
+                let named: Vec<String> = scripts.iter().map(|s| clean(s)).collect();
+                out.push(format!(
+                    "  runs the install script of: {} (only after your yes in a terminal)",
+                    named.join(", ")
+                ));
+            }
             if let Some(major) = node {
                 out.push(format!("  uses: your Node.js {major} or newer"));
             }
@@ -1260,9 +1331,13 @@ pub fn offer(
     if current == State::Installed || (current == State::Missing && listen_answers(def)) {
         return Ok(Offered::Ready);
     }
-    let auto = mode == Mode::Auto && matches!(review, Review::Reviewed(_));
+    let runs_scripts =
+        matches!(&def.installer, Some(Installer::Npm { scripts, .. }) if !scripts.is_empty());
+    let auto = mode == Mode::Auto && matches!(review, Review::Reviewed(_)) && !runs_scripts;
     if mode == Mode::NoTerminal || (mode == Mode::Auto && !auto) {
-        let why = if mode == Mode::Auto {
+        let why = if mode == Mode::Auto && runs_scripts {
+            "it runs package install scripts, so rtk installs it only after a yes in a terminal"
+        } else if mode == Mode::Auto {
             "rtk-ai has not reviewed this pipeline, so rtk installs it only after a yes in a terminal"
         } else {
             "rtk installs it only after a yes in a terminal"
@@ -1473,9 +1548,35 @@ mod tests {
 
     const INTEGRITY: &str = "sha512-C7eBcUUj/S4Mn2ccQoqflZghEi9OPu6RBUbSjcbnuPbQQAWTVFGxDRoLyyP59hm2t4oF8JbE+dP0IaUE58XsJQ==";
 
+    fn lock() -> String {
+        serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "dependencies": { "@acme/judge": "1.2.0" } },
+                "node_modules/@acme/judge": {
+                    "version": "1.2.0",
+                    "resolved": "https://registry.npmjs.org/@acme/judge/-/judge-1.2.0.tgz",
+                    "integrity": INTEGRITY
+                },
+                "node_modules/native-addon": {
+                    "version": "2.0.1",
+                    "resolved": "https://registry.npmjs.org/native-addon/-/native-addon-2.0.1.tgz",
+                    "integrity": "sha512-BBBB",
+                    "hasInstallScript": true
+                }
+            }
+        })
+        .to_string()
+    }
+
     fn recipe(name: &str, run: &str) -> DependencyDef {
+        recipe_with(name, run, "")
+    }
+
+    fn recipe_with(name: &str, run: &str, extra: &str) -> DependencyDef {
+        let lock = lock();
         let text = format!(
-            "[dependency.{name}]\nabout = \"a judge\"\nnpm = \"@acme/judge@1.2.0\"\nintegrity = \"{INTEGRITY}\"\nnode = 20\nrun = [\"node\", \"{run}\"]\nlisten = \"127.0.0.1:41899\"\nhealth = \"/health\"\nenv = {{ PORT = \"41899\" }}\n[dependency.{name}.files]\n\"server.mjs\" = \"console.log(1)\"\n"
+            "[dependency.{name}]\nabout = \"a judge\"\nnpm = \"@acme/judge@1.2.0\"\nintegrity = \"{INTEGRITY}\"\nnode = 20\nnpm_lock = '{lock}'\n{extra}run = [\"node\", \"{run}\"]\nlisten = \"127.0.0.1:41899\"\nhealth = \"/health\"\nenv = {{ PORT = \"41899\" }}\n[dependency.{name}.files]\n\"server.mjs\" = \"console.log(1)\"\n"
         );
         let parsed = rtk_engine::pipeline::parse(&text, "t.toml");
         assert!(parsed.diagnostics.is_empty(), "{:#?}", parsed.diagnostics);
@@ -1494,20 +1595,6 @@ mod tests {
         });
         std::fs::write(dir.join(MARKER), marker.to_string()).expect("marker");
         dir
-    }
-
-    #[test]
-    fn base64_matches_the_npm_integrity_encoding() {
-        let _guard = root_lock();
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
-        assert_eq!(
-            base64(&Sha512::digest(b"abc")),
-            "3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkpkqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw=="
-        );
     }
 
     #[test]
@@ -1647,19 +1734,142 @@ mod tests {
             .local_addr()
             .expect("addr")
             .port();
-        let def = unreachable_binary("sleeper", &format!("127.0.0.1:{port}"), "\"sleep\", \"30\"");
+        let def = unreachable_binary(
+            "sleeper",
+            &format!("127.0.0.1:{port}"),
+            "\"sh\", \"sleeper.sh\"",
+        );
         let installed_dir = record("sleeper", &def);
-        let mut command = crate::core::utils::resolved_command("sleep");
-        command.arg("30");
+        std::fs::write(installed_dir.join("sleeper.sh"), "sleep 30\n:\n").expect("script");
+        let mut command = crate::core::utils::resolved_command("sh");
+        command.args(launch_args(&installed_dir, &def));
         detach(&mut command);
-        let mut child = command.spawn().expect("spawn sleep");
+        let mut child = command.spawn().expect("spawn sh");
         let pid = child.id();
         std::fs::write(installed_dir.join(PID), format!("{pid}\n")).expect("pid");
         assert_eq!(health_of(&installed_dir, &def), Health::Starting(None));
         assert!(stop("sleeper").expect("stop"));
-        assert!(!runs(pid, &def));
+        assert!(!runs(pid, &installed_dir, &def));
         let _ = child.wait();
         remove_inside_root(&installed_dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_running_a_same_named_script_elsewhere_is_not_ours() {
+        let _guard = root_lock();
+        let def = unreachable_binary("lookalike", "127.0.0.1:41895", "\"sh\", \"server.sh\"");
+        let installed_dir = record("lookalike", &def);
+        std::fs::write(installed_dir.join("server.sh"), "sleep 30\n:\n").expect("script");
+        let elsewhere = crate::core::test_isolation::tempdir();
+        let foreign_script = elsewhere.path().join("server.sh");
+        std::fs::write(&foreign_script, "sleep 30\n:\n").expect("script");
+        let mut foreign = crate::core::utils::resolved_command("sh")
+            .arg(&foreign_script)
+            .spawn()
+            .expect("spawn foreign");
+        let mut ours = crate::core::utils::resolved_command("sh")
+            .args(launch_args(&installed_dir, &def))
+            .spawn()
+            .expect("spawn ours");
+        assert!(!runs(foreign.id(), &installed_dir, &def));
+        assert!(runs(ours.id(), &installed_dir, &def));
+        let _ = foreign.kill();
+        let _ = ours.kill();
+        let _ = foreign.wait();
+        let _ = ours.wait();
+        remove_inside_root(&installed_dir).expect("cleanup");
+    }
+
+    #[test]
+    fn launch_args_point_inside_the_install_folder() {
+        let _guard = root_lock();
+        let installed_dir = record("args-probe", &recipe("args-probe", "server.mjs"));
+        std::fs::write(installed_dir.join("server.mjs"), "1").expect("script");
+        let mut def = recipe("args-probe", "server.mjs");
+        def.run = [
+            "node",
+            "server.mjs",
+            "--port",
+            "../server.mjs",
+            "missing.mjs",
+        ]
+        .map(String::from)
+        .to_vec();
+        let args: Vec<String> = launch_args(&installed_dir, &def)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                installed_dir
+                    .join("server.mjs")
+                    .to_string_lossy()
+                    .into_owned(),
+                "--port".to_string(),
+                "../server.mjs".to_string(),
+                "missing.mjs".to_string(),
+            ]
+        );
+        remove_inside_root(&installed_dir).expect("cleanup");
+    }
+
+    #[test]
+    fn the_consent_panel_lists_every_locked_package_and_its_scripts() {
+        let _guard = root_lock();
+        let skipped = recipe_lines("lock-shown", &recipe("lock-shown", "server.mjs"));
+        assert!(
+            skipped.iter().any(|l| l.contains("2 npm packages")),
+            "{skipped:#?}"
+        );
+        assert!(
+            skipped
+                .iter()
+                .any(|l| l.contains("@acme/judge@1.2.0") && l.contains("native-addon@2.0.1")),
+            "{skipped:#?}"
+        );
+        assert!(
+            skipped
+                .iter()
+                .any(|l| l.contains("install scripts not run: native-addon")),
+            "{skipped:#?}"
+        );
+        let named = recipe_lines(
+            "lock-shown",
+            &recipe_with("lock-shown", "server.mjs", "scripts = [\"native-addon\"]\n"),
+        );
+        assert!(
+            named
+                .iter()
+                .any(|l| l.contains("runs the install script of: native-addon")),
+            "{named:#?}"
+        );
+        assert!(!named.iter().any(|l| l.contains("not run")), "{named:#?}");
+    }
+
+    #[test]
+    fn install_scripts_are_never_run_without_a_terminal_yes() {
+        let _guard = root_lock();
+        let def = recipe_with(
+            "auto-scripts",
+            "server.mjs",
+            "scripts = [\"native-addon\"]\n",
+        );
+        let offered = offer(
+            "p",
+            "auto-scripts",
+            &def,
+            &Review::Reviewed("0123456789abcdef".to_string()),
+            Mode::Auto,
+            "",
+        )
+        .expect("offer");
+        assert!(
+            matches!(&offered, Offered::Unavailable(reason) if reason.contains("install scripts")),
+            "{offered:?}"
+        );
+        assert!(!dir("auto-scripts").expect("dir").exists());
     }
 
     #[test]

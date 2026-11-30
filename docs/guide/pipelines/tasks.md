@@ -99,6 +99,19 @@ needs     = "Node.js 20+, ~1.7 GB of model weights on first start, ~2 GB of RAM"
 npm       = "@receptron/laya@0.2.0"
 integrity = "sha512-C7eBcUUj/S4Mn2ccQoqflZghEi9OPu6RBUbSjcbnuPbQQAWTVFGxDRoLyyP59hm2t4oF8JbE+dP0IaUE58XsJQ=="
 node      = 20
+npm_lock  = '''
+{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "dependencies": { "@receptron/laya": "0.2.0" } },
+    "node_modules/@receptron/laya": {
+      "version": "0.2.0",
+      "resolved": "https://registry.npmjs.org/@receptron/laya/-/laya-0.2.0.tgz",
+      "integrity": "sha512-C7eBcUUj/S4Mn2ccQoqflZghEi9OPu6RBUbSjcbnuPbQQAWTVFGxDRoLyyP59hm2t4oF8JbE+dP0IaUE58XsJQ=="
+    }
+  }
+}
+'''
 run       = ["node", "server.mjs"]
 listen    = "127.0.0.1:41733"
 health    = "/health"
@@ -109,10 +122,13 @@ health    = "/health"
 '''
 ```
 
+The `npm_lock` above is cut to one package to keep the page short; Laya's real lock pins 19, and the full recipe is in [`examples/pipelines/laya-route.toml`](https://github.com/rtk-ai/rtk/blob/develop/examples/pipelines/laya-route.toml).
+
 | Key | Meaning |
 |---|---|
-| `npm` + `integrity` | an exact `name@version` and the sha512 npm publishes for it (`npm view <name>@<version> dist.integrity`). Uses the user's Node.js; `node` sets the lowest major version |
-| `pip` | a list of `name==version --hash=sha256:<hex>` lines, installed into the dependency's own environment with `--require-hashes`, so every package, sub-dependencies included, must be listed with its hash. `python` sets the lowest version, like `"3.10"` |
+| `npm` + `integrity` + `npm_lock` | an exact `name@version`, the sha512 npm publishes for it (`npm view <name>@<version> dist.integrity`), and the `package-lock.json` that pins every package with its hash: run `npm install <name>@<version> --save-exact --package-lock-only` in an empty folder and paste the file. RTK installs it with `npm ci --ignore-scripts`. Uses the user's Node.js; `node` sets the lowest major version |
+| `scripts` | with `npm`, the packages from `npm_lock` whose install script must run. The user sees them before the question, and they run only after a yes in a terminal: `--pipeline` without a terminal does not install such a dependency. Leave it out when the service works without them |
+| `pip` | a list of `name==version --hash=sha256:<hex>` lines, installed into the dependency's own environment with `--require-hashes --only-binary=:all:`, so every package, sub-dependencies included, must be listed with its hash and published as a wheel. `python` sets the lowest version, like `"3.10"` |
 | `binary` | one table per platform (`macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`, `windows-x64`) with an https `url` and the file's `sha256`; a `.tar.gz`, `.tgz`, `.tar` or `.zip` is unpacked |
 | `run` | the command that starts the service, program first. RTK looks for the program in the dependency's directory, its `bin/`, its Python environment, `node_modules/.bin`, then your `PATH` |
 | `listen` | the local address it answers on: `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>` |

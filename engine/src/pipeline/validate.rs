@@ -1999,9 +1999,27 @@ mod dependency_link_tests {
     use super::super::resolve::{Scope, SourceFile, resolve};
     use super::*;
 
+    const INTEGRITY: &str = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+
+    fn lock() -> String {
+        serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "dependencies": { "@acme/judge-server": "1.2.0" } },
+                "node_modules/@acme/judge-server": {
+                    "version": "1.2.0",
+                    "resolved": "https://registry.npmjs.org/@acme/judge-server/-/judge-server-1.2.0.tgz",
+                    "integrity": INTEGRITY
+                }
+            }
+        })
+        .to_string()
+    }
+
     fn link_diagnostics(upstream: &str) -> Vec<Diagnostic> {
+        let lock = lock();
         let text = format!(
-            "[dependency.judge]\nnpm = \"@acme/judge-server@1.2.0\"\nintegrity = \"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\"\nrun = [\"node\", \"server.mjs\"]\nlisten = \"127.0.0.1:41800\"\n\n[upstream.judge]\nprovider = \"acme\"\nmodel = \"judge\"\n{upstream}"
+            "[dependency.judge]\nnpm = \"@acme/judge-server@1.2.0\"\nintegrity = \"{INTEGRITY}\"\nnpm_lock = '{lock}'\nrun = [\"node\", \"server.mjs\"]\nlisten = \"127.0.0.1:41800\"\n\n[upstream.judge]\nprovider = \"acme\"\nmodel = \"judge\"\n{upstream}"
         );
         let parsed = super::super::schema::parse(&text, "u.toml");
         let mut all = parsed.diagnostics;

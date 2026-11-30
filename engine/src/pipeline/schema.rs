@@ -47,6 +47,8 @@ const DEPENDENCY_KEYS: &[&str] = &[
     "npm",
     "integrity",
     "node",
+    "npm_lock",
+    "scripts",
     "pip",
     "python",
     "binary",
@@ -160,6 +162,8 @@ pub enum Installer {
         package: String,
         integrity: String,
         node: Option<u32>,
+        lock: String,
+        scripts: Vec<String>,
     },
     Pip {
         requirements: Vec<String>,
@@ -1057,7 +1061,13 @@ fn parse_dependency(
             installers.join(" and ")
         )),
     }
-    for (key, owner) in [("integrity", "npm"), ("node", "npm"), ("python", "pip")] {
+    for (key, owner) in [
+        ("integrity", "npm"),
+        ("node", "npm"),
+        ("npm_lock", "npm"),
+        ("scripts", "npm"),
+        ("python", "pip"),
+    ] {
         if table.contains_key(key) && !table.contains_key(owner) {
             problems.push(format!("`{key}` belongs to the `{owner}` installer"));
         }
@@ -1127,10 +1137,56 @@ fn parse_installer(
                     }
                 },
             };
+            let Some(lock) = string_key(table, "npm_lock", problems) else {
+                if table.contains_key("npm_lock") {
+                    return None;
+                }
+                problems.push(format!(
+                    "`npm_lock` is required with `npm`: the package-lock.json from `npm install {package} --save-exact --package-lock-only`, so every package is pinned by its hash"
+                ));
+                return None;
+            };
+            let locked = match npm_lock_packages(&lock, &package, &integrity) {
+                Ok(locked) => locked,
+                Err(problem) => {
+                    problems.push(problem);
+                    return None;
+                }
+            };
+            let scripts = match table.get("scripts") {
+                None => Vec::new(),
+                Some(value) => {
+                    let names: Option<Vec<String>> = value.as_array().and_then(|items| {
+                        items
+                            .iter()
+                            .map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    });
+                    let Some(names) = names else {
+                        problems.push(
+                            "`scripts` must be a list of package names whose install script runs"
+                                .to_string(),
+                        );
+                        return None;
+                    };
+                    if let Some(missing) = names
+                        .iter()
+                        .find(|n| !locked.iter().any(|p| &p.name == *n && p.install_script))
+                    {
+                        problems.push(format!(
+                            "`scripts` names {missing}, which is not a package with an install script in `npm_lock`"
+                        ));
+                        return None;
+                    }
+                    names
+                }
+            };
             Some(Installer::Npm {
                 package,
                 integrity,
                 node,
+                lock,
+                scripts,
             })
         }
         "pip" => {
@@ -1331,6 +1387,94 @@ fn exact_semver(version: &str) -> bool {
         && rest
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedPackage {
+    pub name: String,
+    pub version: String,
+    pub install_script: bool,
+}
+
+pub fn npm_lock_packages(
+    lock: &str,
+    package: &str,
+    integrity: &str,
+) -> Result<Vec<LockedPackage>, String> {
+    let (name, version) = package
+        .rsplit_once('@')
+        .ok_or_else(|| format!("`{package}` names no version"))?;
+    let root: serde_json::Value = serde_json::from_str(lock)
+        .map_err(|e| format!("`npm_lock` is not a package-lock.json: {e}"))?;
+    if root
+        .get("lockfileVersion")
+        .and_then(serde_json::Value::as_u64)
+        .is_none_or(|v| v < 2)
+    {
+        return Err(
+            "`npm_lock` must be a package-lock.json of lockfileVersion 2 or 3 (npm 7 or newer)"
+                .to_string(),
+        );
+    }
+    let packages = root
+        .get("packages")
+        .and_then(serde_json::Value::as_object)
+        .ok_or("`npm_lock` has no `packages` table")?;
+    let top_deps = packages
+        .get("")
+        .and_then(|top| top.get("dependencies"))
+        .and_then(serde_json::Value::as_object);
+    let only_this = top_deps.is_some_and(|deps| {
+        deps.len() == 1 && deps.get(name).and_then(serde_json::Value::as_str) == Some(version)
+    });
+    if !only_this {
+        return Err(format!(
+            "`npm_lock` must depend on exactly {package}: run `npm install {package} --save-exact --package-lock-only` in an empty folder"
+        ));
+    }
+    let mut out = Vec::new();
+    for (key, entry) in packages {
+        if key.is_empty() {
+            continue;
+        }
+        let Some((_, package_name)) = key.rsplit_once("node_modules/") else {
+            return Err(format!(
+                "`npm_lock` entry `{key}` is not an npm package under node_modules"
+            ));
+        };
+        let text = |field: &str| entry.get(field).and_then(serde_json::Value::as_str);
+        if entry.get("link").and_then(serde_json::Value::as_bool) == Some(true) {
+            return Err(format!(
+                "`npm_lock` entry `{key}` links a local folder; every package must come from a registry"
+            ));
+        }
+        let pinned = text("resolved").is_some_and(|url| url.starts_with("https://"))
+            && text("integrity").is_some_and(|hash| hash.starts_with("sha512-"));
+        if !pinned {
+            return Err(format!(
+                "`npm_lock` entry `{key}` needs an https `resolved` URL and a sha512 `integrity`"
+            ));
+        }
+        out.push(LockedPackage {
+            name: package_name.to_string(),
+            version: text("version").unwrap_or_default().to_string(),
+            install_script: entry
+                .get("hasInstallScript")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true),
+        });
+    }
+    let top = packages
+        .get(&format!("node_modules/{name}"))
+        .ok_or_else(|| format!("`npm_lock` does not contain {name}"))?;
+    if top.get("version").and_then(serde_json::Value::as_str) != Some(version)
+        || top.get("integrity").and_then(serde_json::Value::as_str) != Some(integrity)
+    {
+        return Err(format!(
+            "`npm_lock` pins {name} to another version or hash than `npm` and `integrity`"
+        ));
+    }
+    Ok(out)
 }
 
 fn npm_integrity(integrity: &str) -> bool {
@@ -1651,9 +1795,49 @@ mod dependency_tests {
     const INTEGRITY: &str = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
     const SHA256: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
+    fn lock_with(top: serde_json::Value, addon: serde_json::Value) -> String {
+        serde_json::json!({
+            "name": "anything",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": { "name": "anything", "dependencies": { "@acme/judge-server": "1.2.0" } },
+                "node_modules/@acme/judge-server": top,
+                "node_modules/native-addon": addon,
+            }
+        })
+        .to_string()
+    }
+
+    fn top_entry() -> serde_json::Value {
+        serde_json::json!({
+            "version": "1.2.0",
+            "resolved": "https://registry.npmjs.org/@acme/judge-server/-/judge-server-1.2.0.tgz",
+            "integrity": INTEGRITY,
+            "dependencies": { "native-addon": "^2.0.0" }
+        })
+    }
+
+    fn addon_entry() -> serde_json::Value {
+        serde_json::json!({
+            "version": "2.0.1",
+            "resolved": "https://registry.npmjs.org/native-addon/-/native-addon-2.0.1.tgz",
+            "integrity": "sha512-BBBB",
+            "hasInstallScript": true
+        })
+    }
+
+    fn lock() -> String {
+        lock_with(top_entry(), addon_entry())
+    }
+
     fn npm_recipe(extra: &str) -> String {
+        npm_recipe_locked(&lock(), extra)
+    }
+
+    fn npm_recipe_locked(lock: &str, extra: &str) -> String {
         format!(
-            "[dependency.judge]\nabout = \"a local judge\"\nnpm = \"@acme/judge-server@1.2.0\"\nintegrity = \"{INTEGRITY}\"\nnode = 20\nrun = [\"node\", \"server.mjs\"]\nlisten = \"127.0.0.1:41800\"\nhealth = \"/health\"\n{extra}"
+            "[dependency.judge]\nabout = \"a local judge\"\nnpm = \"@acme/judge-server@1.2.0\"\nintegrity = \"{INTEGRITY}\"\nnode = 20\nnpm_lock = '''{lock}'''\nrun = [\"node\", \"server.mjs\"]\nlisten = \"127.0.0.1:41800\"\nhealth = \"/health\"\n{extra}"
         )
     }
 
@@ -1679,6 +1863,8 @@ mod dependency_tests {
                 package: "@acme/judge-server@1.2.0".to_string(),
                 integrity: INTEGRITY.to_string(),
                 node: Some(20),
+                lock: lock(),
+                scripts: Vec::new(),
             })
         );
         assert_eq!(dep.run, ["node", "server.mjs"]);
@@ -1686,6 +1872,125 @@ mod dependency_tests {
         assert_eq!(dep.env["JUDGE_PORT"], "41800");
         assert!(dep.files["server.mjs"].contains("console.log"));
         assert!(dep.unknown.is_empty());
+    }
+
+    #[test]
+    fn the_lock_lists_every_package_and_its_install_scripts() {
+        let locked =
+            npm_lock_packages(&lock(), "@acme/judge-server@1.2.0", INTEGRITY).expect("valid lock");
+        assert_eq!(
+            locked,
+            [
+                LockedPackage {
+                    name: "@acme/judge-server".to_string(),
+                    version: "1.2.0".to_string(),
+                    install_script: false,
+                },
+                LockedPackage {
+                    name: "native-addon".to_string(),
+                    version: "2.0.1".to_string(),
+                    install_script: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_named_install_script_parses_and_an_unknown_one_is_an_error() {
+        let parsed = parse(&npm_recipe("scripts = [\"native-addon\"]\n"), "d.toml");
+        assert!(parsed.diagnostics.is_empty(), "{:#?}", parsed.diagnostics);
+        let Some(Installer::Npm { scripts, .. }) =
+            &parsed.file.expect("parses").dependencies["judge"].installer
+        else {
+            panic!("npm installer");
+        };
+        assert_eq!(scripts, &["native-addon"]);
+        for (extra, needle) in [
+            (
+                "scripts = [\"left-pad\"]\n",
+                "not a package with an install script",
+            ),
+            (
+                "scripts = [\"@acme/judge-server\"]\n",
+                "not a package with an install script",
+            ),
+            ("scripts = \"native-addon\"\n", "list of package names"),
+        ] {
+            let found = codes(&npm_recipe(extra));
+            assert!(
+                found
+                    .iter()
+                    .any(|(code, message)| *code == Code::E021 && message.contains(needle)),
+                "{extra}: {found:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_npm_lock_that_does_not_pin_everything_is_an_error() {
+        let edited = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = serde_json::from_str::<serde_json::Value>(&lock()).expect("json");
+            edit(&mut value);
+            value.to_string()
+        };
+        let caret = edited(&|v| {
+            v["packages"][""]["dependencies"]["@acme/judge-server"] = "^1.2.0".into();
+        });
+        let extra_top = edited(&|v| {
+            v["packages"][""]["dependencies"]["left-pad"] = "1.3.0".into();
+        });
+        let old = edited(&|v| v["lockfileVersion"] = 1.into());
+        let mut unhashed = addon_entry();
+        unhashed
+            .as_object_mut()
+            .expect("object")
+            .remove("integrity");
+        let mut plain_http = addon_entry();
+        plain_http["resolved"] = "http://registry.npmjs.org/native-addon/-/x.tgz".into();
+        let mut other_top = top_entry();
+        other_top["version"] = "1.2.1".into();
+        let linked =
+            serde_json::json!({ "link": true, "resolved": "https://x", "integrity": "sha512-C" });
+        for (text, needle) in [
+            (
+                npm_recipe("").replace(&format!("npm_lock = '''{}'''\n", lock()), ""),
+                "`npm_lock` is required",
+            ),
+            (npm_recipe_locked("not json", ""), "not a package-lock.json"),
+            (npm_recipe_locked(&old, ""), "lockfileVersion 2 or 3"),
+            (npm_recipe_locked(&caret, ""), "depend on exactly"),
+            (npm_recipe_locked(&extra_top, ""), "depend on exactly"),
+            (
+                npm_recipe_locked(&lock_with(top_entry(), unhashed), ""),
+                "sha512 `integrity`",
+            ),
+            (
+                npm_recipe_locked(&lock_with(top_entry(), plain_http), ""),
+                "https `resolved`",
+            ),
+            (
+                npm_recipe_locked(&lock_with(top_entry(), linked), ""),
+                "links a local folder",
+            ),
+            (
+                npm_recipe_locked(&lock_with(other_top, addon_entry()), ""),
+                "another version or hash",
+            ),
+            (
+                format!(
+                    "[dependency.py]\npip = [\"a==1.0 --hash=sha256:{SHA256}\"]\nnpm_lock = \"{{}}\"\nrun = [\"x\"]\nlisten = \"127.0.0.1:1\"\n"
+                ),
+                "`npm_lock` belongs to the `npm` installer",
+            ),
+        ] {
+            let found = codes(&text);
+            assert!(
+                found
+                    .iter()
+                    .any(|(code, message)| *code == Code::E021 && message.contains(needle)),
+                "expected E021 containing {needle:?}, got {found:#?}"
+            );
+        }
     }
 
     #[test]
