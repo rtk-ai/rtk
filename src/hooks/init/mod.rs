@@ -1079,6 +1079,13 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
         );
     } else {
         eprintln!();
+        eprintln!(
+            "  Note: the RTK proxy disables Claude Code Remote Control for proxied sessions."
+        );
+        eprintln!(
+            "  For Remote Control in plain `claude` sessions, leave ANTHROPIC_BASE_URL unset"
+        );
+        eprintln!("  in settings.json and your shell; use `rtk claude` only for proxied sessions.");
         if let Some(foreign) = already.as_deref() {
             eprintln!(
                 "  settings.json already routes Claude Code through {foreign} — another proxy or gateway."
@@ -1590,7 +1597,7 @@ pub fn uninstall_with_patch_mode(
         if has_rtk_reference(&working_content, &[RTK_MD_REF]) {
             let new_content = working_content
                 .lines()
-                .filter(|line| line.trim() != RTK_MD_REF)
+                .filter(|line| normalize_reference_line(line) != RTK_MD_REF)
                 .collect::<Vec<_>>()
                 .join("\n");
 
@@ -2161,6 +2168,7 @@ fn show_claude_config() -> Result<()> {
     // Check global CLAUDE.md
     if global_claude_md.exists() {
         let content = fs::read_to_string(&global_claude_md)?;
+        // Substring, as in patch_claude_md: Claude Code imports @RTK.md inside a sentence too.
         if content.contains(RTK_MD_REF) {
             println!("[ok] Global (~/.claude/CLAUDE.md): @RTK.md reference");
         } else if content.contains(RTK_BLOCK_START) {
@@ -2344,6 +2352,33 @@ mod tests {
 
     fn rtk_entry(matcher: &str) -> serde_json::Value {
         serde_json::json!([{ "matcher": matcher, "hooks": [{ "type": "command", "command": "rtk hook claude" }] }])
+    }
+
+    /// A SessionStart entry that names the rtk binary in any case is RTK's
+    /// own: Windows file names are case-insensitive, so `RTK.EXE` is
+    /// `rtk.exe` (#4898).
+    #[test]
+    #[cfg(feature = "engine")]
+    fn session_start_entry_present_matches_a_case_insensitive_rtk_binary() {
+        let entry = |command: &str| serde_json::json!([{ "hooks": [{ "type": "command", "command": command }] }]);
+        for command in [
+            r#""C:\tools\RTK.EXE" hook claude"#,
+            "C:/tools/RTK.EXE hook claude",
+            "C:/tools/Rtk.exe hook claude",
+            "C:/tools/rtk.exe hook claude",
+            "rtk hook claude",
+        ] {
+            let root = settings_with(serde_json::json!({
+                crate::hooks::constants::SESSION_START_KEY: entry(command)
+            }));
+            assert!(session_start_entry_present(&root), "{command}");
+        }
+
+        // The subcommand words stay exact.
+        let root = settings_with(serde_json::json!({
+            crate::hooks::constants::SESSION_START_KEY: entry("C:/tools/RTK.EXE hook cursor")
+        }));
+        assert!(!session_start_entry_present(&root));
     }
 
     #[test]
@@ -3154,6 +3189,34 @@ level = "high"
                 let cleaned = fs::read_to_string(&claude_md).expect("read retained instructions");
                 assert_eq!(cleaned, format!("# Config\n\n{prose}\n\nMore stuff"));
             }
+        });
+    }
+
+    #[test]
+    fn test_uninstall_removes_bom_prefixed_rtk_reference() {
+        // #5206: has_rtk_reference is BOM-aware, so the uninstall filter must be too.
+        let temp = TempDir::new().expect("create isolated home");
+        with_claude_dir_override(&temp, |claude_dir| {
+            let claude_md = claude_dir.join(CLAUDE_MD);
+            let content =
+                format!("# Config\n\n\u{feff}@RTK.md\n\n{RTK_INSTRUCTIONS}\n\nMore stuff\n");
+            fs::write(&claude_md, &content).expect("write instructions");
+
+            uninstall(
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                InitContext::default(),
+            )
+            .expect("uninstall RTK");
+
+            assert_eq!(
+                fs::read_to_string(&claude_md).expect("read retained instructions"),
+                "# Config\n\nMore stuff"
+            );
         });
     }
 

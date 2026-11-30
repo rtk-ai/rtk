@@ -1,6 +1,6 @@
 //! Filters cargo output — build errors, test results, clippy warnings.
 
-use crate::core::arg_tokenizer::{self, Dialect, TokenKind, ValueSpec};
+use crate::core::arg_tokenizer::{self, Dialect, Flag, Grammar, TokenKind, ValueSpec};
 use crate::core::runner;
 use crate::core::stream::{BlockHandler, BlockStreamFilter, StreamFilter};
 use crate::core::tracking;
@@ -47,8 +47,7 @@ impl CargoCommand {
         // Rustup recognizes +toolchain only as the first argument.
         // https://rust-lang.github.io/rustup/overrides.html#toolchain-override-shorthand
         let start = usize::from(words.first().is_some_and(|arg| arg.starts_with('+')));
-        let tokens =
-            arg_tokenizer::tokenize_grammar(&words[start..], &prefix_option_value, Dialect::Posix);
+        let tokens = arg_tokenizer::tokenize_grammar(&words[start..], &PREFIX_GRAMMAR);
         for token in &tokens {
             if token.kind == TokenKind::Positional {
                 if !token.is_free_positional() {
@@ -69,25 +68,22 @@ impl CargoCommand {
                 .find(|command| command.as_str() == token.text)
                 .map(|command| (command, start + token.source_index));
             }
-            if prefix_option_value(token.kind, token.text).is_some() {
-                let value = token.value(&tokens)?;
-                // The existing POSIX tokenizer can consume a separate option as a value.
-                // Cargo's prefix options reject that form; leave its diagnostic untouched.
-                // https://docs.rs/clap/latest/clap/struct.Arg.html#method.allow_hyphen_values
-                if token.linked.is_some() && value.starts_with('-') && value != "-" {
-                    return None;
+            match token.flag() {
+                Some(&CHANGE_DIR | &COLOR | &CONFIG | &UNSTABLE) => {
+                    let value = token.value(&tokens)?;
+                    // The existing POSIX tokenizer can consume a separate option as a value.
+                    // Cargo's prefix options reject that form; leave its diagnostic untouched.
+                    // https://docs.rs/clap/latest/clap/struct.Arg.html#method.allow_hyphen_values
+                    if token.linked.is_some() && value.starts_with('-') && value != "-" {
+                        return None;
+                    }
+                    if token.is(&UNSTABLE)
+                        && value.trim_start_matches('=').split('=').next() == Some("help")
+                    {
+                        return None;
+                    }
                 }
-                if token.kind == TokenKind::Short
-                    && token.text == "Z"
-                    && value.trim_start_matches('=').split('=').next() == Some("help")
-                {
-                    return None;
-                }
-                continue;
-            }
-            match (token.kind, token.text) {
-                (TokenKind::Long, "locked" | "offline" | "frozen" | "quiet" | "verbose")
-                | (TokenKind::Short, "q" | "v") => {}
+                Some(&FROZEN | &LOCKED | &OFFLINE | &QUIET | &VERBOSE) => {}
                 // Root actions (--help/--version/--list/--explain), -- and unknown
                 // options leave the whole invocation to Cargo. Guessing an unknown
                 // option's arity could mistake its value for the command.
@@ -98,17 +94,27 @@ impl CargoCommand {
     }
 }
 
-/// Only prefix options that consume a value matter for locating the command.
-/// Command-specific options are still inspected by the existing runners below.
-/// https://doc.rust-lang.org/cargo/commands/cargo.html#options
-fn prefix_option_value(kind: TokenKind, name: &str) -> Option<ValueSpec> {
-    match (kind, name) {
-        (TokenKind::Long, "config" | "color") | (TokenKind::Short, "C" | "Z") => {
-            Some(ValueSpec::value())
-        }
-        _ => None,
-    }
-}
+// Cargo's `-C`, `--color`, `--config` and `-Z` take a value, which decides whether the next
+// argument is the command. Command-specific options are still inspected by the runners below.
+// https://doc.rust-lang.org/cargo/commands/cargo.html#options
+const CHANGE_DIR: Flag = Flag::short("C").takes(ValueSpec::value());
+const COLOR: Flag = Flag::long("color").takes(ValueSpec::value());
+const CONFIG: Flag = Flag::long("config").takes(ValueSpec::value());
+const UNSTABLE: Flag = Flag::short("Z").takes(ValueSpec::value());
+// The prefix options that take none.
+const FROZEN: Flag = Flag::long("frozen");
+const LOCKED: Flag = Flag::long("locked");
+const OFFLINE: Flag = Flag::long("offline");
+const QUIET: Flag = Flag::pair("q", "quiet");
+const VERBOSE: Flag = Flag::pair("v", "verbose");
+
+/// What precedes Cargo's command, read to find it.
+const PREFIX_GRAMMAR: Grammar = Grammar::new(
+    Dialect::Posix,
+    &[&[
+        CHANGE_DIR, COLOR, CONFIG, FROZEN, LOCKED, OFFLINE, QUIET, VERBOSE, UNSTABLE,
+    ]],
+);
 
 pub fn run(args: &[OsString], verbose: u8) -> Result<i32> {
     let Some((command, index)) = CargoCommand::parse(args) else {
@@ -535,7 +541,10 @@ fn filter_cargo_install(output: &str) -> String {
     let mut ignored_line = String::new();
 
     for line in output.lines() {
-        let trimmed = line.trim_start();
+        // Cargo may emit ANSI color codes (CARGO_TERM_COLOR=always); strip them
+        // before matching prefixes so errors and crate info are not lost.
+        let plain = crate::core::utils::strip_ansi(line);
+        let trimmed = plain.trim_start();
 
         // Strip noise: dep compilation, downloading, locking, etc.
         if trimmed.starts_with("Compiling") {
@@ -595,16 +604,16 @@ fn filter_cargo_install(output: &str) -> String {
 
         // Keep: actionable warnings (e.g., "be sure to add `/path` to your PATH")
         // Skip summary lines like "warning: `crate` generated N warnings"
-        if line.starts_with("warning:") {
-            if !(line.contains("generated") && line.contains("warning")) {
-                replaced_lines.push(line.to_string());
+        if plain.starts_with("warning:") {
+            if !(plain.contains("generated") && plain.contains("warning")) {
+                replaced_lines.push(plain.clone());
             }
             continue;
         }
 
         // Detect error blocks
-        if line.starts_with("error[") || line.starts_with("error:") {
-            if line.contains("aborting due to") || line.contains("could not compile") {
+        if plain.starts_with("error[") || plain.starts_with("error:") {
+            if plain.contains("aborting due to") || plain.contains("could not compile") {
                 continue;
             }
             if in_error && !current_error.is_empty() {
@@ -613,14 +622,14 @@ fn filter_cargo_install(output: &str) -> String {
             }
             error_count += 1;
             in_error = true;
-            current_error.push(line.to_string());
+            current_error.push(plain.clone());
         } else if in_error {
-            if line.trim().is_empty() && current_error.len() > 3 {
+            if plain.trim().is_empty() && current_error.len() > 3 {
                 errors.push(current_error.join("\n"));
                 current_error.clear();
                 in_error = false;
             } else {
-                current_error.push(line.to_string());
+                current_error.push(plain.clone());
             }
         }
     }
@@ -1578,7 +1587,78 @@ mod tests {
         "    Finished dev [unoptimized + debuginfo] target(s) in 0.01s\n";
 
     use super::*;
+    use crate::core::arg_tokenizer::assert_takes_value_table;
     use crate::core::args_utils::restore_double_dash_with_raw;
+
+    #[test]
+    fn test_prefix_grammar_matches_its_table() {
+        assert_takes_value_table(
+            &PREFIX_GRAMMAR,
+            &[
+                (
+                    TokenKind::Long,
+                    &["color", "config"],
+                    Some(ValueSpec::value()),
+                ),
+                (
+                    TokenKind::Long,
+                    &["frozen", "locked", "offline", "quiet", "verbose"],
+                    None,
+                ),
+                (TokenKind::Short, &["C", "Z"], Some(ValueSpec::value())),
+                (TokenKind::Short, &["q", "v"], None),
+            ],
+        );
+    }
+
+    /// The command is found past each prefix option, a value-taking one consuming its value.
+    #[test]
+    fn test_parse_reads_the_command_past_each_prefix_option() {
+        let found = |args: &[&str]| {
+            CargoCommand::parse(args).map(|(command, index)| (command.as_str(), index))
+        };
+        for (args, expected) in [
+            (&["build"][..], Some(("build", 0))),
+            (&["+nightly", "test"], Some(("test", 1))),
+            // Each option that takes a value, spelled apart from it and attached to it.
+            (&["-C", "dir", "check"], Some(("check", 2))),
+            (&["-Cdir", "check"], Some(("check", 1))),
+            (&["--color", "never", "clippy"], Some(("clippy", 2))),
+            (&["--color=never", "clippy"], Some(("clippy", 1))),
+            (&["--config", "k=v", "install"], Some(("install", 2))),
+            (&["--config=k=v", "install"], Some(("install", 1))),
+            (&["-Z", "unstable-options", "nextest"], Some(("nextest", 2))),
+            (&["-Zunstable-options", "fmt"], Some(("fmt", 1))),
+            // A lone `-` is a value, not an option.
+            (&["-C", "-", "check"], Some(("check", 2))),
+            (&["--config", "-", "build"], Some(("build", 2))),
+            // The options that take none.
+            (&["--frozen", "build"], Some(("build", 1))),
+            (&["--locked", "build"], Some(("build", 1))),
+            (&["--offline", "build"], Some(("build", 1))),
+            (&["-q", "build"], Some(("build", 1))),
+            (&["--quiet", "build"], Some(("build", 1))),
+            (&["-v", "build"], Some(("build", 1))),
+            (&["--verbose", "build"], Some(("build", 1))),
+            // Cargo rejects an option as another option's value: its diagnostic is left alone.
+            (&["-C", "-x", "check"], None),
+            (&["--config", "--locked", "build"], None),
+            // `-Z help` prints cargo's own help, in any spelling.
+            (&["-Z", "help", "build"], None),
+            (&["-Zhelp", "build"], None),
+            (&["-Z=help", "build"], None),
+            (&["-Z", "help=x", "build"], None),
+            // Root actions, `--` and an unknown option or command leave the call to cargo.
+            (&["--version"], None),
+            (&["--list"], None),
+            (&["--unknown", "build"], None),
+            (&["--", "build"], None),
+            (&["b"], None),
+            (&["publish"], None),
+        ] {
+            assert_eq!(found(args), expected, "{args:?}");
+        }
+    }
 
     #[test]
     fn test_restore_double_dash_with_separator() {
@@ -2189,6 +2269,63 @@ error: aborting due to 2 previous errors
         assert!(result.contains("E0308"), "got: {}", result);
         assert!(result.contains("E0425"), "got: {}", result);
         assert!(!result.contains("aborting"), "got: {}", result);
+    }
+
+    #[test]
+    fn test_filter_cargo_install_forced_color_keeps_errors_and_crate() {
+        // CARGO_TERM_COLOR=always wraps the verb and diagnostics in ANSI codes.
+        let output = "\x1b[1;32m  Installing\x1b[0m rtk-color-repro v0.1.0\n\
+                      \x1b[1;32m   Compiling\x1b[0m rtk-color-repro v0.1.0\n\
+                      \x1b[1;31merror\x1b[0m\x1b[1m[E0308]\x1b[0m: install diagnostic\n\
+                       \x1b[1;34m--> \x1b[0msrc/main.rs:1:1\n\
+                      \x1b[1;31merror\x1b[0m: aborting due to 1 previous error\n";
+        let result = filter_cargo_install(output);
+        assert!(
+            result.contains("1 error"),
+            "should report the error: {}",
+            result
+        );
+        assert!(
+            result.contains("install diagnostic"),
+            "compiler error must survive: {}",
+            result
+        );
+        assert!(
+            result.contains("rtk-color-repro"),
+            "crate name must survive: {}",
+            result
+        );
+        assert!(!result.contains("aborting"), "got: {}", result);
+        assert!(
+            !result.contains('\x1b'),
+            "ANSI codes must be stripped: {}",
+            result
+        );
+    }
+
+    #[test]
+    fn test_filter_cargo_install_forced_color_keeps_package_on_success() {
+        let output = "\x1b[1;32m  Installing\x1b[0m rtk v0.11.0\n\
+                      \x1b[1;32m   Compiling\x1b[0m rtk v0.11.0\n\
+                      \x1b[1;32m    Finished\x1b[0m `release` profile [optimized] target(s) in 10.0s\n\
+                      \x1b[1;32m   Installed\x1b[0m package `rtk v0.11.0`\n\
+                      \x1b[1m\x1b[33mwarning\x1b[0m\x1b[1m:\x1b[0m be sure to add `/x/bin` to your PATH\n";
+        let result = filter_cargo_install(output);
+        assert!(
+            result.contains("rtk v0.11.0"),
+            "package name must survive forced color: {}",
+            result
+        );
+        assert!(
+            result.contains("be sure to add `/x/bin` to your PATH"),
+            "actionable colored PATH warning must survive as plain text: {}",
+            result
+        );
+        assert!(
+            !result.contains('\x1b'),
+            "ANSI codes must be stripped: {}",
+            result
+        );
     }
 
     #[test]
