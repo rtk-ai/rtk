@@ -30,16 +30,14 @@ fn is_rtk_binary(binary: &str) -> bool {
 }
 
 /// Claims an entry only when it is literally `<path>/rtk hook <agent>`. Words
-/// may hold literal text and `$NAME` / `${NAME}`, quoted or not; any other
-/// shell syntax (`(`, backticks, `$(`, `*`, `?`, `!`, ANSI-C quoting...)
-/// makes it refuse.
+/// may hold literal text and `$NAME` / `${NAME}`: inside double quotes anywhere,
+/// outside them only at the start of a word, since an unquoted expansion
+/// further in can split the word (`my-audit$IFS/rtk`). Any other shell syntax
+/// (`(`, backticks, `$(`, `*`, `?`, `!`, `$'...'`...) makes it refuse.
 /// Refusing costs a duplicate RTK entry on install, while a wrong claim lets
 /// uninstall delete the user's own hook, so the matcher lists what it accepts
 /// rather than what it rejects.
 fn is_rtk_hook_command(command: &str, agent: &str) -> bool {
-    if crate::discover::lexer::ansi_c_quote_defeats_lexer(command) {
-        return false;
-    }
     let command = strip_comments_and_line_continuations(command);
     let command = command.as_str();
     let mut tokens = crate::discover::lexer::tokenize_with_newlines(command);
@@ -110,11 +108,22 @@ fn has_shell_syntax(tokens: &[crate::discover::lexer::ParsedToken]) -> bool {
     use crate::discover::lexer::TokenKind;
 
     let mut i = 0;
+    let mut prev_end = None;
     while let Some(token) = tokens.get(i) {
+        // The lexer makes an unquoted `$NAME` a token of its own, so it starts
+        // a word only when whitespace separates it from the previous token.
+        let word_start = prev_end != Some(token.offset);
         match token.kind {
             TokenKind::Arg if has_expansion_in_double_quotes(&token.value) => return true,
-            TokenKind::Arg => i += 1,
-            TokenKind::Shellism if is_braced_variable(&tokens[i..]) => i += 4,
+            TokenKind::Arg if token.value.starts_with('$') && !word_start => return true,
+            TokenKind::Arg => {
+                prev_end = Some(token.offset + token.value.len());
+                i += 1;
+            }
+            TokenKind::Shellism if word_start && is_braced_variable(&tokens[i..]) => {
+                prev_end = Some(tokens[i + 3].offset + 1);
+                i += 4;
+            }
             _ => return true,
         }
     }

@@ -1259,6 +1259,17 @@ mod tests {
             "${X)/rtk hook claude",
             "${1}/rtk hook claude",
             "rtk hook claud\\e#;my-audit",
+            "my-audit$IFS/rtk hook claude",
+            "my-audit${IFS}/rtk hook claude",
+            "my-audit\\\n$IFS/rtk hook claude",
+            "/opt/$X/rtk hook claude",
+            "/opt/${X}/rtk hook claude",
+            "\"/opt\"$X/rtk hook claude",
+            "$HOME$IFS/rtk hook claude",
+            "${HOME}$IFS/rtk hook claude",
+            "$HOME${IFS}/rtk hook claude",
+            "/usr/local/bin/rtk hook claude$IFS",
+            "/usr/local/bin/rtk hook cl$X",
         ] {
             assert!(
                 !is_claude_hook_command(command),
@@ -1278,6 +1289,10 @@ mod tests {
             "/usr/local/bin/rtk \\\nhook claude",
             "/opt/a#b/rtk hook claude",
             "$HOME/.local/bin/rtk hook claude",
+            "${HOME}/.local/bin/rtk hook claude",
+            "/usr/local/bin/rtk hook claude # $'\\''",
+            "\"/opt/bin with spaces/rtk\" hook claude # managed hook",
+            "/usr/local/bin/rtk \\\nhook \\\nclaude # managed hook",
         ] {
             assert!(
                 is_claude_hook_command(command),
@@ -1294,6 +1309,8 @@ mod tests {
             "'$(my-audit)/rtk' hook claude",
             "\"\\$(my-audit)/rtk\" hook claude",
             "\"/opt/it's/rtk\" hook claude",
+            "\"/opt/$X/rtk\" hook claude",
+            "\"/opt/${X}/rtk\" hook claude",
         ] {
             assert!(
                 is_claude_hook_command(command),
