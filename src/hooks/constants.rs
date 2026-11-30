@@ -159,6 +159,8 @@ pub const MINIMAX_DIR: &str = ".minimax";
 pub const MINIMAX_PLUGINS_SUBDIR: &str = "plugins";
 /// Plugin package name; MiniMax requires it to equal the directory name.
 pub const MINIMAX_PLUGIN_NAME: &str = "rtk-rewrite";
+/// Author recorded in the plugin manifest and required by the ownership check.
+pub const MINIMAX_PLUGIN_AUTHOR: &str = "rtk-ai";
 pub const MINIMAX_PLUGIN_MANIFEST: &str = ".minimax-plugin/plugin.json";
 pub const MINIMAX_PLUGIN_HOOKS: &str = "hooks/hooks.json";
 pub const MINIMAX_PLUGIN_ICON: &str = "icon.png";
