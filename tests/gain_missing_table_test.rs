@@ -203,6 +203,11 @@ fn gain_explains_missing_attribution_data_in_each_report() {
         .execute_batch("DROP TABLE engine_attribution;")
         .expect("drop attribution without changing the schema version");
 
+    let output = gain(&database, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!stderr.contains("Run `rtk init`"), "{stderr}");
+
     for args in [
         &["--by-method"][..],
         &["--by-rule"],
@@ -211,6 +216,7 @@ fn gain_explains_missing_attribution_data_in_each_report() {
         &["--shadow"],
         &["--pipeline", "example"],
         &["--by-method", "--format", "json"],
+        &["--by-layer", "--format", "json"],
     ] {
         let output = gain(&database, args);
 
