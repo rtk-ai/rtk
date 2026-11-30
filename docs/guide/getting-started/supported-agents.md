@@ -337,7 +337,7 @@ rtk-rewrite/
 
 The data dir is `$MINIMAX_DATA_DIR`, then `$MAVIS_DATA_DIR`, then `~/.minimax`, the same order MiniMax Code resolves them. A profile (`--profile foo`) uses `~/.minimax-foo`; set `MINIMAX_DATA_DIR` to that path to install there. Local plugins are enabled by default; restart MiniMax Code and check with `mcode plugin list`.
 
-MiniMax calls the native `rtk hook minimax` before each `bash` tool call and RTK answers with `updatedInput` (other fields such as `timeout` are preserved). The matcher is MiniMax's native lowercase `bash`, not Claude's `Bash`. RTK never asserts a permission decision: MiniMax's own permission flow judges the rewritten command, and commands RTK does not handle, or any hook error, run unchanged.
+MiniMax calls the native `rtk hook minimax` before each `bash` tool call and RTK answers with `updatedInput` (other fields such as `timeout` are preserved). The matcher is MiniMax's native lowercase `bash`, not Claude's `Bash`. MiniMax judges permission rules and fast-allow on the command after the hook, so the hook stays silent when a deny or ask in MiniMax's global, agent, or session `permission.json` matches the original command, and otherwise rewrites with `permissionDecision: allow`. Hook allow auto-approves only an ordinary fallback ask (the case where `rtk` is not on MiniMax's fast-allow list); it does not override a deny that still matches or a product safety prompt. Commands RTK does not handle, or any hook error, run unchanged.
 
 Install is global-only. Re-running the installer rewrites RTK's three files and is otherwise a no-op. Uninstall removes `rtk-rewrite/` only when its manifest is RTK's, so a same-named plugin of your own is left alone.
 
