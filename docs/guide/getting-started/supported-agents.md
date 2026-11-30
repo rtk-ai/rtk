@@ -40,7 +40,7 @@ Agent runs "cargo test"
 | Oh My Pi (OMP) | TypeScript extension (`tool_call` event, shared with Pi) | Yes |
 | Hermes | Python plugin (`terminal` command mutation) | Yes |
 | Factory Droid | Rust binary (`PreToolUse`, matcher `Execute`) | Yes |
-| Cline / Roo Code | Rules file (prompt-level) | N/A |
+| Cline | Rules file (prompt-level) | N/A |
 | Windsurf | Rules file (prompt-level) | N/A |
 | Codex CLI | Rust binary (`PreToolUse`) | Yes |
 | Kilo Code | Rules file (prompt-level) | N/A |
@@ -251,10 +251,11 @@ rtk init --uninstall --agent droid
 
 Removes only RTK's hook entry; other hooks and settings are untouched.
 
-### Cline / Roo Code
+### Cline
 
 ```bash
-rtk init --agent cline    # creates .clinerules in current project
+rtk init --agent cline              # creates .clinerules in current project
+rtk init --agent cline --uninstall  # removes the RTK instructions from .clinerules
 ```
 
 Cline reads `.clinerules` as custom instructions. RTK adds guidance telling Cline to prefer `rtk <cmd>` over raw commands.
@@ -262,8 +263,11 @@ Cline reads `.clinerules` as custom instructions. RTK adds guidance telling Clin
 ### Windsurf
 
 ```bash
-rtk init --global --agent windsurf    # creates .windsurfrules in current project
+rtk init --global --agent windsurf              # creates .windsurfrules in current project
+rtk init --global --agent windsurf --uninstall  # removes the RTK instructions from .windsurfrules
 ```
+
+For Cline, Windsurf and Kilo Code, uninstall removes exactly the instructions init wrote and deletes the file when nothing else is left in it. A file whose RTK text was edited is left alone, with a warning. Claude Code's setup is never touched.
 
 ### Codex CLI
 
@@ -291,7 +295,8 @@ If you install RTK into repositories you have not read, check what `AGENTS.md` a
 ### Kilo Code
 
 ```bash
-rtk init --agent kilocode    # creates .kilocode/rules/rtk-rules.md in current project
+rtk init --agent kilocode              # creates .kilocode/rules/rtk-rules.md in current project
+rtk init --agent kilocode --uninstall  # removes it
 ```
 
 Kilo Code reads `.kilocode/rules/` as custom instructions. RTK adds guidance telling Kilo Code to prefer `rtk <cmd>` over raw commands.

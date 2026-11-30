@@ -124,12 +124,12 @@ rtk init -g
 # → For Claude Code:
 #   → Creates ~/.claude/RTK.md (short awareness file)
 #   → Adds @RTK.md reference to ~/.claude/CLAUDE.md
-#   → Asks: "Patch existing ~/.claude/settings.json?" (Yes / No; y and n also answer)
-#   → If yes: registers the native `rtk hook claude` PreToolUse hook + creates a backup (~/.claude/settings.json.bak)
+#   → Registers the native `rtk hook claude` PreToolUse hook in ~/.claude/settings.json (ticking Claude Code is the yes) + creates a backup (~/.claude/settings.json.bak)
 #   → If rtk-proxy is installed: offers the RTK daemon (see docs/guide/proxy/overview.md)
 #   → Asks once whether to enable anonymous telemetry (default No)
 
-# Automated alternatives (no menu):
+# Naming the agent instead of using the menu:
+rtk init -g --agent claude                 # asks before patching settings.json (Yes pre-selected in a terminal)
 rtk init -g --agent claude --auto-patch    # Patch without prompting
 rtk init -g --agent claude --no-patch      # Print manual instructions instead
 

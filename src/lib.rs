@@ -2392,6 +2392,18 @@ where
     } else if agent == Some(AgentTarget::Vibe) {
         hooks::init::uninstall_vibe(ctx)?;
         Ok(0)
+    } else if agent == Some(AgentTarget::Windsurf) {
+        hooks::init::uninstall_windsurf(ctx)?;
+        Ok(0)
+    } else if agent == Some(AgentTarget::Cline) {
+        hooks::init::uninstall_cline(ctx)?;
+        Ok(0)
+    } else if agent == Some(AgentTarget::Kilocode) {
+        hooks::init::uninstall_kilocode(ctx)?;
+        Ok(0)
+    } else if agent == Some(AgentTarget::Kimi) {
+        hooks::init::uninstall_kimi(ctx)?;
+        Ok(0)
     } else {
         let cursor = agent == Some(AgentTarget::Cursor);
         let pi = agent == Some(AgentTarget::Pi);
@@ -3164,6 +3176,7 @@ fn run_cli() -> Result<i32> {
                     )?;
                     hooks::init::finalize_filter_trust(global, dry_run, filter_trust)?;
                 }
+                hooks::init::warn_if_rtk_missing(dry_run);
                 hooks::init::ask_telemetry_consent(dry_run)?;
                 if pipeline_code != 0 {
                     return Ok(pipeline_code);
@@ -4521,6 +4534,40 @@ mod tests {
         assert!(result.is_ok());
         assert!(hermes_called.get());
         assert!(!standard_called.get());
+    }
+
+    #[test]
+    fn test_init_uninstall_dispatch_never_routes_rules_agents_to_claude_cleanup() {
+        for agent in [
+            AgentTarget::Windsurf,
+            AgentTarget::Cline,
+            AgentTarget::Kilocode,
+            AgentTarget::Kimi,
+        ] {
+            let standard_called = Cell::new(false);
+            let dry = hooks::init::InitContext {
+                dry_run: true,
+                ..Default::default()
+            };
+            let result = uninstall_init_dispatch(
+                Some(agent),
+                true,
+                false,
+                false,
+                hooks::init::PatchMode::Ask,
+                dry,
+                |_| Ok(()),
+                |_, _, _, _, _, _, _, _| {
+                    standard_called.set(true);
+                    Ok(0)
+                },
+            );
+            assert!(result.is_ok(), "{agent:?}");
+            assert!(
+                !standard_called.get(),
+                "{agent:?} reached the Claude cleanup"
+            );
+        }
     }
 
     #[test]

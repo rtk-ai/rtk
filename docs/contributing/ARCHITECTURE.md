@@ -856,8 +856,9 @@ For each agent: its own mode (src/hooks/init/<agent>.rs)
     • ~/.claude/RTK.md          awareness file (awareness.level)
     • ~/.claude/CLAUDE.md       @RTK.md reference
     • ~/.claude/settings.json   `rtk hook claude` for the events the
-                                active pipeline uses, after
-                                "Patch existing …/settings.json?"
+                                active pipeline uses; ticking the
+                                agent in the menu is the yes, a
+                                named --agent run asks (Yes first)
                                 (backup: settings.json.bak)
     • RTK daemon question; Yes downloads rtk-proxy of
       rtk's version first when it is missing

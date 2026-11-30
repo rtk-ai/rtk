@@ -61,7 +61,7 @@ impl InitTarget {
             Self::Copilot => "GitHub Copilot",
             Self::OpenCode => "OpenCode",
             Self::Windsurf => "Windsurf",
-            Self::Cline => "Cline / Roo Code",
+            Self::Cline => "Cline",
             Self::Kilocode => "Kilo Code",
             Self::Kimi => "Kimi AI",
             Self::Antigravity => "Google Antigravity",
@@ -197,12 +197,17 @@ pub fn run_guided(
     let mut shared_path = false;
     let mut failed: Vec<&str> = Vec::new();
     let several = picked.len() > 1;
+    let picked_mode = if patch_mode == PatchMode::Ask {
+        PatchMode::Picked
+    } else {
+        patch_mode
+    };
     for target in picked.into_iter().map(|i| targets[i]) {
         if several {
             use colored::Colorize;
             println!("\n{}", format!("▸ {}", target.label()).bold());
         }
-        match install(target, global, hook_only, patch_mode, ctx) {
+        match install(target, global, hook_only, picked_mode, ctx) {
             Ok(shared) => shared_path |= shared,
             Err(e) => {
                 eprintln!("rtk: {} setup failed: {e:#}", target.label());
@@ -216,6 +221,7 @@ pub fn run_guided(
     if !failed.is_empty() {
         anyhow::bail!("setup failed for {}", failed.join(", "));
     }
+    super::warn_if_rtk_missing(ctx.dry_run);
     super::ask_telemetry_consent(ctx.dry_run)?;
     Ok(code)
 }

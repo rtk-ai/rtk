@@ -146,7 +146,7 @@ fn patch_vibe_hooks_toml(
         } else {
             let question = format!("Patch {} with RTK hook?", hooks_path.display());
             let accepted = if crate::core::ask::interactive() {
-                crate::core::ask::confirm(
+                crate::core::ask::confirm_yes(
                     &question,
                     "add the RTK hook entry",
                     "add the hook by hand later",

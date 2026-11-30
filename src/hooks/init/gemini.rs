@@ -185,7 +185,7 @@ fn patch_gemini_settings(
         } else {
             let question = format!("Patch {} with RTK hook?", settings_path.display());
             let accepted = if crate::core::ask::interactive() {
-                crate::core::ask::confirm(
+                crate::core::ask::confirm_yes(
                     &question,
                     "add the RTK BeforeTool hook",
                     "add the hook by hand later",

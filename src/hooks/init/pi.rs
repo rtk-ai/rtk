@@ -153,7 +153,7 @@ fn validate_stock_pi_plugin_path(
         if !is_known_stock {
             if ctx.dry_run {
                 return match patch_mode {
-                    PatchMode::Ask => {
+                    PatchMode::Ask | PatchMode::Picked => {
                         println!(
                             "[dry-run] would prompt before overwriting {}: {}",
                             name,
@@ -183,7 +183,7 @@ fn validate_stock_pi_plugin_path(
             let should_overwrite = match patch_mode {
                 PatchMode::Auto => true,
                 PatchMode::Skip => false,
-                PatchMode::Ask => {
+                PatchMode::Ask | PatchMode::Picked => {
                     let prompt = format!("Overwrite the non-stock {} at {}?", name, path.display());
                     prompt_user_confirmation(
                         &prompt,
@@ -466,7 +466,7 @@ fn confirm_shared_extension_uninstall(
             }
             Ok(false)
         }
-        PatchMode::Ask => {
+        PatchMode::Ask | PatchMode::Picked => {
             if ctx.dry_run {
                 println!(
                     "[dry-run] would prompt before removing shared Pi/OMP extension: {}",

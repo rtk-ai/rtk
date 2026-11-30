@@ -68,7 +68,10 @@ pub use gemini::run_gemini;
 pub use guided::pipeline_step_or_warn;
 pub use guided::{guided_allowed, print_default_agent_hint, run_guided};
 pub use hermes::{run_hermes_mode, uninstall_hermes};
-pub use instructions_agents::{run_kilocode_mode, run_kimi_mode};
+pub use instructions_agents::{
+    run_kilocode_mode, run_kimi_mode, uninstall_cline, uninstall_kilocode, uninstall_kimi,
+    uninstall_windsurf,
+};
 pub use pi::{run_omp_mode_with_patch_mode, run_pi_mode_with_patch_mode};
 pub use trae::{run_trae_mode, uninstall_trae_mode};
 pub use vibe::{run_vibe_mode, uninstall_vibe};
@@ -124,9 +127,10 @@ pub(super) const RTK_BLOCK_END: &str = "<!-- /rtk-instructions -->";
 /// Control flow for settings.json patching
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PatchMode {
-    Ask,  // Default: prompt user [y/N]
-    Auto, // --auto-patch: no prompt
-    Skip, // --no-patch: manual instructions
+    Ask,
+    Auto,
+    Skip,
+    Picked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -861,11 +865,24 @@ pub(super) fn prompt_user_confirmation(
     yes_hint: &str,
     no_hint: &str,
 ) -> Result<bool> {
+    confirm_in_terminal(prompt, yes_hint, no_hint, false)
+}
+
+fn confirm_in_terminal(
+    prompt: &str,
+    yes_hint: &str,
+    no_hint: &str,
+    yes_first: bool,
+) -> Result<bool> {
     use std::io::{self, BufRead, IsTerminal};
 
     if crate::core::ask::interactive() {
         println!();
-        return crate::core::ask::confirm(prompt, yes_hint, no_hint);
+        return if yes_first {
+            crate::core::ask::confirm_yes(prompt, yes_hint, no_hint)
+        } else {
+            crate::core::ask::confirm(prompt, yes_hint, no_hint)
+        };
     }
 
     eprint!("\n{} [y/N] ", prompt);
@@ -929,7 +946,7 @@ pub(super) fn proxy_env_target() -> Option<String> {
 
 #[cfg(feature = "engine")]
 pub(crate) fn daemon_ready() -> bool {
-    let base_url = format!("http://{}", crate::llm_proxy::DEFAULT_BIND);
+    let base_url = format!("http://{}", crate::llm_proxy::daemon_bind());
     proxy_env_target().as_deref() == Some(base_url.as_str()) || crate::llm_proxy::is_reachable()
 }
 
@@ -989,7 +1006,7 @@ fn proxy_verification_lines(
             if reachable {
                 "responding".to_string()
             } else {
-                format!("NOT responding on {}", crate::llm_proxy::DEFAULT_BIND)
+                format!("NOT responding on {}", crate::llm_proxy::daemon_bind())
             }
         ),
         format!(
@@ -1161,7 +1178,7 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
     // terminal, and neither it nor `--no-patch` may adopt the proxy on the
     // user's behalf: routing an agent's traffic through a daemon is not a
     // "supported init change", it is a feature the user has to choose.
-    if !matches!(patch_mode, PatchMode::Ask) {
+    if !matches!(patch_mode, PatchMode::Ask | PatchMode::Picked) {
         return Ok(());
     }
     if ctx.dry_run || !std::io::stdin().is_terminal() {
@@ -1170,7 +1187,8 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
     if crate::core::user_env::var("RTK_ONRAMP_DISABLED").as_deref() == Some("1") {
         return Ok(());
     }
-    let base_url = format!("http://{}", crate::llm_proxy::DEFAULT_BIND);
+    let bind = crate::llm_proxy::daemon_bind();
+    let base_url = format!("http://{bind}");
     let menu = crate::core::ask::interactive();
     offer_proxy_update(menu)?;
 
@@ -1216,7 +1234,7 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
             return Ok(());
         }
         if fetch_proxy() {
-            match crate::llm_proxy::ensure_running(crate::llm_proxy::DEFAULT_BIND) {
+            match crate::llm_proxy::ensure_running(&bind) {
                 Ok(_) => println!("  rtk-proxy: running"),
                 Err(e) => println!("  [warn] rtk-proxy not started: {e}"),
             }
@@ -1394,7 +1412,7 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
         }
     }
 
-    match crate::llm_proxy::ensure_running(crate::llm_proxy::DEFAULT_BIND) {
+    match crate::llm_proxy::ensure_running(&bind) {
         Ok(_) => println!("  rtk-proxy: running"),
         Err(e) => {
             println!("  [warn] rtk-proxy not started: {e}");
@@ -1499,12 +1517,23 @@ fn ensure_pipeline_extends(builtin: &str, extra_body: &str) -> PipelineChange {
     }
 }
 
-/// Prompt user for consent to patch settings.json.
 pub(super) fn prompt_user_consent(settings_path: &Path) -> Result<bool> {
-    prompt_user_confirmation(
-        &format!("Patch existing {}?", settings_path.display()),
-        "add the RTK hook entries to it",
+    let (question, yes) = if settings_path.exists() {
+        (
+            format!("Patch existing {}?", settings_path.display()),
+            "add the RTK hook entries to it",
+        )
+    } else {
+        (
+            format!("Create {}?", settings_path.display()),
+            "create it with the RTK hook entries",
+        )
+    };
+    confirm_in_terminal(
+        &question,
+        yes,
         "leave it alone and print the lines to add by hand",
+        true,
     )
 }
 
@@ -1547,7 +1576,7 @@ fn prompt_telemetry_consent() -> Result<()> {
         return Ok(());
     }
 
-    if !io::stdin().is_terminal() {
+    if !io::stdin().is_terminal() || crate::core::ask::in_ci() {
         return Ok(());
     }
 
@@ -2268,6 +2297,40 @@ pub(super) fn resolve_claude_dir_from(
 }
 
 /// Show current rtk configuration
+pub fn warn_if_rtk_missing(dry_run: bool) {
+    if dry_run {
+        return;
+    }
+    if let Some(warning) = rtk_missing_warning() {
+        use colored::Colorize;
+        eprintln!(
+            "\n{}",
+            format!(
+                "[warn] {warning}; until it is, the hooks and instructions RTK wrote do nothing."
+            )
+            .yellow()
+        );
+    }
+}
+
+fn rtk_missing_warning() -> Option<String> {
+    let program = CLAUDE_HOOK_COMMAND.split_whitespace().next()?;
+    if crate::core::utils::tool_exists(program) {
+        return None;
+    }
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.display().to_string()));
+    Some(match dir {
+        Some(dir) => format!(
+            "`{program}` is not on your PATH (it is in {dir}), so a hook calling it exits 127; add that folder to PATH and restart your agent"
+        ),
+        None => format!(
+            "`{program}` is not on your PATH, so a hook calling it exits 127; add its folder to PATH and restart your agent"
+        ),
+    })
+}
+
 pub fn show_config(codex: bool, omp: bool) -> Result<()> {
     if omp {
         return show_omp_config();
@@ -2302,7 +2365,13 @@ fn show_claude_config() -> Result<()> {
     };
 
     if binary_hook_registered {
-        println!("[ok] Hook: {} (native binary command)", CLAUDE_HOOK_COMMAND);
+        match rtk_missing_warning() {
+            Some(warning) => println!(
+                "[warn] Hook: {} is registered, but cannot run: {warning}",
+                CLAUDE_HOOK_COMMAND
+            ),
+            None => println!("[ok] Hook: {} (native binary command)", CLAUDE_HOOK_COMMAND),
+        }
     } else if hook_path.exists() {
         #[cfg(unix)]
         {
@@ -2642,6 +2711,29 @@ mod tests {
         insert_trae_hook_entry, remove_trae_hook_from_json, trae_hook_already_present,
     };
     use super::*;
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn the_daemon_check_names_the_moved_address() {
+        crate::core::user_env::with_vars(&[("RTK_PROXY_BIND", Some("127.0.0.1:8580"))], || {
+            let lines = proxy_verification_lines(
+                "http://127.0.0.1:8580",
+                false,
+                Some("http://127.0.0.1:8580"),
+                None,
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("NOT responding on 127.0.0.1:8580")),
+                "{lines:?}"
+            );
+            assert!(
+                lines.iter().any(|l| l.contains("NOT fully configured")),
+                "{lines:?}"
+            );
+        });
+    }
     use crate::hooks::constants::{
         CLAUDE_PRE_MATCHER, CODEX_HOOK_COMMAND, CURSOR_HOOK_COMMAND, TRAE_HOOK_COMMAND,
         TRAE_RUN_COMMAND_MATCHER,

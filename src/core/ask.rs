@@ -111,10 +111,18 @@ pub(crate) fn choose(
 }
 
 pub(crate) fn confirm(question: &str, yes_hint: &str, no_hint: &str) -> Result<bool> {
+    confirm_from(question, yes_hint, no_hint, 1)
+}
+
+pub(crate) fn confirm_yes(question: &str, yes_hint: &str, no_hint: &str) -> Result<bool> {
+    confirm_from(question, yes_hint, no_hint, 0)
+}
+
+fn confirm_from(question: &str, yes_hint: &str, no_hint: &str, default: usize) -> Result<bool> {
     println!("{question}");
     let picked = finish(run_menu(
         &[("Yes", yes_hint), ("No", no_hint)],
-        1,
+        default,
         YES_NO_KEYS,
         YES_NO_HINT,
     )?)?;

@@ -172,3 +172,34 @@ fn an_answer_older_than_six_months_is_asked_again_once() {
     let again = String::from_utf8_lossy(&after.stderr);
     assert!(!again.contains(QUESTION), "kept 6 months again: {again}");
 }
+
+#[test]
+fn a_ci_job_with_a_terminal_is_never_asked_again() {
+    let home = common::tempdir();
+    std::fs::create_dir(home.path().join("bin")).expect("create test bin");
+    let project = home.path().join("project");
+    std::fs::create_dir(&project).expect("create project");
+    let args = ["--agent", "kilocode"];
+
+    let first = answered(init(home.path(), &project, &args), b"n\n\x04");
+    assert!(first.status.success(), "{first:?}");
+    let config = saved_config(home.path()).expect("the answer is saved");
+    let saved = std::fs::read_to_string(&config).expect("read config");
+    let line = saved
+        .lines()
+        .find(|l| l.starts_with("consent_date"))
+        .expect("consent_date line");
+    let old = (chrono::Utc::now() - chrono::Duration::days(213)).to_rfc3339();
+    std::fs::write(
+        &config,
+        saved.replace(line, &format!("consent_date = \"{old}\"")),
+    )
+    .expect("backdate the answer");
+
+    let mut ci = init(home.path(), &project, &args);
+    ci.env("CI", "true");
+    let output = answered(ci, b"\x04");
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains(QUESTION), "not asked in CI: {stderr}");
+}
