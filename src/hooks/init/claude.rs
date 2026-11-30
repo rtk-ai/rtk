@@ -1252,6 +1252,13 @@ mod tests {
             "\"${X:-$(my-audit)}/usr/local/bin/rtk\" hook claude",
             "\"${HOME:-/usr}/.local/bin/rtk\" hook claude",
             "\"$((1+1))/rtk\" hook claude",
+            "'a\\'\"$(my-audit)\"/rtk hook claude",
+            "${AUDIT}&/usr/local/bin/rtk hook claude",
+            "*{x}/rtk hook claude",
+            "$(x}/rtk hook claude",
+            "${X)/rtk hook claude",
+            "${1}/rtk hook claude",
+            "rtk hook claud\\e#;my-audit",
         ] {
             assert!(
                 !is_claude_hook_command(command),
