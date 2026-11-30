@@ -77,6 +77,36 @@ fn write(dir: &std::path::Path, name: &str, body: &str) -> String {
 }
 
 #[test]
+fn grep_keeps_non_utf8_bytes_in_buffered_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("matches.txt");
+    std::fs::write(&file, b"needle \xff byte\nother\n").unwrap();
+
+    for flags in [&["-a"][..], &["-a", "-o"][..]] {
+        let native = common::native_command("grep")
+            .env("LC_ALL", "C")
+            .args(flags)
+            .arg("needle.*")
+            .arg(&file)
+            .output()
+            .unwrap();
+        let wrapped = common::rtk_command()
+            .env("LC_ALL", "C")
+            .arg("grep")
+            .args(flags)
+            .arg("needle.*")
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(native.status.success());
+        assert!(native.stdout.contains(&0xff));
+        assert_eq!(wrapped.status.code(), native.status.code());
+        assert_eq!(wrapped.stdout, native.stdout, "flags {flags:?}");
+        assert_eq!(wrapped.stderr, native.stderr, "flags {flags:?}");
+    }
+}
+
+#[test]
 fn single_multi_recursive_and_h_match_grep() {
     let d = tempfile::tempdir().unwrap();
     let f1 = write(d.path(), "f1.txt", "apple\nzebra apple\nbanana\n");
