@@ -354,6 +354,47 @@ fn captured_fuzz_with_benchmark_keeps_one_package_heading() {
     }
 }
 
+/// Only lines laid out as Go's rows count. Quiet `-bench`: the benchmark prints
+/// its own `b.N` (`100`, …, `100000000`, `468991822`) between the name and the
+/// row's result half. Plain `go test`: `TestMain` prints `Benchmarks: 3`.
+#[test]
+fn captured_lines_go_did_not_print_as_rows_are_not_rows() {
+    let print_n = include_str!("fixtures/go_test_pipe/bench_print_n.jsonl");
+    let test_main = include_str!("fixtures/go_test_pipe/testmain_stdout.jsonl");
+    assert!(print_n.contains(r#""Output":"100000000\n"}"#));
+    assert!(test_main.contains(r#""Output":"Benchmarks: 3\n"}"#));
+    for auto in [false, true] {
+        assert_eq!(
+            pipe_mode(print_n, auto),
+            "Go test: 0 passed, 1 benchmark in 1 packages\n\nprintn\n  \
+             BenchmarkN-12    \t468991822\t         0.2546 ns/op"
+        );
+        assert_eq!(
+            pipe_mode(test_main, auto),
+            "Go test: 1 passed in 1 packages"
+        );
+    }
+}
+
+/// Chatty `-count 6 -benchtime 1x`: every sample is a row, including the two
+/// byte-identical ones too fast for the timer.
+#[test]
+fn captured_repeated_benchmark_keeps_identical_samples() {
+    let count = include_str!("fixtures/go_test_pipe/bench_count.jsonl");
+    for auto in [false, true] {
+        assert_eq!(
+            pipe_mode(count, auto),
+            "Go test: 0 passed, 6 benchmarks in 1 packages\n\nbench\n  \
+             BenchmarkX-12    \t       1\t       300.0 ns/op\n  \
+             BenchmarkX-12    \t       1\t       100.0 ns/op\n  \
+             BenchmarkX-12    \t       1\n  \
+             BenchmarkX-12    \t       1\t       200.0 ns/op\n  \
+             BenchmarkX-12    \t       1\t       400.0 ns/op\n  \
+             BenchmarkX-12    \t       1"
+        );
+    }
+}
+
 #[test]
 fn malformed_output_records_remain_raw_inside_a_test_stream() {
     for record in [

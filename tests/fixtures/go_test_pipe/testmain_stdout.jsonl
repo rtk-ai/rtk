@@ -1,0 +1,9 @@
+{"Time":"2026-11-30T11:53:20.9986864+05:30","Action":"start","Package":"example.com/rtk-pipe-fixture/testmain"}
+{"Time":"2026-11-30T11:53:23.6474689+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/testmain","Output":"Benchmarks: 3\n"}
+{"Time":"2026-11-30T11:53:23.6479881+05:30","Action":"run","Package":"example.com/rtk-pipe-fixture/testmain","Test":"TestPass"}
+{"Time":"2026-11-30T11:53:23.6479881+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/testmain","Test":"TestPass","Output":"=== RUN   TestPass\n","OutputType":"frame"}
+{"Time":"2026-11-30T11:53:23.6479881+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/testmain","Test":"TestPass","Output":"--- PASS: TestPass (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-11-30T11:53:23.6479881+05:30","Action":"pass","Package":"example.com/rtk-pipe-fixture/testmain","Test":"TestPass","Elapsed":0}
+{"Time":"2026-11-30T11:53:23.6485208+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/testmain","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-11-30T11:53:23.6496035+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/testmain","Output":"ok  \texample.com/rtk-pipe-fixture/testmain\t2.650s\n"}
+{"Time":"2026-11-30T11:53:23.6496035+05:30","Action":"pass","Package":"example.com/rtk-pipe-fixture/testmain","Elapsed":2.651}

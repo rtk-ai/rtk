@@ -1,0 +1,15 @@
+{"Time":"2026-11-30T11:53:15.5584714+05:30","Action":"start","Package":"example.com/rtk-pipe-fixture/printn"}
+{"Time":"2026-11-30T11:53:19.4688029+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/printn","Output":"1\n"}
+{"Time":"2026-11-30T11:53:19.4693163+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/printn","Output":"goos: windows\n"}
+{"Time":"2026-11-30T11:53:19.4693163+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/printn","Output":"goarch: arm64\n"}
+{"Time":"2026-11-30T11:53:19.4693163+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/printn","Output":"pkg: example.com/rtk-pipe-fixture/printn\n"}
+{"Time":"2026-11-30T11:53:19.4693163+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/printn","Output":"BenchmarkN-12    \t"}
+{"Time":"2026-11-30T11:53:19.4693163+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/printn","Output":"100\n"}
+{"Time":"2026-11-30T11:53:19.4693163+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/printn","Output":"10000\n"}
+{"Time":"2026-11-30T11:53:19.4698302+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/printn","Output":"1000000\n"}
+{"Time":"2026-11-30T11:53:19.4704077+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/printn","Output":"100000000\n"}
+{"Time":"2026-11-30T11:53:19.4964289+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/printn","Output":"468991822\n"}
+{"Time":"2026-11-30T11:53:19.6155714+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/printn","Output":"468991822\t         0.2546 ns/op\n"}
+{"Time":"2026-11-30T11:53:19.6155714+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/printn","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-11-30T11:53:19.6177189+05:30","Action":"output","Package":"example.com/rtk-pipe-fixture/printn","Output":"ok  \texample.com/rtk-pipe-fixture/printn\t4.059s\n"}
+{"Time":"2026-11-30T11:53:19.6182766+05:30","Action":"pass","Package":"example.com/rtk-pipe-fixture/printn","Elapsed":4.06}

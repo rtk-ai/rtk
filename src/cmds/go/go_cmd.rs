@@ -697,9 +697,7 @@ fn add_go_benchmark_output(pkg_result: &mut PackageResult, output_text: &str) {
     // The result half starts with the iteration count, so only a fragment that
     // completes the pending name into a row is taken; other stdout leaves it.
     if let Some(name) = pkg_result.benchmark_pending.take() {
-        let row = format!("{name}{output_text}");
-        if is_go_benchmark_result_line(&row) {
-            pkg_result.benchmark_output.push(row.trim().to_string());
+        if add_go_benchmark_row(pkg_result, &format!("{name}{output_text}")) {
             return;
         }
         pkg_result.benchmark_pending = Some(name);
@@ -709,12 +707,14 @@ fn add_go_benchmark_output(pkg_result: &mut PackageResult, output_text: &str) {
     }
 }
 
-fn add_go_benchmark_row(pkg_result: &mut PackageResult, line: &str) {
-    // No dedup: `-count=N` legitimately repeats a benchmark, and identical
-    // result lines are still separate samples (benchstat needs every one).
-    if is_go_benchmark_result_line(line) {
+/// Keeps `line` if it is a row. No dedup: `-count=N` repeats a benchmark, and
+/// identical rows are still separate samples (benchstat needs every one).
+fn add_go_benchmark_row(pkg_result: &mut PackageResult, line: &str) -> bool {
+    let is_row = is_go_benchmark_result_line(line);
+    if is_row {
         pkg_result.benchmark_output.push(line.trim().to_string());
     }
+    is_row
 }
 
 /// `BenchmarkX-12 \t`: one `Benchmark…` token, trailing whitespace, no newline.
@@ -726,18 +726,25 @@ fn is_bare_benchmark_name(text: &str) -> bool {
         && !name.contains(char::is_whitespace)
 }
 
-/// A benchmark row: name, integer iteration count, then value and unit pairs
-/// (`BenchmarkX-12  10  1679 ns/op  0 B/op`). Go leaves the pairs out when the
-/// run took less than the timer resolves (`BenchmarkX-12  2`).
+/// A benchmark row as Go prints it: the name ended by a tab, the iteration
+/// count (`%8d`), then value and unit pairs
+/// (`BenchmarkX-12  \t      10\t      1679 ns/op\t       0 B/op`). Go leaves the
+/// pairs out when the run took less than the timer resolves
+/// (`BenchmarkX-12  \t       2`); that count is padded to eight columns, and
+/// the unpadded `10` a benchmark's own `fmt.Println(b.N)` prints is not a row.
 fn is_go_benchmark_result_line(line: &str) -> bool {
-    let fields: Vec<&str> = line.split_whitespace().collect();
-    fields.len() >= 2
-        && fields[0].starts_with("Benchmark")
-        && fields[1].parse::<u64>().is_ok()
-        && (fields.len() == 2
-            || (fields.len() >= 4
-                && fields[2].parse::<f64>().is_ok()
-                && fields[3].parse::<f64>().is_err()))
+    let Some((name, result)) = line.split_once('\t') else {
+        return false;
+    };
+    let fields: Vec<&str> = result.split_whitespace().collect();
+    name.starts_with("Benchmark")
+        && fields
+            .first()
+            .is_some_and(|count| count.parse::<u64>().is_ok())
+        && match fields.len() {
+            1 => result.starts_with(' '),
+            n => n >= 3 && fields[1].parse::<f64>().is_ok() && fields[2].parse::<f64>().is_err(),
+        }
 }
 
 fn format_benchmark_summary(
@@ -1116,10 +1123,10 @@ mod tests {
             assert!(is_go_benchmark_result_line(row), "{row:?}");
         }
         for line in [
-            "Benchmarks loaded from /srv/data",   // no iteration count
-            "BenchmarkConfig 3 2",                // no unit
+            "Benchmarks: 3",                      // no tab after the name
+            "BenchmarkN-12    \t100\n",           // its own `fmt.Println(b.N)`
             "BenchmarkX-12 \t 2\t 3",             // value without a unit
-            "BenchmarkConfig 3 2 1",              // numbers where the unit goes
+            "BenchmarkX-12 \t 3\t 2 1",           // numbers where the unit goes
             "BenchmarkX-12 \t 2.5\t 150.0 ns/op", // iterations are an integer
             "BenchmarkX-12 \t 2\t fast ns/op",    // value is a number
             "ProfileX-12 \t 2\t 150.0 ns/op",     // a `Benchmark…` name
@@ -1162,25 +1169,6 @@ mod tests {
             filter_go_test_json(output),
             "Go test: 1 passed in 1 packages"
         );
-    }
-
-    #[test]
-    fn test_filter_go_test_bench_count_keeps_identical_samples() {
-        // `-count=2` in quiet mode: two runs can print byte-identical results.
-        let output = r#"{"Action":"output","Package":"example.com/benchrepro","Output":"BenchmarkMem-12    \t"}
-{"Action":"output","Package":"example.com/benchrepro","Output":"1000000000\t         0.3058 ns/op\n"}
-{"Action":"output","Package":"example.com/benchrepro","Output":"BenchmarkMem-12    \t"}
-{"Action":"output","Package":"example.com/benchrepro","Output":"1000000000\t         0.3058 ns/op\n"}
-{"Action":"pass","Package":"example.com/benchrepro","Elapsed":0.9}"#;
-
-        let result = filter_go_test_json(output);
-
-        assert_eq!(
-            result.matches("BenchmarkMem-12").count(),
-            2,
-            "every -count sample must be kept: {result}"
-        );
-        assert!(result.contains("2 benchmarks"), "got: {result}");
     }
 
     #[test]

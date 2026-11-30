@@ -14,7 +14,8 @@ network access to replay them.
 - `capture_bench.sh` was run with official Go 1.27.4 on Windows arm64. It runs
   one benchmark set (plain, two sub-benchmarks, a skip, and one that prints to
   stdout) chatty and then quiet (`-v=false`), so both streams of the same run
-  can be compared, plus a `-fuzz` run with `-bench` in a second package.
+  can be compared, plus a `-fuzz` run with `-bench` in a second package, a
+  `-count 6` run, a benchmark printing its own `b.N`, and a `TestMain` print.
 - The scripts retain timestamps, timings and temporary artifact paths exactly
   as emitted. Regeneration changes those values, not the expected summaries.
 
@@ -40,6 +41,9 @@ bash tests/fixtures/go_test_pipe/capture_bench.sh
 | `bench_chatty.jsonl` | Go 1.27.4 `go test -json -bench .`: sub-benchmarks, a skipped benchmark, one printing to stdout; one row too fast to measure |
 | `bench_quiet.jsonl` | The same run with `-v=false`: rows split in two events, stdout between a row's halves |
 | `bench_fuzz.jsonl` | Go 1.27.4 `-fuzz` with `-bench` in one package |
+| `bench_count.jsonl` | Go 1.27.4 `-count=6 -benchtime=1x`, chatty: six samples, two byte-identical |
+| `bench_print_n.jsonl` | Go 1.27.4 `-v=false -benchtime=100ms`: the benchmark prints its own `b.N` |
+| `testmain_stdout.jsonl` | Go 1.27.4 plain `go test -json`: `TestMain` prints `Benchmarks: 3` |
 | `build_failure.jsonl` | Captured by hand (below): `go test -json` for a package that does not compile |
 | `cold_build_failure.jsonl` | Captured by hand (below): `go test -json ./... 2>&1` with a fresh module cache and a package that does not compile |
 | `finding_module.jsonl` | Captured by hand (below): `go test -json ./... 2>&1` with `GOFLAGS=-mod=mod` resolving a missing requirement |
