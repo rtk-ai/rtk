@@ -472,30 +472,54 @@ fn run_build(args: &[OsString], command_args: &[String], verbose: u8) -> Result<
     )
 }
 
-/// libtest flags that consume the following argument as a value. Without this
-/// grammar `--skip --format json` would mistake a filter for a format flag.
-fn libtest_option_value(kind: TokenKind, name: &str) -> Option<ValueSpec> {
-    if kind != TokenKind::Long {
-        return None;
-    }
-    matches!(
-        name,
-        "format" | "skip" | "test-threads" | "logfile" | "report-time" | "shuffle-seed" | "color"
-    )
-    .then(ValueSpec::value)
+/// libtest's value-taking options, per its `optgroups()`. `--report-time` is a
+/// boolean flag: treating it as value-taking would swallow `--format` after it.
+const LIBTEST_COLOR: Flag = Flag::long("color").takes(ValueSpec::value());
+const LIBTEST_FORMAT: Flag = Flag::long("format").takes(ValueSpec::value());
+const LIBTEST_LOGFILE: Flag = Flag::long("logfile").takes(ValueSpec::value());
+const LIBTEST_SHUFFLE_SEED: Flag = Flag::long("shuffle-seed").takes(ValueSpec::value());
+const LIBTEST_SKIP: Flag = Flag::long("skip").takes(ValueSpec::value());
+const LIBTEST_TEST_THREADS: Flag = Flag::long("test-threads").takes(ValueSpec::value());
+const LIBTEST_UNSTABLE: Flag = Flag::short("Z").takes(ValueSpec::value());
+const LIBTEST_GRAMMAR: Grammar = Grammar::new(
+    Dialect::Posix,
+    &[&[
+        LIBTEST_COLOR,
+        LIBTEST_FORMAT,
+        LIBTEST_LOGFILE,
+        LIBTEST_SHUFFLE_SEED,
+        LIBTEST_SKIP,
+        LIBTEST_TEST_THREADS,
+        LIBTEST_UNSTABLE,
+    ]],
+);
+
+/// getopts hands the next argument to a value-taking option even when it is `--`.
+fn libtest_takes_value(arg: &str) -> bool {
+    (arg.starts_with('-') && !arg.starts_with("--") && arg.starts_with("-Z"))
+        || matches!(
+            arg,
+            "--color" | "--format" | "--logfile" | "--shuffle-seed" | "--skip" | "--test-threads"
+        )
 }
 
 fn has_machine_readable_libtest_format(args: &[String]) -> bool {
     let Some(dash_pos) = args.iter().position(|a| a == "--") else {
         return false;
     };
-    let tail = &args[dash_pos + 1..];
+    let mut tail: Vec<String> = args[dash_pos + 1..].to_vec();
+    // `--skip -- --format json` still prints JSON: getopts consumes `--` as
+    // skip's value, so it is not the boundary that makes --format a filter.
+    for i in 1..tail.len() {
+        if tail[i] == "--" && libtest_takes_value(&tail[i - 1]) {
+            tail[i].clear();
+        }
+    }
     // A second `--` ends libtest's own options: everything after it is a test
     // name filter, not a flag. Dialect::Posix models exactly that boundary.
-    let tokens = arg_tokenizer::tokenize_grammar(tail, &libtest_option_value, Dialect::Posix);
+    let tokens = arg_tokenizer::tokenize_grammar(&tail, &LIBTEST_GRAMMAR);
     tokens.iter().any(|token| {
-        token.kind == TokenKind::Long
-            && token.text == "format"
+        token.flag() == Some(&LIBTEST_FORMAT)
             && token.value(&tokens).is_some_and(|value| {
                 matches!(value.to_ascii_lowercase().as_str(), "json" | "junit")
             })
@@ -3495,6 +3519,55 @@ error: aborting due to 1 previous error
     fn test_machine_readable_format_after_second_dashdash_is_not_detected() {
         assert!(!has_machine_readable_libtest_format(&[
             "--".into(),
+            "--".into(),
+            "--format".into(),
+            "json".into(),
+        ]));
+    }
+
+    #[test]
+    fn test_libtest_flag_table_matches_optgroups() {
+        for flag in [
+            "--color",
+            "--format",
+            "--logfile",
+            "--shuffle-seed",
+            "--skip",
+            "--test-threads",
+            "-Z",
+        ] {
+            let args = vec!["--".into(), flag.into(), "--format".into(), "json".into()];
+            assert!(
+                !has_machine_readable_libtest_format(&args),
+                "{flag} takes the next argument, so --format is its value, not a format flag"
+            );
+        }
+        for (flag, format) in [
+            ("--exact", "--format"),
+            ("--report-time", "--format"),
+            ("--show-output", "--format"),
+            ("--exact", "--format=junit"),
+            ("--report-time", "--format=junit"),
+            ("--show-output", "--format=junit"),
+        ] {
+            let mut args = vec![
+                "--".into(),
+                "-Zunstable-options".into(),
+                flag.into(),
+                format.into(),
+            ];
+            if format == "--format" {
+                args.push("json".into());
+            }
+            assert!(
+                has_machine_readable_libtest_format(&args),
+                "{flag} is a boolean flag, so {format} must still be detected"
+            );
+        }
+        assert!(has_machine_readable_libtest_format(&[
+            "--".into(),
+            "-Zunstable-options".into(),
+            "--skip".into(),
             "--".into(),
             "--format".into(),
             "json".into(),
