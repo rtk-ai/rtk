@@ -21,6 +21,11 @@ fn rtk_stdin(args: &[&str], input: &str) -> String {
         .write_all(input.as_bytes())
         .expect("write stdin");
     let out = child.wait_with_output().expect("wait rtk");
+    assert!(
+        out.status.success(),
+        "rtk {args:?} exited with {}",
+        out.status
+    );
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
@@ -76,6 +81,32 @@ fn rtk_output_in_dir(dir: &std::path::Path, args: &[&str]) -> (String, String, O
 fn rtk_in_dir(dir: &std::path::Path, args: &[&str]) -> (String, Option<i32>) {
     let (stdout, _, code) = rtk_output_in_dir(dir, args);
     (stdout, code)
+}
+
+#[test]
+fn log_file_and_stdin_emit_the_same_line_endings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repeated = "INFO ready\n".repeat(80);
+    let summary = concat!(
+        "Log Summary\n",
+        "   [error] 0 errors (0 unique)\n",
+        "   [warn] 0 warnings (0 unique)\n",
+        "   [info] 80 info messages\n",
+    );
+    for (input, expected) in [
+        ("one\r\ntwo\r\n", "one\r\ntwo\r\n"),
+        ("", ""),
+        ("ok\n", "ok\n"),
+        ("ok", "ok\n"),
+        ("ok\n\n", "ok\n\n"),
+        (repeated.as_str(), summary),
+    ] {
+        std::fs::write(dir.path().join("sample.log"), input).expect("write log");
+        let (file_output, code) = rtk_in_dir(dir.path(), &["log", "sample.log"]);
+        assert_eq!(code, Some(0));
+        assert_eq!(rtk_stdin(&["log"], input), expected, "stdin: {input:?}");
+        assert_eq!(file_output, expected, "file: {input:?}");
+    }
 }
 
 fn rg_available() -> bool {
