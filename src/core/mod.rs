@@ -15,6 +15,7 @@ pub mod delegation;
 #[cfg(feature = "engine")]
 pub mod deps;
 pub mod display_helpers;
+pub mod file_access;
 pub mod filter;
 pub mod guard;
 pub mod http;
