@@ -134,6 +134,8 @@ Environment variable override (blocks telemetry regardless of consent):
 export RTK_TELEMETRY_DISABLED=1
 ```
 
+This stops telemetry only. `rtk init -g` in a terminal, `rtk init --pipeline <name>` and `rtk pipeline add` of a pinned pipeline still download the list of reviewed pipelines from `https://www.rtk-ai.app/pipelines/index.json`, to offer pipelines and tell which ones rtk-ai reviewed. That request carries no device hash and no usage data; without a network, rtk uses the copy it saved last or the one it shipped with.
+
 ## Retention Policy
 
 - **Server-side**: telemetry records are retained for a maximum of **12 months**, then automatically purged (periodic task every 24 hours).
@@ -179,7 +181,7 @@ The telemetry implementation lives in `src/core/telemetry.rs`. Key design decisi
 - **Fire-and-forget**: errors are silently ignored, never shown to users
 - **Non-blocking**: runs in a `std::thread::spawn`, 2-second timeout
 - **No async**: consistent with RTK's single-threaded design
-- **Compile-time gating**: if `RTK_TELEMETRY_URL` is not set at build time, all telemetry code is dead — the binary makes zero network calls
+- **Compile-time gating**: if `RTK_TELEMETRY_URL` is not set at build time, all telemetry code is dead and sends nothing (the pipeline catalog `rtk init` downloads is not telemetry and is not gated by it)
 - **23-hour interval**: prevents clock-drift accumulation that a strict 24h interval would cause
 
 When adding new fields:
