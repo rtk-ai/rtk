@@ -15,12 +15,13 @@ use anyhow::Result;
 use std::io::Read;
 
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
+    let args = &crate::core::args_utils::restore_double_dash(args);
     let mode = detect_mode(args);
 
     // On Windows (and any host lacking the Unix `wc` binary) fall back to a
     // native Rust implementation so `rtk wc` works without coreutils installed.
     if !tool_exists("wc") {
-        return run_native(args, &mode, verbose);
+        return run_native(args, verbose);
     }
 
     let mut cmd = resolved_command("wc");
@@ -156,12 +157,39 @@ impl WcCols {
 /// Native `wc` implementation used when the Unix binary is unavailable
 /// (e.g. on stock Windows). Produces output in the same shape the spawn
 /// path emits, then reuses [`filter_wc_output`].
-fn run_native(args: &[String], mode: &WcMode, verbose: u8) -> Result<i32> {
+fn run_native(args: &[String], verbose: u8) -> Result<i32> {
     let timer = TimedExecution::start();
-    let cols = WcCols::from_args(args);
-
-    let files: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
-
+    let mut flags = Vec::new();
+    let mut files = Vec::new();
+    let mut operands_only = false;
+    for arg in args {
+        if !operands_only && arg == "--" {
+            operands_only = true;
+            continue;
+        }
+        if arg == "-" {
+            eprintln!("wc: explicit stdin operand is unsupported by native wc");
+            return Ok(2);
+        }
+        if operands_only || !arg.starts_with('-') {
+            files.push(arg);
+            continue;
+        }
+        let flag = match arg.as_str() {
+            "--lines" => "-l",
+            "--words" => "-w",
+            "--bytes" => "-c",
+            "--chars" => "-m",
+            short if short[1..].chars().all(|c| "lwcm".contains(c)) => short,
+            _ => {
+                eprintln!("wc: unsupported native option: {arg}");
+                return Ok(2);
+            }
+        };
+        flags.push(flag.to_owned());
+    }
+    let cols = WcCols::from_args(&flags);
+    let mode = detect_mode(&flags);
     let mut raw = String::new();
     let mut exit_code = 0;
 
@@ -203,13 +231,15 @@ fn run_native(args: &[String], mode: &WcMode, verbose: u8) -> Result<i32> {
         }
     }
 
-    let filtered = filter_wc_output(&raw, mode);
+    let filtered = filter_wc_output(&raw, &mode);
 
     if verbose > 0 {
         eprintln!("wc (native): {} files", files.len());
     }
 
-    println!("{filtered}");
+    if !filtered.is_empty() {
+        println!("{filtered}");
+    }
     timer.track(
         &format!("wc {}", display_args(args)),
         "rtk wc",
@@ -239,8 +269,15 @@ enum WcMode {
 fn detect_mode(args: &[String]) -> WcMode {
     let flags: Vec<&str> = args
         .iter()
+        .take_while(|a| a.as_str() != "--")
         .filter(|a| a.starts_with('-'))
-        .map(|s| s.as_str())
+        .map(|s| match s.as_str() {
+            "--lines" => "-l",
+            "--bytes" => "-c",
+            "--words" => "-w",
+            "--chars" => "-m",
+            flag => flag,
+        })
         .collect();
 
     if flags.is_empty() {

@@ -58,7 +58,7 @@ impl Default for RtkRule {
 /// `core::tracking::SUBCOMMAND_ROUTERS`, or its telemetry label stops at the tool name.
 pub const RULES: &[RtkRule] = &[
     RtkRule {
-        pattern: r"^(?:git|yadm)\s+(?:-[Cc]\s+\S+\s+)*(status|log|diff|show|add|commit|checkout|push|pull|branch|fetch|stash|worktree)(?:\s|$|[;|&()<>])",
+        pattern: r"^(?:git|yadm)\s+(?:-[Cc]\s+\S+\s+)*(status|log|diff|show|add|commit|checkout|push|pull|branch|fetch|stash|worktree|ls-tree)(?:\s|$|[;|&()<>])",
         rtk_cmd: "rtk git",
         pipeline_safety: PipelineSafety::ProducerOnly,
         rewrite_prefixes: &["git", "yadm"],
@@ -69,6 +69,7 @@ pub const RULES: &[RtkRule] = &[
             ("show", 80.0),
             ("add", 59.0),
             ("commit", 59.0),
+            ("ls-tree", 37.0),
         ],
         ..RtkRule::DEFAULT
     },
@@ -170,20 +171,6 @@ pub const RULES: &[RtkRule] = &[
         rewrite_prefixes: &["ls"],
         category: "Files",
         savings_pct: 65.0,
-        ..RtkRule::DEFAULT
-    },
-    RtkRule {
-        pattern: r"(?i)^powershell(?:\.exe)?(?:\s|$)",
-        rtk_cmd: "rtk powershell",
-        rewrite_prefixes: &["powershell.exe", "powershell"],
-        category: "System",
-        ..RtkRule::DEFAULT
-    },
-    RtkRule {
-        pattern: r"(?i)^pwsh(?:\.exe)?(?:\s|$)",
-        rtk_cmd: "rtk pwsh",
-        rewrite_prefixes: &["pwsh.exe", "pwsh"],
-        category: "System",
         ..RtkRule::DEFAULT
     },
     RtkRule {
@@ -293,6 +280,15 @@ pub const RULES: &[RtkRule] = &[
         ],
         category: "Build",
         savings_pct: 70.0,
+        ..RtkRule::DEFAULT
+    },
+    RtkRule {
+        pattern: r"^ng\s+build(?:\s|$|[;|&()<>])",
+        rtk_cmd: "rtk ng",
+        rewrite_prefixes: &["ng"],
+        category: "Build",
+        // Angular 22.2.1 real default/lazy build fixtures; diagnostics remain intact.
+        savings_pct: 20.0,
         ..RtkRule::DEFAULT
     },
     RtkRule {
@@ -836,7 +832,7 @@ pub const RULES: &[RtkRule] = &[
         ..RtkRule::DEFAULT
     },
     RtkRule {
-        pattern: r"^dotnet\s+build\b",
+        pattern: r"^dotnet\s+(build|restore)\b",
         rtk_cmd: "rtk dotnet",
         pipeline_safety: PipelineSafety::ProducerOnly,
         rewrite_prefixes: &["dotnet"],
@@ -1077,6 +1073,15 @@ pub const RULES: &[RtkRule] = &[
         rewrite_prefixes: &["terraform"],
         category: "Infra",
         savings_pct: 70.0,
+        ..RtkRule::DEFAULT
+    },
+    RtkRule {
+        pattern: r"^nix(?:\s+--?[^\s-]\S*)*\s+search(?:\s|$|[;|&()<>])",
+        rtk_cmd: "rtk nix",
+        rewrite_prefixes: &["nix"],
+        category: "Infra",
+        savings_pct: 70.0,
+        subcmd_savings: &[("search", 90.0)],
         ..RtkRule::DEFAULT
     },
     RtkRule {
