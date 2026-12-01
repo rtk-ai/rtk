@@ -71,6 +71,19 @@ fn analyze_graph_json_reaches_the_caller_whole() {
 }
 
 #[test]
+fn check_with_a_report_file_preserves_fixed_source_on_stdout() {
+    // Ruff can still emit rewritten source on stdout when diagnostics have a separate destination.
+    let dir = common::tempdir();
+    let args = ["check", "--fix", "--output-file", "report.xml", "-"];
+    let source = "print('fixed')\n".repeat(400);
+    fake_ruff(dir.path(), &args, &source);
+
+    let out = rtk_ruff(dir.path(), &args);
+    assert_eq!(out.status.code(), Some(0), "{}", context(&out));
+    assert_eq!(out.stdout, source.as_bytes());
+}
+
+#[test]
 fn other_passthrough_subcommands_keep_the_cap() {
     let dir = common::tempdir();
     fake_ruff(dir.path(), &["rule", "E501"], RULE_E501);
