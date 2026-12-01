@@ -66,6 +66,21 @@ fn write_hermes_plugin_files(plugin_dir: &Path, ctx: InitContext) -> Result<()> 
     Ok(())
 }
 
+const HERMES_PROFILE_MARKERS: &[&str] = &[
+    "config.yaml",
+    ".env",
+    "SOUL.md",
+    "profile.yaml",
+    "auth.json",
+    "state.db",
+];
+
+const PROFILE_DEFAULT: &str = "default";
+
+fn is_hermes_profile_dir(path: &Path) -> bool {
+    path.is_dir() && HERMES_PROFILE_MARKERS.iter().any(|m| path.join(m).exists())
+}
+
 /// List the names of all profiles that exist under `~/.hermes/profiles/`.
 /// Returns an empty vec when the directory is absent (not an error).
 fn list_hermes_profiles(hermes_home: &Path) -> Result<Vec<String>> {
@@ -82,7 +97,8 @@ fn list_hermes_profiles(hermes_home: &Path) -> Result<Vec<String>> {
         })?
         .filter_map(|entry| {
             let entry = entry.ok()?;
-            if entry.file_type().ok()?.is_dir() {
+            let path = entry.path();
+            if is_hermes_profile_dir(&path) {
                 let name = entry.file_name().into_string().ok()?;
                 if !name.starts_with('.') {
                     Some(name)
@@ -137,7 +153,7 @@ fn validate_profile_name(name: &str) -> Result<()> {
 fn validate_profiles(hermes_home: &Path, profiles: &[String]) -> Result<()> {
     let mut missing: Vec<&str> = Vec::new();
     for name in profiles {
-        if name == PROFILE_ALL {
+        if name == PROFILE_ALL || name == PROFILE_DEFAULT {
             continue;
         }
         validate_profile_name(name)?;
@@ -220,9 +236,10 @@ fn run_hermes_mode_at(hermes_home: &Path, ctx: InitContext, raw_profiles: &[Stri
 
     // Resolve the full set of configs to patch.
     let use_all = profiles.iter().any(|p| p == PROFILE_ALL);
+    let use_default_profile = profiles.iter().any(|p| p == PROFILE_DEFAULT);
     let named: Vec<&str> = profiles
         .iter()
-        .filter(|p| p.as_str() != PROFILE_ALL)
+        .filter(|p| p.as_str() != PROFILE_ALL && p.as_str() != PROFILE_DEFAULT)
         .map(String::as_str)
         .collect();
 
@@ -243,7 +260,7 @@ fn run_hermes_mode_at(hermes_home: &Path, ctx: InitContext, raw_profiles: &[Stri
     };
 
     let no_profiles_requested = profiles.is_empty();
-    let include_default = no_profiles_requested || use_all;
+    let include_default = no_profiles_requested || use_all || use_default_profile;
 
     // Collect plugin directories to install.
     let mut plugin_dirs: Vec<PathBuf> = Vec::new();
@@ -353,9 +370,10 @@ fn uninstall_hermes_at(
 
     // Determine which configs to unpatch.
     let use_all = profiles.iter().any(|p| p == PROFILE_ALL);
+    let use_default_profile = profiles.iter().any(|p| p == PROFILE_DEFAULT);
     let named: Vec<&str> = profiles
         .iter()
-        .filter(|p| p.as_str() != PROFILE_ALL)
+        .filter(|p| p.as_str() != PROFILE_ALL && p.as_str() != PROFILE_DEFAULT)
         .map(String::as_str)
         .collect();
 
@@ -367,9 +385,9 @@ fn uninstall_hermes_at(
     }
 
     let no_profiles_requested = profiles.is_empty();
-    let include_default = no_profiles_requested || use_all;
+    let include_default = no_profiles_requested || use_all || use_default_profile;
 
-    let target_profile_names: Vec<String> = if use_all {
+    let target_profile_names: Vec<String> = if use_all || no_profiles_requested {
         list_hermes_profiles(hermes_home)?
     } else {
         named.iter().map(|s| s.to_string()).collect()
@@ -799,22 +817,41 @@ fn resolve_hermes_home_from_env(
     )
 }
 
-/// Returns true if Hermes RTK plugin is installed or enabled in config.yaml.
-pub fn is_configured() -> bool {
-    let Ok(hermes_home) = resolve_hermes_home() else {
-        return false;
-    };
-    let plugin_dir = hermes_plugin_dir(&hermes_home);
+fn is_hermes_dir_configured(dir: &Path) -> bool {
+    let plugin_dir = hermes_plugin_dir(dir);
     if plugin_dir.join(HERMES_PLUGIN_INIT_FILE).is_file() {
         return true;
     }
-    let config_path = hermes_home.join("config.yaml");
+    let config_path = dir.join("config.yaml");
     if let Ok(content) = fs::read_to_string(&config_path)
         && content
             .lines()
             .any(|l| is_yaml_list_item_named(l, HERMES_PLUGIN_NAME))
     {
         return true;
+    }
+    false
+}
+
+/// Returns true if Hermes RTK plugin is installed or enabled in config.yaml
+/// (either in the default Hermes home or in any named profile).
+pub fn is_configured() -> bool {
+    let Ok(hermes_home) = resolve_hermes_home() else {
+        return false;
+    };
+    is_configured_at(&hermes_home)
+}
+
+fn is_configured_at(hermes_home: &Path) -> bool {
+    if is_hermes_dir_configured(hermes_home) {
+        return true;
+    }
+    if let Ok(profiles) = list_hermes_profiles(hermes_home) {
+        for name in profiles {
+            if is_hermes_dir_configured(&hermes_profile_dir(hermes_home, &name)) {
+                return true;
+            }
+        }
     }
     false
 }
@@ -1339,6 +1376,7 @@ mod tests {
 
         let profile_dir = hermes_home.join("profiles").join("work");
         fs::create_dir_all(&profile_dir).unwrap();
+        fs::write(profile_dir.join("config.yaml"), "").unwrap();
         let profile_config = profile_dir.join("config.yaml");
         fs::write(&profile_config, "model: gpt-4\n").unwrap();
 
@@ -1406,7 +1444,23 @@ mod tests {
         let hermes_home = temp.path();
 
         fs::create_dir_all(hermes_home.join("profiles").join("alpha")).unwrap();
+        fs::write(
+            hermes_home
+                .join("profiles")
+                .join("alpha")
+                .join("config.yaml"),
+            "",
+        )
+        .unwrap();
         fs::create_dir_all(hermes_home.join("profiles").join("beta")).unwrap();
+        fs::write(
+            hermes_home
+                .join("profiles")
+                .join("beta")
+                .join("config.yaml"),
+            "",
+        )
+        .unwrap();
 
         let profiles = vec!["nonexistent".to_string()];
         let err = run_hermes_mode_at(hermes_home, InitContext::default(), &profiles).unwrap_err();
@@ -1559,6 +1613,7 @@ mod tests {
         // Install for named profile
         let profile_dir = hermes_home.join("profiles").join("work");
         fs::create_dir_all(&profile_dir).unwrap();
+        fs::write(profile_dir.join("config.yaml"), "").unwrap();
         let profiles = vec!["work".to_string()];
         run_hermes_mode_at(hermes_home, InitContext::default(), &profiles).unwrap();
         assert!(hermes_profile_plugin_dir(hermes_home, "work").exists());
@@ -1578,6 +1633,7 @@ mod tests {
 
         let profile_dir = hermes_home.join("profiles").join("work");
         fs::create_dir_all(&profile_dir).unwrap();
+        fs::write(profile_dir.join("config.yaml"), "").unwrap();
 
         let profiles = vec!["all".to_string()];
         run_hermes_mode_at(hermes_home, InitContext::default(), &profiles).unwrap();
@@ -1589,5 +1645,64 @@ mod tests {
         assert!(removed.iter().any(|r| r.contains("work")));
         assert!(!hermes_plugin_dir(hermes_home).exists());
         assert!(!hermes_profile_plugin_dir(hermes_home, "work").exists());
+    }
+
+    #[test]
+    fn test_hermes_mode_all_profiles_skips_non_profile_dirs() {
+        let temp = TempDir::new().unwrap();
+        let hermes_home = temp.path();
+
+        let real_profile = hermes_home.join("profiles").join("work");
+        fs::create_dir_all(&real_profile).unwrap();
+        fs::write(real_profile.join("profile.yaml"), "name: work\n").unwrap();
+
+        let bare_dir = hermes_home.join("profiles").join("logs");
+        fs::create_dir_all(&bare_dir).unwrap();
+
+        let profiles = vec!["all".to_string()];
+        run_hermes_mode_at(hermes_home, InitContext::default(), &profiles).unwrap();
+
+        assert!(hermes_profile_plugin_dir(hermes_home, "work").exists());
+        assert!(real_profile.join("config.yaml").exists());
+        assert!(!hermes_profile_plugin_dir(hermes_home, "logs").exists());
+        assert!(!bare_dir.join("config.yaml").exists());
+    }
+
+    #[test]
+    fn test_hermes_mode_default_profile_targets_hermes_home() {
+        let temp = TempDir::new().unwrap();
+        let hermes_home = temp.path();
+
+        let profiles = vec!["default".to_string()];
+        run_hermes_mode_at(hermes_home, InitContext::default(), &profiles).unwrap();
+
+        assert!(hermes_plugin_dir(hermes_home).exists());
+        assert!(hermes_home.join("config.yaml").exists());
+        assert!(!hermes_home.join("profiles").join("default").exists());
+
+        let removed = uninstall_hermes_at(hermes_home, InitContext::default(), &profiles).unwrap();
+        assert!(removed.iter().any(|r| r.contains("Hermes plugin")));
+        assert!(!hermes_plugin_dir(hermes_home).exists());
+    }
+
+    #[test]
+    fn test_profile_only_install_detected_by_is_configured_and_default_uninstall() {
+        let temp = TempDir::new().unwrap();
+        let hermes_home = temp.path();
+
+        let profile_dir = hermes_home.join("profiles").join("work");
+        fs::create_dir_all(&profile_dir).unwrap();
+        fs::write(profile_dir.join("config.yaml"), "").unwrap();
+
+        let profiles = vec!["work".to_string()];
+        run_hermes_mode_at(hermes_home, InitContext::default(), &profiles).unwrap();
+
+        assert!(!hermes_plugin_dir(hermes_home).exists());
+        assert!(is_configured_at(hermes_home));
+
+        let removed = uninstall_hermes_at(hermes_home, InitContext::default(), &[]).unwrap();
+        assert!(removed.iter().any(|r| r.contains("work")));
+        assert!(!hermes_profile_plugin_dir(hermes_home, "work").exists());
+        assert!(!is_configured_at(hermes_home));
     }
 }
