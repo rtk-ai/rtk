@@ -128,20 +128,22 @@ fn sanitize_profiles(profiles: &[String]) -> Vec<String> {
     result
 }
 
-/// Reject names that are not a single plain path component. `Path::join` with an
-/// absolute path discards the base, and `..` walks out of `profiles/`.
+/// Validate a Hermes profile name using Hermes's own naming rule:
+/// lowercase letters, numbers, '-' or '_', starting with a letter or number, up to 64 chars.
 fn validate_profile_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || Path::new(name).is_absolute()
-    {
+    let valid = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    if !valid {
         anyhow::bail!(
             "Invalid Hermes profile name: {name:?}\n\
-             Profile names must be a plain directory name: no '/', '\\', '.' or '..', \
-             and no absolute paths.\n\
+             Use lowercase letters, numbers, '-' or '_', starting with a letter or number, up to 64 characters.\n\
              Usage: rtk init --agent hermes --profile <name|all>"
         );
     }
@@ -1483,10 +1485,18 @@ mod tests {
             "a/b",
             "a\\b",
             "../../etc",
+            "a.b",
+            "My Stuff",
+            "-leading-dash",
         ] {
             assert!(validate_profile_name(bad).is_err(), "should reject {bad:?}");
         }
-        for good in ["work", "openpic-merge-conflict-resolver", "a.b", "all"] {
+        for good in [
+            "work",
+            "openpic-merge-conflict-resolver",
+            "profile_1",
+            "all",
+        ] {
             assert!(
                 validate_profile_name(good).is_ok(),
                 "should accept {good:?}"
