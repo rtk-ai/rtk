@@ -1681,31 +1681,39 @@ fn prompt_telemetry_consent() -> Result<()> {
         return Ok(());
     }
 
-    eprintln!();
-    eprintln!("--- Telemetry ---");
-    eprintln!("RTK collects anonymous usage metrics once per day to improve filters.");
-    eprintln!();
-    eprintln!("  What:    command names (not arguments), token savings, OS, version");
-    eprintln!("  Why:     prioritize filter development for the most-used commands");
-    eprintln!("  Who:     RTK AI Labs, contact@rtk-ai.app");
-    eprintln!("  Rights:  disable anytime with `rtk telemetry disable`,");
-    eprintln!("           request erasure with `rtk telemetry forget`");
-    eprintln!("  Details: https://github.com/rtk-ai/rtk/blob/master/docs/TELEMETRY.md");
-    eprintln!();
+    let menu = crate::core::ask::interactive();
+    let explain = |line: &str| {
+        if menu {
+            println!("{line}");
+        } else {
+            eprintln!("{line}");
+        }
+    };
+    explain("");
+    explain("--- Telemetry ---");
+    explain("RTK collects anonymous usage metrics once per day to improve filters.");
+    explain("");
+    explain("  What:    command names (not arguments), token savings, OS, version");
+    explain("  Why:     prioritize filter development for the most-used commands");
+    explain("  Who:     RTK AI Labs, contact@rtk-ai.app");
+    explain("  Rights:  disable anytime with `rtk telemetry disable`,");
+    explain("           request erasure with `rtk telemetry forget`");
+    explain("  Details: https://github.com/rtk-ai/rtk/blob/master/docs/TELEMETRY.md");
+    explain("");
     if let (Some(answer), Some(date)) = (
         config.telemetry.consent_given,
         config.telemetry.consent_date.as_deref(),
     ) {
-        eprintln!(
+        explain(&format!(
             "You answered {} on {}. RTK asks again every {} months.",
             if answer { "Yes" } else { "No" },
             date.get(..10).unwrap_or(date),
             crate::core::telemetry_cmd::CONSENT_VALID_MONTHS
-        );
-        eprintln!();
+        ));
+        explain("");
     }
 
-    let accepted = if crate::core::ask::interactive() {
+    let accepted = if menu {
         crate::core::ask::confirm(
             "Enable anonymous telemetry?",
             "send the daily metrics described above",
@@ -1726,9 +1734,9 @@ fn prompt_telemetry_consent() -> Result<()> {
     save_telemetry_consent(accepted)?;
 
     if accepted {
-        eprintln!("  Telemetry enabled. Disable anytime: rtk telemetry disable");
+        explain("  Telemetry enabled. Disable anytime: rtk telemetry disable");
     } else {
-        eprintln!("  Telemetry disabled.");
+        explain("  Telemetry disabled.");
     }
 
     Ok(())
@@ -2397,7 +2405,6 @@ pub(super) fn resolve_claude_dir_from(
     )
 }
 
-/// Show current rtk configuration
 pub fn warn_if_rtk_missing(dry_run: bool) {
     if dry_run {
         return;
@@ -2432,6 +2439,7 @@ fn rtk_missing_warning() -> Option<String> {
     })
 }
 
+/// Show current rtk configuration
 pub fn show_config(codex: bool, omp: bool) -> Result<()> {
     if omp {
         return show_omp_config();
