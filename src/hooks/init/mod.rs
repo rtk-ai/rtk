@@ -717,9 +717,10 @@ pub(super) fn atomic_write(path: &Path, content: &str) -> Result<()> {
     write_via_temp(&target, content.as_bytes(), access.as_ref())
 }
 
-/// Write `content` to a temp file beside `target`, give it `access` (a new file's
-/// mode when there is none), and rename it over `target`.
-fn write_via_temp(target: &Path, content: &[u8], access: Option<&FileAccess>) -> Result<()> {
+fn create_atomic_temp(
+    target: &Path,
+    #[cfg_attr(not(unix), allow(unused_variables))] access: Option<&FileAccess>,
+) -> Result<tempfile::NamedTempFile> {
     let parent = target.parent().with_context(|| {
         format!(
             "Cannot write to {}: path has no parent directory",
@@ -730,7 +731,16 @@ fn write_via_temp(target: &Path, content: &[u8], access: Option<&FileAccess>) ->
     // Create temp file in same directory (ensures same filesystem for atomic rename).
     // Not with tempfile's own Windows file, marked temporary: clearing that mark
     // reopens the file by name, which the replaced file's DACL may not allow.
+    let filename = target
+        .file_name()
+        .context("Atomic write target has no filename")?
+        .to_string_lossy();
+    // Keep room for the prefix and random suffix when the target name already
+    // approaches the filesystem's filename limit.
+    let filename = &filename[..filename.floor_char_boundary(64)];
+    let prefix = format!(".rtk.{filename}.");
     let builder = &mut tempfile::Builder::new();
+    builder.prefix(&prefix);
     #[cfg(unix)]
     builder.permissions(FileAccess::temp_permissions(access.is_some()));
     #[cfg(unix)]
@@ -743,8 +753,13 @@ fn write_via_temp(target: &Path, content: &[u8], access: Option<&FileAccess>) ->
             .create_new(true)
             .open(path)
     });
-    let mut temp_file =
-        temp_file.with_context(|| format!("Failed to create temp file in {}", parent.display()))?;
+    temp_file.with_context(|| format!("Failed to create temp file in {}", parent.display()))
+}
+
+/// Write `content` to a temp file beside `target`, give it `access` (a new file's
+/// mode when there is none), and rename it over `target`.
+fn write_via_temp(target: &Path, content: &[u8], access: Option<&FileAccess>) -> Result<()> {
+    let mut temp_file = create_atomic_temp(target, access)?;
 
     let access_context = || format!("Failed to give {} its access", target.display());
     if let Some(access) = access {
@@ -3003,6 +3018,34 @@ level = "high"
     }
 
     // Tests for atomic_write()
+    #[test]
+    fn test_atomic_temp_name_identifies_its_target() {
+        let dir = TempDir::new().expect("create config directory");
+        let target = dir.path().join("rtk-rewrite.json");
+        let first = create_atomic_temp(&target, None).expect("create first temporary file");
+        let second = create_atomic_temp(&target, None).expect("create second temporary file");
+
+        for temp in [&first, &second] {
+            let name = temp.path().file_name().expect("temporary filename");
+            assert!(
+                name.to_string_lossy().starts_with(".rtk.rtk-rewrite.json."),
+                "{name:?}",
+            );
+            assert_eq!(temp.path().parent(), target.parent());
+        }
+        assert_ne!(first.path(), second.path());
+    }
+
+    #[test]
+    fn test_atomic_write_accepts_long_unicode_target_name() {
+        let dir = TempDir::new().expect("create config directory");
+        let name = format!("a{}.json", "界".repeat(80));
+        let target = dir.path().join(name);
+
+        atomic_write(&target, "content").expect("write config with long filename");
+        assert_eq!(fs::read_to_string(&target).expect("read config"), "content");
+    }
+
     #[test]
     fn test_atomic_write() {
         let temp = TempDir::new().unwrap();
