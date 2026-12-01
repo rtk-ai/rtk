@@ -717,7 +717,7 @@ fn resolve_atomic_target(path: &Path) -> PathBuf {
 /// leaves it wider.
 /// On Unix any other existing file is left owner-only, and a new file gets the
 /// mode `fs::write` would create it with.
-pub(super) fn atomic_write(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, content: &str) -> Result<()> {
     let target = resolve_atomic_target(path);
     let access = FileAccess::for_replaced(&target)
         .with_context(|| format!("Failed to read who can access {}", target.display()))?;

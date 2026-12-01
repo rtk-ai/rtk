@@ -1003,15 +1003,15 @@ fn add_pipeline(
             .is_some_and(|c| c == crate::core::pipeline_remote::content_digest(old));
         if !untouched {
             let backup = pipeline_config::backup_path(&dir, &name);
-            std::fs::rename(&dest, &backup)
-                .with_context(|| format!("move {} to {}", dest.display(), backup.display()))?;
+            std::fs::copy(&dest, &backup)
+                .with_context(|| format!("copy {} to {}", dest.display(), backup.display()))?;
             println!(
                 "your previous {name}.toml differs from what rtk installed; it is kept as {}",
                 backup.display()
             );
         }
     }
-    std::fs::write(&dest, &toml).with_context(|| format!("write {}", dest.display()))?;
+    crate::hooks::init::atomic_write(&dest, &toml)?;
     match &pin {
         Some((src, sha)) => {
             crate::core::pipeline_remote::record_install(&name, src, sha.as_deref(), &toml)
