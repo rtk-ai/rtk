@@ -17,7 +17,7 @@
 <p align="center">
   <a href="https://www.rtk-ai.app">Site</a> &bull;
   <a href="#instalacao">Instalar</a> &bull;
-  <a href="https://www.rtk-ai.app/guide/troubleshooting">Solução de problemas</a> &bull;
+  <a href="https://www.rtk-ai.app/docs/resources/troubleshooting/">Solução de problemas</a> &bull;
   <a href="docs/contributing/ARCHITECTURE.md">Arquitetura</a> &bull;
   <a href="https://discord.gg/RySmvNF5kF">Discord</a>
 </p>
@@ -81,7 +81,7 @@ A forma mais simples de instalar no Windows — um único comando, sem configura
 winget install rtk-ai.rtk
 ```
 
-### Instalação rápida (Linux/macOS)
+### Instalação rápida (Linux/macOS/Git for Windows)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | sh
