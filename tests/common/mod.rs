@@ -37,6 +37,7 @@ pub fn recall_store(path: &std::path::Path, version: i64, sql: &str) {
 pub fn rtk_command() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rtk"));
     scratch::isolate_rtk(&mut cmd);
+    scratch::put_binary_on_path(&mut cmd);
     cmd
 }
 

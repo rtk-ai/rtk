@@ -267,6 +267,7 @@ pub fn rtk_command() -> Command {
     // nosemgrep: dynamic-command-execution — rtk_bin's own build artefact, not a caller's program name
     let mut cmd = Command::new(bin);
     isolate_rtk_in(&mut cmd, &root());
+    scratch::put_binary_on_path(&mut cmd);
     cmd
 }
 
