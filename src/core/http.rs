@@ -25,6 +25,10 @@ use ureq::http::Uri;
 
 /// The longest a connection may take to open, whatever the request's own deadline.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(feature = "engine")]
+const DOWNLOAD_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(feature = "engine")]
+const DOWNLOAD_BODY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Abandons the whole exchange after `timeout` (ureq's `timeout_global`), and the
 /// connection after [`CONNECT_TIMEOUT`] if that comes first.
@@ -66,7 +70,7 @@ pub fn get_release_asset(url: &str) -> anyhow::Result<ureq::http::Response<ureq:
     use anyhow::Context;
     // nosemgrep: ureq-outside-telemetry -- inbound GET of the rtk-proxy release asset of this rtk's version, checked against that release's checksums.txt, only after the user said yes to the daemon
     let request = ureq::get(url);
-    connect_timeout(request, CONNECT_TIMEOUT)
+    download(request)
         .call()
         .with_context(|| format!("GET {url}"))
 }
@@ -76,7 +80,7 @@ pub fn get_download(url: &str) -> anyhow::Result<ureq::http::Response<ureq::Body
     use anyhow::Context;
     // nosemgrep: ureq-outside-telemetry -- inbound GET of a pipeline dependency's file, pinned by its sha256, only after the user said yes to installing it
     let request = ureq::get(url);
-    connect_timeout(request, CONNECT_TIMEOUT)
+    download(request)
         .call()
         .with_context(|| format!("GET {url}"))
 }
@@ -92,6 +96,20 @@ pub fn get_within(
     global_timeout(request, timeout)
         .call()
         .with_context(|| format!("GET {url}"))
+}
+
+#[cfg(feature = "engine")]
+fn download<B>(request: RequestBuilder<B>) -> RequestBuilder<B> {
+    let local = request.uri_ref().is_some_and(is_local);
+    skip_proxy_if_local(
+        request
+            .config()
+            .https_only(!local)
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_recv_response(Some(DOWNLOAD_RESPONSE_TIMEOUT))
+            .timeout_recv_body(Some(DOWNLOAD_BODY_TIMEOUT))
+            .build(),
+    )
 }
 
 /// Abandons the request if the connection takes longer than `timeout` (ureq's
