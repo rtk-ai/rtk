@@ -748,6 +748,21 @@ pub const RULES: &[RtkRule] = &[
         savings_pct: 75.0,
         ..RtkRule::DEFAULT
     },
+    RtkRule {
+        pattern: r"^((p?np(m|x)|p?npm\s+(exec|run|run-script)|npm\s+(rum|urn|x)|pnpm\s+dlx)\s+)?(?:netlify-cli\s+)?netlify(?:\s|$|[;|&()<>])",
+        rtk_cmd: "rtk netlify",
+        rewrite_prefixes: &["netlify"],
+        category: "Infra",
+        savings_pct: 70.0,
+        subcmd_savings: &[
+            ("deploy", 75.0),
+            ("logs", 60.0),
+            ("api", 70.0),
+            ("env", 50.0),
+            ("status", 40.0),
+        ],
+        ..RtkRule::DEFAULT
+    },
     // Bun/Deno
     RtkRule {
         pattern: r"^bun\s+(install|add|remove|test|build|run|pm\s+ls|pm|x)\b",
