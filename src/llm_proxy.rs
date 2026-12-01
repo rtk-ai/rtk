@@ -577,11 +577,20 @@ fn stale_notice_for(bin: &std::path::Path) -> Option<String> {
 
 #[cfg(feature = "engine")]
 fn stale_notice(theirs: &str, ours: &str) -> Option<String> {
-    (theirs != ours).then(|| {
+    older(theirs, ours).then(|| {
         format!(
-            "rtk-proxy {theirs} is not this rtk's version ({ours}); run `rtk init -g` to update it"
+            "rtk-proxy {theirs} is older than this rtk ({ours}); run `rtk init -g` to update it"
         )
     })
+}
+
+#[cfg(feature = "engine")]
+fn older(theirs: &str, ours: &str) -> bool {
+    use rtk_engine::pipeline::version_triple;
+    matches!(
+        (version_triple(theirs), version_triple(ours)),
+        (Some(theirs), Some(ours)) if theirs < ours
+    )
 }
 
 #[cfg(feature = "engine")]
@@ -597,10 +606,10 @@ fn version_note() {
     }
     let ours = crate::core::proxy_download::version();
     if let Some(theirs) = crate::core::proxy_download::reported_version(&bin)
-        && theirs != ours
+        && older(&theirs, ours)
     {
         eprintln!(
-            "note: rtk-proxy {theirs} ({}) is not this rtk's version ({ours}); update it the way you installed it",
+            "note: rtk-proxy {theirs} ({}) is older than this rtk ({ours}); update it the way you installed it",
             bin.display()
         );
     }
@@ -1216,10 +1225,13 @@ mod tests {
     /// with this `rtk`.
     #[cfg(feature = "engine")]
     #[test]
-    fn only_a_version_other_than_rtks_is_stale() {
+    fn only_a_version_older_than_rtks_is_stale() {
         assert_eq!(stale_notice("1.3.0", "1.3.0"), None);
+        assert_eq!(stale_notice("1.3.0", "0.49.0"), None);
+        assert_eq!(stale_notice("1.10.0", "1.9.2"), None);
+        assert_eq!(stale_notice("unknown", "1.3.0"), None);
         let notice = stale_notice("1.2.1", "1.3.0").expect("stale");
-        assert!(notice.starts_with("rtk-proxy 1.2.1 is not this rtk's version (1.3.0)"));
+        assert!(notice.starts_with("rtk-proxy 1.2.1 is older than this rtk (1.3.0)"));
         assert!(notice.ends_with("run `rtk init -g` to update it"));
     }
 

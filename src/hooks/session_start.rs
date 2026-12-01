@@ -417,7 +417,7 @@ mod tests {
             |_| panic!("a free port needs no setup check"),
             |_| Ok(()),
             || {
-                Some("rtk-proxy 1.2.1 is not this rtk's version (1.3.0); run `rtk init -g` to update it".to_string())
+                Some("rtk-proxy 1.2.1 is older than this rtk (1.3.0); run `rtk init -g` to update it".to_string())
             },
             Duration::from_millis(200),
         );

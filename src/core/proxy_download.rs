@@ -6,13 +6,18 @@
 use crate::core::{deps, http, user_dirs};
 use crate::llm_proxy::PROXY_BIN;
 use anyhow::{Context, Result};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const RELEASES: &str = "https://github.com/rtk-ai/rtk/releases/download";
 const MAX_ARCHIVE: u64 = 256 * 1024 * 1024;
 const MAX_CHECKSUMS: u64 = 1024 * 1024;
 const LICENSES: [&str; 2] = ["LICENSE", "LICENSE-ENGINE"];
+const WORK_PREFIX: &str = ".rtk-proxy-download-";
+const ABANDONED_AFTER: Duration = Duration::from_secs(60 * 60);
+const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -43,12 +48,35 @@ pub fn is_managed(bin: &Path) -> bool {
 }
 
 pub fn reported_version(bin: &Path) -> Option<String> {
+    reported_version_within(bin, VERSION_TIMEOUT)
+}
+
+fn reported_version_within(bin: &Path, timeout: Duration) -> Option<String> {
     // nosemgrep: dynamic-command-execution — the rtk-proxy rtk's own locator found, or the one it just verified against checksums.txt, run for --version only
-    let out = Command::new(bin).arg("--version").output().ok()?;
-    if !out.status.success() {
+    let mut child = Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let mut text = String::new();
+    child.stdout.take()?.read_to_string(&mut text).ok()?;
     let mut words = text.split_whitespace();
     if words.next()? != "rtk-proxy" {
         return None;
@@ -70,7 +98,8 @@ pub fn remove(dry_run: bool) -> Result<Vec<PathBuf>> {
     let Some(dir) = bin.parent() else {
         return Ok(Vec::new());
     };
-    let present: Vec<PathBuf> = std::iter::once(bin.clone())
+    let present: Vec<PathBuf> = [bin.clone(), replaced_copy(&bin)]
+        .into_iter()
         .chain(LICENSES.iter().map(|name| license_path(dir, name)))
         .filter(|file| file.is_file())
         .collect();
@@ -100,7 +129,8 @@ fn install_from(base: &str, version: &str, asset: &str, dest: &Path) -> Result<(
         .parent()
         .context("the rtk-proxy destination has no folder")?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let work = dir.join(format!(".rtk-proxy-download-{}", std::process::id()));
+    clear_abandoned_downloads(dir, ABANDONED_AFTER);
+    let work = dir.join(format!("{WORK_PREFIX}{}", std::process::id()));
     if work.exists() {
         std::fs::remove_dir_all(&work).with_context(|| format!("clear {}", work.display()))?;
     }
@@ -108,6 +138,25 @@ fn install_from(base: &str, version: &str, asset: &str, dest: &Path) -> Result<(
     let outcome = unpack_verified(&release, version, asset, &expected, &work, dest);
     let _ = std::fs::remove_dir_all(&work);
     outcome
+}
+
+fn clear_abandoned_downloads(dir: &Path, older_than: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let abandoned = entry.file_name().to_string_lossy().starts_with(WORK_PREFIX)
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age >= older_than);
+        if abandoned {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn unpack_verified(
@@ -127,6 +176,7 @@ fn unpack_verified(
         );
     }
     let status = Command::new("tar")
+        .arg("--no-same-owner")
         .arg("-xf")
         .arg(&archive)
         .arg("-C")
@@ -153,6 +203,7 @@ fn unpack_verified(
     let dir = dest
         .parent()
         .context("the rtk-proxy destination has no folder")?;
+    replace_binary(&unpacked, dest)?;
     for name in LICENSES {
         let from = work.join(name);
         if from.is_file() {
@@ -160,7 +211,27 @@ fn unpack_verified(
             std::fs::rename(&from, &to).with_context(|| format!("install {}", to.display()))?;
         }
     }
-    std::fs::rename(&unpacked, dest).with_context(|| format!("install {}", dest.display()))
+    Ok(())
+}
+
+fn replaced_copy(dest: &Path) -> PathBuf {
+    dest.with_extension("old")
+}
+
+fn replace_binary(new: &Path, dest: &Path) -> Result<()> {
+    if !cfg!(windows) || !dest.exists() {
+        return std::fs::rename(new, dest).with_context(|| format!("install {}", dest.display()));
+    }
+    let aside = replaced_copy(dest);
+    let _ = std::fs::remove_file(&aside);
+    std::fs::rename(dest, &aside)
+        .with_context(|| format!("move the running {} aside", dest.display()))?;
+    if let Err(e) = std::fs::rename(new, dest) {
+        let _ = std::fs::rename(&aside, dest);
+        return Err(e).with_context(|| format!("install {}", dest.display()));
+    }
+    let _ = std::fs::remove_file(&aside);
+    Ok(())
 }
 
 fn expected_sha256(sums: &str, asset: &str) -> Option<String> {
@@ -176,6 +247,23 @@ fn expected_sha256(sums: &str, asset: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_folder_an_interrupted_run_left_is_cleared() {
+        let tmp = crate::core::test_isolation::tempdir();
+        let left = tmp.path().join(format!("{WORK_PREFIX}4242"));
+        std::fs::create_dir_all(left.join("unpacked")).expect("left folder");
+        let other = tmp.path().join("rtk-proxy-LICENSE");
+        std::fs::write(&other, "license").expect("license");
+        clear_abandoned_downloads(tmp.path(), ABANDONED_AFTER);
+        assert!(
+            left.is_dir(),
+            "a recent folder may belong to a run in progress"
+        );
+        clear_abandoned_downloads(tmp.path(), Duration::ZERO);
+        assert!(!left.exists());
+        assert!(other.is_file());
+    }
 
     #[test]
     fn checksums_name_the_asset_they_hash() {
@@ -208,6 +296,26 @@ mod tests {
         use std::net::TcpListener;
 
         const ASSET: &str = "rtk-proxy-test.tar.gz";
+
+        #[test]
+        fn a_daemon_that_does_not_answer_its_version_reports_none() {
+            let tmp = crate::core::test_isolation::tempdir();
+            let bin = tmp.path().join(PROXY_BIN);
+            std::fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").expect("write stub daemon");
+            deps::make_executable(&bin).expect("make stub executable");
+            let started = Instant::now();
+            assert_eq!(
+                reported_version_within(&bin, Duration::from_millis(300)),
+                None
+            );
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::fs::write(&bin, "#!/bin/sh\necho \"rtk-proxy 9.9.9\"\n")
+                .expect("write stub daemon");
+            assert_eq!(
+                reported_version_within(&bin, Duration::from_secs(5)).as_deref(),
+                Some("9.9.9")
+            );
+        }
 
         fn archive(root: &Path, reports: &str) -> Vec<u8> {
             let src = root.join("src");
