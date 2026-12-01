@@ -20,6 +20,8 @@ RESET='\033[0m'
 TEST_TMPDIR=$(mktemp -d)
 TEST_STDOUT="$TEST_TMPDIR/stdout"
 TEST_STDERR="$TEST_TMPDIR/stderr"
+EXPECTED_EMPTY_OBJECT="$TEST_TMPDIR/expected-empty-object"
+printf '%s\n' '{}' >"$EXPECTED_EMPTY_OBJECT"
 trap 'rm -rf "$TEST_TMPDIR"' EXIT
 
 pass() {
@@ -99,7 +101,7 @@ assert_json_early_exit() {
 
   run_hook "$test_path" '{"tool_input":{"command":"git status"}}'
 
-  if [ "$LAST_RC" -eq 0 ] && [ "$LAST_STDOUT" = '{}' ] && printf '%s' "$LAST_STDERR" | grep -qF "$expected_warning"; then
+  if [ "$LAST_RC" -eq 0 ] && cmp -s "$EXPECTED_EMPTY_OBJECT" "$TEST_STDOUT" && printf '%s' "$LAST_STDERR" | grep -qF "$expected_warning"; then
     printf "  ${GREEN}PASS${RESET} %s ${DIM}→ {}${RESET}\n" "$description"
     PASS=$((PASS + 1))
   else
@@ -117,7 +119,7 @@ assert_empty_object() {
 
   run_hook "$VALID_PATH" "$input"
 
-  if [ "$LAST_RC" -eq 0 ] && [ "$LAST_STDOUT" = '{}' ]; then
+  if [ "$LAST_RC" -eq 0 ] && cmp -s "$EXPECTED_EMPTY_OBJECT" "$TEST_STDOUT"; then
     printf "  ${GREEN}PASS${RESET} %s ${DIM}→ {}${RESET}\n" "$description"
     PASS=$((PASS + 1))
   else
