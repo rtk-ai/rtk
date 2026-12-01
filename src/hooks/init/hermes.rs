@@ -287,8 +287,21 @@ fn run_hermes_mode_at(hermes_home: &Path, ctx: InitContext, raw_profiles: &[Stri
         plugin_dirs.push(hermes_profile_plugin_dir(hermes_home, profile_name));
     }
 
+    let mut completed: Vec<String> = Vec::new();
+
     for p_dir in &plugin_dirs {
-        write_hermes_plugin_files(p_dir, ctx)?;
+        if let Err(err) = write_hermes_plugin_files(p_dir, ctx) {
+            if completed.is_empty() {
+                return Err(err);
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "Partial install: already updated [{}]. Re-run `rtk init` or `--uninstall` to clean up.",
+                    completed.join(", ")
+                )
+            });
+        }
+        completed.push(format!("plugin {}", p_dir.display()));
     }
 
     let mut config_paths: Vec<(PathBuf, String)> = Vec::new();
@@ -302,7 +315,18 @@ fn run_hermes_mode_at(hermes_home: &Path, ctx: InitContext, raw_profiles: &[Stri
     }
 
     for (config_path, label) in &config_paths {
-        patch_hermes_config_file(config_path, ctx, label)?;
+        if let Err(err) = patch_hermes_config_file(config_path, ctx, label) {
+            if completed.is_empty() {
+                return Err(err);
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "Partial install: already updated [{}]. Re-run `rtk init` or `--uninstall` to clean up.",
+                    completed.join(", ")
+                )
+            });
+        }
+        completed.push(label.clone());
     }
 
     if dry_run {
