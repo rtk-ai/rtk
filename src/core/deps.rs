@@ -338,6 +338,9 @@ fn command_for(program: &Path) -> Result<Command> {
 fn install_into(name: &str, dir: &Path, def: &DependencyDef) -> Result<()> {
     let dir = dir.to_path_buf();
     for (file, text) in &def.files {
+        if !rtk_engine::pipeline::valid_file_name(file) {
+            anyhow::bail!("{file} is not a plain file name, so rtk does not write it");
+        }
         std::fs::write(dir.join(file), text).with_context(|| format!("write {file}"))?;
     }
     match &def.installer {
@@ -469,7 +472,7 @@ fn install_pip(dir: &Path, requirements: &[String], min_python: Option<&str>) ->
         None => "Python 3 was not found".to_string(),
     })?;
     let status = command_for(&python)?
-        .args(["-m", "venv", "venv"])
+        .args(["-I", "-m", "venv", "venv"])
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(open_log(dir)?)
@@ -494,6 +497,7 @@ fn install_pip(dir: &Path, requirements: &[String], min_python: Option<&str>) ->
     });
     let status = command_for(&venv_python)?
         .args([
+            "-I",
             "-m",
             "pip",
             "install",
@@ -558,6 +562,7 @@ fn install_binary(dir: &Path, url: &str, sha256: &str) -> Result<()> {
             .status()
     } else {
         Command::new("tar")
+            .arg("--no-same-owner")
             .arg("-xf")
             .arg(&file)
             .arg("-C")
@@ -656,8 +661,8 @@ pub fn start(name: &str) -> Result<Started> {
     command
         .args(launch_args(&found.dir, &found.def))
         .current_dir(&found.dir)
-        .env("PATH", path)
-        .envs(&found.def.env)
+        .env_clear()
+        .envs(service_env(std::env::vars_os(), &found.def, path))
         .stdin(Stdio::null())
         .stdout(log.try_clone().context("clone the service log")?)
         .stderr(log);
@@ -668,6 +673,72 @@ pub fn start(name: &str) -> Result<Started> {
     std::fs::write(found.dir.join(PID), format!("{}\n", child.id()))
         .context("record the service process")?;
     Ok(Started::Launched)
+}
+
+const SERVICE_ENV: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "ComSpec",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERNAME",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+];
+
+fn service_env(
+    agent: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    def: &DependencyDef,
+    path: std::ffi::OsString,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let kept = agent.filter(|(name, _)| {
+        name.to_str().is_some_and(|name| {
+            SERVICE_ENV.iter().any(|allowed| {
+                *allowed == name || (cfg!(windows) && allowed.eq_ignore_ascii_case(name))
+            })
+        })
+    });
+    let recipe = def
+        .env
+        .iter()
+        .map(|(name, value)| (name.into(), value.into()));
+    kept.chain(std::iter::once(("PATH".into(), path)))
+        .chain(recipe)
+        .collect()
 }
 
 fn resolve_program(found: &Installed) -> Result<(PathBuf, std::ffi::OsString)> {
@@ -1846,6 +1917,59 @@ mod tests {
             "{named:#?}"
         );
         assert!(!named.iter().any(|l| l.contains("not run")), "{named:#?}");
+    }
+
+    #[test]
+    fn a_service_gets_no_credential_from_the_agent_environment() {
+        let mut def = DependencyDef::default();
+        def.env.insert("PORT".to_string(), "41899".to_string());
+        def.env
+            .insert("HOME".to_string(), "/recipe/home".to_string());
+        let agent = [
+            ("ANTHROPIC_API_KEY", "sk-agent"),
+            ("GITHUB_TOKEN", "ghp-agent"),
+            ("HF_TOKEN", "hf-agent"),
+            ("PATH", "/agent/bin"),
+            ("HTTPS_PROXY", "http://proxy.corp:3128"),
+            ("HOME", "/home/me"),
+            ("LANG", "fr_FR.UTF-8"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()));
+        let env = service_env(agent, &def, "/svc/bin".into());
+        let seen: std::collections::HashMap<String, String> = env
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        for secret in ["ANTHROPIC_API_KEY", "GITHUB_TOKEN", "HF_TOKEN"] {
+            assert!(!seen.contains_key(secret), "{secret} reached the service");
+        }
+        assert_eq!(seen["HTTPS_PROXY"], "http://proxy.corp:3128");
+        assert_eq!(seen["LANG"], "fr_FR.UTF-8");
+        assert_eq!(seen["PATH"], "/svc/bin");
+        assert_eq!(seen["PORT"], "41899");
+        assert_eq!(seen["HOME"], "/recipe/home", "the recipe's own value wins");
+    }
+
+    #[test]
+    fn a_file_name_that_leaves_the_install_folder_is_not_written() {
+        let tmp = crate::core::test_isolation::tempdir();
+        let dir = tmp.path().join("dep");
+        std::fs::create_dir_all(&dir).expect("install folder");
+        let mut def = DependencyDef::default();
+        def.files
+            .insert("../escaped.mjs".to_string(), "console.log(1)".to_string());
+        let err = install_into("dep", &dir, &def).expect_err("refused");
+        assert!(
+            format!("{err:#}").contains("not a plain file name"),
+            "{err:#}"
+        );
+        assert!(!tmp.path().join("escaped.mjs").exists());
     }
 
     #[test]

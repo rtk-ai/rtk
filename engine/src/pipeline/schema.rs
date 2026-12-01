@@ -439,7 +439,7 @@ fn parse_pipeline_meta(parser: &mut Parser, value: &toml::Value, file: &mut Pipe
     }
 }
 
-fn version_triple(version: &str) -> Option<[u64; 3]> {
+pub fn version_triple(version: &str) -> Option<[u64; 3]> {
     let core = version
         .trim()
         .trim_start_matches('v')
@@ -1316,7 +1316,7 @@ fn valid_dependency_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
-fn valid_file_name(name: &str) -> bool {
+pub fn valid_file_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && !name.starts_with('.')
