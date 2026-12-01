@@ -9,7 +9,7 @@ use crate::hooks::constants::{
 use anyhow::{Context, Result};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::core::utils::{from_json_str, strip_leading_bom};
@@ -783,10 +783,58 @@ fn write_via_temp(target: &Path, content: &[u8], access: Option<&FileAccess>) ->
 /// `sync_all`, failing only when the content did not reach the disk: some network
 /// filesystems report a failed write only when it is synced. Any other failure,
 /// such as a filesystem that cannot sync, is no error.
-fn sync_to_disk(file: &fs::File) -> std::io::Result<()> {
-    match file.sync_all() {
-        Err(error) if lost_write(&error) => Err(error),
-        _ => Ok(()),
+fn sync_to_disk(file: &fs::File) -> io::Result<()> {
+    let result = file.sync_all();
+    #[cfg(target_vendor = "apple")]
+    {
+        finish_apple_sync(result, || plain_fsync(file))
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    result.or_else(ignore_unless_lost_write)
+}
+
+fn ignore_unless_lost_write(error: io::Error) -> io::Result<()> {
+    if lost_write(&error) {
+        Err(error)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(any(target_vendor = "apple", all(test, unix)))]
+fn finish_apple_sync(
+    full_sync: io::Result<()>,
+    mut fsync: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    use libc::{EINVAL, ENOSYS, ENOTSUP, ENOTTY, EOPNOTSUPP};
+    // F_FULLFSYNC takes no argument on this regular temp file. A volume can
+    // reject the command while still supporting ordinary fsync.
+    let unsupported = [ENOTSUP, EOPNOTSUPP, ENOTTY, EINVAL, ENOSYS];
+    if let Err(error) = &full_sync
+        && error
+            .raw_os_error()
+            .is_some_and(|code| unsupported.contains(&code))
+    {
+        loop {
+            match fsync() {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result.or_else(ignore_unless_lost_write),
+            }
+        }
+    }
+    full_sync.or_else(ignore_unless_lost_write)
+}
+
+#[cfg(any(target_vendor = "apple", all(test, unix)))]
+fn plain_fsync(file: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    #[allow(unsafe_code)]
+    // nosemgrep: unsafe-block — the borrowed File keeps the descriptor open for this call.
+    let status = unsafe { libc::fsync(file.as_raw_fd()) };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -4617,6 +4665,55 @@ level = "high"
         );
         assert_eq!(fs::read_to_string(&backup).expect("read backup"), "current");
         assert_eq!(fs::read_to_string(&path).expect("read file"), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apple_sync_skips_fallback_after_success_or_an_unrelated_error() {
+        let no_fallback = || panic!("unexpected fsync");
+        finish_apple_sync(Ok(()), no_fallback).unwrap();
+        finish_apple_sync(Err(io::Error::from_raw_os_error(libc::EPERM)), no_fallback).unwrap();
+        for code in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::ESTALE] {
+            let error = finish_apple_sync(Err(io::Error::from_raw_os_error(code)), no_fallback)
+                .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apple_sync_retries_an_interrupted_fsync_on_the_temp_file() {
+        use libc::{EINVAL, ENOSYS, ENOTSUP, ENOTTY, EOPNOTSUPP};
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"new settings").unwrap();
+        for code in [ENOTSUP, EOPNOTSUPP, ENOTTY, EINVAL, ENOSYS] {
+            let mut calls = 0;
+            finish_apple_sync(Err(io::Error::from_raw_os_error(code)), || {
+                calls += 1;
+                if calls == 1 {
+                    Err(io::Error::from_raw_os_error(libc::EINTR))
+                } else {
+                    plain_fsync(&file)
+                }
+            })
+            .unwrap();
+            assert_eq!(calls, 2, "full sync errno {code}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apple_sync_propagates_fallback_write_errors_and_excuses_unsupported_sync() {
+        use libc::{EDQUOT, EIO, ENOSPC, ENOTSUP, ESTALE};
+        let fallback_error = |code| {
+            finish_apple_sync(Err(io::Error::from_raw_os_error(ENOTSUP)), || {
+                Err(io::Error::from_raw_os_error(code))
+            })
+        };
+        for code in [ENOSPC, EIO, EDQUOT, ESTALE] {
+            assert_eq!(fallback_error(code).unwrap_err().raw_os_error(), Some(code));
+        }
+        fallback_error(ENOTSUP).unwrap();
     }
 
     #[test]
