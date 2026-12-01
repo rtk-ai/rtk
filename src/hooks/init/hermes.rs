@@ -228,68 +228,79 @@ fn unpatch_hermes_config_file(config_path: &Path, ctx: InitContext, label: &str)
     Ok(true)
 }
 
-fn run_hermes_mode_at(hermes_home: &Path, ctx: InitContext, raw_profiles: &[String]) -> Result<()> {
+struct HermesTargets {
+    use_all: bool,
+    named: Vec<String>,
+    include_default: bool,
+    profile_names: Vec<String>,
+}
+
+fn resolve_hermes_targets(
+    hermes_home: &Path,
+    raw_profiles: &[String],
+    usage_cmd: &str,
+) -> Result<HermesTargets> {
     let profiles = sanitize_profiles(raw_profiles);
     if !raw_profiles.is_empty() && profiles.is_empty() {
         anyhow::bail!(
-            "Hermes profile name cannot be empty.\nUsage: rtk init --agent hermes --profile <name|all>"
+            "Hermes profile name cannot be empty.\nUsage: {usage_cmd} --profile <name|all>"
         );
     }
 
-    // Resolve the full set of configs to patch.
     let use_all = profiles.iter().any(|p| p == PROFILE_ALL);
     let use_default_profile = profiles.iter().any(|p| p == PROFILE_DEFAULT);
-    let named: Vec<&str> = profiles
+    let named: Vec<String> = profiles
         .iter()
         .filter(|p| p.as_str() != PROFILE_ALL && p.as_str() != PROFILE_DEFAULT)
-        .map(String::as_str)
+        .cloned()
         .collect();
 
-    // Validate named profiles before writing anything.
     if !named.is_empty() {
-        validate_profiles(
-            hermes_home,
-            &named.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-        )?;
+        validate_profiles(hermes_home, &named)?;
     }
-
-    let InitContext { dry_run, .. } = ctx;
-
-    let target_profile_names: Vec<String> = if use_all {
-        list_hermes_profiles(hermes_home)?
-    } else {
-        named.iter().map(|s| s.to_string()).collect()
-    };
 
     let no_profiles_requested = profiles.is_empty();
     let include_default = no_profiles_requested || use_all || use_default_profile;
+    let profile_names = if use_all {
+        list_hermes_profiles(hermes_home)?
+    } else {
+        named.clone()
+    };
 
-    // Collect plugin directories to install.
+    Ok(HermesTargets {
+        use_all,
+        named,
+        include_default,
+        profile_names,
+    })
+}
+
+fn run_hermes_mode_at(hermes_home: &Path, ctx: InitContext, raw_profiles: &[String]) -> Result<()> {
+    let targets = resolve_hermes_targets(hermes_home, raw_profiles, "rtk init --agent hermes")?;
+    let InitContext { dry_run, .. } = ctx;
+
     let mut plugin_dirs: Vec<PathBuf> = Vec::new();
-    if include_default {
+    if targets.include_default {
         plugin_dirs.push(hermes_plugin_dir(hermes_home));
     }
-    for profile_name in &target_profile_names {
+    for profile_name in &targets.profile_names {
         plugin_dirs.push(hermes_profile_plugin_dir(hermes_home, profile_name));
     }
 
-    // Write plugin files to each plugin directory.
     for p_dir in &plugin_dirs {
         write_hermes_plugin_files(p_dir, ctx)?;
     }
 
-    // Collect config paths to patch.
     let mut config_paths: Vec<(PathBuf, String)> = Vec::new();
-    if include_default {
+    if targets.include_default {
         let default_config = hermes_home.join("config.yaml");
         config_paths.push((default_config, "Hermes default config".to_string()));
     }
-    for profile_name in &target_profile_names {
+    for profile_name in &targets.profile_names {
         let path = hermes_profile_dir(hermes_home, profile_name).join("config.yaml");
         config_paths.push((path, format!("Hermes profile '{profile_name}' config")));
     }
 
-    // Patch each config.
     for (config_path, label) in &config_paths {
         patch_hermes_config_file(config_path, ctx, label)?;
     }
@@ -305,15 +316,16 @@ fn run_hermes_mode_at(hermes_home: &Path, ctx: InitContext, raw_profiles: &[Stri
             println!("  {label}: {}", config_path.display());
         }
         println!("  Hermes will now rewrite terminal commands through rtk.");
-        if use_all {
+        if targets.use_all {
             println!("  Restart Hermes (all profiles). Test with: git status\n");
-        } else if named.len() == 1 {
+        } else if targets.named.len() == 1 {
             println!(
                 "  Restart Hermes profile '{}'. Test with: git status\n",
-                named[0]
+                targets.named[0]
             );
-        } else if named.len() > 1 {
-            let list = named
+        } else if targets.named.len() > 1 {
+            let list = targets
+                .named
                 .iter()
                 .map(|n| format!("'{n}'"))
                 .collect::<Vec<_>>()
@@ -358,45 +370,25 @@ fn uninstall_hermes_at(
     ctx: InitContext,
     raw_profiles: &[String],
 ) -> Result<Vec<String>> {
-    let profiles = sanitize_profiles(raw_profiles);
-    if !raw_profiles.is_empty() && profiles.is_empty() {
-        anyhow::bail!(
-            "Hermes profile name cannot be empty.\nUsage: rtk init --uninstall --agent hermes --profile <name|all>"
-        );
-    }
-
+    let targets = resolve_hermes_targets(
+        hermes_home,
+        raw_profiles,
+        "rtk init --uninstall --agent hermes",
+    )?;
     let InitContext {
         verbose, dry_run, ..
     } = ctx;
     let mut removed = Vec::new();
 
-    // Determine which configs to unpatch.
-    let use_all = profiles.iter().any(|p| p == PROFILE_ALL);
-    let use_default_profile = profiles.iter().any(|p| p == PROFILE_DEFAULT);
-    let named: Vec<&str> = profiles
-        .iter()
-        .filter(|p| p.as_str() != PROFILE_ALL && p.as_str() != PROFILE_DEFAULT)
-        .map(String::as_str)
-        .collect();
-
-    if !named.is_empty() {
-        validate_profiles(
-            hermes_home,
-            &named.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-        )?;
-    }
-
-    let no_profiles_requested = profiles.is_empty();
-    let include_default = no_profiles_requested || use_all || use_default_profile;
-
-    let target_profile_names: Vec<String> = if use_all || no_profiles_requested {
+    // When no --profile is given, also clean up any named profiles that have RTK installed.
+    let target_profile_names = if raw_profiles.is_empty() {
         list_hermes_profiles(hermes_home)?
     } else {
-        named.iter().map(|s| s.to_string()).collect()
+        targets.profile_names
     };
 
     let mut plugin_targets: Vec<(PathBuf, String)> = Vec::new();
-    if include_default {
+    if targets.include_default {
         plugin_targets.push((hermes_plugin_dir(hermes_home), "Hermes plugin".to_string()));
     }
     for profile_name in &target_profile_names {
@@ -427,7 +419,7 @@ fn uninstall_hermes_at(
     }
 
     let mut config_targets: Vec<(PathBuf, String)> = Vec::new();
-    if include_default {
+    if targets.include_default {
         config_targets.push((
             hermes_home.join("config.yaml"),
             "Hermes default config".to_string(),
@@ -1491,12 +1483,7 @@ mod tests {
         ] {
             assert!(validate_profile_name(bad).is_err(), "should reject {bad:?}");
         }
-        for good in [
-            "work",
-            "my-hyphenated-profile",
-            "profile_1",
-            "all",
-        ] {
+        for good in ["work", "my-hyphenated-profile", "profile_1", "all"] {
             assert!(
                 validate_profile_name(good).is_ok(),
                 "should accept {good:?}"
