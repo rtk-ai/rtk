@@ -1493,7 +1493,7 @@ mod tests {
         }
         for good in [
             "work",
-            "openpic-merge-conflict-resolver",
+            "my-hyphenated-profile",
             "profile_1",
             "all",
         ] {
