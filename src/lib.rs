@@ -834,14 +834,15 @@ enum Commands {
         args: Vec<OsString>,
     },
 
-    /// Recall output a filter elided, by content hash
+    /// Recall output a filter elided, by capture reference or legacy hash
     Recall {
-        /// Hash from a recovery hint (a unique prefix is enough)
+        /// Exact capture reference from a hint, or a legacy hash (unique prefix accepted)
+        #[arg(value_name = "REFERENCE")]
         hash: Option<String>,
-        /// Return the complete output, not just the missed part
+        /// Return all retained output
         #[arg(long)]
         full: bool,
-        /// Start from this 1-based line of the full output
+        /// Start from this 1-based line of the retained output
         #[arg(long)]
         from: Option<usize>,
         /// Return only the first N lines of the full output
