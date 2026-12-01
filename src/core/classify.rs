@@ -128,14 +128,7 @@ fn classify_batch(
     questions: &[(&str, &ClassifierDef)],
 ) -> Option<(BTreeMap<String, Answer>, (i64, i64))> {
     let url = upstream.base_url.as_deref()?;
-    let key = match upstream.api_key_env.as_deref() {
-        None => None,
-        Some(env) => match std::env::var(env) {
-            Ok(key) if !key.is_empty() => Some(key),
-            _ if is_local(url) => None,
-            _ => return None,
-        },
-    };
+    let key = credential(upstream, url)?;
     let head = questions
         .iter()
         .map(|(_, d)| d.input_chars.unwrap_or(DEFAULT_INPUT_CHARS))
@@ -162,6 +155,19 @@ fn classify_batch(
     };
     let json = http::read_json(&mut response).ok()?;
     Some((parse_answers(&json), usage_of(&json)))
+}
+
+fn credential(upstream: &UpstreamDef, url: &str) -> Option<Option<String>> {
+    let key = upstream
+        .api_key_env
+        .as_deref()
+        .and_then(|env| std::env::var(env).ok())
+        .filter(|key| !key.is_empty());
+    match key {
+        Some(key) => Some(Some(key)),
+        None if is_local(url) => Some(None),
+        None => None,
+    }
 }
 
 fn is_local(url: &str) -> bool {
@@ -472,6 +478,39 @@ mod tests {
             }
         );
         assert_eq!(answers["is_error"], Answer::Noul { value: 0.97 });
+    }
+
+    #[test]
+    fn only_a_local_upstream_is_called_without_a_key() {
+        let upstream = |url: &str, env: Option<&str>| UpstreamDef {
+            base_url: Some(url.to_string()),
+            api_key_env: env.map(str::to_string),
+            ..UpstreamDef::default()
+        };
+        let remote = "https://classifier.example.com/v1/systemone";
+        let local = "http://127.0.0.1:41733/v1/systemone";
+        temp_env::with_vars(
+            [
+                ("RTK_TEST_CREDENTIAL_SET", Some("sk-test")),
+                ("RTK_TEST_CREDENTIAL_UNSET", None),
+            ],
+            || {
+                assert_eq!(credential(&upstream(remote, None), remote), None);
+                assert_eq!(
+                    credential(&upstream(remote, Some("RTK_TEST_CREDENTIAL_UNSET")), remote),
+                    None
+                );
+                assert_eq!(
+                    credential(&upstream(remote, Some("RTK_TEST_CREDENTIAL_SET")), remote),
+                    Some(Some("sk-test".to_string()))
+                );
+                assert_eq!(credential(&upstream(local, None), local), Some(None));
+                assert_eq!(
+                    credential(&upstream(local, Some("RTK_TEST_CREDENTIAL_UNSET")), local),
+                    Some(None)
+                );
+            },
+        );
     }
 
     #[test]
