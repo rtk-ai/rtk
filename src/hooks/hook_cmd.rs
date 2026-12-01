@@ -971,6 +971,26 @@ fn is_supported_codex_permission_mode(v: &Value) -> bool {
     )
 }
 
+#[cfg(windows)]
+fn codex_winget_exe_lost_sandbox_access() -> bool {
+    // The hook runs as the interactive user. Resolve the WinGet link to inspect the file
+    // the sandbox would launch, including a replacement from a later upgrade.
+    let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) else {
+        return false;
+    };
+    if !exe.ancestors().any(|dir| {
+        dir.file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.split_once('_'))
+            .is_some_and(|(id, _)| id.eq_ignore_ascii_case("rtk-ai.rtk"))
+    }) {
+        return false;
+    }
+    ["CodexSandboxOffline", "CodexSandboxOnline"]
+        .iter()
+        .any(|name| crate::core::file_access::missing_directory_rx(&exe, name.as_ref()))
+}
+
 fn process_codex_payload(v: &Value) -> PayloadAction {
     if v.get("hook_event_name").and_then(Value::as_str) != Some(PRE_TOOL_USE_KEY)
         || !matches!(
@@ -1038,6 +1058,15 @@ fn process_codex_payload_from_decision(
             };
         }
     };
+
+    #[cfg(windows)]
+    if codex_winget_exe_lost_sandbox_access() {
+        return PayloadAction::Skip {
+            decision: HookOutcome::Defer,
+            reason: "skip:sandbox_executable_access",
+            cmd: cmd.to_string(),
+        };
+    }
 
     // Both AllowRewrite and AskRewrite require protocol-level allow: Codex
     // cannot accept updatedInput with ask or an omitted permissionDecision.
