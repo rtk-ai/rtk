@@ -247,6 +247,7 @@ struct Parser<'a> {
     raw: &'a str,
     diagnostics: Vec<Diagnostic>,
     unknown: Vec<usize>,
+    current: &'a str,
 }
 
 impl<'a> Parser<'a> {
@@ -267,6 +268,10 @@ impl<'a> Parser<'a> {
 }
 
 pub fn parse(text: &str, label: &str) -> ParseResult {
+    parse_as(text, label, RTK_VERSION)
+}
+
+fn parse_as(text: &str, label: &str, current: &str) -> ParseResult {
     let table: toml::Table = match toml::from_str(text) {
         Ok(table) => table,
         Err(e) => {
@@ -284,6 +289,7 @@ pub fn parse(text: &str, label: &str) -> ParseResult {
         raw: text,
         diagnostics: Vec::new(),
         unknown: Vec::new(),
+        current,
     };
     let mut file = PipelineFile {
         enabled: true,
@@ -363,7 +369,7 @@ pub fn parse(text: &str, label: &str) -> ParseResult {
     relax_unknown(
         &mut parser.diagnostics,
         &parser.unknown,
-        RTK_VERSION,
+        current,
         file.rtk_min.as_deref(),
     );
 
@@ -407,11 +413,12 @@ fn parse_pipeline_meta(parser: &mut Parser, value: &toml::Value, file: &mut Pipe
             "rtk_min" => match value.as_str().filter(|v| version_triple(v).is_some()) {
                 Some(min) => {
                     file.rtk_min = Some(min.to_string());
-                    if minimum_unmet(RTK_VERSION, min) {
+                    let current = parser.current;
+                    if minimum_unmet(current, min) {
                         let diag = parser.diag(
                             Code::W027,
                             format!(
-                                "this pipeline needs rtk {min} or newer and this rtk is {RTK_VERSION}: parts of it may not load or work"
+                                "this pipeline needs rtk {min} or newer and this rtk is {current}: parts of it may not load or work"
                             ),
                         );
                         diag.context = Some("[pipeline]".to_string());
@@ -2216,34 +2223,31 @@ mod rtk_min_tests {
     #[test]
     fn keys_from_a_newer_rtk_only_warn_when_the_file_says_so() {
         let text = "[pipeline]\nname = \"p\"\nrtk_min = \"9.0.0\"\n[future]\nx = 1\n[task.t]\nkind = \"digest\"\nsoon = true\n";
-        let mut parsed = parse(text, "p.toml");
-        let unknown: Vec<usize> = parsed
-            .diagnostics
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| matches!(d.code, Code::E001 | Code::E002))
-            .map(|(i, _)| i)
-            .collect();
-        assert_eq!(unknown.len(), 2, "{:#?}", parsed.diagnostics);
-
-        relax_unknown(&mut parsed.diagnostics, &unknown, "1.3.0", Some("9.0.0"));
-        for i in &unknown {
-            assert_eq!(parsed.diagnostics[*i].code, Code::W027);
-            assert!(
-                parsed.diagnostics[*i]
-                    .message
-                    .contains("written for rtk 9.0.0")
-            );
-        }
-
-        let mut parsed = parse(text, "p.toml");
-        relax_unknown(&mut parsed.diagnostics, &unknown, "1.3.0", Some("1.2.0"));
-        relax_unknown(&mut parsed.diagnostics, &unknown, "0.49.0", Some("9.0.0"));
-        assert!(
-            unknown
+        let unknown = |result: &ParseResult| {
+            result
+                .diagnostics
                 .iter()
-                .all(|i| matches!(parsed.diagnostics[*i].code, Code::E001 | Code::E002))
-        );
+                .filter(|d| matches!(d.code, Code::E001 | Code::E002))
+                .count()
+        };
+        let relaxed = |result: &ParseResult| {
+            result
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == Code::W027 && d.message.contains("written for rtk 9.0.0"))
+                .count()
+        };
+
+        let older_rtk = parse_as(text, "p.toml", "1.3.0");
+        assert_eq!(unknown(&older_rtk), 0, "{:#?}", older_rtk.diagnostics);
+        assert_eq!(relaxed(&older_rtk), 2, "{:#?}", older_rtk.diagnostics);
+
+        let dev_build = parse_as(text, "p.toml", "0.49.0");
+        assert_eq!(unknown(&dev_build), 2, "{:#?}", dev_build.diagnostics);
+        assert_eq!(relaxed(&dev_build), 0);
+
+        let not_newer = parse_as(&text.replace("9.0.0", "1.2.0"), "p.toml", "1.3.0");
+        assert_eq!(unknown(&not_newer), 2, "{:#?}", not_newer.diagnostics);
     }
 
     #[test]
