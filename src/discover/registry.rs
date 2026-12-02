@@ -708,8 +708,37 @@ pub fn cmd_has_rtk_disabled_prefix(cmd: &str) -> bool {
 pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
     let trimmed = cmd.trim();
     let mut pos = 0;
+    // A bare `env` word opens env's own argument grammar: after it, `-u`/`--unset`
+    // and their attached forms are part of the prefix, the word after a separate
+    // `-u`/`--unset` being the name to unset. Options whose effect a rewrite
+    // cannot preserve (`-i` clearing the environment, `-0`, `-S`, `-C`, `--`)
+    // are not consumed, so they defer exactly as before.
+    let mut env_open = false;
+    let mut unset_value = false;
     for word in env_words(trimmed) {
-        if !word.is_assignment() {
+        if unset_value {
+            // env reads whatever word follows `-u`/`--unset` as the name to
+            // unset, even one that spells a command.
+            unset_value = false;
+            pos = word.next;
+            continue;
+        }
+        let consumed = if word.is_assignment() {
+            if word.text == "env" {
+                env_open = true;
+            }
+            true
+        } else if env_open {
+            if word.text == "-u" || word.text == "--unset" {
+                unset_value = true;
+                true
+            } else {
+                is_attached_unset(word.text)
+            }
+        } else {
+            false
+        };
+        if !consumed {
             break;
         }
         // Where the command starts, not where the last assignment ends, so that
@@ -720,6 +749,13 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
         return ("", trimmed);
     }
     (&trimmed[..pos], trimmed[pos..].trim())
+}
+
+/// An `env` unset option with its value attached: `-uFOO` or `--unset=FOO`,
+/// which is how getopt reads them. `-uX` is `-u` with the value `X` even for a
+/// word like `-unique` (`-u` `nique`), so any `-u` with trailing bytes counts.
+fn is_attached_unset(word: &str) -> bool {
+    (word.starts_with("-u") && word.len() > 2) || word.starts_with("--unset=")
 }
 
 /// The command behind the first word of `cmd`, when that word is `env` or an
@@ -4160,6 +4196,103 @@ mod tests {
             rewrite_command_no_prefixes("GIT_SSH_COMMAND=ssh git push", &[]),
             Some("GIT_SSH_COMMAND=ssh rtk git push".into())
         );
+    }
+
+    // --- env -u/--unset prefix forms (#5322) ---
+    // `env` runs the command with the rest of the environment untouched, so
+    // inserting rtk behind the same arguments preserves the semantics exactly.
+
+    #[test]
+    fn test_rewrite_env_unset() {
+        assert_eq!(
+            rewrite_command_no_prefixes("env -u FOO cargo test", &[]),
+            Some("env -u FOO rtk cargo test".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_env_unset_long() {
+        assert_eq!(
+            rewrite_command_no_prefixes("env --unset FOO cargo test", &[]),
+            Some("env --unset FOO rtk cargo test".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_env_unset_long_equals() {
+        assert_eq!(
+            rewrite_command_no_prefixes("env --unset=FOO cargo test", &[]),
+            Some("env --unset=FOO rtk cargo test".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_env_unset_attached() {
+        assert_eq!(
+            rewrite_command_no_prefixes("env -uFOO cargo test", &[]),
+            Some("env -uFOO rtk cargo test".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_env_unset_after_assignment() {
+        assert_eq!(
+            rewrite_command_no_prefixes("env X=1 -u FOO cargo test", &[]),
+            Some("env X=1 -u FOO rtk cargo test".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_env_unset_repeated() {
+        assert_eq!(
+            rewrite_command_no_prefixes("env -u FOO -u BAR cargo test", &[]),
+            Some("env -u FOO -u BAR rtk cargo test".into())
+        );
+    }
+
+    /// `-u` reads the next word as the name to unset, whatever it is, and the
+    /// command is what follows it — env's own argv semantics.
+    #[test]
+    fn test_rewrite_env_unset_consumes_its_value() {
+        assert_eq!(
+            rewrite_command_no_prefixes("env -u cargo git status", &[]),
+            Some("env -u cargo rtk git status".into())
+        );
+    }
+
+    // Options whose effect rtk cannot preserve are left unrewritten:
+    // `env -i` clears the environment, so `rtk` itself may no longer resolve;
+    // `-0`, `-S`, `-C` and the rest change splitting or resolution in ways the
+    // prefix strip cannot model.
+    #[test]
+    fn test_no_rewrite_env_ignore_environment() {
+        assert_eq!(rewrite_command_no_prefixes("env -i cargo test", &[]), None);
+    }
+
+    #[test]
+    fn test_no_rewrite_env_null() {
+        assert_eq!(rewrite_command_no_prefixes("env -0 cargo test", &[]), None);
+    }
+
+    #[test]
+    fn test_no_rewrite_env_split_string() {
+        assert_eq!(
+            rewrite_command_no_prefixes("env -S '-u FOO' cargo test", &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn test_no_rewrite_env_chdir() {
+        assert_eq!(
+            rewrite_command_no_prefixes("env -C /tmp cargo test", &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn test_no_rewrite_env_unset_without_command() {
+        assert_eq!(rewrite_command_no_prefixes("env -u FOO", &[]), None);
     }
 
     #[test]
