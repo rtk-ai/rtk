@@ -38,6 +38,34 @@ fn text(bytes: &[u8]) -> String {
 }
 
 #[test]
+fn typecheck_runs_the_project_script_with_its_workspace_and_arguments() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fake_pnpm(
+        temp.path(),
+        r#"printf '<%s>\n' "$@"; echo 'script diagnostic' >&2; exit 17"#,
+    );
+    let output = run_rtk(
+        temp.path(),
+        &[
+            "pnpm",
+            "-r",
+            "--filter",
+            "@demo/app",
+            "typecheck",
+            "--",
+            "--filter",
+            "two words",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(17));
+    assert_eq!(
+        text(&output.stdout),
+        "<-r>\n<--filter=@demo/app>\n<typecheck>\n<-->\n<--filter>\n<two words>\n"
+    );
+    assert!(text(&output.stderr).contains("script diagnostic"));
+}
+
+#[test]
 fn install_failure_on_stdout_is_shown_filtered() {
     let temp = tempfile::tempdir().expect("tempdir");
     fake_pnpm(
