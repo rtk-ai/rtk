@@ -39,6 +39,7 @@ pub fn record_route(event: &Value, rule: &str) {
 
 pub fn observe(event: &Value) {
     if subagent_event(event)
+        && crate::core::pipeline_config::any_user_pipeline_files()
         && let Ok(tracker) = Tracker::new()
     {
         observe_in(&tracker, event);
