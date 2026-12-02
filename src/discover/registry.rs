@@ -712,14 +712,18 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
     // and their attached forms are part of the prefix, the word after a separate
     // `-u`/`--unset` being the name to unset. Options whose effect a rewrite
     // cannot preserve (`-i` clearing the environment, `-0`, `-S`, `-C`, `--`)
-    // are not consumed, so they defer exactly as before.
+    // are not consumed, so they defer exactly as before. Unsetting PATH defers
+    // for the same reason `-i` does: env would exec `rtk` with no PATH, and a
+    // binary outside the fallback `/bin:/usr/bin` no longer resolves.
     let mut env_open = false;
     let mut unset_value = false;
+    let mut unsets_path = false;
     for word in env_words(trimmed) {
         if unset_value {
             // env reads whatever word follows `-u`/`--unset` as the name to
             // unset, even one that spells a command.
             unset_value = false;
+            unsets_path = unsets_path || word.text == "PATH";
             pos = word.next;
             continue;
         }
@@ -733,7 +737,11 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
                 unset_value = true;
                 true
             } else {
-                is_attached_unset(word.text)
+                let attached = is_attached_unset(word.text);
+                if attached && attached_unset_name(word.text) == "PATH" {
+                    unsets_path = true;
+                }
+                attached
             }
         } else {
             false
@@ -745,7 +753,7 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
         // whoever puts the two back together need not know what separated them.
         pos = word.next;
     }
-    if pos == trimmed.len() {
+    if pos == trimmed.len() || unsets_path {
         return ("", trimmed);
     }
     (&trimmed[..pos], trimmed[pos..].trim())
@@ -756,6 +764,16 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
 /// word like `-unique` (`-u` `nique`), so any `-u` with trailing bytes counts.
 fn is_attached_unset(word: &str) -> bool {
     (word.starts_with("-u") && word.len() > 2) || word.starts_with("--unset=")
+}
+
+/// The name an attached unset option carries: `PATH` in `-uPATH` or
+/// `--unset=PATH`.
+fn attached_unset_name(word: &str) -> &str {
+    if let Some(rest) = word.strip_prefix("--unset=") {
+        rest
+    } else {
+        &word[2..]
+    }
 }
 
 /// The command behind the first word of `cmd`, when that word is `env` or an
@@ -4267,6 +4285,34 @@ mod tests {
     #[test]
     fn test_no_rewrite_env_ignore_environment() {
         assert_eq!(rewrite_command_no_prefixes("env -i cargo test", &[]), None);
+    }
+
+    /// `env -u PATH` leaves `rtk` as unresolvable as `env -i` does: env execs
+    /// the command with no PATH, and a binary outside the fallback
+    /// `/bin:/usr/bin` is gone, so the rewrite defers exactly as for `-i`.
+    /// Any other name is safe to unset behind the rewrite.
+    #[test]
+    fn test_no_rewrite_env_unset_path() {
+        assert_eq!(
+            rewrite_command_no_prefixes("env -u PATH cargo test", &[]),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("env --unset=PATH cargo test", &[]),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("env -uPATH cargo test", &[]),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("env -u FOO -u PATH cargo test", &[]),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("env -u PATHNAME cargo test", &[]),
+            Some("env -u PATHNAME rtk cargo test".into())
+        );
     }
 
     #[test]
