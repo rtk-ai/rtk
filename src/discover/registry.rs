@@ -4071,6 +4071,17 @@ mod tests {
             rewrite_command_no_prefixes("jj log", &[]),
             Some("rtk jj log".into())
         );
+        // #5132: diff-bearing `jj log` flags bypass the 30-line cap and stay unrewritten.
+        for cmd in [
+            "jj log -p -r 'all()'",
+            "jj log -s -r 'all()'",
+            "jj log --stat -r 'all()'",
+            "jj log --summary -r 'all()'",
+            "jj log --git",
+            "jj log --patch",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd:?}");
+        }
     }
 
     #[test]
