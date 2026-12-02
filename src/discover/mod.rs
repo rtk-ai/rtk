@@ -12,7 +12,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 
-use provider::{ClaudeProvider, SessionProvider};
+use provider::{ClaudeProvider, ScanScope, SessionProvider};
 use registry::{
     Classification, ExcludePattern, category_avg_tokens, classify_command, split_command_chain,
     strip_disabled_prefix_for_analytics,
@@ -20,7 +20,6 @@ use registry::{
 use report::{DiscoverReport, SupportedEntry, UnsupportedEntry};
 
 use crate::core::tracking::{HookDecisionRecord, Tracker};
-use crate::core::user_dirs;
 use crate::discover::registry::{is_rtk_disabled_word, prefix_contains_rtk_disabled};
 use crate::hooks::hook_check::{HookStatus, status as hook_status};
 use crate::hooks::permissions::{self, PermissionVerdict};
@@ -334,25 +333,8 @@ pub fn run(
 ) -> Result<()> {
     let provider = ClaudeProvider;
 
-    // Determine project filter
-    let scope = if all {
-        report::ScanScope::AllProjects
-    } else if let Some(p) = project {
-        report::ScanScope::ProjectFilter(p.to_string())
-    } else {
-        // Default: current working directory
-        let cwd = user_dirs::current_dir()?;
-        let cwd_str = cwd.to_string_lossy().to_string();
-        report::ScanScope::CurrentProject(ClaudeProvider::encode_project_path(&cwd_str))
-    };
-    let project_filter = match &scope {
-        report::ScanScope::AllProjects => None,
-        report::ScanScope::ProjectFilter(f) | report::ScanScope::CurrentProject(f) => {
-            Some(f.as_str())
-        }
-    };
-
-    let sessions = provider.discover_sessions(project_filter, Some(since_days))?;
+    let scope = ScanScope::from_options(project, all)?;
+    let sessions = provider.discover_sessions(&scope, Some(since_days))?;
 
     if verbose > 0 {
         eprintln!("Scanning {} session files...", sessions.len());
