@@ -14,7 +14,8 @@
 #
 # A. Laya, local (no key, no tokens, nothing leaves your machine)
 #    https://github.com/receptron/laya — an open-source Jev-compatible
-#    decision model on ONNX (requires ~1.7 GB of disk for its weights).
+#    decision model on ONNX (requires ~1.7 GB of disk for its weights,
+#    pinned to one Hugging Face commit and checked by sha256 before use).
 #    This file declares it under [dependency.laya] below: the pinned npm
 #    package plus a small server that speaks the systemone wire format.
 #    `rtk init -g` and `rtk pipeline add` ask before installing it, and rtk
@@ -68,7 +69,7 @@ timeout_secs = 4
 # 127.0.0.1:41733 with the server below, and it exits after 30 idle minutes.
 [dependency.laya]
 about     = "Laya, an open-source decision model the judge asks"
-needs     = "Node.js 20+, ~1.7 GB of model weights downloaded on first start (kept in ~/.cache/receptron-laya), ~2 GB of RAM while running"
+needs     = "Node.js 20+, ~1.7 GB of model weights downloaded on first start from one pinned Hugging Face commit and checked by sha256 (kept in ~/.cache/receptron-laya), ~2 GB of RAM while running"
 npm       = "@receptron/laya@0.2.0"
 integrity = "sha512-C7eBcUUj/S4Mn2ccQoqflZghEi9OPu6RBUbSjcbnuPbQQAWTVFGxDRoLyyP59hm2t4oF8JbE+dP0IaUE58XsJQ=="
 node      = 20
@@ -327,8 +328,24 @@ env       = { LAYA_PORT = "41733", LAYA_IDLE_SECS = "1800", ONNXRUNTIME_NODE_INS
 
 [dependency.laya.files]
 "server.mjs" = '''
+import { createHash } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
+import { copyFile, link, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { Laya } from "@receptron/laya";
+import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { Laya, defaultCacheDir } from "@receptron/laya";
+
+const REPO = "receptron/laya-onnx";
+const REVISION = "d42786bdff8a7550316339c5fbf8f46caa83ea1b";
+const BUNDLE = {
+  "laya.onnx": "a874eb254b58b0fcb1e7ad56fbb188c29d64e08c9a46b689433e1f52c66dba1e",
+  "laya.onnx.data": "487746363a8da57bcadb4345352997d22a0fb90d70aa22c6856668d023242aba",
+  "laya_config.json": "c4fab3dd16b6ffdb432ae99334c77fca31e1b4beb0b81be76ca45f707709706a",
+  "tokenizer/tokenizer.json": "6c8aaa9a542084f2457eab775d4eeb51f92a70c0fd9de28d5edb0ddec3c08d30",
+  "tokenizer/tokenizer_config.json": "50044de60daaa73df97d262e15a40d4faf0160e7d742df64b377877a1320dd12",
+};
 
 const PORT = Number(process.env.LAYA_PORT ?? 41733);
 const HOST = process.env.LAYA_HOST ?? "127.0.0.1";
@@ -343,7 +360,8 @@ const server = createServer((req, res) => {
     if (laya) return res.end("ok");
     const pct = state.total ? Math.floor((state.received / state.total) * 100) : 0;
     res.statusCode = 503;
-    return res.end(state.phase === "downloading" ? `downloading ${state.file} ${pct}%` : "loading the model");
+    if (state.phase === "downloading") return res.end(`downloading ${state.file} ${pct}%`);
+    return res.end(state.phase === "checking" ? "checking the model files" : "loading the model");
   }
   if (req.method !== "POST" || !req.url.startsWith("/v1/systemone")) {
     res.statusCode = 404;
@@ -385,20 +403,88 @@ server.on("error", (e) => {
 });
 server.listen(PORT, HOST, () => console.log(`laya: listening on ${HOST}:${PORT}/v1/systemone`));
 
-try {
-  laya = await Laya.load({
-    onProgress: ({ file, received, total }) => {
-      state.phase = "downloading";
-      state.file = file;
-      state.received = received;
-      state.total = total;
-      const pct = total ? Math.floor((received / total) * 100) : 0;
-      if (file !== logged.file || pct >= logged.pct + 10) {
-        logged = { file, pct };
-        console.log(`laya: downloading ${file} ${pct}%`);
-      }
-    },
+function progress(file, received, total) {
+  state.phase = "downloading";
+  state.file = file;
+  state.received = received;
+  state.total = total;
+  const pct = total ? Math.floor((received / total) * 100) : 0;
+  if (file !== logged.file || pct >= logged.pct + 10) {
+    logged = { file, pct };
+    console.log(`laya: downloading ${file} ${pct}%`);
+  }
+}
+
+async function sha256Of(file) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+async function matches(file, expected) {
+  return (await stat(file).catch(() => null)) !== null && (await sha256Of(file)) === expected;
+}
+
+async function download(name, dest, expected) {
+  const url = `https://huggingface.co/${REPO}/resolve/${REVISION}/${name}`;
+  const res = await fetch(url, { redirect: "follow" });
+  if (!res.ok || !res.body) throw new Error(`failed to download ${url}: ${res.status} ${res.statusText}`);
+  const total = Number(res.headers.get("content-length"));
+  const tmp = `${dest}.part-${process.pid}`;
+  const hash = createHash("sha256");
+  let received = 0;
+  const body = Readable.fromWeb(res.body);
+  body.on("data", (chunk) => {
+    hash.update(chunk);
+    received += chunk.length;
+    progress(name, received, Number.isFinite(total) ? total : 0);
   });
+  try {
+    await pipeline(body, createWriteStream(tmp));
+  } catch (e) {
+    await unlink(tmp).catch(() => undefined);
+    throw e;
+  }
+  const got = hash.digest("hex");
+  if (got !== expected) {
+    await unlink(tmp).catch(() => undefined);
+    throw new Error(`${name} does not match its pinned sha256 (expected ${expected}, got ${got})`);
+  }
+  await rename(tmp, dest);
+}
+
+async function pinnedBundle() {
+  const root = path.join(defaultCacheDir(), REPO.replace("/", "--"));
+  const dir = path.join(root, REVISION);
+  const record = path.join(dir, ".rtk-checked.json");
+  const checked = JSON.parse(await readFile(record, "utf8").catch(() => "{}"));
+  const known = (info) => `${info.size}:${info.mtimeMs}`;
+  state.phase = "checking";
+  for (const [name, expected] of Object.entries(BUNDLE)) {
+    const dest = path.join(dir, name);
+    await mkdir(path.dirname(dest), { recursive: true });
+    const info = await stat(dest).catch(() => null);
+    if (info && checked[name] === known(info)) continue;
+    if (info && (await sha256Of(dest)) === expected) {
+      checked[name] = known(info);
+      continue;
+    }
+    if (info) await unlink(dest);
+    const earlier = path.join(root, "main", name);
+    if (await matches(earlier, expected)) {
+      await link(earlier, dest).catch(() => copyFile(earlier, dest));
+    } else {
+      await download(name, dest, expected);
+    }
+    checked[name] = known(await stat(dest));
+  }
+  await writeFile(record, JSON.stringify(checked));
+  state.phase = "loading";
+  return dir;
+}
+
+try {
+  laya = await Laya.load({ modelDir: await pinnedBundle() });
 } catch (e) {
   console.error("laya: model failed to load", e);
   process.exit(1);

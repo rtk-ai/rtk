@@ -236,7 +236,7 @@ After that, nothing needs starting or stopping by hand:
 - `rtk pipeline status` shows each dependency: running, starting (with its progress), stopped, not installed, or not installable on this computer.
 - Dependencies stay installed when you switch pipelines, so switching back costs nothing; `rtk pipeline status` lists the unused ones. `rtk init -g --uninstall` stops and removes every dependency RTK installed. Data a dependency keeps elsewhere, such as Laya's model weights in `~/.cache/receptron-laya`, is not removed.
 
-The `laya-route.toml` example declares [Laya](https://github.com/receptron/laya), an open-source decision model (Node.js 20+, about 1.7 GB of weights, about 2 GB of RAM while running), this way.
+The `laya-route.toml` example declares [Laya](https://github.com/receptron/laya), an open-source decision model (Node.js 20+, about 1.7 GB of weights, about 2 GB of RAM while running), this way. Its server pins the weights to one Hugging Face commit and checks each file's sha256 before loading it.
 
 ```bash
 rtk pipeline add github:owner/repo              # a published repo (see `share publish`)
