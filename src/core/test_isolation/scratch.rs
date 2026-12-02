@@ -50,7 +50,13 @@ pub fn put_binary_on_path(cmd: &mut Command) {
     };
     let inherited = cmd
         .get_envs()
-        .find(|(name, _)| *name == "PATH")
+        .find(|(name, _)| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case("PATH")
+            } else {
+                *name == "PATH"
+            }
+        })
         .and_then(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
         .unwrap_or_default();
     if let Ok(path) =
