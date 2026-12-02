@@ -2077,9 +2077,11 @@ mod tests {
                 )
             })
             .collect();
-        for secret in ["ANTHROPIC_API_KEY", "GITHUB_TOKEN", "HF_TOKEN"] {
-            assert!(!seen.contains_key(secret), "{secret} reached the service");
-        }
+        let reached: Vec<&str> = ["ANTHROPIC_API_KEY", "GITHUB_TOKEN", "HF_TOKEN"]
+            .into_iter()
+            .filter(|name| seen.contains_key(*name))
+            .collect();
+        assert!(reached.is_empty(), "{reached:?} reached the service");
         assert_eq!(seen["HTTPS_PROXY"], "http://proxy.corp:3128");
         assert_eq!(seen["LANG"], "fr_FR.UTF-8");
         assert_eq!(seen["PATH"], "/svc/bin");
