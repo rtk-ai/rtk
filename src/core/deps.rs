@@ -810,19 +810,23 @@ fn resolve_program(found: &Installed) -> Result<(PathBuf, std::ffi::OsString)> {
         }
         anyhow::bail!("{program} was not found in {}", found.dir.display());
     }
-    let names: Vec<String> = if cfg!(windows) {
-        ["", ".exe", ".cmd", ".bat"]
-            .iter()
-            .map(|ext| format!("{program}{ext}"))
-            .collect()
-    } else {
-        vec![program.clone()]
-    };
+    let names = program_names(program);
     std::env::split_paths(&path)
         .flat_map(|d| names.iter().map(move |n| d.join(n)))
         .find(|candidate| candidate.is_file())
         .map(|candidate| (candidate, path.clone()))
         .with_context(|| format!("{program} was not found"))
+}
+
+fn program_names(program: &str) -> Vec<String> {
+    if cfg!(windows) {
+        ["", ".exe", ".cmd", ".bat"]
+            .iter()
+            .map(|ext| format!("{program}{ext}"))
+            .collect()
+    } else {
+        vec![program.to_string()]
+    }
 }
 
 fn local_arg(dir: &Path, arg: &str) -> Option<PathBuf> {
@@ -852,9 +856,10 @@ fn launch_args(dir: &Path, def: &DependencyDef) -> Vec<std::ffi::OsString> {
 fn local_paths(dir: &Path, def: &DependencyDef) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(program) = def.run.first() {
-        let found = if program.contains('/') {
+        let found = if program.contains('/') || program.contains('\\') {
             local_arg(dir, program)
         } else {
+            let names = program_names(program);
             [
                 dir.to_path_buf(),
                 dir.join("bin"),
@@ -862,7 +867,7 @@ fn local_paths(dir: &Path, def: &DependencyDef) -> Vec<PathBuf> {
                 dir.join("node_modules").join(".bin"),
             ]
             .into_iter()
-            .map(|d| d.join(program))
+            .flat_map(|d| names.iter().map(move |n| d.join(n)))
             .find(|candidate| candidate.is_file())
         };
         out.extend(found);
@@ -957,45 +962,76 @@ fn ours_running(dir: &Path, def: &DependencyDef) -> bool {
     read_pid(dir).is_some_and(|pid| runs(pid, dir, def))
 }
 
-#[cfg(unix)]
 fn runs(pid: u32, dir: &Path, def: &DependencyDef) -> bool {
     let anchors = local_paths(dir, def);
     if anchors.is_empty() {
         return false;
     }
-    let Ok(out) = crate::core::utils::resolved_command("ps")
+    command_line(pid).is_some_and(|line| {
+        anchors
+            .iter()
+            .any(|path| names_path(&line, &path.to_string_lossy()))
+    })
+}
+
+fn names_path(line: &str, path: &str) -> bool {
+    if cfg!(windows) {
+        line.to_lowercase().contains(&path.to_lowercase())
+    } else {
+        line.contains(path)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn command_line(pid: u32) -> Option<String> {
+    let out = crate::core::utils::resolved_command("ps")
         .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-    else {
-        return false;
-    };
-    let line = String::from_utf8_lossy(&out.stdout);
-    out.status.success()
-        && !line.contains("<defunct>")
-        && anchors
-            .iter()
-            .any(|path| line.contains(path.to_string_lossy().as_ref()))
+        .ok()?;
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !line.is_empty() && !line.contains("<defunct>")).then_some(line)
 }
 
 #[cfg(windows)]
-fn runs(pid: u32, _dir: &Path, _def: &DependencyDef) -> bool {
-    pid_alive(pid)
-}
-
-#[cfg(windows)]
-fn pid_alive(pid: u32) -> bool {
-    crate::core::utils::resolved_command("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .stdin(Stdio::null())
-        .output()
-        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\"")))
+pub(crate) fn command_line(pid: u32) -> Option<String> {
+    let line = windows_processes(&format!("ProcessId={pid}"))
+        .into_iter()
+        .find(|(found, _, _)| *found == pid)
+        .map(|(_, _, line)| line)?;
+    (!line.is_empty()).then_some(line)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn runs(_pid: u32, _dir: &Path, _def: &DependencyDef) -> bool {
-    false
+pub(crate) fn command_line(_pid: u32) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+fn windows_processes(filter: &str) -> Vec<(u32, String, String)> {
+    let script = format!(
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter '{}' | ForEach-Object {{ [string]$_.ProcessId + [char]9 + $_.ExecutablePath + [char]9 + $_.CommandLine }}",
+        filter.replace('\'', "''")
+    );
+    let Ok(out) = crate::core::utils::resolved_command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let pid = fields.next()?.trim().parse().ok()?;
+            let image = fields.next().unwrap_or_default().trim().to_string();
+            let command = fields.next().unwrap_or_default().trim().to_string();
+            Some((pid, image, command))
+        })
+        .collect()
 }
 
 #[cfg(unix)]
@@ -1895,6 +1931,19 @@ mod tests {
     }
 
     #[test]
+    fn a_recipe_that_runs_nothing_from_its_install_folder_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut def = recipe("anchor", "server.mjs");
+        def.run = vec!["npx".to_string(), "acme-judge".to_string()];
+        let error = anchored(tmp.path(), &def).expect_err("refused");
+        assert!(format!("{error:#}").contains("npx acme-judge"), "{error:#}");
+        def.run = vec!["node".to_string(), "server.mjs".to_string()];
+        assert!(anchored(tmp.path(), &def).is_err());
+        std::fs::write(tmp.path().join("server.mjs"), "1").expect("script");
+        assert!(anchored(tmp.path(), &def).is_ok());
+    }
+
+    #[test]
     fn launch_args_point_inside_the_install_folder() {
         let _guard = root_lock();
         let installed_dir = record("args-probe", &recipe("args-probe", "server.mjs"));
@@ -1959,19 +2008,6 @@ mod tests {
             "{named:#?}"
         );
         assert!(!named.iter().any(|l| l.contains("not run")), "{named:#?}");
-    }
-
-    #[test]
-    fn a_recipe_that_runs_nothing_from_its_install_folder_is_refused() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut def = recipe("anchor", "server.mjs");
-        def.run = vec!["npx".to_string(), "acme-judge".to_string()];
-        let error = anchored(tmp.path(), &def).expect_err("refused");
-        assert!(format!("{error:#}").contains("npx acme-judge"), "{error:#}");
-        def.run = vec!["node".to_string(), "server.mjs".to_string()];
-        assert!(anchored(tmp.path(), &def).is_err());
-        std::fs::write(tmp.path().join("server.mjs"), "1").expect("script");
-        assert!(anchored(tmp.path(), &def).is_ok());
     }
 
     #[test]
