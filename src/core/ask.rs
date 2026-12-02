@@ -356,6 +356,16 @@ pub(crate) fn pick_many(
         .map(|(label, _)| label.chars().count())
         .max()
         .unwrap_or(0);
+    let cols = terminal::size().map_or(0, |(cols, _)| cols);
+    let hints: Vec<String> = items
+        .iter()
+        .map(|(_, hint)| fit(hint, usize::from(cols).saturating_sub(width + 10)))
+        .collect();
+    let items: Vec<(&str, &str)> = items
+        .iter()
+        .zip(&hints)
+        .map(|((label, _), hint)| (*label, hint.as_str()))
+        .collect();
     let render = |idx: usize, chosen: &[bool]| -> Result<()> {
         let mut out = std::io::stdout();
         for (i, (label, hint)) in items.iter().enumerate() {
@@ -381,7 +391,11 @@ pub(crate) fn pick_many(
         write!(out, "{}\r\n", PICK_HINT.dimmed()).context("render menu")?;
         out.flush().context("flush menu")
     };
-    let lines = items.len() as u16 + 1;
+    let lines = items
+        .iter()
+        .map(|(_, hint)| screen_rows(width + 10 + hint.chars().count(), cols))
+        .sum::<u16>()
+        + screen_rows(PICK_HINT.chars().count(), cols);
     let mut idx = 0;
     let mut run = || -> Result<ManyStep> {
         render(idx, &chosen)?;
