@@ -157,7 +157,7 @@ fn run_menu(
     drop_pending_keys();
     let mut out = std::io::stdout();
     let mut idx = default.min(items.len() - 1);
-    let cols = terminal::size().map_or(0, |(cols, _)| cols);
+    let cols = columns();
     let hints: Vec<String> = items
         .iter()
         .map(|(label, hint)| {
@@ -246,6 +246,25 @@ fn screen_rows(width: usize, cols: u16) -> u16 {
         return 1;
     }
     u16::try_from(width.div_ceil(usize::from(cols)).max(1)).unwrap_or(u16::MAX)
+}
+
+fn columns() -> u16 {
+    stdout_columns()
+        .or_else(|| crossterm::terminal::size().ok().map(|(cols, _)| cols))
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn stdout_columns() -> Option<u16> {
+    rustix::termios::tcgetwinsize(std::io::stdout())
+        .ok()
+        .map(|size| size.ws_col)
+        .filter(|cols| *cols > 0)
+}
+
+#[cfg(not(unix))]
+fn stdout_columns() -> Option<u16> {
+    None
 }
 
 fn select_menu_plain(
@@ -356,7 +375,7 @@ pub(crate) fn pick_many(
         .map(|(label, _)| label.chars().count())
         .max()
         .unwrap_or(0);
-    let cols = terminal::size().map_or(0, |(cols, _)| cols);
+    let cols = columns();
     let hints: Vec<String> = items
         .iter()
         .map(|(_, hint)| fit(hint, usize::from(cols).saturating_sub(width + 10)))
