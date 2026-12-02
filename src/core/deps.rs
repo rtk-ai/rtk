@@ -374,6 +374,7 @@ fn install_into(name: &str, dir: &Path, def: &DependencyDef) -> Result<()> {
         }
         None => anyhow::bail!("no installer"),
     }
+    anchored(&dir, def)?;
     let marker = serde_json::json!({
         "name": name,
         "fingerprint": fingerprint(def),
@@ -381,6 +382,16 @@ fn install_into(name: &str, dir: &Path, def: &DependencyDef) -> Result<()> {
     });
     std::fs::write(dir.join(MARKER), format!("{marker}\n"))
         .with_context(|| format!("record the install of {name}"))?;
+    Ok(())
+}
+
+fn anchored(dir: &Path, def: &DependencyDef) -> Result<()> {
+    if local_paths(dir, def).is_empty() {
+        anyhow::bail!(
+            "its `run` ({}) names no program or file inside its install folder, so rtk could not tell its process apart from others to stop it",
+            def.run.join(" ")
+        );
+    }
     Ok(())
 }
 
@@ -838,7 +849,6 @@ fn launch_args(dir: &Path, def: &DependencyDef) -> Vec<std::ffi::OsString> {
         .collect()
 }
 
-#[cfg(unix)]
 fn local_paths(dir: &Path, def: &DependencyDef) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(program) = def.run.first() {
@@ -1949,6 +1959,19 @@ mod tests {
             "{named:#?}"
         );
         assert!(!named.iter().any(|l| l.contains("not run")), "{named:#?}");
+    }
+
+    #[test]
+    fn a_recipe_that_runs_nothing_from_its_install_folder_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut def = recipe("anchor", "server.mjs");
+        def.run = vec!["npx".to_string(), "acme-judge".to_string()];
+        let error = anchored(tmp.path(), &def).expect_err("refused");
+        assert!(format!("{error:#}").contains("npx acme-judge"), "{error:#}");
+        def.run = vec!["node".to_string(), "server.mjs".to_string()];
+        assert!(anchored(tmp.path(), &def).is_err());
+        std::fs::write(tmp.path().join("server.mjs"), "1").expect("script");
+        assert!(anchored(tmp.path(), &def).is_ok());
     }
 
     #[test]
