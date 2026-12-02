@@ -51,6 +51,9 @@ impl TokenFormatter for TestResult {
         // Always surface skipped/pending tests — hiding them lets coverage gaps
         // (test.skip / it.skip / xfail) accumulate invisibly.
         let mut summary = format!("PASS ({}) FAIL ({})", self.passed, self.failed);
+        if self.flaky > 0 {
+            summary.push_str(&format!(" FLAKY ({})", self.flaky));
+        }
         if self.skipped > 0 {
             summary.push_str(&format!(" skipped ({})", self.skipped));
         }
@@ -78,9 +81,14 @@ impl TokenFormatter for TestResult {
     }
 
     fn format_verbose(&self) -> String {
+        let flaky_part = if self.flaky > 0 {
+            format!(", {} flaky", self.flaky)
+        } else {
+            String::new()
+        };
         let mut lines = vec![format!(
-            "Tests: {} passed, {} failed, {} skipped (total: {})",
-            self.passed, self.failed, self.skipped, self.total
+            "Tests: {} passed, {} failed{}, {} skipped (total: {})",
+            self.passed, self.failed, flaky_part, self.skipped, self.total
         )];
 
         if !self.failures.is_empty() {
@@ -109,10 +117,16 @@ impl TokenFormatter for TestResult {
     }
 
     fn format_ultra(&self) -> String {
+        let flaky_part = if self.flaky > 0 {
+            format!(" [flaky]{}", self.flaky)
+        } else {
+            String::new()
+        };
         format!(
-            "[ok]{} [x]{} [skip]{} ({}ms)",
+            "[ok]{} [x]{}{} [skip]{} ({}ms)",
             self.passed,
             self.failed,
+            flaky_part,
             self.skipped,
             self.duration_ms.unwrap_or(0)
         )
@@ -224,6 +238,7 @@ mod tests {
             total: passed + failures.len(),
             passed,
             failed: failures.len(),
+            flaky: 0,
             skipped: 0,
             duration_ms: Some(1500),
             failures,

@@ -26,6 +26,8 @@ struct PlaywrightJsonOutput {
 struct PlaywrightStats {
     expected: usize,
     unexpected: usize,
+    #[serde(default)]
+    flaky: usize,
     skipped: usize,
     /// Duration in milliseconds (float in real Playwright output)
     #[serde(default)]
@@ -100,6 +102,7 @@ impl OutputParser for PlaywrightParser {
                     total,
                     passed: json.stats.expected,
                     failed: json.stats.unexpected,
+                    flaky: json.stats.flaky,
                     skipped: json.stats.skipped,
                     duration_ms: Some(json.stats.duration as u64),
                     failures,
@@ -174,6 +177,7 @@ fn extract_playwright_regex(output: &str) -> Option<TestResult> {
 
     let mut passed = 0;
     let mut failed = 0;
+    let mut flaky = 0;
     let mut skipped = 0;
 
     // Parse summary counts
@@ -182,6 +186,7 @@ fn extract_playwright_regex(output: &str) -> Option<TestResult> {
         match &caps[2] {
             "passed" => passed = count,
             "failed" => failed = count,
+            "flaky" => flaky = count,
             "skipped" => skipped = count,
             _ => {}
         }
@@ -200,12 +205,13 @@ fn extract_playwright_regex(output: &str) -> Option<TestResult> {
     });
 
     // Only return if we found valid data
-    let total = passed + failed + skipped;
+    let total = passed + failed + flaky + skipped;
     if total > 0 {
         Some(TestResult {
             total,
             passed,
             failed,
+            flaky,
             skipped,
             duration_ms,
             failures: extract_failures_regex(&clean_output),
@@ -291,17 +297,20 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     let mode = FormatMode::from_verbosity(verbose);
     let tier = parse_result.tier();
 
+    let mut has_flaky = false;
     let filtered = match parse_result {
         ParseResult::Full(data) => {
             if verbose > 0 {
                 eprintln!("playwright test (Tier 1: Full JSON parse)");
             }
+            has_flaky = data.flaky > 0;
             data.format(mode)
         }
         ParseResult::Degraded(data, warnings) => {
             if verbose > 0 {
                 emit_degradation_warning("playwright", &warnings.join(", "));
             }
+            has_flaky = data.flaky > 0;
             data.format(mode)
         }
         ParseResult::Passthrough(_) => {
@@ -314,7 +323,13 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
         }
     };
 
-    let hint = crate::core::tee::tee_and_hint(&raw, "playwright", result.exit_code);
+    let hint = crate::core::tee::tee_and_hint(&raw, "playwright", result.exit_code).or_else(|| {
+        if has_flaky {
+            crate::core::tee::force_tee_hint(&raw, "playwright")
+        } else {
+            None
+        }
+    });
     let shown = crate::core::runner::emit_guarded(&filtered, hint.as_deref(), &raw);
 
     let tracked = with_args("playwright", &display_args(args));
@@ -554,5 +569,74 @@ mod tests {
             shown.contains("[RTK:TEE]"),
             "tee hint must survive the guard"
         );
+    }
+
+    #[test]
+    fn test_playwright_parser_json_surfaces_flaky_count() {
+        let json = r#"{
+            "config": {},
+            "stats": {
+                "expected": 0,
+                "unexpected": 0,
+                "flaky": 1,
+                "skipped": 0,
+                "duration": 970.0
+            },
+            "suites": [
+                {
+                    "title": "tests/e2e/zz-flaky.spec.ts",
+                    "file": "tests/e2e/zz-flaky.spec.ts",
+                    "specs": [
+                        {
+                            "title": "flaky on first attempt",
+                            "ok": true,
+                            "tests": [
+                                {
+                                    "status": "flaky",
+                                    "results": [
+                                        {
+                                            "status": "failed",
+                                            "errors": [{ "message": "Error: intentional first-attempt failure" }]
+                                        },
+                                        {
+                                            "status": "passed",
+                                            "errors": []
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+
+        let parsed = PlaywrightParser::parse(json);
+        let ParseResult::Full(result) = parsed else {
+            panic!("expected Full parse");
+        };
+        assert_eq!(result.total, 1);
+        assert_eq!(result.passed, 0);
+        assert_eq!(result.failed, 0);
+        assert_eq!(result.flaky, 1);
+        assert!(
+            result
+                .format_compact()
+                .contains("PASS (0) FAIL (0) FLAKY (1)")
+        );
+        assert!(result.format_verbose().contains("1 flaky"));
+        assert!(result.format_ultra().contains("[flaky]1"));
+    }
+
+    #[test]
+    fn test_playwright_parser_regex_surfaces_flaky_count() {
+        let text = "  1 flaky\n    [chromium] › tests/e2e/zz-flaky.spec.ts:4:1 › flaky on first attempt (970ms)\n";
+        let parsed = PlaywrightParser::parse(text);
+        let ParseResult::Degraded(result, _) = parsed else {
+            panic!("expected Degraded parse");
+        };
+        assert_eq!(result.total, 1);
+        assert_eq!(result.flaky, 1);
+        assert!(result.format_compact().contains("FLAKY (1)"));
     }
 }
