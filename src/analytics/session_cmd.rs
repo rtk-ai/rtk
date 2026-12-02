@@ -1,9 +1,10 @@
 //! Compares RTK-routed vs raw commands in a coding session.
 
+use crate::core::tracking::Tracker;
 use crate::core::utils::format_tokens;
-use crate::discover::is_already_rtk;
 use crate::discover::provider::{ClaudeProvider, ExtractedCommand, SessionProvider};
-use crate::discover::registry::{Classification, classify_command, split_command_chain};
+use crate::discover::registry::split_command_chain;
+use crate::discover::{CoverageContext, SegmentOutcome, load_coverage_context};
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::PathBuf;
@@ -12,45 +13,40 @@ use std::path::PathBuf;
 struct SessionSummary {
     id: String,
     date: String,
-    total_cmds: usize,
-    rtk_cmds: usize,
-    output_tokens: usize,
+    counts: CommandCounts,
+}
+
+#[derive(Default)]
+struct CommandCounts {
+    total: usize,
+    rtk: usize,
+    estimated: usize,
+    output: usize,
 }
 
 impl SessionSummary {
     fn adoption_pct(&self) -> f64 {
-        if self.total_cmds == 0 {
+        if self.counts.total == 0 {
             return 0.0;
         }
-        self.rtk_cmds as f64 / self.total_cmds as f64 * 100.0
+        self.counts.rtk as f64 / self.counts.total as f64 * 100.0
     }
 }
 
-/// Count RTK-covered commands from extracted commands.
-/// A command is "covered" if it either:
-/// - is an explicit rtk invocation, excluding `rtk bypass` (see `is_already_rtk` —
-///   bypass deliberately runs the raw command unfiltered, so it must not count as
-///   adopted usage), or
-/// - would be rewritten by the hook (classify_command returns Supported)
-///
-/// Chained commands (e.g. "cd ./path && rtk ls") are split so each part
-/// is classified independently — matching the discover module's behavior.
-fn count_rtk_commands(cmds: &[ExtractedCommand]) -> (usize, usize, usize) {
-    let mut total: usize = 0;
-    let mut rtk: usize = 0;
-    for c in cmds {
-        let parts = split_command_chain(&c.command);
-        for part in &parts {
-            total += 1;
-            if is_already_rtk(part)
-                || matches!(classify_command(part), Classification::Supported { .. })
-            {
-                rtk += 1;
+/// Count the same logical segments and hook decisions that discover uses.
+fn count_rtk_commands(cmds: &[ExtractedCommand], coverage: &CoverageContext) -> CommandCounts {
+    let mut counts = CommandCounts::default();
+    for call in cmds {
+        counts.output += call.output_len.unwrap_or(0);
+        for part in split_command_chain(&call.command) {
+            counts.total += 1;
+            if let SegmentOutcome::Covered { estimated } = coverage.classify_segment(call, part) {
+                counts.rtk += 1;
+                counts.estimated += usize::from(estimated);
             }
         }
     }
-    let output: usize = cmds.iter().filter_map(|c| c.output_len).sum();
-    (total, rtk, output)
+    counts
 }
 
 fn progress_bar(pct: f64, width: usize) -> String {
@@ -59,7 +55,7 @@ fn progress_bar(pct: f64, width: usize) -> String {
     format!("{}{}", "@".repeat(filled), ".".repeat(empty))
 }
 
-pub fn run(_verbose: u8) -> Result<()> {
+pub fn run(verbose: u8) -> Result<()> {
     let provider = ClaudeProvider;
     let sessions = provider
         .discover_sessions(None, Some(30))
@@ -94,6 +90,7 @@ pub fn run(_verbose: u8) -> Result<()> {
     // Take top 10
     session_files.truncate(10);
 
+    let (coverage, _) = load_coverage_context(30, verbose, Tracker::open_hook_history());
     let mut summaries: Vec<SessionSummary> = Vec::new();
 
     for path in &session_files {
@@ -106,7 +103,7 @@ pub fn run(_verbose: u8) -> Result<()> {
             continue;
         }
 
-        let (total_cmds, rtk_cmds, output_tokens) = count_rtk_commands(&cmds);
+        let counts = count_rtk_commands(&cmds, &coverage);
 
         // Extract session ID from filename
         let id = path
@@ -136,9 +133,7 @@ pub fn run(_verbose: u8) -> Result<()> {
         summaries.push(SessionSummary {
             id: short_id.to_string(),
             date,
-            total_cmds,
-            rtk_cmds,
-            output_tokens,
+            counts,
         });
     }
 
@@ -159,22 +154,26 @@ pub fn run(_verbose: u8) -> Result<()> {
 
     let mut total_cmds = 0;
     let mut total_rtk = 0;
+    let mut estimated = 0;
 
     for s in &summaries {
         let pct = s.adoption_pct();
         let bar = progress_bar(pct, 5);
-        total_cmds += s.total_cmds;
-        total_rtk += s.rtk_cmds;
+        let prefix = if s.counts.estimated > 0 { "~" } else { "" };
+        let adoption = format!("{prefix}{pct:.0}%");
+        total_cmds += s.counts.total;
+        total_rtk += s.counts.rtk;
+        estimated += s.counts.estimated;
 
         println!(
-            "{:<12} {:<12} {:>5} {:>5} {:>8.0}% {:<7} {:>8}",
+            "{:<12} {:<12} {:>5} {:>5} {:>9} {:<7} {:>8}",
             s.id,
             s.date,
-            s.total_cmds,
-            s.rtk_cmds,
-            pct,
+            s.counts.total,
+            s.counts.rtk,
+            adoption,
             bar,
-            format_tokens(s.output_tokens),
+            format_tokens(s.counts.output),
         );
     }
 
@@ -186,6 +185,9 @@ pub fn run(_verbose: u8) -> Result<()> {
         0.0
     };
     println!("Average adoption: {:.0}%", avg_adoption);
+    if estimated > 0 {
+        println!("Estimated from current hook settings: {estimated} (no recorded hook decision).");
+    }
     println!("Tip: Run `rtk discover` to find missed RTK opportunities");
 
     Ok(())
@@ -210,6 +212,12 @@ mod tests {
         }
     }
 
+    // These fixtures model an installed hook and an empty decision history.
+    fn count_with_installed_hook(cmds: &[ExtractedCommand]) -> (usize, usize, usize) {
+        let counts = count_rtk_commands(cmds, &crate::discover::test_ctx(true));
+        (counts.total, counts.rtk, counts.output)
+    }
+
     // --- Progress bar ---
 
     #[test]
@@ -228,7 +236,7 @@ mod tests {
             make_cmd("rtk cargo test", Some(5000)),
             make_cmd("rtk git log -10", Some(800)),
         ];
-        let (total, rtk, output) = count_rtk_commands(&cmds);
+        let (total, rtk, output) = count_with_installed_hook(&cmds);
         assert_eq!(total, 3);
         assert_eq!(rtk, 3);
         assert_eq!(output, 6000);
@@ -237,13 +245,13 @@ mod tests {
     #[test]
     fn test_count_hook_rewritten_commands() {
         // Hook rewrites "git status" → "rtk git status" but JSONL logs the original.
-        // count_rtk_commands should detect these via classify_command.
+        // With the fixture hook installed and no recorded decision, discover estimates coverage.
         let cmds = vec![
             make_cmd("git status", Some(500)),
             make_cmd("cargo test", Some(3000)),
             make_cmd("echo hello", Some(100)),
         ];
-        let (total, rtk, output) = count_rtk_commands(&cmds);
+        let (total, rtk, output) = count_with_installed_hook(&cmds);
         assert_eq!(total, 3);
         // git status + cargo test are supported by RTK, echo is not
         assert_eq!(rtk, 2);
@@ -258,7 +266,7 @@ mod tests {
             make_cmd("rtk cargo test", Some(5000)), // explicit rtk
             make_cmd("echo hello", None),           // not supported
         ];
-        let (total, rtk, output) = count_rtk_commands(&cmds);
+        let (total, rtk, output) = count_with_installed_hook(&cmds);
         assert_eq!(total, 4);
         assert_eq!(rtk, 3); // rtk git status + git log + rtk cargo test
         assert_eq!(output, 6200);
@@ -271,7 +279,7 @@ mod tests {
             make_cmd("mkdir -p /tmp/foo", Some(10)),
             make_cmd("cd /tmp", Some(5)),
         ];
-        let (total, rtk, _) = count_rtk_commands(&cmds);
+        let (total, rtk, _) = count_with_installed_hook(&cmds);
         assert_eq!(total, 3);
         assert_eq!(rtk, 0);
     }
@@ -285,7 +293,7 @@ mod tests {
             make_cmd("rtk bypass git log -20", Some(2000)),
             make_cmd("rtk git status", Some(200)),
         ];
-        let (total, rtk, _) = count_rtk_commands(&cmds);
+        let (total, rtk, _) = count_with_installed_hook(&cmds);
         assert_eq!(total, 2);
         assert_eq!(rtk, 1, "only the explicit non-bypass rtk invocation counts");
     }
@@ -293,7 +301,7 @@ mod tests {
     #[test]
     fn test_count_empty_commands() {
         let cmds: Vec<ExtractedCommand> = vec![];
-        let (total, rtk, output) = count_rtk_commands(&cmds);
+        let (total, rtk, output) = count_with_installed_hook(&cmds);
         assert_eq!(total, 0);
         assert_eq!(rtk, 0);
         assert_eq!(output, 0);
@@ -306,7 +314,7 @@ mod tests {
         // "cd ./path && rtk ls" is one ExtractedCommand but two logical commands.
         // cd is ignored/unsupported, ls is supported → 1 out of 2 covered.
         let cmds = vec![make_cmd("cd ./your/app/path && rtk ls", Some(200))];
-        let (total, rtk, _) = count_rtk_commands(&cmds);
+        let (total, rtk, _) = count_with_installed_hook(&cmds);
         assert_eq!(total, 2, "chain should split into 2 commands");
         assert_eq!(rtk, 1, "only 'rtk ls' is RTK-covered");
     }
@@ -315,7 +323,7 @@ mod tests {
     fn test_count_chained_all_supported() {
         // Both parts are RTK-supported
         let cmds = vec![make_cmd("git status && git log -5", Some(500))];
-        let (total, rtk, _) = count_rtk_commands(&cmds);
+        let (total, rtk, _) = count_with_installed_hook(&cmds);
         assert_eq!(total, 2, "chain should split into 2 commands");
         assert_eq!(rtk, 2, "both git commands are RTK-covered");
     }
@@ -323,7 +331,7 @@ mod tests {
     #[test]
     fn test_count_chained_with_semicolon() {
         let cmds = vec![make_cmd("cd /tmp; git status; echo done", Some(100))];
-        let (total, rtk, _) = count_rtk_commands(&cmds);
+        let (total, rtk, _) = count_with_installed_hook(&cmds);
         assert_eq!(total, 3, "semicolon chain splits into 3 commands");
         assert_eq!(rtk, 1, "only git status is RTK-covered");
     }
@@ -332,7 +340,7 @@ mod tests {
     fn test_count_chained_no_false_inflation() {
         // Single command should still count as 1
         let cmds = vec![make_cmd("git status", Some(100))];
-        let (total, rtk, _) = count_rtk_commands(&cmds);
+        let (total, rtk, _) = count_with_installed_hook(&cmds);
         assert_eq!(total, 1);
         assert_eq!(rtk, 1);
     }
@@ -344,9 +352,7 @@ mod tests {
         let s = SessionSummary {
             id: "x".to_string(),
             date: "Today".to_string(),
-            total_cmds: 0,
-            rtk_cmds: 0,
-            output_tokens: 0,
+            counts: CommandCounts::default(),
         };
         assert_eq!(s.adoption_pct(), 0.0);
     }
@@ -356,9 +362,11 @@ mod tests {
         let s = SessionSummary {
             id: "x".to_string(),
             date: "Today".to_string(),
-            total_cmds: 20,
-            rtk_cmds: 15,
-            output_tokens: 0,
+            counts: CommandCounts {
+                total: 20,
+                rtk: 15,
+                ..CommandCounts::default()
+            },
         };
         assert_eq!(s.adoption_pct(), 75.0);
     }
@@ -385,7 +393,7 @@ mod tests {
         let provider = ClaudeProvider;
         let cmds = provider.extract_commands(tmp.path()).expect("parse JSONL");
 
-        let (total, rtk, _output) = count_rtk_commands(&cmds);
+        let (total, rtk, _output) = count_with_installed_hook(&cmds);
         assert_eq!(total, 3, "should find 3 Bash commands");
         // All 3 are RTK-covered: 2 explicit "rtk ..." + 1 hook-rewritten "git log"
         assert_eq!(rtk, 3, "all 3 commands should be RTK-covered");
@@ -409,7 +417,7 @@ mod tests {
         let provider = ClaudeProvider;
         let cmds = provider.extract_commands(tmp.path()).expect("parse JSONL");
 
-        let (total, rtk, _) = count_rtk_commands(&cmds);
+        let (total, rtk, _) = count_with_installed_hook(&cmds);
         assert_eq!(total, 1, "only Bash tool should be counted");
         assert_eq!(rtk, 1, "the one Bash command is rtk");
     }
@@ -451,7 +459,7 @@ mod tests {
         let cmds = provider.extract_commands(tmp.path()).expect("parse JSONL");
 
         assert_eq!(cmds.len(), 1, "one Bash tool call");
-        let (total, rtk, _) = count_rtk_commands(&cmds);
+        let (total, rtk, _) = count_with_installed_hook(&cmds);
         assert_eq!(total, 2, "chain splits into cd + rtk ls");
         assert_eq!(rtk, 1, "rtk ls is covered, cd is not");
     }
