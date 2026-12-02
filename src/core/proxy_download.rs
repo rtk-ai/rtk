@@ -480,16 +480,34 @@ mod tests {
     }
 
     #[cfg(unix)]
+    const STAND_IN: &str = "RTK_TEST_STAND_IN_DAEMON";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stand_in_daemon_runs_only_when_asked() {
+        if std::env::var_os(STAND_IN).is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn removing_rtk_proxy_stops_the_copy_that_runs() {
         let tmp = crate::core::test_isolation::tempdir();
         let bin = tmp.path().join("bin").join(PROXY_BIN);
         std::fs::create_dir_all(bin.parent().expect("bin folder")).expect("bin folder");
-        let sleep = which::which("sleep").expect("sleep");
-        std::os::unix::fs::symlink(&sleep, &bin).expect("link sleep");
+        let exe = std::env::current_exe().expect("the test executable");
+        std::os::unix::fs::symlink(&exe, &bin).expect("link the test executable");
+        let (_, module) = module_path!()
+            .split_once("::")
+            .expect("a module inside the crate");
         let mut daemon = deps::command_for(&bin)
             .expect("command")
-            .arg("30")
+            .arg("--exact")
+            .arg(format!("{module}::a_stand_in_daemon_runs_only_when_asked"))
+            .env(STAND_IN, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn");
         let started = Instant::now();

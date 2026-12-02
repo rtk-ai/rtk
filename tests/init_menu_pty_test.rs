@@ -18,6 +18,7 @@ const DOWN: &[u8] = b"\x1b[B";
 const SPACE: &[u8] = b" ";
 const ENTER: &[u8] = b"\r";
 const ESCAPE: &[u8] = b"\x1b";
+const STAND_IN: &str = "RTK_TEST_STAND_IN_DAEMON";
 
 struct Terminal {
     keys: File,
@@ -241,6 +242,13 @@ fn on_a_narrow_terminal_every_menu_row_fits_one_line() {
 }
 
 #[test]
+fn a_stand_in_daemon_runs_only_when_asked() {
+    if std::env::var_os(STAND_IN).is_some() {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+#[test]
 fn the_full_uninstall_stops_the_rtk_proxy_rtk_downloaded_and_removes_it() {
     let home = common::tempdir();
     let project = home_dirs(home.path());
@@ -251,14 +259,13 @@ fn the_full_uninstall_stops_the_rtk_proxy_rtk_downloaded_and_removes_it() {
     };
     let bin = data.join("rtk/bin/rtk-proxy");
     std::fs::create_dir_all(bin.parent().expect("bin folder")).expect("bin folder");
-    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
-        .into_iter()
-        .map(Path::new)
-        .find(|p| p.is_file())
-        .expect("sleep");
-    std::os::unix::fs::symlink(sleep, &bin).expect("stand-in daemon");
+    let exe = std::env::current_exe().expect("the test executable");
+    std::os::unix::fs::symlink(exe, &bin).expect("stand-in daemon");
     let mut daemon = common::native_command(bin.to_str().expect("utf-8 path"))
-        .arg("60")
+        .args(["--exact", "a_stand_in_daemon_runs_only_when_asked"])
+        .env(STAND_IN, "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .expect("start the stand-in daemon");
 
