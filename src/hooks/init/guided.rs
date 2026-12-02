@@ -83,9 +83,13 @@ impl InitTarget {
             | Self::Trae
             | Self::Pi
             | Self::Omp
-            | Self::Hermes
             | Self::Droid => true,
-            Self::Cursor | Self::Gemini | Self::OpenCode | Self::Windsurf | Self::Vibe => global,
+            Self::Cursor
+            | Self::Gemini
+            | Self::OpenCode
+            | Self::Windsurf
+            | Self::Vibe
+            | Self::Hermes => global,
             Self::Cline | Self::Kilocode | Self::Kimi => !global,
         }
     }
@@ -117,8 +121,27 @@ impl InitTarget {
     }
 
     fn detected(self) -> Option<PathBuf> {
-        self.config_dir().filter(|dir| dir.is_dir())
+        let dir = self.config_dir().filter(|dir| dir.is_dir())?;
+        if self == Self::Gemini && !holds_more_than_antigravity(&dir) {
+            return None;
+        }
+        Some(dir)
     }
+
+    fn note(self, global: bool) -> Option<&'static str> {
+        (self == Self::Windsurf && global).then_some("writes .windsurfrules in the current folder")
+    }
+}
+
+fn holds_more_than_antigravity(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            !matches!(
+                entry.file_name().to_str(),
+                Some("antigravity" | "config" | "GEMINI.md")
+            )
+        })
+    })
 }
 
 pub fn guided_allowed(explicit_agent: bool, patch_mode: PatchMode, dry_run: bool) -> bool {
@@ -147,12 +170,16 @@ pub fn run_guided(
 ) -> Result<i32> {
     let targets: Vec<InitTarget> = ALL.into_iter().filter(|t| t.supports(global)).collect();
     let found: Vec<Option<PathBuf>> = targets.iter().map(|t| t.detected()).collect();
-    let hints: Vec<String> = found
+    let hints: Vec<String> = targets
         .iter()
-        .map(|dir| {
-            dir.as_deref()
-                .map(|d| format!("detected ({})", tilde(d)))
-                .unwrap_or_default()
+        .zip(&found)
+        .map(|(target, dir)| {
+            let detected = dir.as_deref().map(|d| format!("detected ({})", tilde(d)));
+            [detected, target.note(global).map(str::to_string)]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("; ")
         })
         .collect();
     let items: Vec<(&str, &str)> = targets
@@ -714,7 +741,26 @@ mod tests {
         assert!(!InitTarget::Cursor.supports(false));
         assert!(!InitTarget::OpenCode.supports(false));
         assert!(!InitTarget::Windsurf.supports(false));
+        assert!(!InitTarget::Hermes.supports(false));
         assert!(InitTarget::Claude.supports(true) && InitTarget::Claude.supports(false));
+    }
+
+    #[test]
+    fn a_gemini_folder_holding_only_antigravity_files_is_not_gemini_cli() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(tmp.path().join("antigravity")).expect("antigravity");
+        std::fs::create_dir(tmp.path().join("config")).expect("config");
+        std::fs::write(tmp.path().join("GEMINI.md"), "rules").expect("rules");
+        assert!(!holds_more_than_antigravity(tmp.path()));
+        std::fs::write(tmp.path().join("settings.json"), "{}").expect("settings");
+        assert!(holds_more_than_antigravity(tmp.path()));
+    }
+
+    #[test]
+    fn windsurf_says_where_a_global_run_writes() {
+        assert!(InitTarget::Windsurf.note(true).is_some());
+        assert!(InitTarget::Windsurf.note(false).is_none());
+        assert!(InitTarget::Claude.note(true).is_none());
     }
 
     #[test]
