@@ -246,6 +246,7 @@ struct Parser<'a> {
     label: &'a str,
     raw: &'a str,
     diagnostics: Vec<Diagnostic>,
+    unknown: Vec<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -282,6 +283,7 @@ pub fn parse(text: &str, label: &str) -> ParseResult {
         label,
         raw: text,
         diagnostics: Vec::new(),
+        unknown: Vec::new(),
     };
     let mut file = PipelineFile {
         enabled: true,
@@ -354,9 +356,16 @@ pub fn parse(text: &str, label: &str) -> ParseResult {
                     .map(|n| format!("did you mean `{n}`?"));
                 let diag = parser.diag(Code::E001, format!("unknown section `[{other}]`"));
                 diag.hint = hint;
+                parser.unknown.push(parser.diagnostics.len() - 1);
             }
         }
     }
+    relax_unknown(
+        &mut parser.diagnostics,
+        &parser.unknown,
+        RTK_VERSION,
+        file.rtk_min.as_deref(),
+    );
 
     ParseResult {
         file: Some(file),
@@ -467,6 +476,30 @@ fn unknown_key(parser: &mut Parser, key: &str, known: &[&str], context: &str) {
     let hint = did_you_mean(key, known.iter().copied()).map(|n| format!("did you mean `{n}`?"));
     let diag = parser.diag(Code::E002, format!("unknown key `{key}` on {context}"));
     diag.hint = hint;
+    parser.unknown.push(parser.diagnostics.len() - 1);
+}
+
+fn relax_unknown(
+    diagnostics: &mut [Diagnostic],
+    unknown: &[usize],
+    current: &str,
+    min: Option<&str>,
+) {
+    let Some(min) = min.filter(|min| minimum_unmet(current, min)) else {
+        return;
+    };
+    for (_, diag) in diagnostics
+        .iter_mut()
+        .enumerate()
+        .filter(|(i, _)| unknown.contains(i))
+    {
+        diag.code = Code::W027;
+        diag.message = format!(
+            "{}: the file is written for rtk {min}, so this rtk {current} ignores it",
+            diag.message
+        );
+        diag.hint = Some("update rtk; the file still loads".to_string());
+    }
 }
 
 fn parse_site(parser: &mut Parser, site: SiteKind, value: &toml::Value, file: &mut PipelineFile) {
@@ -646,6 +679,7 @@ fn parse_rule(
                 diag.line = line;
                 diag.context = Some(diag_context);
                 diag.hint = hint;
+                parser.unknown.push(parser.diagnostics.len() - 1);
             }
         }
     }
@@ -2177,6 +2211,39 @@ mod rtk_min_tests {
         let codes: Vec<Code> = parsed.diagnostics.iter().map(|d| d.code).collect();
         assert_eq!(codes, [Code::W027]);
         assert!(parsed.file.expect("still loads").rtk_min.is_none());
+    }
+
+    #[test]
+    fn keys_from_a_newer_rtk_only_warn_when_the_file_says_so() {
+        let text = "[pipeline]\nname = \"p\"\nrtk_min = \"9.0.0\"\n[future]\nx = 1\n[task.t]\nkind = \"digest\"\nsoon = true\n";
+        let mut parsed = parse(text, "p.toml");
+        let unknown: Vec<usize> = parsed
+            .diagnostics
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| matches!(d.code, Code::E001 | Code::E002))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(unknown.len(), 2, "{:#?}", parsed.diagnostics);
+
+        relax_unknown(&mut parsed.diagnostics, &unknown, "1.3.0", Some("9.0.0"));
+        for i in &unknown {
+            assert_eq!(parsed.diagnostics[*i].code, Code::W027);
+            assert!(
+                parsed.diagnostics[*i]
+                    .message
+                    .contains("written for rtk 9.0.0")
+            );
+        }
+
+        let mut parsed = parse(text, "p.toml");
+        relax_unknown(&mut parsed.diagnostics, &unknown, "1.3.0", Some("1.2.0"));
+        relax_unknown(&mut parsed.diagnostics, &unknown, "0.49.0", Some("9.0.0"));
+        assert!(
+            unknown
+                .iter()
+                .all(|i| matches!(parsed.diagnostics[*i].code, Code::E001 | Code::E002))
+        );
     }
 
     #[test]
