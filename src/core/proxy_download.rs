@@ -91,14 +91,41 @@ pub fn install() -> Result<PathBuf> {
     Ok(dest)
 }
 
-pub fn remove(dry_run: bool) -> Result<Vec<PathBuf>> {
+pub fn remove(dry_run: bool) -> Result<Vec<String>> {
     let Some(bin) = managed_binary() else {
         return Ok(Vec::new());
     };
+    remove_from(&bin, service_definition().as_deref(), dry_run)
+}
+
+fn remove_from(bin: &Path, definition: Option<&Path>, dry_run: bool) -> Result<Vec<String>> {
     let Some(dir) = bin.parent() else {
         return Ok(Vec::new());
     };
-    let present: Vec<PathBuf> = [bin.clone(), replaced_copy(&bin)]
+    let mut done = Vec::new();
+    if bin.is_file()
+        && let Some(service) = service_running(bin, definition)
+    {
+        if !dry_run {
+            uninstall_service(bin)?;
+        }
+        done.push(format!(
+            "rtk-proxy background service: removed {service} (it ran the copy rtk downloaded)"
+        ));
+    }
+    let copies = [bin.to_path_buf(), replaced_copy(bin)];
+    let running: Vec<u32> = copies
+        .iter()
+        .filter(|copy| copy.is_file())
+        .flat_map(|copy| deps::processes_running(copy))
+        .collect();
+    if !running.is_empty() {
+        if !dry_run {
+            stop_processes(&copies, &running)?;
+        }
+        done.push("rtk-proxy downloaded by rtk: stopped the running daemon".to_string());
+    }
+    let present: Vec<PathBuf> = copies
         .into_iter()
         .chain(LICENSES.iter().map(|name| license_path(dir, name)))
         .filter(|file| file.is_file())
@@ -109,7 +136,125 @@ pub fn remove(dry_run: bool) -> Result<Vec<PathBuf>> {
         }
         let _ = std::fs::remove_dir(dir);
     }
-    Ok(present)
+    done.extend(
+        present
+            .iter()
+            .map(|file| format!("rtk-proxy downloaded by rtk: removed {}", file.display())),
+    );
+    Ok(done)
+}
+
+#[cfg(target_os = "macos")]
+fn service_definition() -> Option<PathBuf> {
+    user_dirs::home().map(|home| {
+        home.join("Library")
+            .join("LaunchAgents")
+            .join("app.rtk-ai.rtk-proxy.plist")
+    })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn service_definition() -> Option<PathBuf> {
+    user_dirs::config()
+        .and_then(|rtk| rtk.parent().map(Path::to_path_buf))
+        .map(|config| {
+            config
+                .join("systemd")
+                .join("user")
+                .join("rtk-proxy.service")
+        })
+}
+
+#[cfg(not(unix))]
+fn service_definition() -> Option<PathBuf> {
+    None
+}
+
+fn service_running(bin: &Path, definition: Option<&Path>) -> Option<String> {
+    let wanted = bin.to_string_lossy();
+    match definition {
+        Some(file) => std::fs::read_to_string(file)
+            .is_ok_and(|text| text.contains(wanted.as_ref()))
+            .then(|| file.display().to_string()),
+        None => scheduled_task_runs(&wanted).then(|| "its Task Scheduler task".to_string()),
+    }
+}
+
+#[cfg(windows)]
+fn scheduled_task_runs(bin: &str) -> bool {
+    let Ok(out) = crate::core::utils::resolved_command("schtasks")
+        .args(["/Query", "/XML"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let text = match out.stdout.as_slice() {
+        [0xFF, 0xFE, rest @ ..] => {
+            let units: Vec<u16> = rest
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        bytes => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    text.to_lowercase().contains(&bin.to_lowercase())
+}
+
+#[cfg(not(windows))]
+fn scheduled_task_runs(_bin: &str) -> bool {
+    false
+}
+
+fn uninstall_service(bin: &Path) -> Result<()> {
+    let out = deps::command_for(bin)?
+        .args(["service", "uninstall"])
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("run {} service uninstall", bin.display()))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "`{} service uninstall` failed, so its background service still points at it: {}",
+            bin.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn stop_processes(copies: &[PathBuf], running: &[u32]) -> Result<()> {
+    let still = || -> Vec<u32> {
+        copies
+            .iter()
+            .flat_map(|copy| deps::processes_running(copy))
+            .filter(|pid| running.contains(pid))
+            .collect()
+    };
+    for (force, wait) in [
+        (false, Duration::from_secs(5)),
+        (true, Duration::from_secs(2)),
+    ] {
+        for pid in still() {
+            deps::terminate(pid, force);
+        }
+        let deadline = Instant::now() + wait;
+        while !still().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if still().is_empty() {
+            return Ok(());
+        }
+    }
+    anyhow::bail!(
+        "the rtk-proxy rtk downloaded is still running (process {}), so it was not removed",
+        still()
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 fn license_path(dir: &Path, name: &str) -> PathBuf {
@@ -285,6 +430,83 @@ mod tests {
             None
         );
         assert_eq!(expected_sha256(&sums, "rtk-proxy-riscv.tar.gz"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_rtk_proxy_first_removes_the_service_that_runs_it() {
+        let tmp = crate::core::test_isolation::tempdir();
+        let bin = tmp.path().join("bin").join(PROXY_BIN);
+        std::fs::create_dir_all(bin.parent().expect("bin folder")).expect("bin folder");
+        let definition = tmp.path().join("rtk-proxy.service");
+        let marker = tmp.path().join("uninstalled");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nif [ \"$1 $2\" = \"service uninstall\" ]; then rm -f '{}'; : > '{}'; fi\n",
+                definition.display(),
+                marker.display()
+            ),
+        )
+        .expect("stub");
+        deps::make_executable(&bin).expect("executable");
+        std::fs::write(&definition, format!("ExecStart={} start\n", bin.display()))
+            .expect("definition");
+
+        let planned = remove_from(&bin, Some(&definition), true).expect("dry run");
+        assert!(planned[0].starts_with("rtk-proxy background service: removed"));
+        assert!(definition.is_file() && bin.is_file() && !marker.exists());
+
+        remove_from(&bin, Some(&definition), false).expect("remove");
+        assert!(marker.is_file());
+        assert!(!definition.exists());
+        assert!(!bin.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_service_that_runs_another_rtk_proxy_is_left_alone() {
+        let tmp = crate::core::test_isolation::tempdir();
+        let bin = tmp.path().join("bin").join(PROXY_BIN);
+        std::fs::create_dir_all(bin.parent().expect("bin folder")).expect("bin folder");
+        std::fs::write(&bin, "#!/bin/sh\nexit 1\n").expect("stub");
+        let definition = tmp.path().join("rtk-proxy.service");
+        std::fs::write(&definition, "ExecStart=/opt/homebrew/bin/rtk-proxy start\n")
+            .expect("definition");
+        let done = remove_from(&bin, Some(&definition), false).expect("remove");
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(definition.is_file());
+        assert!(!bin.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_rtk_proxy_stops_the_copy_that_runs() {
+        let tmp = crate::core::test_isolation::tempdir();
+        let bin = tmp.path().join("bin").join(PROXY_BIN);
+        std::fs::create_dir_all(bin.parent().expect("bin folder")).expect("bin folder");
+        let sleep = which::which("sleep").expect("sleep");
+        std::os::unix::fs::symlink(&sleep, &bin).expect("link sleep");
+        let mut daemon = deps::command_for(&bin)
+            .expect("command")
+            .arg("30")
+            .spawn()
+            .expect("spawn");
+        let started = Instant::now();
+        while deps::processes_running(&bin).is_empty() && started.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(deps::processes_running(&bin), vec![daemon.id()]);
+
+        let done = remove_from(&bin, None, false).expect("remove");
+        let _ = daemon.wait();
+        assert!(
+            done.iter()
+                .any(|line| line.contains("stopped the running daemon"))
+        );
+        assert!(deps::processes_running(&bin).is_empty());
+        assert!(!bin.exists());
     }
 
     #[cfg(unix)]

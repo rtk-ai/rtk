@@ -2013,11 +2013,7 @@ pub fn uninstall_with_patch_mode(
 
     #[cfg(feature = "engine")]
     match crate::core::proxy_download::remove(dry_run) {
-        Ok(files) => removed.extend(
-            files
-                .into_iter()
-                .map(|file| format!("rtk-proxy downloaded by rtk: removed {}", file.display())),
-        ),
+        Ok(lines) => removed.extend(lines),
         Err(e) => eprintln!("  [warn] the rtk-proxy rtk downloaded was not removed: {e:#}"),
     }
 

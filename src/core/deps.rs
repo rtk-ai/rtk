@@ -329,7 +329,7 @@ fn connect(addr: &SocketAddr) -> Option<TcpStream> {
     TcpStream::connect_timeout(addr, Duration::from_millis(300)).ok()
 }
 
-fn command_for(program: &Path) -> Result<Command> {
+pub(crate) fn command_for(program: &Path) -> Result<Command> {
     let name = program
         .to_str()
         .with_context(|| format!("{} is not a UTF-8 path", program.display()))?;
@@ -1008,6 +1008,46 @@ pub(crate) fn command_line(_pid: u32) -> Option<String> {
     None
 }
 
+#[cfg(unix)]
+pub(crate) fn processes_running(program: &Path) -> Vec<u32> {
+    let program = program.to_string_lossy();
+    let Ok(out) = crate::core::utils::resolved_command("ps")
+        .args(["-A", "-ww", "-o", "pid=,command="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, command) = line.trim_start().split_once(' ')?;
+            let rest = command.trim_start().strip_prefix(program.as_ref())?;
+            let whole = rest.is_empty() || rest.starts_with(' ');
+            (whole && !command.contains("<defunct>")).then(|| pid.parse().ok())?
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+pub(crate) fn processes_running(program: &Path) -> Vec<u32> {
+    let Some(name) = program.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let wanted = program.to_string_lossy().to_lowercase();
+    windows_processes(&format!("Name='{name}'"))
+        .into_iter()
+        .filter(|(_, image, _)| image.to_lowercase() == wanted)
+        .map(|(pid, _, _)| pid)
+        .collect()
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn processes_running(_program: &Path) -> Vec<u32> {
+    Vec::new()
+}
+
 #[cfg(windows)]
 fn windows_processes(filter: &str) -> Vec<(u32, String, String)> {
     let script = format!(
@@ -1035,7 +1075,7 @@ fn windows_processes(filter: &str) -> Vec<(u32, String, String)> {
 }
 
 #[cfg(unix)]
-fn terminate(pid: u32, force: bool) -> bool {
+pub(crate) fn terminate(pid: u32, force: bool) -> bool {
     let signal = if force { "KILL" } else { "TERM" };
     let send = |target: String| {
         crate::core::utils::resolved_command("kill")
@@ -1050,7 +1090,7 @@ fn terminate(pid: u32, force: bool) -> bool {
 }
 
 #[cfg(windows)]
-fn terminate(pid: u32, _force: bool) -> bool {
+pub(crate) fn terminate(pid: u32, _force: bool) -> bool {
     crate::core::utils::resolved_command("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdin(Stdio::null())
@@ -1061,7 +1101,7 @@ fn terminate(pid: u32, _force: bool) -> bool {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn terminate(_pid: u32, _force: bool) -> bool {
+pub(crate) fn terminate(_pid: u32, _force: bool) -> bool {
     false
 }
 
