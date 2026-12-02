@@ -2,7 +2,7 @@
 
 use crate::core::utils::format_tokens;
 use crate::discover::is_already_rtk;
-use crate::discover::provider::{ClaudeProvider, ExtractedCommand, ScanScope, SessionProvider};
+use crate::discover::provider::{ClaudeProvider, ExtractedCommand, SessionProvider};
 use crate::discover::registry::{Classification, classify_command, split_command_chain};
 use anyhow::{Context, Result};
 use std::fs;
@@ -62,7 +62,7 @@ fn progress_bar(pct: f64, width: usize) -> String {
 pub fn run(_verbose: u8) -> Result<()> {
     let provider = ClaudeProvider;
     let sessions = provider
-        .discover_sessions(&ScanScope::AllProjects, Some(30))
+        .discover_sessions(&crate::discover::provider::ScanScope::AllProjects, Some(30))
         .context("Failed to discover Claude Code sessions")?;
 
     if sessions.is_empty() {
