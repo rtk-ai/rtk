@@ -985,7 +985,30 @@ fn names_path(line: &str, path: &str) -> bool {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+pub(crate) fn command_line(pid: u32) -> Option<String> {
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    let deadline = Instant::now() + Duration::from_millis(100);
+    loop {
+        let raw = std::fs::read(proc.join("cmdline")).ok()?;
+        if !raw.is_empty() {
+            let line = String::from_utf8_lossy(&raw)
+                .trim_end_matches('\0')
+                .replace('\0', " ");
+            return (!line.is_empty()).then_some(line);
+        }
+        let stat = std::fs::read_to_string(proc.join("stat")).ok()?;
+        let state = stat
+            .rsplit_once(") ")
+            .and_then(|(_, rest)| rest.chars().next());
+        if state == Some('Z') || Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) fn command_line(pid: u32) -> Option<String> {
     let out = crate::core::utils::resolved_command("ps")
         .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
@@ -1011,7 +1034,24 @@ pub(crate) fn command_line(_pid: u32) -> Option<String> {
     None
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+pub(crate) fn processes_running(program: &Path) -> Vec<u32> {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let wanted = program.as_os_str().as_bytes();
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+            let raw = std::fs::read(entry.path().join("cmdline")).ok()?;
+            (raw.split(|byte| *byte == 0).next() == Some(wanted)).then_some(pid)
+        })
+        .collect()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) fn processes_running(program: &Path) -> Vec<u32> {
     let program = program.to_string_lossy();
     let Ok(out) = crate::core::utils::resolved_command("ps")
@@ -1079,17 +1119,12 @@ fn windows_processes(filter: &str) -> Vec<(u32, String, String)> {
 
 #[cfg(unix)]
 pub(crate) fn terminate(pid: u32, force: bool) -> bool {
-    let signal = if force { "KILL" } else { "TERM" };
-    let send = |target: String| {
-        crate::core::utils::resolved_command("kill")
-            .args(["-s", signal, "--", &target])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+    use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return false;
     };
-    send(format!("-{pid}")) || send(pid.to_string())
+    let signal = if force { Signal::KILL } else { Signal::TERM };
+    kill_process_group(pid, signal).is_ok() || kill_process(pid, signal).is_ok()
 }
 
 #[cfg(windows)]
@@ -2272,6 +2307,16 @@ mod tests {
         drop(held);
         assert!(start_lock(tmp.path()).expect("lock").is_some());
         assert!(claim_start(tmp.path()).is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_command_line_is_read_from_proc() {
+        let exe = std::env::current_exe().expect("the test executable");
+        let name = exe.file_name().and_then(|n| n.to_str()).expect("a name");
+        let line = command_line(std::process::id()).expect("this process");
+        assert!(line.contains(name), "{line}");
+        assert_eq!(command_line(u32::MAX), None);
     }
 
     #[test]
