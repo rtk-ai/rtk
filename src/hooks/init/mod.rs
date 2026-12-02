@@ -1065,7 +1065,23 @@ pub(crate) fn daemon_unavailable() -> Option<String> {
 }
 
 #[cfg(feature = "engine")]
+static DAEMON_DECLINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "engine")]
+fn decline_daemon() {
+    DAEMON_DECLINED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "engine")]
+fn daemon_declined() -> bool {
+    DAEMON_DECLINED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(feature = "engine")]
 pub(crate) fn ask_daemon(pipeline: &str) -> Result<bool> {
+    if daemon_declined() {
+        return Ok(daemon_ready());
+    }
     let settings_path = resolve_claude_dir()?.join(SETTINGS_JSON);
     println!();
     println!(
@@ -1288,6 +1304,9 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
     if crate::core::user_env::var("RTK_ONRAMP_DISABLED").as_deref() == Some("1") {
         return Ok(());
     }
+    if daemon_declined() {
+        return Ok(());
+    }
     let bind = crate::llm_proxy::daemon_bind();
     let base_url = format!("http://{bind}");
     let menu = crate::core::ask::interactive();
@@ -1332,6 +1351,7 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
         );
         if !ask_proxy_download(menu)? {
             println!("  Skipped — run `rtk init -g` again to download it.");
+            decline_daemon();
             return Ok(());
         }
         if fetch_proxy() {
@@ -1354,6 +1374,7 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
         if missing {
             if !ask_proxy_download(menu)? {
                 println!("  Skipped — run `rtk init -g` again to download it.");
+                decline_daemon();
                 return Ok(());
             }
             if !fetch_proxy() {
@@ -1415,6 +1436,7 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
         };
         if !accepted {
             println!("  Skipped — enable later with `rtk init -g` or `rtk llm-proxy start --env`.");
+            decline_daemon();
             return Ok(());
         }
         if missing && !fetch_proxy() {
@@ -1441,6 +1463,7 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
             Some(i) => i + 1,
             None => {
                 println!("  No answer — nothing changed. Re-run `rtk init -g` to decide later.");
+                decline_daemon();
                 return Ok(());
             }
         }
