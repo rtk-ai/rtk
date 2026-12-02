@@ -364,8 +364,9 @@ fn replaced_copy(dest: &Path) -> PathBuf {
 }
 
 fn replace_binary(new: &Path, dest: &Path) -> Result<()> {
-    if !cfg!(windows) || !dest.exists() {
-        return std::fs::rename(new, dest).with_context(|| format!("install {}", dest.display()));
+    let direct = std::fs::rename(new, dest);
+    if direct.is_ok() || !cfg!(windows) || !dest.exists() {
+        return direct.with_context(|| format!("install {}", dest.display()));
     }
     let aside = replaced_copy(dest);
     let _ = std::fs::remove_file(&aside);
@@ -477,6 +478,19 @@ mod tests {
         assert_eq!(done.len(), 1, "{done:?}");
         assert!(definition.is_file());
         assert!(!bin.exists());
+    }
+
+    #[test]
+    fn a_copy_that_is_not_running_is_replaced_in_place() {
+        let tmp = crate::core::test_isolation::tempdir();
+        let dest = tmp.path().join(PROXY_BIN);
+        let new = tmp.path().join("new");
+        std::fs::write(&dest, "old").expect("old copy");
+        std::fs::write(&new, "new").expect("new copy");
+        replace_binary(&new, &dest).expect("replace");
+        assert_eq!(std::fs::read_to_string(&dest).expect("read"), "new");
+        assert!(!replaced_copy(&dest).exists());
+        assert!(!new.exists());
     }
 
     #[cfg(unix)]
