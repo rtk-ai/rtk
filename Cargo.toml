@@ -120,6 +120,9 @@ toml = "1.2"
 # previous value on completion or panic and serializes callers internally.
 temp-env = "0.3"
 
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1", features = ["pty", "termios"] }
+
 [profile.release]
 opt-level = 3
 lto = true
