@@ -712,7 +712,10 @@ fn launch(name: &str, found: &Installed) -> Result<Started> {
     let child = command
         .spawn()
         .with_context(|| format!("start {}", program.display()))?;
-    write_pid(&found.dir, child.id())?;
+    if let Err(e) = write_pid(&found.dir, child.id()) {
+        terminate(child.id(), true);
+        return Err(e);
+    }
     Ok(Started::Launched)
 }
 
