@@ -2428,34 +2428,112 @@ pub fn warn_if_rtk_missing(dry_run: bool) {
     if dry_run {
         return;
     }
-    if let Some(warning) = rtk_missing_warning() {
-        use colored::Colorize;
-        eprintln!(
-            "\n{}",
-            format!(
-                "[warn] {warning}; until it is, the hooks and instructions RTK wrote do nothing."
-            )
-            .yellow()
-        );
+    let line = match rtk_path_problem() {
+        Some(PathProblem::Missing(warning)) => format!(
+            "[warn] {warning}; until it is, the hooks and instructions RTK wrote do nothing."
+        ),
+        Some(PathProblem::Other(warning)) => format!("[warn] {warning}."),
+        None => return,
+    };
+    use colored::Colorize;
+    eprintln!("\n{}", line.yellow());
+}
+
+enum PathProblem {
+    Missing(String),
+    Other(String),
+}
+
+fn rtk_path_problem() -> Option<PathProblem> {
+    let program = CLAUDE_HOOK_COMMAND.split_whitespace().next()?;
+    let exe = std::env::current_exe().ok();
+    let dir = exe
+        .as_deref()
+        .and_then(Path::parent)
+        .map(|d| d.display().to_string());
+    let Ok(found) = which::which(program) else {
+        return Some(PathProblem::Missing(match dir {
+            Some(dir) => format!(
+                "`{program}` is not on your PATH (it is in {dir}), so a hook calling it exits 127; add that folder to PATH and restart your agent"
+            ),
+            None => format!(
+                "`{program}` is not on your PATH, so a hook calling it exits 127; add its folder to PATH and restart your agent"
+            ),
+        }));
+    };
+    let exe = exe?;
+    if same_file(&found, &exe) {
+        return None;
+    }
+    other_rtk(
+        program,
+        &found,
+        &exe,
+        version_line(&found).as_deref(),
+        version_line(&exe).as_deref(),
+    )
+    .map(PathProblem::Other)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 
-fn rtk_missing_warning() -> Option<String> {
-    let program = CLAUDE_HOOK_COMMAND.split_whitespace().next()?;
-    if crate::core::utils::tool_exists(program) {
+fn other_rtk(
+    program: &str,
+    found: &Path,
+    exe: &Path,
+    theirs: Option<&str>,
+    ours: Option<&str>,
+) -> Option<String> {
+    if theirs.is_some() && theirs == ours {
         return None;
     }
-    let dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|d| d.display().to_string()));
-    Some(match dir {
-        Some(dir) => format!(
-            "`{program}` is not on your PATH (it is in {dir}), so a hook calling it exits 127; add that folder to PATH and restart your agent"
-        ),
-        None => format!(
-            "`{program}` is not on your PATH, so a hook calling it exits 127; add its folder to PATH and restart your agent"
-        ),
-    })
+    let what = theirs.unwrap_or("it does not answer `--version`");
+    let folder = exe
+        .parent()
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|| exe.display().to_string());
+    Some(format!(
+        "the `{program}` on your PATH is {} ({what}), not this rtk ({}), and the hooks RTK wrote run that one; put {folder} first on your PATH or remove the other copy, then restart your agent",
+        found.display(),
+        ours.unwrap_or("this build")
+    ))
+}
+
+fn version_line(program: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = crate::core::utils::resolved_command(program.to_str()?)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut text = String::new();
+    child.stdout.take()?.read_to_string(&mut text).ok()?;
+    text.lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
 }
 
 /// Show current rtk configuration
@@ -2493,9 +2571,13 @@ fn show_claude_config() -> Result<()> {
     };
 
     if binary_hook_registered {
-        match rtk_missing_warning() {
-            Some(warning) => println!(
+        match rtk_path_problem() {
+            Some(PathProblem::Missing(warning)) => println!(
                 "[warn] Hook: {} is registered, but cannot run: {warning}",
+                CLAUDE_HOOK_COMMAND
+            ),
+            Some(PathProblem::Other(warning)) => println!(
+                "[warn] Hook: {} is registered, but {warning}",
                 CLAUDE_HOOK_COMMAND
             ),
             None => println!("[ok] Hook: {} (native binary command)", CLAUDE_HOOK_COMMAND),
@@ -3844,6 +3926,37 @@ level = "high"
             .status()
             .expect("run chmod");
         assert!(status.success(), "chmod {args:?} failed");
+    }
+
+    #[test]
+    fn another_rtk_on_path_is_named_unless_it_is_the_same_version() {
+        let found = Path::new("/opt/homebrew/bin/rtk");
+        let exe = Path::new("/home/me/.local/bin/rtk");
+        assert!(other_rtk("rtk", found, exe, Some("rtk 1.3.0"), Some("rtk 1.3.0")).is_none());
+        let warning = other_rtk("rtk", found, exe, Some("rtk 0.21.1"), Some("rtk 1.3.0"))
+            .expect("an older copy is named");
+        assert!(
+            warning.contains("/opt/homebrew/bin/rtk (rtk 0.21.1)"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("put /home/me/.local/bin first"),
+            "{warning}"
+        );
+        let silent = other_rtk("rtk", found, exe, None, Some("rtk 1.3.0")).expect("named");
+        assert!(silent.contains("does not answer `--version`"), "{silent}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_this_rtk_is_the_same_file() {
+        let temp = TempDir::new().expect("create temp dir");
+        let real = temp.path().join("rtk");
+        fs::write(&real, "bin").expect("write");
+        let link = temp.path().join("shim");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        assert!(same_file(&link, &real));
+        assert!(!same_file(&link, &temp.path().join("missing")));
     }
 
     #[cfg(target_os = "macos")]
