@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 const MARKER: &str = ".rtk-dependency.json";
 const PID: &str = ".pid";
 const STAMP: &str = ".start-attempt";
+const START_LOCK: &str = ".start.lock";
 const FAILED: &str = "failed";
 const LOG: &str = "service.log";
 const RETRY_AFTER_START: Duration = Duration::from_secs(60);
@@ -647,6 +648,36 @@ fn node_missing(min: Option<u32>) -> String {
 
 pub fn start(name: &str) -> Result<Started> {
     let found = installed(name).with_context(|| format!("{name} is not installed"))?;
+    let Some(_held) = start_lock(&found.dir)? else {
+        return Ok(Started::AlreadyRunning);
+    };
+    launch(name, &found)
+}
+
+fn lock_file(dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(START_LOCK))
+}
+
+fn start_lock(dir: &Path) -> Result<Option<std::fs::File>> {
+    let file = lock_file(dir).context("open the start lock")?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).context("take the start lock"),
+    }
+}
+
+fn held_start_lock(dir: &Path) -> Option<std::fs::File> {
+    let file = lock_file(dir).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+fn launch(name: &str, found: &Installed) -> Result<Started> {
     let listen = found.def.listen.clone().unwrap_or_default();
     match health_of(&found.dir, &found.def) {
         Health::Ready | Health::Starting(_) => return Ok(Started::AlreadyRunning),
@@ -655,7 +686,7 @@ pub fn start(name: &str) -> Result<Started> {
         }
         Health::Down => {}
     }
-    let (program, path) = resolve_program(&found)?;
+    let (program, path) = resolve_program(found)?;
     let log = open_log(&found.dir)?;
     let mut command = command_for(&program)?;
     command
@@ -670,9 +701,14 @@ pub fn start(name: &str) -> Result<Started> {
     let child = command
         .spawn()
         .with_context(|| format!("start {}", program.display()))?;
-    std::fs::write(found.dir.join(PID), format!("{}\n", child.id()))
-        .context("record the service process")?;
+    write_pid(&found.dir, child.id())?;
     Ok(Started::Launched)
+}
+
+fn write_pid(dir: &Path, pid: u32) -> Result<()> {
+    let staged = dir.join(format!("{PID}.new"));
+    std::fs::write(&staged, format!("{pid}\n")).context("record the service process")?;
+    std::fs::rename(&staged, dir.join(PID)).context("record the service process")
 }
 
 const SERVICE_ENV: &[&str] = &[
@@ -1038,13 +1074,13 @@ pub fn wake(upstream: &UpstreamDef) {
     let Some(found) = installed(name) else {
         return;
     };
-    if recently_claimed(&found.dir)
-        || health_of(&found.dir, &found.def) != Health::Down
-        || !claim_start(&found.dir)
-    {
+    if recently_claimed(&found.dir) || health_of(&found.dir, &found.def) != Health::Down {
         return;
     }
-    let message = match start(name) {
+    let Some(_held) = claim_start(&found.dir) else {
+        return;
+    };
+    let message = match launch(name, &found) {
         Ok(Started::Launched) => format!(
             "rtk started {name}, a local service your pipeline uses. Until it is ready, tool calls run without the rules that need it."
         ),
@@ -1072,19 +1108,13 @@ fn recently_claimed(dir: &Path) -> bool {
         .is_some_and(|age| age < wait)
 }
 
-fn claim_start(dir: &Path) -> bool {
-    let stamp = dir.join(STAMP);
+fn claim_start(dir: &Path) -> Option<std::fs::File> {
+    let held = start_lock(dir).ok().flatten()?;
     if recently_claimed(dir) {
-        return false;
+        return None;
     }
-    if stamp.exists() {
-        let _ = std::fs::remove_file(&stamp);
-    }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&stamp)
-        .is_ok()
+    std::fs::write(dir.join(STAMP), "claimed\n").ok()?;
+    Some(held)
 }
 
 fn last_start_failed(dir: &Path) -> bool {
@@ -1180,6 +1210,7 @@ pub fn remove_all(dry_run: bool) -> Result<Vec<PathBuf>> {
         if !dry_run {
             let found = installed(&name);
             if let Some(found) = &found {
+                let held = held_start_lock(&dir);
                 if let Err(e) = stop_installed(&name, found) {
                     eprintln!(
                         "  [warn] {e:#}; its files stay in {} until it stops",
@@ -1189,6 +1220,7 @@ pub fn remove_all(dry_run: bool) -> Result<Vec<PathBuf>> {
                 }
                 let _ = std::fs::remove_file(dir.join(MARKER));
                 let _ = stop_installed(&name, found);
+                drop(held);
             }
             if remove_inside_root(&dir).is_err() {
                 std::thread::sleep(Duration::from_millis(300));
@@ -2006,7 +2038,7 @@ mod tests {
             .expect("set mtime");
         drop(file);
         assert!(!recently_claimed(&stamped));
-        assert!(claim_start(&stamped));
+        assert!(claim_start(&stamped).is_some());
         assert!(recently_claimed(&stamped));
         remove_inside_root(&stamped).expect("cleanup");
     }
@@ -2099,8 +2131,8 @@ mod tests {
     fn a_start_is_tried_once_then_waits() {
         let _guard = root_lock();
         let tmp = tempfile::tempdir().expect("tempdir");
-        assert!(claim_start(tmp.path()));
-        assert!(!claim_start(tmp.path()));
+        assert!(claim_start(tmp.path()).is_some());
+        assert!(claim_start(tmp.path()).is_none());
         let stamp = std::fs::File::options()
             .write(true)
             .open(tmp.path().join(STAMP))
@@ -2108,7 +2140,7 @@ mod tests {
         stamp
             .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
             .expect("age");
-        assert!(claim_start(tmp.path()));
+        assert!(claim_start(tmp.path()).is_some());
         std::fs::write(tmp.path().join(STAMP), FAILED).expect("fail");
         let stamp = std::fs::File::options()
             .write(true)
@@ -2117,7 +2149,34 @@ mod tests {
         stamp
             .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
             .expect("age");
-        assert!(!claim_start(tmp.path()));
+        assert!(claim_start(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn only_one_caller_holds_the_start_at_a_time() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let held = claim_start(tmp.path()).expect("first claim");
+        let stamp = std::fs::File::options()
+            .write(true)
+            .open(tmp.path().join(STAMP))
+            .expect("stamp");
+        stamp
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .expect("age");
+        assert!(claim_start(tmp.path()).is_none());
+        assert!(start_lock(tmp.path()).expect("lock").is_none());
+        drop(held);
+        assert!(start_lock(tmp.path()).expect("lock").is_some());
+        assert!(claim_start(tmp.path()).is_some());
+    }
+
+    #[test]
+    fn the_process_id_is_replaced_whole() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write_pid(tmp.path(), 41).expect("first pid");
+        write_pid(tmp.path(), 42).expect("second pid");
+        assert_eq!(read_pid(tmp.path()), Some(42));
+        assert!(!tmp.path().join(format!("{PID}.new")).exists());
     }
 
     #[test]
