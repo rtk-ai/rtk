@@ -4,8 +4,8 @@
 use super::*;
 use crate::core::user_dirs;
 use crate::hooks::constants::{
-    CLAUDE_DIR, CLAUDE_HOOK_COMMAND, CURSOR_DIR, HOOKS_SUBDIR, POST_TOOL_USE_KEY, PRE_TOOL_USE_KEY,
-    REWRITE_HOOK_FILE, SESSION_START_KEY, SETTINGS_JSON,
+    CLAUDE_HOOK_COMMAND, HOOKS_SUBDIR, POST_TOOL_USE_KEY, PRE_TOOL_USE_KEY, REWRITE_HOOK_FILE,
+    SESSION_START_KEY, SETTINGS_JSON,
 };
 
 /// Legacy mode (--claude-md): inject the full RTK_INSTRUCTIONS block into CLAUDE.md.
@@ -287,6 +287,26 @@ fn patch_settings_json_command(
         }
     }
     let events = events;
+    let mut legacy_files = Vec::new();
+    let migrating_legacy = if scope == HookInstallScope::UserGlobal
+        && events.iter().any(|(event, _)| *event == PRE_TOOL_USE_KEY)
+    {
+        let hooks_dir = settings_path.with_file_name(HOOKS_SUBDIR);
+        let script = hooks_dir.join(REWRITE_HOOK_FILE);
+        let hash = hooks_dir.join(".rtk-hook.sha256");
+        let has_legacy_script = script.is_file();
+        if has_legacy_script {
+            legacy_files.push(script);
+        }
+        if hash.is_file() {
+            legacy_files.push(hash);
+        }
+        // Build the replacement in memory so a legacy entry does not count as
+        // the binary hook. The original is still on disk until consent.
+        has_legacy_script && remove_legacy_hook_entries_from_json(&mut root)
+    } else {
+        false
+    };
     let missing: Vec<(&'static str, String)> = events
         .iter()
         .filter(|(event_key, _)| !hook_already_present(&root, event_key, hook_command))
@@ -302,8 +322,8 @@ fn patch_settings_json_command(
             refreshed.push((event_key, matcher.clone()));
         }
     }
-    let matcher_stale = !refreshed.is_empty();
-    // Never delete. An entry the pipeline no longer requires is a symptom to
+    let settings_changed = migrating_legacy || !missing.is_empty() || !refreshed.is_empty();
+    // An entry the pipeline no longer requires is a symptom to
     // report, not an instruction to act on: removing on an empty set would
     // wipe a user's global hooks because of the project directory
     // `init -g` happened to run from. Removal stays where the user
@@ -330,7 +350,7 @@ fn patch_settings_json_command(
         );
         return Ok(PatchResult::AlreadyPresent);
     }
-    if missing.is_empty() && !matcher_stale {
+    if !settings_changed && legacy_files.is_empty() {
         if verbose > 0 {
             eprintln!("settings.json: hook already present");
         }
@@ -360,6 +380,9 @@ fn patch_settings_json_command(
                         "\nRTK registers `{hook_command}` to rewrite Bash commands (PreToolUse)."
                     );
                 }
+                if migrating_legacy || !legacy_files.is_empty() {
+                    eprintln!("RTK will migrate the legacy Claude rewrite hook.");
+                }
                 if !prompt_user_consent(&settings_path)? {
                     print_manual_instructions(hook_command, include_opencode);
                     return Ok(PatchResult::Declined);
@@ -379,6 +402,18 @@ fn patch_settings_json_command(
         serde_json::to_string_pretty(&root).context("Failed to serialize settings.json")?;
 
     if dry_run {
+        if migrating_legacy {
+            println!(
+                "[dry-run] would remove the legacy hook entry from {}",
+                settings_path.display()
+            );
+        }
+        for path in &legacy_files {
+            println!(
+                "[dry-run] would remove legacy hook file: {}",
+                path.display()
+            );
+        }
         for (event_key, matcher) in &missing {
             println!(
                 "[dry-run] would patch settings.json ({event_key}, matcher \"{matcher}\"): {}",
@@ -397,19 +432,33 @@ fn patch_settings_json_command(
         return Ok(PatchResult::WouldPatch);
     }
 
-    super::ensure_parent_dir(&settings_path)?;
-    // Backup original
-    if settings_path.exists() {
-        let backup_path = backup_path_for(&settings_path);
-        replace_backup(&settings_path, &backup_path)
-            .with_context(|| format!("Failed to backup to {}", backup_path.display()))?;
-        if verbose > 0 {
-            eprintln!("Backup: {}", backup_path.display());
+    if settings_changed {
+        super::ensure_parent_dir(&settings_path)?;
+        // Backup the original, including any legacy hook entries.
+        if settings_path.exists() {
+            let backup_path = backup_path_for(&settings_path);
+            replace_backup(&settings_path, &backup_path)
+                .with_context(|| format!("Failed to backup to {}", backup_path.display()))?;
+            if verbose > 0 {
+                eprintln!("Backup: {}", backup_path.display());
+            }
         }
+
+        atomic_write(&settings_path, &serialized)?;
     }
 
-    // Atomic write
-    atomic_write(&settings_path, &serialized)?;
+    // Keep the script available until the replacement registration is on disk.
+    for path in legacy_files {
+        // nosemgrep: filesystem-deletion -- removes only RTK's legacy Claude hook files.
+        if let Err(error) = fs::remove_file(&path)
+            && verbose > 0
+        {
+            eprintln!("  [warn] Failed to remove {}: {error}", path.display());
+        }
+    }
+    if !settings_changed {
+        return Ok(PatchResult::AlreadyPresent);
+    }
 
     println!("\n  {}: hook added", settings_path.display());
     let backup_path = backup_path_for(&settings_path);
@@ -658,19 +707,16 @@ pub(super) fn run_default_mode(
     let rtk_md_path = claude_dir.join(RTK_MD);
     let claude_md_path = claude_dir.join(CLAUDE_MD);
 
-    // 1. Migrate old hook script if present
-    migrate_old_hook_script(ctx);
-
-    // 2. Write RTK.md
+    // Write RTK.md
     write_if_changed(&rtk_md_path, &instructions_body(ctx.awareness), RTK_MD, ctx)?;
     if dry_run {
         println!("[dry-run] awareness level: {}", ctx.awareness);
     }
 
-    // 3. Patch CLAUDE.md (add @RTK.md, migrate if needed)
+    // Patch CLAUDE.md (add @RTK.md, migrate if needed)
     let migrated = patch_claude_md(&claude_md_path, ctx)?;
 
-    // 4. Print success message (skip in dry-run)
+    // Print success message (skip in dry-run)
     if !dry_run {
         println!("\nRTK hook registered (global).\n");
         println!("  Command:   {}", CLAUDE_HOOK_COMMAND);
@@ -693,7 +739,7 @@ pub(super) fn run_default_mode(
         }
     }
 
-    // 5. Patch settings.json with binary command — global registration from
+    // Patch settings.json with binary command — global registration from
     // the user pipeline; a project pipeline's extra events go into the
     // project's own .claude/settings.json, tied to the directory they came from.
     let patch_result = patch_settings_json_command(
@@ -736,10 +782,10 @@ pub(super) fn run_default_mode(
         }
     }
 
-    // 6. Generate user-global filters template (~/.config/rtk/filters.toml)
+    // Generate user-global filters template (~/.config/rtk/filters.toml)
     generate_global_filters_template(ctx)?;
 
-    // 7. Proxy on-ramp: best-effort, never fails init.
+    // Proxy on-ramp: best-effort, never fails init.
     if matches!(
         patch_result,
         PatchResult::Patched | PatchResult::AlreadyPresent
@@ -759,124 +805,6 @@ pub(super) fn run_default_mode(
         println!(); // Final newline
     }
 
-    Ok(())
-}
-
-/// Migrate old hook script to new binary command.
-/// Deletes `~/.claude/hooks/rtk-rewrite.sh` and `.rtk-hook.sha256` if present,
-/// and removes the stale settings.json entry so the new `rtk hook claude` entry
-/// can be registered.
-fn migrate_old_hook_script(ctx: InitContext) {
-    let InitContext {
-        verbose, dry_run, ..
-    } = ctx;
-    if let Some(home) = user_dirs::home() {
-        let old_hook = home
-            .join(CLAUDE_DIR)
-            .join(HOOKS_SUBDIR)
-            .join(REWRITE_HOOK_FILE);
-        if old_hook.exists() {
-            if dry_run {
-                println!(
-                    "[dry-run] would migrate legacy hook script: {}",
-                    old_hook.display()
-                );
-            // nosemgrep: filesystem-deletion
-            } else if let Err(e) = std::fs::remove_file(&old_hook) {
-                if verbose > 0 {
-                    eprintln!("  [warn] Failed to remove old hook script: {e}");
-                }
-            } else {
-                if verbose > 0 {
-                    eprintln!("  [ok] Removed old hook script: {}", old_hook.display());
-                }
-                // Clean up the stale settings.json entry that pointed to the deleted script
-                if let Err(e) = remove_legacy_settings_entries(ctx)
-                    && verbose > 0
-                {
-                    eprintln!("  [warn] Failed to clean legacy settings.json entry: {e}");
-                }
-            }
-        }
-        // Remove legacy hash file
-        let hash_file = home
-            .join(CLAUDE_DIR)
-            .join(HOOKS_SUBDIR)
-            .join(".rtk-hook.sha256");
-        if hash_file.exists() {
-            if dry_run {
-                println!(
-                    "[dry-run] would remove legacy hash file: {}",
-                    hash_file.display()
-                );
-            } else {
-                // nosemgrep: filesystem-deletion -- expected in hooks/init uninstall-path cleanup and tests.
-                let _ = std::fs::remove_file(&hash_file);
-            }
-        }
-        // Remove Cursor legacy hook
-        let cursor_hook = home.join(CURSOR_DIR).join("hooks").join(REWRITE_HOOK_FILE);
-        if cursor_hook.exists() {
-            if dry_run {
-                println!(
-                    "[dry-run] would remove legacy Cursor hook: {}",
-                    cursor_hook.display()
-                );
-            } else {
-                // nosemgrep: filesystem-deletion -- expected in hooks/init uninstall-path cleanup and tests.
-                let _ = std::fs::remove_file(&cursor_hook);
-            }
-        }
-    }
-}
-
-/// Remove only legacy `rtk-rewrite.sh` entries from settings.json.
-/// Preserves any existing `rtk hook claude` entries (new format).
-fn remove_legacy_settings_entries(ctx: InitContext) -> Result<()> {
-    let InitContext {
-        verbose, dry_run, ..
-    } = ctx;
-    let claude_dir = resolve_claude_dir()?;
-    let settings_path = claude_dir.join(SETTINGS_JSON);
-
-    if !settings_path.exists() {
-        return Ok(());
-    }
-
-    let content = fs::read_to_string(&settings_path)
-        .with_context(|| format!("Failed to read {}", settings_path.display()))?;
-    let content = strip_leading_bom(&content);
-    if content.trim().is_empty() {
-        return Ok(());
-    }
-
-    let mut root: serde_json::Value = from_json_str(content)
-        .with_context(|| format!("Failed to parse {}", settings_path.display()))?;
-
-    if !remove_legacy_hook_entries_from_json(&mut root) {
-        return Ok(());
-    }
-
-    if dry_run {
-        println!(
-            "[dry-run] would remove legacy rtk-rewrite.sh entry from {}",
-            settings_path.display()
-        );
-        return Ok(());
-    }
-
-    // Backup before modifying
-    let backup_path = backup_path_for(&settings_path);
-    replace_backup(&settings_path, &backup_path)
-        .with_context(|| format!("Failed to backup to {}", backup_path.display()))?;
-
-    let serialized =
-        serde_json::to_string_pretty(&root).context("Failed to serialize settings.json")?;
-    atomic_write(&settings_path, &serialized)?;
-
-    if verbose > 0 {
-        eprintln!("  [ok] Removed legacy rtk-rewrite.sh entry from settings.json");
-    }
     Ok(())
 }
 
@@ -902,9 +830,6 @@ pub(super) fn run_hook_only_mode(
         eprintln!("    For local projects, use default mode or --claude-md");
         return Ok(());
     }
-
-    // Migrate old hook script if present
-    migrate_old_hook_script(ctx);
 
     if !dry_run {
         println!("\nRTK hook registered (hook-only mode).\n");
@@ -1033,6 +958,108 @@ fn binary_hook_registered(claude_dir: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::core::test_isolation;
+
+    #[test]
+    fn legacy_migration_waits_for_a_successful_settings_patch() {
+        for hook_only in [false, true] {
+            let tmp = test_isolation::tempdir();
+            with_claude_dir_override(&tmp, |dir| {
+                let hooks = dir.join(HOOKS_SUBDIR);
+                fs::create_dir(&hooks).expect("create legacy hooks directory");
+                let script = hooks.join(REWRITE_HOOK_FILE);
+                let hash = hooks.join(".rtk-hook.sha256");
+                fs::write(&script, "#!/bin/sh\n").expect("seed legacy script");
+                fs::write(&hash, "old hash").expect("seed legacy hash");
+                let settings = dir.join(SETTINGS_JSON);
+                let original = r#"{"custom":true,"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"~/.claude/hooks/rtk-rewrite.sh"},{"type":"command","command":"echo user-hook"}]}]}}"#;
+                fs::write(&settings, original).expect("seed legacy settings");
+                let backup = backup_path_for(&settings);
+                let init = |mode, dry_run| {
+                    let ctx = InitContext {
+                        dry_run,
+                        ..InitContext::default()
+                    };
+                    if hook_only {
+                        run_hook_only_mode(true, mode, None, ctx)
+                    } else {
+                        run_default_mode(true, mode, None, ctx)
+                    }
+                };
+                let assert_preserved = || {
+                    assert_eq!(
+                        fs::read_to_string(&settings).expect("read settings"),
+                        original
+                    );
+                    assert_eq!(
+                        fs::read_to_string(&script).expect("read script"),
+                        "#!/bin/sh\n"
+                    );
+                    assert_eq!(fs::read_to_string(&hash).expect("read hash"), "old hash");
+                };
+
+                for (mode, dry_run) in [(PatchMode::Skip, false), (PatchMode::Ask, true)] {
+                    init(mode, dry_run).expect("preview or skip migration");
+                    assert_preserved();
+                    assert!(!backup.exists());
+                }
+
+                fs::create_dir(&backup).expect("block creation of settings backup");
+                assert!(init(PatchMode::Auto, false).is_err());
+                assert_preserved();
+                fs::remove_dir(&backup).expect("unblock backup path");
+
+                init(PatchMode::Auto, false).expect("migrate legacy hook");
+                assert_eq!(
+                    fs::read_to_string(&backup).expect("read original backup"),
+                    original
+                );
+                assert!(!script.exists());
+                assert!(!hash.exists());
+                let installed = fs::read_to_string(&settings).expect("read migrated settings");
+                let root: serde_json::Value =
+                    serde_json::from_str(&installed).expect("parse settings");
+                assert_eq!(root["custom"], true);
+                let commands: Vec<_> = root["hooks"][PRE_TOOL_USE_KEY]
+                    .as_array()
+                    .expect("pre-tool hook groups")
+                    .iter()
+                    .flat_map(|group| group["hooks"].as_array().expect("hooks in group"))
+                    .map(|hook| hook["command"].as_str().expect("hook command"))
+                    .collect();
+                assert_eq!(commands, ["echo user-hook", CLAUDE_HOOK_COMMAND]);
+
+                // A retry can finish removing orphaned files without writing settings again.
+                fs::write(&script, "#!/bin/sh\n").expect("seed leftover script");
+                init(PatchMode::Auto, false).expect("finish removing legacy script");
+                assert!(!script.exists());
+                assert_eq!(
+                    fs::read_to_string(&settings).expect("read settings after retry"),
+                    installed
+                );
+                assert_eq!(
+                    fs::read_to_string(&backup).expect("read backup after retry"),
+                    original
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn legacy_migration_preserves_a_separate_script_registration() {
+        let tmp = test_isolation::tempdir();
+        with_claude_dir_override(&tmp, |dir| {
+            let settings = dir.join(SETTINGS_JSON);
+            let original = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"/opt/team/rtk-rewrite.sh"}]}]}}"#;
+            fs::write(&settings, original).expect("seed custom hook registration");
+            run_hook_only_mode(true, PatchMode::Auto, None, InitContext::default())
+                .expect("run init with a custom script");
+            assert_eq!(
+                fs::read_to_string(&settings).expect("read settings"),
+                original
+            );
+            assert!(!backup_path_for(&settings).exists());
+        });
+    }
 
     #[test]
     fn test_patch_claude_md_keeps_an_import_in_a_list_item() {
@@ -1804,16 +1831,13 @@ mod tests {
             let backup = path.with_extension("json.bak");
             let legacy = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"/home/u/.claude/hooks/rtk-rewrite.sh"}]}]}}"#;
             fs::write(&path, legacy).expect("seed settings.json");
+            let hooks = dir.join(HOOKS_SUBDIR);
+            fs::create_dir(&hooks).expect("create legacy hooks directory");
+            fs::write(hooks.join(REWRITE_HOOK_FILE), "#!/bin/sh\n").expect("seed legacy script");
             if !seed_read_only(&backup, "older") {
                 return;
             }
 
-            remove_legacy_settings_entries(InitContext::default())
-                .expect("remove the legacy entry");
-            assert_eq!(fs::read_to_string(&backup).expect("read backup"), legacy);
-
-            let cleaned = fs::read_to_string(&path).expect("read settings.json");
-            assert!(seed_read_only(&backup, "older"));
             assert!(matches!(
                 patch_settings_json_command(
                     CLAUDE_HOOK_COMMAND,
@@ -1822,10 +1846,10 @@ mod tests {
                     InitContext::default(),
                     HookInstallScope::UserGlobal,
                 )
-                .expect("add the hook"),
+                .expect("migrate the legacy hook"),
                 PatchResult::Patched
             ));
-            assert_eq!(fs::read_to_string(&backup).expect("read backup"), cleaned);
+            assert_eq!(fs::read_to_string(&backup).expect("read backup"), legacy);
         });
     }
 

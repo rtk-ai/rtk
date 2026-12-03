@@ -8,6 +8,52 @@ use tempfile::TempDir;
 
 mod common;
 
+#[test]
+// Windows resolves the pipeline status directory outside the child's test home.
+#[cfg(unix)]
+fn claude_init_declines_legacy_migration_without_a_terminal() {
+    let home = common::tempdir();
+    let claude = home.path().join(".claude");
+    let hooks = claude.join("hooks");
+    fs::create_dir_all(&hooks).expect("create legacy Claude hooks directory");
+    let script = hooks.join("rtk-rewrite.sh");
+    fs::write(&script, "#!/bin/sh\n").expect("seed legacy script");
+    let settings = claude.join("settings.json");
+    let original = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"~/.claude/hooks/rtk-rewrite.sh"}]}]}}"#;
+    fs::write(&settings, original).expect("seed legacy settings");
+
+    let output = common::rtk_command()
+        .args(["init", "-g", "--agent", "claude", "--hook-only"])
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("CLAUDE_CONFIG_DIR", &claude)
+        .env("RTK_CONFIG_DIR", home.path().join(".config/rtk"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run Claude init without a terminal");
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 stderr");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "RTK will migrate the legacy Claude rewrite hook.")
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "(non-interactive mode, defaulting to N)")
+    );
+    assert_eq!(
+        fs::read_to_string(&settings).expect("read settings"),
+        original
+    );
+    assert_eq!(
+        fs::read_to_string(&script).expect("read script"),
+        "#!/bin/sh\n"
+    );
+    assert!(!settings.with_extension("json.bak").exists());
+}
+
 struct HookSandbox {
     _root: TempDir,
     home: PathBuf,
