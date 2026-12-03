@@ -83,7 +83,13 @@ impl Entry {
             .as_deref()
             .is_some_and(|r| r.len() == 40 && r.chars().all(|c| c.is_ascii_hexdigit()));
         let same_repo = format!("{}/{}", parsed.owner, parsed.repo) == self.id;
-        (pinned && same_repo).then_some(source)
+        let reviewed_pin = self.sha.as_deref().is_none_or(|sha| {
+            parsed
+                .reference
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case(sha))
+        });
+        (pinned && same_repo && reviewed_pin).then_some(source)
     }
 
     pub fn canonical(&self) -> String {
@@ -277,7 +283,8 @@ mod tests {
           {"id":"a/rtk-pipeline-x","name":"x","install":"rtk pipeline add github:a/rtk-pipeline-x"},
           {"id":"a/rtk-pipeline-y","name":"y","install":"rtk pipeline add github:evil/rtk-pipeline-y@ef1b85b59cb670b70a40a7cb0dbb8e699bb6ba9f"},
           {"id":"a/rtk-pipeline-z","name":"z","install":"rtk pipeline add https://example.com/z.toml"},
-          {"id":"a/rtk-pipeline-w","name":"w","install":"rtk pipeline add github:a/rtk-pipeline-w@ef1b85b59cb670b70a40a7cb0dbb8e699bb6ba9f --force"}
+          {"id":"a/rtk-pipeline-w","name":"w","install":"rtk pipeline add github:a/rtk-pipeline-w@ef1b85b59cb670b70a40a7cb0dbb8e699bb6ba9f --force"},
+          {"id":"a/rtk-pipeline-v","name":"v","sha":"0000000000000000000000000000000000000000","install":"rtk pipeline add github:a/rtk-pipeline-v@ef1b85b59cb670b70a40a7cb0dbb8e699bb6ba9f"}
         ]}"#;
         assert!(parse_entries(text).expect("index").is_empty());
     }
