@@ -197,14 +197,7 @@ mod tests {
              exit 0\n\
              fi\n"
         );
-        let cursor_shell_guard = format!(
-            "\nif [ \"$MAJOR\" -eq 0 ] && [ \"$MINOR\" -lt {minor} ]; then\n\
-             echo \"[rtk] WARNING: rtk $RTK_VERSION is too old (need >= {release}). \
-             Upgrade: cargo install rtk\" >&2\n\
-             echo '{{}}'\n\
-             exit 0\n\
-             fi\n"
-        );
+        let cursor_shell_guard = shell_guard.replace("\nexit 0\n", "\necho '{}'\nexit 0\n");
         let pi_guard = format!(
             "\nconst parsed = parseSemver(ver.stdout.replace(/^rtk\\s+/, \"\"))\n\
              if (parsed) {{\n\
