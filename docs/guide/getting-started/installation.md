@@ -79,6 +79,8 @@ brew install rtk-ai/tap/rtk-oss
 cargo install --git https://github.com/rtk-ai/rtk --branch master rtk --no-default-features
 ```
 
+Set `RTK_EDITION=oss` to select the OSS asset when using `install.sh`. For Cargo source builds, use `--no-default-features` to omit the engine. Both editions report the same release version. In current releases, the full edition includes the `rtk pipeline` command.
+
 Release assets are named `rtk-oss-<target>`, with `rtk-oss` Debian and RPM packages alongside. The binary is still called `rtk`, so hooks and scripts are unchanged — but the two editions conflict and cannot be installed together.
 
 See [Editions and Licensing](../resources/editions.md) for what the edition omits and where the licence boundary falls.
