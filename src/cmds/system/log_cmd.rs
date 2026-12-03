@@ -264,15 +264,17 @@ mod tests {
 
     #[test]
     fn unclassified_lines_are_counted_with_distinct_bounded_examples() {
-        let mut log = String::new();
+        // Repeat the first line before the slots fill and both opening examples after the outcome.
+        let mut log = String::from("api-log-line\n");
         for id in 1..=40 {
             log.push_str(&format!("api-log-line\nrequest served id={id}\n"));
         }
-        log.push_str("shutdown complete, exit status 3\napi-log-line\nINFO stopped\n");
+        log.push_str("shutdown complete, exit status 3\n");
+        log.push_str("api-log-line\nrequest served id=1\nINFO stopped\n");
         let result = run_stdin_str(&log);
         assert!(
             result.ends_with(concat!(
-                "   [other] 82 unclassified lines\n",
+                "   [other] 84 unclassified lines\n",
                 "      api-log-line\n",
                 "      request served id=1\n",
                 "      shutdown complete, exit status 3\n",
