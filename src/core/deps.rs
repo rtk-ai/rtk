@@ -453,8 +453,12 @@ fn install_npm(name: &str, dir: &Path, npm_def: &NpmRecipe) -> Result<()> {
     )
     .context("write package-lock.json")?;
     let path = path_with(&[bin.to_path_buf()])?;
-    let npm_run = |args: &[&str], what: &str| -> Result<()> {
-        let status = command_for(&npm)?
+    let npm_run = |args: &[&str], what: &str, clean: bool| -> Result<()> {
+        let mut command = command_for(&npm)?;
+        if clean {
+            command.env_clear().envs(script_env(agent_env()));
+        }
+        let status = command
             .args(args)
             .args(["--no-audit", "--no-fund", "--loglevel=error"])
             .current_dir(dir)
@@ -472,11 +476,16 @@ fn install_npm(name: &str, dir: &Path, npm_def: &NpmRecipe) -> Result<()> {
         }
         Ok(())
     };
-    npm_run(&["ci", "--ignore-scripts"], &format!("npm ci {package}"))?;
+    npm_run(
+        &["ci", "--ignore-scripts"],
+        &format!("npm ci {package}"),
+        false,
+    )?;
     for script in scripts {
         npm_run(
             &["rebuild", script.as_str(), "--foreground-scripts"],
             &format!("the install script of {script}"),
+            true,
         )?;
     }
     Ok(())
@@ -717,7 +726,7 @@ fn launch(name: &str, found: &Installed) -> Result<Started> {
         .args(launch_args(&found.dir, &found.def))
         .current_dir(&found.dir)
         .env_clear()
-        .envs(service_env(std::env::vars_os(), &found.def, path))
+        .envs(service_env(agent_env(), &found.def, path))
         .stdin(Stdio::null())
         .stdout(log.try_clone().context("clone the service log")?)
         .stderr(log);
@@ -783,18 +792,48 @@ const SERVICE_ENV: &[&str] = &[
     "PROCESSOR_ARCHITECTURE",
 ];
 
+const BUILD_ENV: &[&str] = &[
+    "CC",
+    "CXX",
+    "PYTHON",
+    "MAKE",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+];
+
+fn listed(list: &[&str], name: &str) -> bool {
+    list.iter()
+        .any(|allowed| *allowed == name || (cfg!(windows) && allowed.eq_ignore_ascii_case(name)))
+}
+
+fn agent_env() -> std::env::VarsOs {
+    std::env::vars_os()
+}
+
+fn script_env(
+    agent: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    agent
+        .filter(|(name, _)| {
+            name.to_str().is_some_and(|name| {
+                listed(SERVICE_ENV, name)
+                    || listed(BUILD_ENV, name)
+                    || name
+                        .get(..11)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("npm_config_"))
+            })
+        })
+        .collect()
+}
+
 fn service_env(
     agent: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     def: &DependencyDef,
     path: std::ffi::OsString,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-    let kept = agent.filter(|(name, _)| {
-        name.to_str().is_some_and(|name| {
-            SERVICE_ENV.iter().any(|allowed| {
-                *allowed == name || (cfg!(windows) && allowed.eq_ignore_ascii_case(name))
-            })
-        })
-    });
+    let kept =
+        agent.filter(|(name, _)| name.to_str().is_some_and(|name| listed(SERVICE_ENV, name)));
     let recipe = def
         .env
         .iter()
@@ -2159,6 +2198,38 @@ mod tests {
             );
             assert!(!dir.join(name).exists(), "{name} was written");
         }
+    }
+
+    #[test]
+    fn install_scripts_get_no_credential_from_the_agent_environment() {
+        let agent = [
+            ("ANTHROPIC_API_KEY", "sk-agent"),
+            ("GITHUB_TOKEN", "ghp-agent"),
+            ("NPM_TOKEN", "npm-agent"),
+            ("PATH", "/agent/bin"),
+            ("HOME", "/home/me"),
+            ("HTTPS_PROXY", "http://proxy.corp:3128"),
+            ("npm_config_registry", "https://npm.corp/"),
+            ("NPM_CONFIG_CAFILE", "/etc/corp.pem"),
+            ("CXX", "clang++"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()));
+        let mut kept: Vec<String> = script_env(agent)
+            .into_iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                "CXX",
+                "HOME",
+                "HTTPS_PROXY",
+                "NPM_CONFIG_CAFILE",
+                "npm_config_registry"
+            ]
+        );
     }
 
     #[test]
