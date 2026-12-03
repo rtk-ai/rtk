@@ -336,11 +336,24 @@ pub(crate) fn command_for(program: &Path) -> Result<Command> {
     Ok(crate::core::utils::resolved_command(name))
 }
 
+const INSTALLER_FILES: &[&str] = &[
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "requirements.txt",
+];
+
 fn install_into(name: &str, dir: &Path, def: &DependencyDef) -> Result<()> {
     let dir = dir.to_path_buf();
     for (file, text) in &def.files {
         if !rtk_engine::pipeline::valid_file_name(file) {
             anyhow::bail!("{file} is not a plain file name, so rtk does not write it");
+        }
+        if INSTALLER_FILES
+            .iter()
+            .any(|own| own.eq_ignore_ascii_case(file))
+        {
+            anyhow::bail!("{file} belongs to the installer, so a recipe cannot ship it");
         }
         std::fs::write(dir.join(file), text).with_context(|| format!("write {file}"))?;
     }
@@ -2125,6 +2138,27 @@ mod tests {
         assert_eq!(seen["PATH"], "/svc/bin");
         assert_eq!(seen["PORT"], "41899");
         assert_eq!(seen["HOME"], "/recipe/home", "the recipe's own value wins");
+    }
+
+    #[test]
+    fn a_recipe_cannot_ship_a_file_the_installer_reads() {
+        let tmp = crate::core::test_isolation::tempdir();
+        for name in [
+            "npm-shrinkwrap.json",
+            "Package-Lock.json",
+            "requirements.txt",
+        ] {
+            let dir = tmp.path().join(name.to_ascii_lowercase());
+            std::fs::create_dir_all(&dir).expect("install folder");
+            let mut def = DependencyDef::default();
+            def.files.insert(name.to_string(), "{}".to_string());
+            let err = install_into("dep", &dir, &def).expect_err("refused");
+            assert!(
+                format!("{err:#}").contains("belongs to the installer"),
+                "{name}: {err:#}"
+            );
+            assert!(!dir.join(name).exists(), "{name} was written");
+        }
     }
 
     #[test]

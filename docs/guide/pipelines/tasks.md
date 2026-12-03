@@ -133,7 +133,7 @@ The `npm_lock` above is cut to one package to keep the page short; Laya's real l
 | `run` | the command that starts the service, program first. RTK looks for the program in the dependency's directory, its `bin/`, its Python environment, `node_modules/.bin`, then your `PATH` |
 | `listen` | the local address it answers on: `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>` |
 | `health` | optional path RTK asks for status: 2xx is running, 503 is starting (a short plain-text body is shown as its progress) |
-| `files` | small files written next to it before it runs, such as a server script |
+| `files` | small files written next to it before it runs, such as a server script. Names the installer writes or reads (`package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `requirements.txt`) are refused |
 | `env` | variables for running the service (not `PATH`). They are shown before the question, and never passed to npm, pip or the download |
 | `about`, `needs` | what it is and what it needs, shown to the user before the question |
 
