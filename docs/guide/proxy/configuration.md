@@ -39,9 +39,9 @@ The proxy forwards **your** provider credentials upstream. It is built to be a s
 |---|---|---|---|---|
 | Anthropic Messages | `/v1/messages` | Claude Code | yes | yes |
 | OpenAI Chat Completions | `/v1/chat/completions` | Mistral Vibe (through `/mistral/…`), OpenCode and others | yes | **no** |
-| OpenAI Responses | `/v1/responses`, `/<upstream>/backend-api/codex/responses` | Codex | yes | **no** |
+| OpenAI Responses | `/v1/responses`, `/<upstream>/backend-api/codex/responses` | Codex | yes | [opt-in shell size filter](./compression.md#openai-responses-shorten-large-shell-results) |
 
-Every shipped transform is Anthropic-only. A client of the other two dialects is forwarded **unchanged** — usage, cache-hit accounting and `rtk gain` still work, compression does not. Mistral's `usage.prompt_tokens_details.cached_tokens` and the Responses API's `input_tokens_details.cached_tokens` are read the same way as the chat dialect, and the model registry prices Mistral families at their 0.1x cache rate.
+By default both OpenAI dialects are forwarded **unchanged**, while usage, cache-hit accounting and `rtk gain` still work. Responses has an opt-in size filter for large plain-text shell results. Mistral's `usage.prompt_tokens_details.cached_tokens` and the Responses API's `input_tokens_details.cached_tokens` are read the same way as the chat dialect, and the model registry prices Mistral families at their 0.1x cache rate.
 
 ## Upstream namespaces
 
