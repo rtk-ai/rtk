@@ -177,3 +177,167 @@ fn list_failure_from_a_wrapper_shows_every_stdout_line() {
     );
     assert!(stdout.contains("ERR_POLICY_DENIED"), "got: {stdout:?}");
 }
+
+#[test]
+fn typecheck_groups_errors_by_file_and_propagates_exit_code() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pnpm_typecheck_errors_raw.txt");
+    let temp = tempfile::tempdir().expect("tempdir");
+    fake_pnpm(temp.path(), &format!("cat '{}'\nexit 2", fixture.display()));
+
+    let output = run_rtk(temp.path(), &["pnpm", "typecheck"]);
+    let stdout = text(&output.stdout);
+
+    assert_eq!(output.status.code(), Some(2), "exit code must propagate");
+    assert!(
+        stdout.contains("TypeScript: 8 errors in 3 files"),
+        "got: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("src/api/auth.ts (5 errors)"),
+        "got: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("src/components/UserCard.ts (2 errors)"),
+        "got: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("src/utils/retry.ts (1 errors)"),
+        "got: {stdout:?}"
+    );
+    assert!(stdout.contains("TS2322 Type "), "got: {stdout:?}");
+    assert!(stdout.contains("TS2345 Argument "), "got: {stdout:?}");
+    assert!(
+        !stdout.contains("/project/apps/dashboard/"),
+        "script root prefix must be stripped, got: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("The expected type comes from"),
+        "expected-type noise must be stripped, got: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("ELIFECYCLE"),
+        "pnpm lifecycle footer must be stripped, got: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("Update available"),
+        "pnpm update notifier box must be stripped, got: {stdout:?}"
+    );
+}
+
+#[test]
+fn typecheck_clean_run_collapses_boilerplate_to_single_line() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fake_pnpm(
+        temp.path(),
+        "echo ''\n\
+         echo '> @acme/dashboard@1.4.2 typecheck /project/apps/dashboard'\n\
+         echo '> tsc --noEmit'\n\
+         echo ''\n\
+         exit 0",
+    );
+
+    let output = run_rtk(temp.path(), &["pnpm", "typecheck"]);
+    let stdout = text(&output.stdout);
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout.trim(), "TypeScript: No errors found");
+}
+
+#[test]
+fn typecheck_non_ts_script_failure_is_never_reported_as_clean() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fake_pnpm(
+        temp.path(),
+        "echo 'ERR_PNPM_NO_SCRIPT  Missing script: typecheck'\nexit 1",
+    );
+
+    let output = run_rtk(temp.path(), &["pnpm", "typecheck"]);
+    let stdout = text(&output.stdout);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stdout.contains("ERR_PNPM_NO_SCRIPT"),
+        "failure reason must survive, got: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("No errors found"),
+        "non-zero exit must never claim no errors, got: {stdout:?}"
+    );
+}
+
+#[test]
+fn typecheck_forwards_workspace_flags_before_subcommand_and_script_args_after() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let argv_file = temp.path().join("argv.txt");
+    fake_pnpm(
+        temp.path(),
+        &format!(
+            "printf '%s\\n' \"$@\" > '{}'\n\
+             echo '> @acme/web@1.0.0 typecheck /project/apps/web'\n\
+             echo '> tsc --noEmit --pretty false'\n\
+             exit 0",
+            argv_file.display()
+        ),
+    );
+
+    let output = run_rtk(
+        temp.path(),
+        &[
+            "pnpm",
+            "-r",
+            "--filter",
+            "@acme/web",
+            "typecheck",
+            "--pretty",
+            "false",
+        ],
+    );
+    let stdout = text(&output.stdout);
+    let recorded = fs::read_to_string(&argv_file).expect("read argv");
+    let argv: Vec<&str> = recorded.lines().collect();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout.trim(), "TypeScript: No errors found");
+    assert_eq!(
+        argv,
+        vec!["-r", "--filter=@acme/web", "typecheck", "--pretty", "false"]
+    );
+}
+
+#[test]
+fn run_typecheck_routes_through_typecheck_filter() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let argv_file = temp.path().join("argv.txt");
+    fake_pnpm(
+        temp.path(),
+        &format!(
+            "printf '%s\\n' \"$@\" > '{}'\n\
+             echo '> @acme/api@1.0.0 typecheck /project/packages/api'\n\
+             echo '> tsc --noEmit'\n\
+             echo 'src/index.ts(12,5): error TS2322: Type '\"'\"'number'\"'\"' is not assignable to type '\"'\"'string'\"'\"'.'\n\
+             exit 2",
+            argv_file.display()
+        ),
+    );
+
+    let output = run_rtk(temp.path(), &["pnpm", "-r", "run", "typecheck"]);
+    let stdout = text(&output.stdout);
+    let recorded = fs::read_to_string(&argv_file).expect("read argv");
+    let argv: Vec<&str> = recorded.lines().collect();
+
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(argv, vec!["-r", "run", "typecheck"]);
+    assert!(
+        stdout.contains("TypeScript: 1 errors in 1 files"),
+        "got: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("src/index.ts (1 errors)"),
+        "got: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("L12: TS2322 Type 'number'"),
+        "got: {stdout:?}"
+    );
+}

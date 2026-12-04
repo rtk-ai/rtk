@@ -1,23 +1,27 @@
-//! Filters TypeScript compiler errors, grouping them by file and error code.
+//! Filters TypeScript compiler (`tsc --noEmit`) and `pnpm typecheck` output,
+//! stripping lifecycle/pretty noise and grouping diagnostics by file.
 
+use crate::core::arg_tokenizer::{TokenKind, tokenize};
+use crate::core::args_utils::restore_double_dash;
 use crate::core::runner;
 use crate::core::shell::display_args;
-use crate::core::stream::{BlockHandler, BlockStreamFilter};
 use crate::core::truncate::{CAP_WARNINGS, reduced};
+use crate::core::user_dirs;
 use crate::core::utils::{MissingTool, exec_runner, strip_ansi, tool_exec, tool_exists, truncate};
 use anyhow::Result;
 use regex::Regex;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::LazyLock;
 
 /// Cap on the non-empty lines kept when RTK cannot parse failure output. With
 /// tee disabled (`RTK_TEE=0`, `config.tee.enabled = false`) these lines are the
 /// only surviving copy of the failure.
 const MAX_UNPARSED_LINES: usize = CAP_WARNINGS;
-/// tsc and npx print the cause first (`Unknown compiler option`, `This is not
-/// the tsc command`) and boilerplate after it, so spending the whole cap on a
-/// tail would drop the cause.
+/// tsc, npx, and pnpm print the cause first (`Unknown compiler option`,
+/// `ERR_PNPM_NO_SCRIPT`, `This is not the tsc command`) and boilerplate after
+/// it, so spending the whole cap on a tail would drop the cause.
 const MAX_UNPARSED_HEAD_LINES: usize = reduced(MAX_UNPARSED_LINES, 5);
 
 static TSC_ERROR: LazyLock<Regex> = LazyLock::new(|| {
@@ -30,11 +34,44 @@ static TSC_PRETTY_ERROR: LazyLock<Regex> = LazyLock::new(|| {
 static TSC_GLOBAL_ERROR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(error|warning)\s+(TS\d+):\s+(.+)$").unwrap());
 
+/// npm/pnpm lifecycle header: `> @scope/pkg@1.0.0 typecheck /abs/path/to/pkg`
+static LIFECYCLE_HEADER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^>\s+\S+@\S+\s+\S+(?:\s+(.+))?$").unwrap());
+/// pnpm recursive start banner: `packages/api typecheck$ tsc --noEmit`
+static PNPM_WORKSPACE_START: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([A-Za-z0-9_./@-]+)\s+(?:typecheck|check-types|tsc|check)\$\s+.+$").unwrap()
+});
+/// pnpm recursive stream prefix: `apps/web typecheck: src/index.ts(1,1): error TS...`
+static PNPM_WORKSPACE_STREAM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([A-Za-z0-9_./@-]+)\s+(?:typecheck|check-types|tsc|check):\s?(.*)$").unwrap()
+});
+/// Turborepo task prefix: `@acme/web:typecheck: src/index.ts(1,1): error TS...`
+static TURBO_TASK_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([A-Za-z0-9_./@-]+):(?:typecheck|check-types|tsc|check):\s?(.*)$").unwrap()
+});
+/// `tsc` footer: `Found 4 errors in 2 files.` / `Found 0 errors. Watching for file changes.`
+static TSC_FOUND_FOOTER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Found \d+ errors?\b").unwrap());
+/// `--pretty` summary table row under `Errors  Files`: `     5  src/api/auth.ts:8`
+static PRETTY_SUMMARY_ROW: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\d+\s+\S+.*$").unwrap());
+/// `--pretty` related-span location pointer: `  src/index.ts:2:17`
+static PRETTY_RELATED_LOC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\S+:\d+:\d+$").unwrap());
+
 struct Diagnostic<'a> {
     file: Option<&'a str>,
     line: Option<&'a str>,
     code: &'a str,
     message: &'a str,
+}
+
+struct TsError {
+    file: Option<String>,
+    line: Option<usize>,
+    code: String,
+    message: String,
+    context_lines: Vec<String>,
 }
 
 /// Match default, `--pretty`, and file-less TypeScript diagnostics without allocating.
@@ -77,6 +114,45 @@ fn clean_line(line: &str) -> Cow<'_, str> {
     }
 }
 
+/// True when `tsc` (or a `typecheck` script receiving forwarded `tsc` flags) is
+/// asked to watch continuously or print compiler metadata rather than check and exit.
+pub(crate) fn is_passthrough_tsc_args(args: &[String]) -> bool {
+    let restored = restore_double_dash(args);
+    let tokens = tokenize(&restored);
+    tokens.iter().any(|t| match t.kind {
+        TokenKind::Long => matches!(
+            t.text,
+            "watch"
+                | "help"
+                | "version"
+                | "all"
+                | "init"
+                | "showConfig"
+                | "listFiles"
+                | "listFilesOnly"
+        ),
+        TokenKind::Short => matches!(t.text, "w" | "h" | "v" | "?"),
+        // After `--` (e.g. `pnpm typecheck -- --watch` or `pnpm run typecheck -- --help`),
+        // `Dialect::Posix` classifies tokens as Positional; inspect those forwarded flags too.
+        TokenKind::Positional => {
+            matches!(
+                t.text,
+                "-w" | "--watch"
+                    | "-h"
+                    | "--help"
+                    | "-v"
+                    | "--version"
+                    | "--all"
+                    | "--init"
+                    | "--showConfig"
+                    | "--listFiles"
+                    | "--listFilesOnly"
+            ) || t.text.starts_with("--watch=")
+        }
+        TokenKind::DashDash => false,
+    })
+}
+
 /// `runner` is the package runner the user named (`bunx tsc`, `npx tsc`), or
 /// None for a bare `rtk tsc` where nothing was specified and detection applies.
 pub fn run(runner: Option<&str>, args: &[String], verbose: u8) -> Result<i32> {
@@ -91,7 +167,7 @@ pub fn run(runner: Option<&str>, args: &[String], verbose: u8) -> Result<i32> {
     }
 
     if verbose > 0 {
-        let via = if tsc_exists {
+        let via = if tsc_exists && runner.is_none() {
             "tsc".to_string()
         } else {
             format!("{} tsc", exec_runner(runner, MissingTool::Fetch))
@@ -99,216 +175,526 @@ pub fn run(runner: Option<&str>, args: &[String], verbose: u8) -> Result<i32> {
         eprintln!("Running: {} {}", via, args.join(" "));
     }
 
-    runner::run_streamed(
+    let args_display = display_args(args);
+    if is_passthrough_tsc_args(args) {
+        return runner::run(
+            cmd,
+            "tsc",
+            &args_display,
+            runner::RunMode::Passthrough,
+            runner::RunOptions::default(),
+        );
+    }
+
+    runner::run_filtered_with_exit(
         cmd,
         "tsc",
-        &display_args(args),
-        Box::new(BlockStreamFilter::new(TscHandler::new())),
+        &args_display,
+        filter_tsc_output_with_exit,
         runner::RunOptions::with_tee("tsc"),
     )
 }
 
-struct TscHandler {
-    error_count: usize,
-    files: HashSet<String>,
-    code_counts: HashMap<String, usize>,
+/// Drop ANSI escapes, pnpm's rounded `Update available` notifier box, and
+/// standalone pnpm `Progress:` / `+` / `-` bars while keeping every other line
+/// (including user/script boxes like `╭ Build failed ╰`).
+fn strip_ansi_and_pnpm_frames(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut frame: Option<Vec<String>> = None;
+
+    for raw_line in raw.lines() {
+        let cleaned = clean_line(raw_line).into_owned();
+        let trimmed = cleaned.trim();
+
+        if let Some(rows) = frame.as_mut() {
+            rows.push(cleaned.clone());
+            if trimmed.starts_with('╰') {
+                let closed = frame.take().unwrap_or_default();
+                if !closed.iter().any(|r| r.contains("Update available")) {
+                    out.extend(closed);
+                }
+            }
+            continue;
+        }
+        if trimmed.starts_with('╭') {
+            frame = Some(vec![cleaned]);
+            continue;
+        }
+
+        let is_progress = trimmed.starts_with("Progress:") || trimmed.contains("| Progress:");
+        let is_bar = !trimmed.is_empty() && trimmed.chars().all(|c| c == '+' || c == '-');
+        if is_progress || is_bar {
+            continue;
+        }
+
+        out.push(cleaned);
+    }
+
+    if let Some(unclosed) = frame {
+        out.extend(unclosed);
+    }
+
+    out
 }
 
-impl TscHandler {
-    fn new() -> Self {
-        Self {
-            error_count: 0,
-            files: HashSet::new(),
-            code_counts: HashMap::new(),
-        }
+fn normalize_slashes(path: &str) -> String {
+    let replaced = path.replace('\\', "/");
+    if replaced.len() > 1 {
+        replaced.trim_end_matches('/').to_string()
+    } else {
+        replaced
     }
 }
 
-impl BlockHandler for TscHandler {
-    /// `--pretty` wraps every field in ANSI escapes; strip them once so
-    /// matching and the emitted block both see plain text.
-    fn normalize_line<'a>(&self, line: &'a str) -> Cow<'a, str> {
-        clean_line(line)
-    }
+fn longest_common_dir<'a>(dirs: &[&'a str]) -> Option<String> {
+    let first = *dirs.first()?;
+    let first_parts: Vec<&str> = first.split('/').collect();
+    let mut shared_len = first_parts.len();
 
-    fn should_skip(&mut self, line: &str) -> bool {
-        line.starts_with("Found ")
-    }
-
-    fn is_block_start(&mut self, line: &str) -> bool {
-        if let Some(diagnostic) = parse_diagnostic(line) {
-            self.error_count += 1;
-            if let Some(file) = diagnostic.file {
-                self.files.insert(file.to_string());
+    for dir in &dirs[1..] {
+        let parts: Vec<&str> = dir.split('/').collect();
+        shared_len = shared_len.min(parts.len());
+        for idx in 0..shared_len {
+            if first_parts[idx] != parts[idx] {
+                shared_len = idx;
+                break;
             }
-            *self
-                .code_counts
-                .entry(diagnostic.code.to_string())
-                .or_insert(0) += 1;
-            true
-        } else {
-            false
         }
     }
 
-    fn is_block_continuation(&mut self, line: &str, _block: &[String]) -> bool {
-        line.starts_with("  ") || line.starts_with('\t')
+    let lcp = first_parts[..shared_len].join("/");
+    if lcp.is_empty() || lcp == "/" || (lcp.len() == 2 && lcp.ends_with(':')) {
+        None
+    } else {
+        Some(lcp)
+    }
+}
+
+fn collect_strip_roots(cwd: Option<&Path>, lines: &[String]) -> Vec<String> {
+    let mut roots: Vec<String> = Vec::new();
+    if let Some(dir) = cwd {
+        let norm = normalize_slashes(&dir.to_string_lossy());
+        if !norm.is_empty() && norm != "/" {
+            roots.push(norm);
+        }
     }
 
-    fn format_summary(&self, exit_code: i32, raw: &str) -> Option<String> {
-        if self.error_count == 0 {
-            if exit_code == 0 {
-                return Some("TypeScript: No errors found\n".to_string());
+    let mut lifecycle_dirs: Vec<String> = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if let Some(caps) = LIFECYCLE_HEADER.captures(trimmed)
+            && let Some(dir_match) = caps.get(1)
+        {
+            let norm = normalize_slashes(dir_match.as_str().trim());
+            if !norm.is_empty() && norm != "/" && !lifecycle_dirs.contains(&norm) {
+                lifecycle_dirs.push(norm);
             }
-            // tsc failed without one diagnostic RTK understands (missing binary,
-            // no project, unparseable output). "No errors found" would be a
-            // false green, so surface the failure with both ends of the raw
-            // output.
-            let mut summary = format!(
-                "TypeScript: compiler exited with code {exit_code}, but RTK parsed no diagnostics\n"
-            );
-
-            if raw.len() < crate::core::tee::MIN_TEE_SIZE {
-                for line in raw.lines() {
-                    let line = clean_line(line);
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    push_dump_line(&mut summary, line.as_ref());
-                }
-                return Some(summary);
-            }
-
-            let head_len = MAX_UNPARSED_HEAD_LINES.min(MAX_UNPARSED_LINES);
-            let tail_len = MAX_UNPARSED_LINES.saturating_sub(head_len);
-            let mut head: Vec<Cow<'_, str>> = Vec::with_capacity(head_len);
-            let mut tail: VecDeque<Cow<'_, str>> = VecDeque::with_capacity(tail_len);
-            let mut total = 0;
-
-            for line in raw.lines() {
-                let line = clean_line(line);
-                if line.trim().is_empty() {
-                    continue;
-                }
-                total += 1;
-                if head.len() < head_len {
-                    head.push(line);
-                    continue;
-                }
-                if tail_len == 0 {
-                    continue;
-                }
-                if tail.len() == tail_len {
-                    tail.pop_front();
-                }
-                tail.push_back(line);
-            }
-
-            let hidden = total - head.len() - tail.len();
-            for line in head {
-                push_dump_line(&mut summary, line.as_ref());
-            }
-            if hidden > 0 {
-                summary.push_str(&format!("... +{hidden} more lines\n"));
-            }
-            for line in tail {
-                push_dump_line(&mut summary, line.as_ref());
-            }
-            return Some(summary);
         }
+    }
 
-        let mut result = if self.files.is_empty() {
-            format!("TypeScript: {} errors\n", self.error_count)
-        } else {
-            format!(
-                "TypeScript: {} errors in {} files\n",
-                self.error_count,
-                self.files.len()
-            )
+    if lifecycle_dirs.len() == 1 {
+        roots.push(lifecycle_dirs.remove(0));
+    } else if lifecycle_dirs.len() > 1 {
+        let refs: Vec<&str> = lifecycle_dirs.iter().map(String::as_str).collect();
+        if let Some(common) = longest_common_dir(&refs) {
+            roots.push(common);
+        }
+    }
+
+    roots.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    roots.dedup();
+    roots
+}
+
+fn is_absolute_or_drive_path(path: &str) -> bool {
+    path.starts_with('/')
+        || (path.len() >= 3
+            && path.as_bytes()[0].is_ascii_alphabetic()
+            && path.as_bytes()[1] == b':'
+            && path.as_bytes()[2] == b'/')
+}
+
+fn normalize_diagnostic_file(
+    raw_file: &str,
+    pkg_context: Option<&str>,
+    strip_roots: &[String],
+) -> String {
+    let mut normalized = raw_file.replace('\\', "/");
+
+    for root in strip_roots {
+        if let Some(rest) = normalized
+            .strip_prefix(root.as_str())
+            .and_then(|tail| tail.strip_prefix('/'))
+        {
+            normalized = rest.to_string();
+            break;
+        }
+    }
+
+    while let Some(stripped) = normalized.strip_prefix("./") {
+        normalized = stripped.to_string();
+    }
+
+    if let Some(pkg) = pkg_context
+        && !pkg.is_empty()
+        && pkg != "."
+        && !is_absolute_or_drive_path(&normalized)
+    {
+        let pkg_norm = normalize_slashes(pkg);
+        let prefix = format!("{pkg_norm}/");
+        if !normalized.starts_with(&prefix) {
+            normalized = format!("{pkg_norm}/{normalized}");
+        }
+    }
+
+    normalized
+}
+
+struct UnwrappedLine<'a> {
+    text: &'a str,
+    pkg: Option<&'a str>,
+    is_boilerplate: bool,
+    reset_active_pkg: bool,
+    set_active_pkg: Option<&'a str>,
+}
+
+fn unwrap_workspace_line<'a>(line: &'a str, active_pkg: Option<&'a str>) -> UnwrappedLine<'a> {
+    let trimmed = line.trim();
+
+    if let Some(caps) = PNPM_WORKSPACE_START.captures(trimmed)
+        && let Some(pkg) = caps.get(1)
+    {
+        return UnwrappedLine {
+            text: "",
+            pkg: None,
+            is_boilerplate: true,
+            reset_active_pkg: false,
+            set_active_pkg: Some(pkg.as_str()),
         };
+    }
 
-        if self.code_counts.len() > 1 {
-            let mut counts: Vec<_> = self.code_counts.iter().collect();
-            counts.sort_by(|a, b| b.1.cmp(a.1));
-            let codes_str: Vec<String> = counts
-                .iter()
-                .take(5)
-                .map(|(code, count)| format!("{} ({}x)", code, count))
-                .collect();
-            result.push_str(&format!("Top codes: {}\n", codes_str.join(", ")));
+    if let Some(caps) = PNPM_WORKSPACE_STREAM.captures(line)
+        && let (Some(pkg), Some(rest)) = (caps.get(1), caps.get(2))
+    {
+        let payload = rest.as_str();
+        let payload_trimmed = payload.trim();
+        if payload_trimmed.is_empty()
+            || matches!(payload_trimmed, "Done" | "Failed")
+            || payload_trimmed.starts_with("Running ")
+        {
+            return UnwrappedLine {
+                text: "",
+                pkg: None,
+                is_boilerplate: true,
+                reset_active_pkg: matches!(payload_trimmed, "Done" | "Failed"),
+                set_active_pkg: None,
+            };
         }
+        return UnwrappedLine {
+            text: payload,
+            pkg: Some(pkg.as_str()),
+            is_boilerplate: false,
+            reset_active_pkg: false,
+            set_active_pkg: None,
+        };
+    }
 
-        Some(result)
+    if let Some(caps) = TURBO_TASK_PREFIX.captures(line)
+        && let (Some(pkg), Some(rest)) = (caps.get(1), caps.get(2))
+    {
+        let payload = rest.as_str();
+        let payload_trimmed = payload.trim();
+        if payload_trimmed.is_empty()
+            || payload_trimmed.starts_with("cache miss,")
+            || payload_trimmed.starts_with("cache hit,")
+            || payload_trimmed.starts_with("> ")
+        {
+            return UnwrappedLine {
+                text: "",
+                pkg: None,
+                is_boilerplate: true,
+                reset_active_pkg: false,
+                set_active_pkg: None,
+            };
+        }
+        return UnwrappedLine {
+            text: payload,
+            pkg: Some(pkg.as_str()),
+            is_boilerplate: false,
+            reset_active_pkg: false,
+            set_active_pkg: None,
+        };
+    }
+
+    if let Some(rest) = line
+        .strip_prefix("│ ")
+        .or_else(|| (trimmed == "│").then_some(""))
+    {
+        return UnwrappedLine {
+            text: rest,
+            pkg: active_pkg,
+            is_boilerplate: false,
+            reset_active_pkg: false,
+            set_active_pkg: None,
+        };
+    }
+
+    if trimmed.starts_with("└─ Failed in ") || trimmed.starts_with("└─ Done in ") {
+        return UnwrappedLine {
+            text: "",
+            pkg: None,
+            is_boilerplate: true,
+            reset_active_pkg: true,
+            set_active_pkg: None,
+        };
+    }
+
+    UnwrappedLine {
+        text: line,
+        pkg: active_pkg,
+        is_boilerplate: false,
+        reset_active_pkg: false,
+        set_active_pkg: None,
     }
 }
 
-pub(crate) fn filter_tsc_output(output: &str) -> String {
-    struct TsError {
-        file: Option<String>,
-        line: Option<usize>,
-        code: String,
-        message: String,
-        context_lines: Vec<String>,
+/// True for `--pretty` source snippets, tilde underlines, related-span headers,
+/// and verbose `"The expected type comes from..."` follow-up lines.
+fn is_pretty_or_verbose_followup(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.chars().all(|c| c == '~' || c == '^')
+        || PRETTY_RELATED_LOC.is_match(trimmed)
+        || trimmed.starts_with("The expected type comes from ")
+        || trimmed.ends_with(" is declared here.")
+}
+
+fn is_script_lifecycle_noise(trimmed: &str, after_lifecycle_header: &mut bool) -> bool {
+    if LIFECYCLE_HEADER.is_match(trimmed) {
+        *after_lifecycle_header = true;
+        return true;
     }
+    if *after_lifecycle_header && trimmed.starts_with("> ") {
+        *after_lifecycle_header = false;
+        return true;
+    }
+    if !trimmed.is_empty() {
+        *after_lifecycle_header = false;
+    }
+
+    (trimmed.starts_with("Scope: ") && trimmed.contains("workspace project"))
+        || trimmed.contains("ELIFECYCLE")
+        || trimmed.contains("ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL")
+        || trimmed.starts_with("Watching for file changes.")
+        || trimmed.starts_with("Starting compilation in watch mode")
+        || trimmed.starts_with("File change detected. Starting incremental compilation")
+}
+
+/// Format an unparsed non-zero exit (missing `tsconfig.json`, `ERR_PNPM_NO_SCRIPT`,
+/// invalid CLI option, or wrapper error) with head+tail preservation so a non-zero
+/// exit never masquerades as `"No errors found"`.
+fn format_unparsed_failure(raw: &str, exit_code: i32) -> String {
+    let mut summary = format!(
+        "TypeScript: compiler exited with code {exit_code}, but RTK parsed no diagnostics\n"
+    );
+
+    let cleaned_lines = strip_ansi_and_pnpm_frames(raw);
+
+    if raw.len() < crate::core::tee::MIN_TEE_SIZE {
+        for line in &cleaned_lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            push_dump_line(&mut summary, line);
+        }
+        return summary;
+    }
+
+    let head_len = MAX_UNPARSED_HEAD_LINES.min(MAX_UNPARSED_LINES);
+    let tail_len = MAX_UNPARSED_LINES.saturating_sub(head_len);
+    let mut head: Vec<&str> = Vec::with_capacity(head_len);
+    let mut tail: VecDeque<&str> = VecDeque::with_capacity(tail_len);
+    let mut total = 0;
+
+    for line in &cleaned_lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        total += 1;
+        if head.len() < head_len {
+            head.push(line.as_str());
+            continue;
+        }
+        if tail_len == 0 {
+            continue;
+        }
+        if tail.len() == tail_len {
+            tail.pop_front();
+        }
+        tail.push_back(line.as_str());
+    }
+
+    let hidden = total - head.len() - tail.len();
+    for line in head {
+        push_dump_line(&mut summary, line);
+    }
+    if hidden > 0 {
+        summary.push_str(&format!("... +{hidden} more lines\n"));
+    }
+    for line in tail {
+        push_dump_line(&mut summary, line);
+    }
+    summary
+}
+
+struct ParsedTscOutput {
+    errors: Vec<TsError>,
+    saw_zero_errors: bool,
+    saw_boilerplate: bool,
+    other_lines: Vec<String>,
+}
+
+fn parse_tsc_stream(output: &str, cwd: Option<&Path>) -> ParsedTscOutput {
+    let lines = strip_ansi_and_pnpm_frames(output);
+    let strip_roots = collect_strip_roots(cwd, &lines);
 
     let mut errors: Vec<TsError> = Vec::new();
-    let clean_output = clean_line(output);
-    let lines: Vec<&str> = clean_output.lines().collect();
-    let mut i = 0;
+    let mut saw_zero_errors = false;
+    let mut saw_boilerplate = false;
+    let mut after_lifecycle_header = false;
+    let mut in_pretty_summary_table = false;
+    let mut active_pkg: Option<&str> = None;
+    let mut other_lines: Vec<String> = Vec::new();
 
+    let mut i = 0;
     while i < lines.len() {
-        let line = lines[i];
+        let unwrapped = unwrap_workspace_line(&lines[i], active_pkg);
+        if let Some(pkg) = unwrapped.set_active_pkg {
+            active_pkg = Some(pkg);
+        } else if unwrapped.reset_active_pkg {
+            active_pkg = None;
+        }
+        if unwrapped.is_boilerplate {
+            saw_boilerplate = true;
+            i += 1;
+            continue;
+        }
+
+        let line = unwrapped.text;
+        let trimmed = line.trim();
+
+        if trimmed.is_empty() {
+            in_pretty_summary_table = false;
+            i += 1;
+            continue;
+        }
+
+        if in_pretty_summary_table {
+            if PRETTY_SUMMARY_ROW.is_match(line) {
+                i += 1;
+                continue;
+            }
+            in_pretty_summary_table = false;
+        }
+
+        if trimmed == "Errors  Files" {
+            in_pretty_summary_table = true;
+            saw_boilerplate = true;
+            i += 1;
+            continue;
+        }
+
+        if TSC_FOUND_FOOTER.is_match(trimmed) {
+            if trimmed.starts_with("Found 0 errors") {
+                saw_zero_errors = true;
+            }
+            saw_boilerplate = true;
+            i += 1;
+            continue;
+        }
+
+        if is_script_lifecycle_noise(trimmed, &mut after_lifecycle_header) {
+            saw_boilerplate = true;
+            i += 1;
+            continue;
+        }
+
         if let Some(diagnostic) = parse_diagnostic(line) {
+            let normalized_file = diagnostic
+                .file
+                .map(|f| normalize_diagnostic_file(f, unwrapped.pkg, &strip_roots));
             let mut err = TsError {
-                file: diagnostic.file.map(str::to_string),
+                file: normalized_file,
                 line: diagnostic.line.and_then(|value| value.parse().ok()),
                 code: diagnostic.code.to_string(),
                 message: diagnostic.message.to_string(),
                 context_lines: Vec::new(),
             };
 
-            // Capture continuation lines (indented context from tsc)
+            // Capture indented diagnostic chains while dropping `--pretty` source
+            // frames, tilde carets, related-span blocks, and `"The expected type
+            // comes from..."` lines.
             i += 1;
+            let mut skipping_related_span = false;
             while i < lines.len() {
-                let next = lines[i];
-                if !next.is_empty()
-                    && (next.starts_with("  ") || next.starts_with('\t'))
-                    && parse_diagnostic(next).is_none()
-                {
-                    err.context_lines.push(next.trim().to_string());
-                    i += 1;
-                } else {
+                let next_unwrapped = unwrap_workspace_line(&lines[i], active_pkg);
+                if next_unwrapped.is_boilerplate || next_unwrapped.set_active_pkg.is_some() {
                     break;
                 }
+                let next = next_unwrapped.text;
+                if next.trim().is_empty() {
+                    break;
+                }
+                if !(next.starts_with("  ") || next.starts_with('\t'))
+                    || parse_diagnostic(next).is_some()
+                {
+                    break;
+                }
+
+                let next_trimmed = next.trim();
+                if PRETTY_RELATED_LOC.is_match(next_trimmed) {
+                    skipping_related_span = true;
+                    i += 1;
+                    continue;
+                }
+                if skipping_related_span || is_pretty_or_verbose_followup(next_trimmed) {
+                    i += 1;
+                    continue;
+                }
+
+                err.context_lines.push(next_trimmed.to_string());
+                i += 1;
             }
 
             errors.push(err);
         } else {
+            other_lines.push(line.to_string());
             i += 1;
         }
     }
 
-    if errors.is_empty() {
-        if clean_output.contains("Found 0 errors") {
-            return "TypeScript: No errors found".to_string();
-        }
-        return "TypeScript compilation completed".to_string();
+    ParsedTscOutput {
+        errors,
+        saw_zero_errors,
+        saw_boilerplate,
+        other_lines,
     }
+}
 
+fn render_grouped_errors(errors: &[TsError]) -> String {
     let global_errors: Vec<&TsError> = errors.iter().filter(|err| err.file.is_none()).collect();
 
     // Group file-scoped diagnostics without counting the global bucket as a file.
-    let mut by_file: HashMap<String, Vec<&TsError>> = HashMap::new();
-    for err in &errors {
-        if let Some(file) = &err.file {
-            by_file.entry(file.clone()).or_default().push(err);
+    let mut by_file: HashMap<&str, Vec<&TsError>> = HashMap::new();
+    for err in errors {
+        if let Some(file) = err.file.as_deref() {
+            by_file.entry(file).or_default().push(err);
         }
     }
 
     // Count by error code for summary
-    let mut by_code: HashMap<String, usize> = HashMap::new();
-    for err in &errors {
-        *by_code.entry(err.code.clone()).or_insert(0) += 1;
+    let mut by_code: HashMap<&str, usize> = HashMap::new();
+    for err in errors {
+        *by_code.entry(err.code.as_str()).or_insert(0) += 1;
     }
 
     let mut result = if by_file.is_empty() {
@@ -321,17 +707,19 @@ pub(crate) fn filter_tsc_output(output: &str) -> String {
         )
     };
 
-    // Top error codes summary (compact, one line)
-    let mut code_counts: Vec<_> = by_code.iter().collect();
-    code_counts.sort_by(|a, b| b.1.cmp(a.1));
+    // Top error codes summary (compact, one line, deterministic tie-breaker)
+    let mut code_counts: Vec<_> = by_code.into_iter().collect();
+    code_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
     if code_counts.len() > 1 {
         let codes_str: Vec<String> = code_counts
             .iter()
             .take(5)
-            .map(|(code, count)| format!("{} ({}x)", code, count))
+            .map(|(code, count)| format!("{code} ({count}x)"))
             .collect();
         result.push_str(&format!("Top codes: {}\n\n", codes_str.join(", ")));
+    } else {
+        result.push('\n');
     }
 
     if !global_errors.is_empty() {
@@ -345,15 +733,15 @@ pub(crate) fn filter_tsc_output(output: &str) -> String {
         result.push('\n');
     }
 
-    // Files sorted by error count (most errors first)
-    let mut files_sorted: Vec<_> = by_file.iter().collect();
-    files_sorted.sort_by_key(|b| std::cmp::Reverse(b.1.len()));
+    // Files sorted by error count descending, then filename ascending for determinism.
+    let mut files_sorted: Vec<_> = by_file.into_iter().collect();
+    files_sorted.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0)));
 
     // Show every error per file — no limits
     for (file, file_errors) in &files_sorted {
         result.push_str(&format!("{} ({} errors)\n", file, file_errors.len()));
 
-        for err in *file_errors {
+        for err in file_errors {
             result.push_str(&format!(
                 "  L{}: {} {}\n",
                 err.line.unwrap_or(0),
@@ -370,9 +758,54 @@ pub(crate) fn filter_tsc_output(output: &str) -> String {
     result.trim().to_string()
 }
 
+/// Exit-code-aware filter shared by `rtk tsc` and `rtk pnpm typecheck`.
+pub(crate) fn filter_tsc_output_with_exit(raw: &str, exit_code: i32) -> String {
+    let cwd = user_dirs::working_dir();
+    filter_tsc_output_with_cwd_and_exit(raw, cwd.as_deref(), exit_code)
+}
+
+fn filter_tsc_output_with_cwd_and_exit(raw: &str, cwd: Option<&Path>, exit_code: i32) -> String {
+    let parsed = parse_tsc_stream(raw, cwd);
+    if !parsed.errors.is_empty() {
+        return render_grouped_errors(&parsed.errors);
+    }
+
+    if exit_code != 0 {
+        return format_unparsed_failure(raw, exit_code);
+    }
+
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+
+    if parsed.saw_zero_errors || (parsed.saw_boilerplate && parsed.other_lines.is_empty()) {
+        return "TypeScript: No errors found".to_string();
+    }
+
+    if !parsed.other_lines.is_empty() {
+        return parsed.other_lines.join("\n");
+    }
+
+    "TypeScript: No errors found".to_string()
+}
+
+/// Pure stdin/pipe filter (`rtk pipe -f tsc`), where exit status is unavailable.
+pub(crate) fn filter_tsc_output(output: &str) -> String {
+    let cwd = user_dirs::working_dir();
+    let parsed = parse_tsc_stream(output, cwd.as_deref());
+    if !parsed.errors.is_empty() {
+        return render_grouped_errors(&parsed.errors);
+    }
+    if parsed.saw_zero_errors || parsed.saw_boilerplate {
+        return "TypeScript: No errors found".to_string();
+    }
+    "TypeScript compilation completed".to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::tracking::estimate_tokens;
 
     #[test]
     fn test_filter_tsc_output() {
@@ -386,10 +819,10 @@ Found 4 errors in 2 files.
 "#;
         let result = filter_tsc_output(output);
         assert!(result.contains("TypeScript: 4 errors in 2 files"));
-        assert!(result.contains("auth.ts (2 errors)"));
-        assert!(result.contains("Button.tsx (2 errors)"));
+        assert!(result.contains("src/components/Button.tsx (2 errors)"));
+        assert!(result.contains("src/server/api/auth.ts (2 errors)"));
         assert!(result.contains("TS2322"));
-        assert!(!result.contains("Found 4 errors")); // Summary line should be replaced
+        assert!(!result.contains("Found 4 errors"));
     }
 
     #[test]
@@ -402,6 +835,8 @@ Found 4 errors in 2 files.
         assert_eq!(result.matches("L4:").count(), 2);
         assert!(result.contains("TS2322"));
         assert!(!result.contains("\x1b["));
+        assert!(!result.contains("const x: number"));
+        assert!(!result.contains("The expected type comes from"));
     }
 
     #[test]
@@ -416,10 +851,12 @@ Found 4 errors in 2 files.
     #[test]
     fn test_filter_tsc_output_global_error_continuation() {
         let output = include_str!("../../../tests/fixtures/tsc_global_config_error_raw.txt");
-        let result = filter_tsc_output(output);
+        let result = filter_tsc_output_with_exit(output, 2);
+        assert!(result.contains("TypeScript: 1 errors"));
         assert!(result.contains("TS2688"));
         assert!(result.contains("The file is in the program because:"));
         assert!(result.contains("global (1 errors)"));
+        assert!(!result.contains("parsed no diagnostics"));
     }
 
     #[test]
@@ -430,7 +867,6 @@ src/api.ts(20,5): error TS2322: Type 'boolean' is not assignable to type 'string
 src/api.ts(30,5): error TS2322: Type 'null' is not assignable to type 'object'.
 ";
         let result = filter_tsc_output(output);
-        // Each error message must be individually visible, not collapsed
         assert!(result.contains("Type 'string' is not assignable to type 'number'"));
         assert!(result.contains("Type 'boolean' is not assignable to type 'string'"));
         assert!(result.contains("Type 'null' is not assignable to type 'object'"));
@@ -440,21 +876,22 @@ src/api.ts(30,5): error TS2322: Type 'null' is not assignable to type 'object'.
     }
 
     #[test]
-    fn test_continuation_lines_preserved() {
+    fn test_continuation_lines_preserved_while_expected_type_dropped() {
         let output = "\
 src/app.tsx(10,3): error TS2322: Type '{ children: Element; }' is not assignable to type 'Props'.
   Property 'children' does not exist on type 'Props'.
+  The expected type comes from property 'children' which is declared here on type 'Props'
 src/app.tsx(20,5): error TS2345: Argument of type 'number' is not assignable to parameter of type 'string'.
 ";
         let result = filter_tsc_output(output);
         assert!(result.contains("Property 'children' does not exist on type 'Props'"));
+        assert!(!result.contains("The expected type comes from"));
         assert!(result.contains("L10:"));
         assert!(result.contains("L20:"));
     }
 
     #[test]
     fn test_no_file_limit() {
-        // 15 files with errors — all must appear
         let mut output = String::new();
         for i in 1..=15 {
             output.push_str(&format!(
@@ -487,186 +924,242 @@ src/app.tsx(20,5): error TS2345: Argument of type 'number' is not assignable to 
         assert!(result.contains("No errors found"));
     }
 
-    // --- Streaming handler tests ---
-
-    use crate::core::stream::tests::run_block_filter;
-
     #[test]
-    fn test_tsc_stream_errors() {
-        let input = "\
-src/server/api/auth.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.
-src/server/api/auth.ts(15,10): error TS2345: Argument of type 'number' is not assignable to parameter of type 'string'.
-src/components/Button.tsx(8,3): error TS2339: Property 'onClick' does not exist on type 'ButtonProps'.
-
-Found 3 errors in 2 files.
-";
-        let mut f = BlockStreamFilter::new(TscHandler::new());
-        let result = run_block_filter(&mut f, input, 1);
-        assert!(result.contains("TS2322"), "got: {}", result);
-        assert!(result.contains("TS2345"), "got: {}", result);
-        assert!(result.contains("3 errors in 2 files"), "got: {}", result);
-        assert!(!result.contains("Found 3"), "got: {}", result);
+    fn test_empty_clean_tsc_noemit_stays_empty() {
+        assert_eq!(filter_tsc_output_with_exit("", 0), "");
     }
 
     #[test]
-    fn test_tsc_stream_pretty_ansi_errors() {
-        let input = include_str!("../../../tests/fixtures/tsc_pretty_raw.txt");
-        let mut f = BlockStreamFilter::new(TscHandler::new());
-        let result = run_block_filter(&mut f, input, 2);
+    fn test_pnpm_typecheck_clean_run_collapses_boilerplate() {
+        let raw = "\n> @acme/web@1.2.0 typecheck /project/apps/web\n> tsc --noEmit\n\n";
+        let out = filter_tsc_output_with_exit(raw, 0);
+        assert_eq!(out, "TypeScript: No errors found");
+        assert!(estimate_tokens(&out) < estimate_tokens(raw));
+    }
+
+    #[test]
+    fn test_pnpm_typecheck_real_fixture_groups_by_file_and_strips_noise() {
+        let raw = include_str!("../../../tests/fixtures/pnpm_typecheck_errors_raw.txt");
+        let out = filter_tsc_output_with_exit(raw, 2);
+
         assert!(
-            result.contains("src/index.ts:1:7 - error TS2322:"),
-            "got: {}",
-            result
+            out.contains("TypeScript: 8 errors in 3 files"),
+            "got:\n{out}"
         );
         assert!(
-            result.contains("src/index.ts:4:8 - error TS2322:"),
-            "got: {}",
-            result
+            out.contains("Top codes: TS2322 (5x), TS2345 (2x), TS2339 (1x)"),
+            "got:\n{out}"
         );
+        // Sorted by error count descending: auth.ts (5) -> UserCard.ts (2) -> retry.ts (1)
+        let auth_pos = out.find("src/api/auth.ts (5 errors)").expect("auth.ts");
+        let card_pos = out
+            .find("src/components/UserCard.ts (2 errors)")
+            .expect("UserCard.ts");
+        let retry_pos = out.find("src/utils/retry.ts (1 errors)").expect("retry.ts");
+        assert!(auth_pos < card_pos && card_pos < retry_pos, "got:\n{out}");
+
+        // Genuine continuation chain preserved on L18
         assert!(
-            result.contains("src/index.ts:4:16 - error TS2322:"),
-            "got: {}",
-            result
+            out.contains("Types of property 'tokenTtlSeconds' are incompatible."),
+            "got:\n{out}"
         );
-        assert!(result.contains("3 errors in 1 files"), "got: {}", result);
-        assert!(!result.contains("Found 3 errors"), "got: {}", result);
+        // Redundant absolute prefix, pnpm lifecycle, pretty frames, expected-type, summary table,
+        // ELIFECYCLE, and update box all stripped
+        for noise in [
+            "/project/apps/dashboard/",
+            "> @acme/dashboard",
+            "> tsc --noEmit",
+            "const ttl: number",
+            "The expected type comes from",
+            "Found 8 errors",
+            "Errors  Files",
+            "ELIFECYCLE",
+            "Update available",
+        ] {
+            assert!(!out.contains(noise), "leaked {noise:?} in:\n{out}");
+        }
+
+        let before = estimate_tokens(raw);
+        let after = estimate_tokens(&out);
+        let savings_pct = (1.0 - after as f64 / before as f64) * 100.0;
         assert!(
-            !result.contains("\x1b["),
-            "emitted block keeps escapes: {}",
-            result
-        );
-        // Real pretty output separates code frames with a blank line; the compact filter drops them.
-        assert!(!result.contains("const x: number"), "got: {}", result);
-        assert!(
-            !result.contains("The expected type comes from"),
-            "got: {}",
-            result
+            savings_pct >= 60.0,
+            "expected >= 60% token reduction on pnpm typecheck fixture, got {savings_pct:.1}% ({before} -> {after})"
         );
     }
 
     #[test]
-    fn test_tsc_stream_global_error_with_continuation() {
-        let input = include_str!("../../../tests/fixtures/tsc_global_config_error_raw.txt");
-        let mut f = BlockStreamFilter::new(TscHandler::new());
-        let result = run_block_filter(&mut f, input, 2);
-        assert!(result.contains("TS2688"), "got: {}", result);
+    fn test_pnpm_typecheck_monorepo_fixture_preserves_package_paths() {
+        let raw = include_str!("../../../tests/fixtures/pnpm_typecheck_monorepo_raw.txt");
+        let out = filter_tsc_output_with_exit(raw, 2);
+
         assert!(
-            result.contains("The file is in the program because:"),
-            "got: {}",
-            result
+            out.contains("TypeScript: 4 errors in 2 files"),
+            "got:\n{out}"
         );
-        assert_eq!(result.lines().last(), Some("TypeScript: 1 errors"));
-        assert!(!result.contains("parsed no diagnostics"), "got: {}", result);
-        assert!(!result.contains("No errors found"), "got: {}", result);
+        // Both workspace packages own a `src/index.ts`; package qualification keeps them distinct
+        assert!(
+            out.contains("apps/web/src/index.ts (2 errors)"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("packages/api/src/index.ts (2 errors)"),
+            "got:\n{out}"
+        );
+        for noise in [
+            "Scope: 4 of 4",
+            "packages/shared",
+            "packages/config",
+            "ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL",
+            "Failed in 640ms",
+            "Exit status 2",
+        ] {
+            assert!(!out.contains(noise), "leaked {noise:?} in:\n{out}");
+        }
+
+        let before = estimate_tokens(raw);
+        let after = estimate_tokens(&out);
+        let savings_pct = (1.0 - after as f64 / before as f64) * 100.0;
+        assert!(
+            savings_pct >= 40.0,
+            "expected >= 40% token reduction on monorepo fixture, got {savings_pct:.1}% ({before} -> {after})"
+        );
     }
 
     #[test]
-    fn test_tsc_stream_mixed_global_and_file_errors() {
+    fn test_tsc_noemit_plain_multi_fixture_token_savings() {
+        let raw = include_str!("../../../tests/fixtures/tsc_noemit_plain_multi_raw.txt");
+        let out = filter_tsc_output_with_exit(raw, 2);
+
+        assert!(
+            out.contains("TypeScript: 14 errors in 2 files"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("packages/billing/src/handlers/webhookProcessor.ts (7 errors)"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("packages/billing/src/services/invoiceGenerator.ts (7 errors)"),
+            "got:\n{out}"
+        );
+
+        let before = estimate_tokens(raw);
+        let after = estimate_tokens(&out);
+        let savings_pct = (1.0 - after as f64 / before as f64) * 100.0;
+        assert!(
+            savings_pct >= 25.0,
+            "expected >= 25% token reduction on plain tsc --noEmit fixture, got {savings_pct:.1}% ({before} -> {after})"
+        );
+    }
+
+    #[test]
+    fn test_cwd_absolute_prefix_stripped_to_relative() {
+        let cwd = Path::new("/workspace/monorepo");
+        let raw = "/workspace/monorepo/packages/core/src/index.ts(14,7): error TS2322: Type 'string' is not assignable to type 'number'.\n";
+        let out = filter_tsc_output_with_cwd_and_exit(raw, Some(cwd), 2);
+        assert!(
+            out.contains("packages/core/src/index.ts (1 errors)"),
+            "got:\n{out}"
+        );
+        assert!(!out.contains("/workspace/monorepo/"), "got:\n{out}");
+    }
+
+    #[test]
+    fn test_mixed_global_and_file_errors() {
         let input = "\
 error TS5023: Unknown compiler option 'foo'.
 src/app.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.
 ";
-        let mut f = BlockStreamFilter::new(TscHandler::new());
-        let result = run_block_filter(&mut f, input, 2);
-        assert!(result.contains("TS5023"), "got: {}", result);
-        assert!(result.contains("TS2322"), "got: {}", result);
-        assert!(result.contains("2 errors in 1 files"), "got: {}", result);
+        let result = filter_tsc_output_with_exit(input, 2);
+        assert!(result.contains("TS5023"), "got: {result}");
+        assert!(result.contains("TS2322"), "got: {result}");
+        assert!(result.contains("2 errors in 1 files"), "got: {result}");
     }
 
     #[test]
-    fn test_tsc_stream_pretty_global_error() {
+    fn test_pretty_global_error_strips_ansi() {
         let input = "\x1b[91merror\x1b[0m\x1b[90m TS5058: \x1b[0mThe specified path does not exist: 'nope.json'.";
-        let mut f = BlockStreamFilter::new(TscHandler::new());
-        let result = run_block_filter(&mut f, input, 1);
-        assert!(result.contains("error TS5058:"), "got: {}", result);
-        assert!(result.contains("1 errors"), "got: {}", result);
-        assert!(!result.contains("\x1b["), "got: {}", result);
+        let result = filter_tsc_output_with_exit(input, 1);
+        assert!(result.contains("TS5058"), "got: {result}");
+        assert!(result.contains("1 errors"), "got: {result}");
+        assert!(!result.contains("\x1b["), "got: {result}");
     }
 
     #[test]
-    fn test_tsc_stream_failed_unparsed_output_keeps_head_and_tail() {
+    fn test_failed_unparsed_output_keeps_head_and_tail() {
         let padding = "x".repeat(30);
         let input: String = (1..=30)
             .map(|i| format!("junk line {i} {padding}\n"))
             .collect();
-        let mut f = BlockStreamFilter::new(TscHandler::new());
-        let result = run_block_filter(&mut f, &input, 2);
+        let result = filter_tsc_output_with_exit(&input, 2);
         assert!(
             result.contains("compiler exited with code 2"),
-            "got: {}",
-            result
+            "got: {result}"
         );
         for i in 1..=5 {
             assert!(
                 result.contains(&format!("junk line {i} {padding}\n")),
-                "got: {}",
-                result
+                "got: {result}"
             );
         }
-        assert!(result.contains("... +20 more lines"), "got: {}", result);
+        assert!(result.contains("... +20 more lines"), "got: {result}");
         for i in 26..=30 {
             assert!(
                 result.contains(&format!("junk line {i} {padding}\n")),
-                "got: {}",
-                result
+                "got: {result}"
             );
         }
         assert!(
             !result.contains(&format!("junk line 6 {padding}\n")),
-            "got: {}",
-            result
+            "got: {result}"
         );
         assert!(
             !result.contains(&format!("junk line 25 {padding}\n")),
-            "got: {}",
-            result
+            "got: {result}"
         );
         assert_eq!(result.lines().count(), 1 + 5 + 1 + 5);
     }
 
     #[test]
-    fn test_tsc_stream_failed_unparsed_output_ignores_escape_only_lines() {
+    fn test_failed_unparsed_output_ignores_escape_only_lines() {
         let padding = "x".repeat(30);
         let mut input = "\x1b[0m\n\x1b[32m\x1b[0m\n\x1b[0m\n".to_string();
         for i in 1..=30 {
             input.push_str(&format!("real line {i} {padding}\n"));
         }
 
-        let mut f = BlockStreamFilter::new(TscHandler::new());
-        let result = run_block_filter(&mut f, &input, 2);
+        let result = filter_tsc_output_with_exit(&input, 2);
         for i in 1..=5 {
             assert!(
                 result.contains(&format!("real line {i} {padding}\n")),
-                "got: {}",
-                result
+                "got: {result}"
             );
         }
-        assert!(result.contains("... +20 more lines"), "got: {}", result);
+        assert!(result.contains("... +20 more lines"), "got: {result}");
         for i in 26..=30 {
             assert!(
                 result.contains(&format!("real line {i} {padding}\n")),
-                "got: {}",
-                result
+                "got: {result}"
             );
         }
-        assert!(!result.contains("\n\n"), "got: {}", result);
+        assert!(!result.contains("\n\n"), "got: {result}");
         assert_eq!(result.lines().count(), 1 + 5 + 1 + 5);
     }
 
     #[test]
-    fn test_tsc_stream_failed_unparsed_output_under_tee_floor_is_complete() {
+    fn test_failed_unparsed_output_under_tee_floor_is_complete() {
         let input: String = (1..=15).map(|i| format!("short {i}\n")).collect();
-        let mut f = BlockStreamFilter::new(TscHandler::new());
-        let result = run_block_filter(&mut f, &input, 1);
+        let result = filter_tsc_output_with_exit(&input, 1);
 
         for i in 1..=15 {
-            assert!(result.contains(&format!("short {i}\n")), "got: {}", result);
+            assert!(result.contains(&format!("short {i}\n")), "got: {result}");
         }
-        assert!(!result.contains("... +"), "got: {}", result);
+        assert!(!result.contains("... +"), "got: {result}");
     }
 
     #[test]
-    fn test_tsc_stream_failed_unparsed_output_caps_line_width() {
+    fn test_failed_unparsed_output_caps_line_width() {
         let long_line = "z".repeat(300);
         let padding = "x".repeat(30);
         let mut input = format!("{long_line}\n");
@@ -674,77 +1167,63 @@ src/app.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.
             input.push_str(&format!("padding line {i} {padding}\n"));
         }
 
-        let mut f = BlockStreamFilter::new(TscHandler::new());
-        let result = run_block_filter(&mut f, &input, 1);
+        let result = filter_tsc_output_with_exit(&input, 1);
         let emitted_long_line = result.lines().nth(1).expect("long line should be emitted");
-        assert!(emitted_long_line.chars().count() <= 120, "got: {}", result);
-        assert!(emitted_long_line.ends_with("..."), "got: {}", result);
+        assert!(emitted_long_line.chars().count() <= 120, "got: {result}");
+        assert!(emitted_long_line.ends_with("..."), "got: {result}");
     }
 
     #[test]
-    fn test_tsc_stream_failed_without_project_keeps_cause() {
+    fn test_failed_without_project_keeps_cause() {
         let input = include_str!("../../../tests/fixtures/tsc_no_project_raw.txt");
-        let mut f = BlockStreamFilter::new(TscHandler::new());
-        let result = run_block_filter(&mut f, input, 1);
+        let result = filter_tsc_output_with_exit(input, 1);
         assert!(
             result.contains("compiler exited with code 1"),
-            "got: {}",
-            result
+            "got: {result}"
         );
-        assert!(result.contains("Version 6.0.3"), "got: {}", result);
+        assert!(result.contains("Version 6.0.3"), "got: {result}");
         assert!(
             result.contains("tsc: The TypeScript Compiler"),
-            "got: {}",
-            result
+            "got: {result}"
         );
-        assert!(result.contains("... +"), "got: {}", result);
+        assert!(result.contains("... +"), "got: {result}");
     }
 
     #[test]
-    fn test_tsc_stream_failed_unparsed_output_not_success() {
+    fn test_failed_unparsed_output_not_success() {
         let input = "\
 \x1b[31mThis is not the tsc command you are looking for\x1b[0m
 Use npm install typescript before using npx
 ";
-        let mut f = BlockStreamFilter::new(TscHandler::new());
-        let result = run_block_filter(&mut f, input, 1);
+        let result = filter_tsc_output_with_exit(input, 1);
         assert!(
             result.contains("compiler exited with code 1"),
-            "got: {}",
-            result
+            "got: {result}"
         );
         assert!(
             result.contains("This is not the tsc command you are looking for"),
-            "got: {}",
-            result
+            "got: {result}"
         );
-        assert!(!result.contains("No errors found"), "got: {}", result);
-        assert!(!result.contains("\x1b["), "got: {}", result);
+        assert!(!result.contains("No errors found"), "got: {result}");
+        assert!(!result.contains("\x1b["), "got: {result}");
     }
 
     #[test]
-    fn test_tsc_stream_no_errors() {
-        let input = "Found 0 errors. Watching for file changes.\n";
-        let mut f = BlockStreamFilter::new(TscHandler::new());
-        let result = run_block_filter(&mut f, input, 0);
-        assert!(result.contains("No errors found"), "got: {}", result);
-    }
-
-    #[test]
-    fn test_tsc_stream_continuation_lines() {
-        let input = "\
-src/app.tsx(10,3): error TS2322: Type '{ children: Element; }' is not assignable to type 'Props'.
-  Property 'children' does not exist on type 'Props'.
-src/app.tsx(20,5): error TS2345: Argument of type 'number' is not assignable.
-";
-        let mut f = BlockStreamFilter::new(TscHandler::new());
-        let result = run_block_filter(&mut f, input, 1);
-        assert!(
-            result.contains("Property 'children' does not exist"),
-            "got: {}",
-            result
-        );
-        assert!(result.contains("TS2322"), "got: {}", result);
-        assert!(result.contains("TS2345"), "got: {}", result);
+    fn test_passthrough_tsc_args_detection() {
+        let check = |raw: &[&str]| {
+            is_passthrough_tsc_args(&raw.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert!(!check(&[]));
+        assert!(!check(&["--noEmit"]));
+        assert!(!check(&["-p", "tsconfig.build.json", "--noEmit"]));
+        assert!(check(&["--watch"]));
+        assert!(check(&["-w"]));
+        assert!(check(&["--noEmit", "--watch"]));
+        assert!(check(&["--", "--watch"]));
+        assert!(check(&["--showConfig"]));
+        assert!(check(&["--listFiles"]));
+        assert!(check(&["--listFilesOnly"]));
+        assert!(check(&["--help"]));
+        assert!(check(&["--version"]));
     }
 }

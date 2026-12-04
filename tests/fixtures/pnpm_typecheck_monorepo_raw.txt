@@ -1,0 +1,16 @@
+Scope: 4 of 4 workspace projects
+packages/shared typecheck$ tsc --noEmit
+packages/shared typecheck: Done
+packages/config typecheck$ tsc --noEmit
+packages/config typecheck: Done
+packages/api typecheck$ tsc --noEmit
+│ src/index.ts(2,41): error TS2322: Type 'string' is not assignable to type 'number'.
+│ src/index.ts(2,56): error TS2322: Type 'string' is not assignable to type 'boolean'.
+└─ Failed in 640ms at /project/packages/api
+apps/web typecheck$ tsc --noEmit
+apps/web typecheck: src/index.ts(2,9): error TS2322: Type 'string' is not assignable to type 'number'.
+apps/web typecheck: src/index.ts(3,3): error TS2322: Type 'number' is not assignable to type 'string'.
+apps/web typecheck: Failed
+/project/packages/api:
+ ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL  @acme/api@1.0.0 typecheck: `tsc --noEmit`
+Exit status 2

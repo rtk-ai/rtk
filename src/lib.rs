@@ -1437,7 +1437,7 @@ enum PnpmCommands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Typecheck (delegates to tsc filter)
+    /// Run pnpm typecheck script with grouped TypeScript error output
     Typecheck {
         /// Additional typecheck arguments
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -2276,54 +2276,29 @@ fn merge_pnpm_args_os(
         .collect()
 }
 
-/// Validate that pnpm filters are only used in the global context, not before subcommands like tsc.
-fn validate_pnpm_filters(filters: &[String], command: &PnpmCommands) -> Option<String> {
-    // Check if this is a Build or Typecheck command with filters
-    match command {
-        PnpmCommands::Typecheck { .. } => {
-            // FIXME: if filters are present, we should find out which workspaces are selected before running rtk dedicated commands
-            if !filters.is_empty() {
-                let cmd_name = match command {
-                    PnpmCommands::Typecheck { .. } => "tsc",
-                    _ => unreachable!(),
-                };
-                let msg = format!(
-                    "[rtk] warning: --filter is not yet supported for pnpm {}, filters preceding the subcommand will be ignored",
-                    cmd_name
-                );
-                return Some(msg);
-            }
-            None
-        }
-        _ => None,
-    }
+/// Leading pnpm workspace/global arguments (`-r`, `-w`, `--filter=...`) placed
+/// before script subcommands such as `typecheck` and `run typecheck`.
+fn pnpm_prefix_args(filters: &[String], recursive: bool, workspace_root: bool) -> Vec<String> {
+    merge_pnpm_args(filters, recursive, workspace_root, &[])
 }
 
-/// Warn when pnpm global flags (`-r`/`-w`) are dropped for subcommands that don't
-/// forward them (Typecheck delegates to `tsc` and ignores them), mirroring the
-/// `--filter` warning in `validate_pnpm_filters`. Not reachable via the hook
-/// rewriter (`typecheck` isn't a rewritten pnpm subcommand) but possible manually.
-fn validate_pnpm_globals(
-    recursive: bool,
-    workspace_root: bool,
-    command: &PnpmCommands,
-) -> Option<String> {
-    match command {
-        PnpmCommands::Typecheck { .. } if recursive || workspace_root => {
-            let mut flags = Vec::new();
-            if recursive {
-                flags.push("-r");
-            }
-            if workspace_root {
-                flags.push("-w");
-            }
-            Some(format!(
-                "[rtk] warning: pnpm tsc does not support {} — ignored",
-                flags.join(", ")
-            ))
-        }
-        _ => None,
+/// Match `pnpm run typecheck [args...]` or `pnpm run-script typecheck [args...]`
+/// in `PnpmCommands::Other` so explicit `run` invocations get the same TypeScript
+/// output compression as shorthand `pnpm typecheck`.
+fn extract_pnpm_run_typecheck(args: &[OsString]) -> Option<(String, Vec<String>)> {
+    let [first, second, rest @ ..] = args else {
+        return None;
+    };
+    let via_run = first.to_str()?;
+    if !matches!(via_run, "run" | "run-script") || second.to_str()? != "typecheck" {
+        return None;
     }
+    Some((
+        via_run.to_string(),
+        rest.iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect(),
+    ))
 }
 
 pub fn entry() -> i32 {
@@ -2783,38 +2758,48 @@ fn run_cli() -> Result<i32> {
             recursive,
             workspace_root,
             command,
-        } => {
-            // Warns user if filters are used with unsupported subcommands like typecheck
-            if let Some(warning) = validate_pnpm_filters(&filter, &command) {
-                eprintln!("{}", warning);
+        } => match command {
+            PnpmCommands::List { depth, args } => pnpm_cmd::run(
+                pnpm_cmd::PnpmCommand::List { depth },
+                &merge_pnpm_args(&filter, recursive, workspace_root, &args),
+                cli.verbose,
+            )?,
+            PnpmCommands::Outdated { args } => pnpm_cmd::run(
+                pnpm_cmd::PnpmCommand::Outdated,
+                &merge_pnpm_args(&filter, recursive, workspace_root, &args),
+                cli.verbose,
+            )?,
+            PnpmCommands::Install { args } => pnpm_cmd::run(
+                pnpm_cmd::PnpmCommand::Install,
+                &merge_pnpm_args(&filter, recursive, workspace_root, &args),
+                cli.verbose,
+            )?,
+            PnpmCommands::Typecheck { args } => pnpm_cmd::run(
+                pnpm_cmd::PnpmCommand::Typecheck {
+                    via_run: None,
+                    global_args: pnpm_prefix_args(&filter, recursive, workspace_root),
+                },
+                &args,
+                cli.verbose,
+            )?,
+            PnpmCommands::Other(args) => {
+                if let Some((via_run, script_args)) = extract_pnpm_run_typecheck(&args) {
+                    pnpm_cmd::run(
+                        pnpm_cmd::PnpmCommand::Typecheck {
+                            via_run: Some(via_run),
+                            global_args: pnpm_prefix_args(&filter, recursive, workspace_root),
+                        },
+                        &script_args,
+                        cli.verbose,
+                    )?
+                } else {
+                    pnpm_cmd::run_passthrough(
+                        &merge_pnpm_args_os(&filter, recursive, workspace_root, &args),
+                        cli.verbose,
+                    )?
+                }
             }
-            if let Some(warning) = validate_pnpm_globals(recursive, workspace_root, &command) {
-                eprintln!("{}", warning);
-            }
-
-            match command {
-                PnpmCommands::List { depth, args } => pnpm_cmd::run(
-                    pnpm_cmd::PnpmCommand::List { depth },
-                    &merge_pnpm_args(&filter, recursive, workspace_root, &args),
-                    cli.verbose,
-                )?,
-                PnpmCommands::Outdated { args } => pnpm_cmd::run(
-                    pnpm_cmd::PnpmCommand::Outdated,
-                    &merge_pnpm_args(&filter, recursive, workspace_root, &args),
-                    cli.verbose,
-                )?,
-                PnpmCommands::Install { args } => pnpm_cmd::run(
-                    pnpm_cmd::PnpmCommand::Install,
-                    &merge_pnpm_args(&filter, recursive, workspace_root, &args),
-                    cli.verbose,
-                )?,
-                PnpmCommands::Typecheck { args } => tsc_cmd::run(Some("pnpm"), &args, cli.verbose)?,
-                PnpmCommands::Other(args) => pnpm_cmd::run_passthrough(
-                    &merge_pnpm_args_os(&filter, recursive, workspace_root, &args),
-                    cli.verbose,
-                )?,
-            }
-        }
+        },
 
         Commands::Err { shell, command } => {
             require_single_script("err", shell.as_deref(), &command);
@@ -5595,17 +5580,41 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_pnpm_globals_warns_on_typecheck() {
-        let cmd = PnpmCommands::Typecheck { args: vec![] };
-        assert!(validate_pnpm_globals(true, false, &cmd).is_some());
-        assert!(validate_pnpm_globals(false, true, &cmd).is_some());
-        // Both flags at once: single warning naming both.
-        let both = validate_pnpm_globals(true, true, &cmd).unwrap();
-        assert!(both.contains("-r") && both.contains("-w"));
-        assert!(validate_pnpm_globals(false, false, &cmd).is_none());
-        // Non-typecheck subcommands forward the flags → no warning.
-        let install = PnpmCommands::Install { args: vec![] };
-        assert!(validate_pnpm_globals(true, true, &install).is_none());
+    fn test_pnpm_prefix_args_ordering() {
+        let filters = vec!["@app1".to_string(), "@app2".to_string()];
+        assert_eq!(
+            pnpm_prefix_args(&filters, true, true),
+            vec!["-r", "-w", "--filter=@app1", "--filter=@app2"]
+        );
+        assert!(pnpm_prefix_args(&[], false, false).is_empty());
+    }
+
+    #[test]
+    fn test_extract_pnpm_run_typecheck() {
+        assert_eq!(
+            extract_pnpm_run_typecheck(&[
+                OsString::from("run"),
+                OsString::from("typecheck"),
+                OsString::from("--pretty"),
+                OsString::from("false"),
+            ]),
+            Some((
+                "run".to_string(),
+                vec!["--pretty".to_string(), "false".to_string()]
+            ))
+        );
+        assert_eq!(
+            extract_pnpm_run_typecheck(&[
+                OsString::from("run-script"),
+                OsString::from("typecheck")
+            ]),
+            Some(("run-script".to_string(), vec![]))
+        );
+        assert_eq!(
+            extract_pnpm_run_typecheck(&[OsString::from("run"), OsString::from("build")]),
+            None
+        );
+        assert_eq!(extract_pnpm_run_typecheck(&[OsString::from("run")]), None);
     }
 
     #[test]
@@ -5665,58 +5674,56 @@ mod tests {
 
     #[test]
     fn test_pnpm_typecheck_without_filters() {
-        let cli = try_parse_cli_from([
-            "rtk",
-            "pnpm",
-            "typecheck",
-            "--filter",
-            "@app3",
-            "--filter",
-            "@app4",
-        ])
-        .unwrap();
+        let cli = try_parse_cli_from(["rtk", "pnpm", "typecheck", "--pretty", "false"]).unwrap();
         match cli.command {
             Commands::Pnpm {
-                filter, command, ..
+                filter,
+                recursive,
+                workspace_root,
+                command: PnpmCommands::Typecheck { args },
             } => {
-                let warning = validate_pnpm_filters(&filter, &command);
-
                 assert!(filter.is_empty());
-                assert!(warning.is_none())
+                assert!(!recursive);
+                assert!(!workspace_root);
+                assert_eq!(args, vec!["--pretty", "false"]);
             }
-            _ => panic!("Expected Pnpm Build command"),
+            _ => panic!("Expected Pnpm Typecheck command"),
         }
     }
 
     #[test]
-    fn test_pnpm_typecheck_with_filters() {
+    fn test_pnpm_typecheck_with_workspace_globals_and_filters() {
         let cli = try_parse_cli_from([
             "rtk",
             "pnpm",
+            "-r",
+            "-w",
             "--filter",
             "@app1",
             "--filter",
             "@app2",
             "typecheck",
-            "--filter",
-            "@app3",
-            "--filter",
-            "@app4",
+            "--pretty",
+            "false",
         ])
         .unwrap();
         match cli.command {
             Commands::Pnpm {
-                filter, command, ..
+                filter,
+                recursive,
+                workspace_root,
+                command: PnpmCommands::Typecheck { args },
             } => {
-                let warning = validate_pnpm_filters(&filter, &command).unwrap();
-
                 assert_eq!(filter, vec!["@app1", "@app2"]);
+                assert!(recursive);
+                assert!(workspace_root);
                 assert_eq!(
-                    warning,
-                    "[rtk] warning: --filter is not yet supported for pnpm tsc, filters preceding the subcommand will be ignored"
-                )
+                    pnpm_prefix_args(&filter, recursive, workspace_root),
+                    vec!["-r", "-w", "--filter=@app1", "--filter=@app2"]
+                );
+                assert_eq!(args, vec!["--pretty", "false"]);
             }
-            _ => panic!("Expected Pnpm Build command"),
+            _ => panic!("Expected Pnpm Typecheck command"),
         }
     }
 
