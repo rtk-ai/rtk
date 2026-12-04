@@ -29,12 +29,14 @@ const MAX_LINE_LENGTH: Flag = Flag::pair("L", "max-line-length");
 /// The operands are the NUL-separated names in this file instead, or on stdin when it is `-`.
 const FILES0_FROM: Flag = Flag::long("files0-from").takes(MANDATORY);
 
-/// Every option GNU wc accepts, from its `--help` (coreutils 8.32, Git for Windows', and 9.4,
-/// which adds `--total`). Booleans too: `getopt_long` resolves an unambiguous prefix
-/// (`--t=never`, `--f list`), and a prefix is only unambiguous against the whole set.
+/// Every option GNU wc accepts, from its `--help` (coreutils 8.32, Git for Windows', 9.4,
+/// which adds `--total`, and 9.12, which lists `--debug`). Booleans too: `getopt_long` resolves
+/// an unambiguous prefix (`--t=never`, `--f list`), and a prefix is only unambiguous against
+/// the whole set.
 const GNU_FLAGS: &[Flag] = &[
     BYTES,
     CHARS,
+    Flag::long("debug"),
     FILES0_FROM,
     Flag::long("help"),
     LINES,
@@ -45,16 +47,16 @@ const GNU_FLAGS: &[Flag] = &[
 ];
 
 const BSD_BYTES: Flag = Flag::short("c");
-const BSD_CHARS: Flag = Flag::short("m");
-const BSD_LINES: Flag = Flag::short("l");
-const BSD_WORDS: Flag = Flag::short("w");
 const BSD_MAX_LINE_LENGTH: Flag = Flag::short("L");
+const BSD_LINES: Flag = Flag::short("l");
+const BSD_CHARS: Flag = Flag::short("m");
+const BSD_WORDS: Flag = Flag::short("w");
 
 /// BSD wc (macOS, FreeBSD): `wc [--libxo] [-Lclmw] [file ...]`, short flags only, plus libxo's
 /// `--libxo` taking its options as the next argument or after `=`.
 const BSD_FLAGS: &[Flag] = &[
-    BSD_MAX_LINE_LENGTH,
     BSD_BYTES,
+    BSD_MAX_LINE_LENGTH,
     BSD_LINES,
     BSD_CHARS,
     BSD_WORDS,
@@ -490,12 +492,13 @@ mod tests {
     #[test]
     fn test_grammars_match_their_tables() {
         let gnu: [TakesValueRow; 3] = [
-            (TokenKind::Short, &["L", "c", "l", "m", "w"], None),
+            (TokenKind::Short, &["c", "L", "l", "m", "w"], None),
             (
                 TokenKind::Long,
                 &[
                     "bytes",
                     "chars",
+                    "debug",
                     "help",
                     "lines",
                     "max-line-length",
@@ -508,7 +511,7 @@ mod tests {
         ];
         assert_takes_value_table(&GNU_GRAMMAR, &gnu);
         let bsd: [TakesValueRow; 2] = [
-            (TokenKind::Short, &["L", "c", "l", "m", "w"], None),
+            (TokenKind::Short, &["c", "L", "l", "m", "w"], None),
             (TokenKind::Long, &["libxo"], Some(MANDATORY)),
         ];
         assert_takes_value_table(&BSD_GRAMMAR, &bsd);

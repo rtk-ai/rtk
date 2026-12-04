@@ -330,12 +330,28 @@ impl ChildCommand {
             std::io::ErrorKind::InvalidInput,
             format!(
                 "the command line for {} would be {} characters with its terminating NUL, past \
-                 Windows' limit of {COMMAND_LINE_LIMIT} (name fewer files, or run it from bash, \
-                 which expands globs itself)",
+                 Windows' limit of {COMMAND_LINE_LIMIT} ({})",
                 self.inner.get_program().to_string_lossy(),
-                len + 1
+                len + 1,
+                self.limit_hint()
             ),
         ))
+    }
+
+    /// What to do about a command line past the limit. bash hands an MSYS child its argv
+    /// without one, so running from bash helps only when the child is one rtk left globs to;
+    /// a native program such as `rg` hits the same limit when bash starts it (#4210).
+    #[cfg(any(windows, test))]
+    fn limit_hint(&self) -> &'static str {
+        if self
+            .written
+            .iter()
+            .any(|(_, sent)| matches!(sent, Sent::ChildGlobs))
+        {
+            "name fewer files, or run it from bash, which expands globs itself"
+        } else {
+            "name fewer files"
+        }
     }
 
     /// The encoding this argument needs, or `None` to leave it to std.
@@ -941,6 +957,27 @@ mod tests {
         assert!(cmd.check_command_line().is_ok());
     }
 
+    /// Every way of starting the child checks the line first, so each names the limit where the
+    /// spawn would only say `os error 206`. `hostname` exists on every Windows; past the limit
+    /// it is never started.
+    #[cfg(windows)]
+    #[test]
+    fn output_status_and_spawn_each_refuse_a_line_past_the_limit() {
+        let past = || {
+            let mut cmd = ChildCommand::new("hostname");
+            cmd.arg("a".repeat(COMMAND_LINE_LIMIT));
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            cmd
+        };
+        let refused = |err: std::io::Error| {
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+            assert!(err.to_string().contains("limit of 32767"), "{err}");
+        };
+        refused(past().output().expect_err("output past the limit"));
+        refused(past().status().expect_err("status past the limit"));
+        refused(past().spawn().expect_err("spawn past the limit"));
+    }
+
     /// The length model against Windows itself: a command line one unit below the limit
     /// spawns, one at the limit fails with `ERROR_FILENAME_EXCED_RANGE` (206). The inner
     /// `Command` is spawned directly, past the check under test.
@@ -973,6 +1010,22 @@ mod tests {
             .spawn()
             .expect_err("a line at the limit does not");
         assert_eq!(err.raw_os_error(), Some(206), "{err}");
+    }
+
+    /// bash starts an MSYS child without the limit but a native program with it, so the refusal
+    /// suggests bash only when rtk left globs to the child.
+    #[test]
+    fn the_limit_hint_suggests_bash_only_for_a_child_left_globs() {
+        let mut native = ChildCommand::new("rg");
+        native.arg("*.txt");
+        assert_eq!(native.limit_hint(), "name fewer files");
+
+        let mut msys = ChildCommand::new("wc");
+        msys.arg("-l").glob_arg("*.txt");
+        assert_eq!(
+            msys.limit_hint(),
+            "name fewer files, or run it from bash, which expands globs itself"
+        );
     }
 
     #[test]
