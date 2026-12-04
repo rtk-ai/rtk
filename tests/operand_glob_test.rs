@@ -132,6 +132,17 @@ fn unexpanded_globs_are_expanded_by_rtk() {
     assert!(found.contains("x.rs"), "find: {}", describe(&out));
     assert!(!found.contains("b.rs"), "find: {}", describe(&out));
 
+    // Legacy `find <pattern> <path>` with an action: rewritten as `s* -name *.rs -exec …`, and
+    // the starting point `s*` expanded in that rebuilt argv.
+    let out = run(&["find", "*.rs", "s*", "-exec", "echo", "hit", "{}", ";"]);
+    assert!(out.status.success(), "legacy find: {}", describe(&out));
+    assert_eq!(
+        stdout(&out).trim(),
+        "hit sub/x.rs",
+        "legacy find: {}",
+        describe(&out)
+    );
+
     // `-I *.txt` is ls's ignore pattern, kept; `sub` is the operand.
     let out = run(&["ls", "-I", "*.txt", "sub"]);
     assert!(out.status.success(), "ls: {}", describe(&out));
@@ -195,14 +206,82 @@ fn globs_past_the_command_line_limit_are_left_to_the_msys_child() {
         describe(&out)
     );
 
+    // Plain grep captures and groups the matches itself, through another spawn than `-c`'s.
+    // The listing is capped; the header counts every file.
+    let out = run(&["grep", "x", "*.txt"]);
+    assert!(out.status.success(), "grep: {}", describe(&out));
+    let matched = stdout(&out);
+    assert!(
+        matched.contains(&format!("{MANY} matches in {MANY} files")),
+        "grep: {}",
+        describe(&out)
+    );
+    assert!(
+        matched.contains(&format!("{first}:x")),
+        "grep: {}",
+        describe(&out)
+    );
+
     let out = run(&["ls", "*.txt"]);
     assert!(out.status.success(), "ls: {}", describe(&out));
     let listed = stdout(&out);
     assert!(listed.contains(first), "ls: {}", describe(&out));
+
+    // find's starting points: an action runs find verbatim, `-newer` compresses its output.
+    // Spelled `./*.txt`: a bare `*.txt` first is the legacy `find <pattern>` form (#2995).
+    let one = "longer_file_name_number_0001.txt";
+    let out = run(&[
+        "find",
+        "./*.txt",
+        "-name",
+        "*_0001.txt",
+        "-exec",
+        "echo",
+        "hit",
+        "{}",
+        ";",
+    ]);
+    assert!(out.status.success(), "find -exec: {}", describe(&out));
+    assert_eq!(
+        stdout(&out).trim(),
+        format!("hit ./{one}"),
+        "find -exec: {}",
+        describe(&out)
+    );
+
+    write(dir.path(), "b.rs", "x\n");
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(dir.path().join("b.rs"))
+        .and_then(|f| f.set_modified(hour_ago))
+        .expect("age b.rs");
+    let out = run(&[
+        "find",
+        "./*.txt",
+        "-name",
+        "*_0001.txt",
+        "-type",
+        "f",
+        "-newer",
+        "b.rs",
+    ]);
+    assert!(out.status.success(), "find -newer: {}", describe(&out));
+    assert!(
+        stdout(&out).contains(one),
+        "find -newer: {}",
+        describe(&out)
+    );
+
+    // One starting point as typed is still find's to glob, not one path for rtk to walk.
+    let out = run(&["find", "./*.txt", "-name", "*_0001.txt"]);
+    assert!(out.status.success(), "find: {}", describe(&out));
+    assert!(stdout(&out).contains(one), "find: {}", describe(&out));
 }
 
 /// rg has no globbing of its own to fall back to, so past the limit rtk says why it cannot
-/// spawn it instead of passing on `os error 206`.
+/// spawn it instead of passing on `os error 206`. The check runs before the spawn, so this needs
+/// no rg on PATH.
 #[cfg(windows)]
 #[test]
 fn rg_past_the_command_line_limit_names_the_limit() {
@@ -210,18 +289,32 @@ fn rg_past_the_command_line_limit_names_the_limit() {
         eprintln!("skipping: no Git for Windows MSYS tools found");
         return;
     };
-    if which::which("rg").is_err() {
-        eprintln!("skipping: no rg on PATH");
-        return;
-    }
     let dir = many_files();
-    let out = rtk(dir.path(), Some(&bin), &["rg", "-c", "x", "*.txt"]);
-    assert!(!out.status.success(), "rg: {}", describe(&out));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("past Windows' limit of 32767"),
-        "rg: {}",
-        describe(&out)
-    );
-    assert!(!stderr.contains("os error 206"), "rg: {}", describe(&out));
+    // A count, a file list and a plain search: rtk reads each mode's output differently, and
+    // none of them may reach the spawn with the line expanded.
+    for args in [
+        &["rg", "-c", "x", "*.txt"][..],
+        &["rg", "-l", "x", "*.txt"],
+        &["rg", "x", "*.txt"],
+    ] {
+        let out = rtk(dir.path(), Some(&bin), args);
+        assert!(!out.status.success(), "{args:?}: {}", describe(&out));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("past Windows' limit of 32767"),
+            "{args:?}: {}",
+            describe(&out)
+        );
+        assert!(
+            !stderr.contains("os error 206"),
+            "{args:?}: {}",
+            describe(&out)
+        );
+        // bash would start the native rg with the same limit, so it is not suggested.
+        assert!(
+            !stderr.contains("from bash"),
+            "{args:?}: {}",
+            describe(&out)
+        );
+    }
 }
