@@ -23,6 +23,18 @@ A block already in the conversation is part of the provider's cached prefix. If 
 
 Both are Anthropic-dialect only; see [Provider dialects](./configuration.md#provider-dialects).
 
+## OpenAI Responses: shorten large shell results
+
+Set `RTK_PROXY_TRUNCATE_RESPONSES=1` and a non-off `RTK_PROXY_COMPRESSION` level
+on the daemon (try `balanced`: above 1,500 tokens, keep 60 head and 20 tail lines).
+This experimental size filter works on large plain-text results from known shell
+tools, including Codex's `exec` bridge. It preserves tool call IDs and arguments,
+and marks how many lines were omitted. Patches, JSON-like outputs, and structured
+content parts pass through. The original output remains in the client's transcript;
+this filter does not inject a retrieval tool. Keep it off when a workflow needs
+complete command output. If you need more detail, reopen the original result or
+request a smaller read; do not repeat a command with side effects.
+
 ## Your own methods on tool results
 
 The daemon evaluates your `proxy.request.tool_result` rules per tool result — rule order and `when` honoured, conditions limited to the cache-safe keys — and runs the selected chain. `web-md`, `md-slim`, `base64-elide`, `lockfile` and your own `[method.*]` chains of them work there.

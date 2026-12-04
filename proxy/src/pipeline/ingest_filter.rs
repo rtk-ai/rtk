@@ -45,14 +45,15 @@
 //! result is elsewhere in the history — shortening the echoed argument body does
 //! not change any future behaviour.
 //!
-//! Only Anthropic requests are touched; system, tools, and plain text are left
-//! untouched. Off by default.
+//! Anthropic Messages is the default dialect. OpenAI Responses has an opt-in
+//! size filter for plain-text shell results only. Off by default.
 
 use crate::error::AppResult;
 use crate::model::{InterceptedRequest, Provider};
 use crate::pipeline::Transform;
 use crate::pipeline::level::{CompressionLevel, SharedCompression};
-use std::collections::HashMap;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 /// Marker substring used for size-truncated middles. Its presence is also the
@@ -595,6 +596,74 @@ fn estimate_context_tokens(body: &serde_json::Value, guard: &ContextGuard) -> u6
     token_count(body)
 }
 
+/// Pass through structured values and patches, including JSON or a patch
+/// wrapped in the shell's standard command-result header.
+fn responses_shell_text(text: &str) -> bool {
+    let content = if text.starts_with("Chunk ID:") {
+        text.split_once("\nFinal output:\n")
+            .or_else(|| text.split_once("\nOutput:\n"))
+            .map_or(text, |(_, output)| output)
+    } else {
+        text
+    };
+    !content.trim_start().starts_with(['{', '['])
+        && !content.lines().any(|line| {
+            line.contains("diff --git ")
+                || line.contains("@@ ")
+                || line.contains("*** Begin Patch")
+                || line.contains("GIT binary patch")
+        })
+}
+
+fn filter_responses_shell_outputs(body: &mut Value, thresholds: Thresholds) -> i64 {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut seen_calls = HashSet::new();
+    let mut filter = Filter {
+        mode: Mode::LevelFilter(thresholds),
+        seen: HashMap::new(),
+        saved: 0,
+    };
+    for item in items {
+        let Some(call_id) = item["call_id"].as_str() else {
+            continue;
+        };
+        match item["type"].as_str() {
+            Some("function_call")
+                if matches!(
+                    item["name"].as_str(),
+                    Some("shell" | "shell_command" | "exec_command" | "functions.exec_command")
+                ) =>
+            {
+                seen_calls.insert(call_id.to_owned());
+            }
+            Some("custom_tool_call")
+                if matches!(item["name"].as_str(), Some("exec" | "functions.exec")) =>
+            {
+                seen_calls.insert(call_id.to_owned());
+            }
+            Some("function_call_output" | "custom_tool_call_output")
+                if seen_calls.contains(call_id) =>
+            {
+                if let Some(Value::String(text)) = item.get_mut("output") {
+                    if text.len() <= thresholds.max_tokens || !responses_shell_text(text) {
+                        continue;
+                    }
+                    let before = filter.saved;
+                    if let Some(reduced) = filter.process(text, None) {
+                        if filter.saved > before {
+                            *text = reduced;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    filter.saved
+}
+
 pub struct IngestFilterTransform {
     level: SharedCompression,
     /// When ON, the transform runs in **dedup-only** mode: it NEVER truncates,
@@ -604,6 +673,7 @@ pub struct IngestFilterTransform {
     /// Near-limit rescue: force aggressive compression when the request is close
     /// to the provider context window.
     guard: ContextGuard,
+    responses_shell: bool,
 }
 
 impl IngestFilterTransform {
@@ -612,6 +682,8 @@ impl IngestFilterTransform {
             level,
             dedup_only,
             guard: ContextGuard::from_env(),
+            responses_shell: std::env::var("RTK_PROXY_TRUNCATE_RESPONSES")
+                .is_ok_and(|value| crate::settings::parse_bool(&value)),
         }
     }
 
@@ -621,6 +693,7 @@ impl IngestFilterTransform {
             level: Arc::new(RwLock::new(level)),
             dedup_only: Arc::new(RwLock::new(false)),
             guard: ContextGuard::from_env(),
+            responses_shell: false,
         }
     }
 
@@ -630,6 +703,7 @@ impl IngestFilterTransform {
             level: Arc::new(RwLock::new(level)),
             dedup_only: Arc::new(RwLock::new(false)),
             guard,
+            responses_shell: false,
         }
     }
 
@@ -640,6 +714,7 @@ impl IngestFilterTransform {
             level: Arc::new(RwLock::new(CompressionLevel::Off)),
             dedup_only: Arc::new(RwLock::new(true)),
             guard: ContextGuard::from_env(),
+            responses_shell: false,
         }
     }
 
@@ -672,7 +747,15 @@ impl Transform for IngestFilterTransform {
     }
 
     async fn on_request(&self, req: &mut InterceptedRequest) -> AppResult<()> {
-        // Anthropic only; tool_result is an Anthropic Messages construct.
+        if req.provider == Provider::OpenaiResponses && self.responses_shell {
+            // Responses only uses the size filter. Dedup and the context
+            // guard do not change its output or tool arguments.
+            if let Some(Mode::LevelFilter(thresholds)) = self.mode() {
+                let saved = filter_responses_shell_outputs(&mut req.body, thresholds);
+                req.record_saving(self.name(), saved);
+            }
+            return Ok(());
+        }
         if req.provider != Provider::Anthropic {
             return Ok(());
         }
@@ -741,6 +824,61 @@ impl Transform for IngestFilterTransform {
 mod tests {
     use super::*;
     use crate::model::Provider;
+
+    #[tokio::test]
+    async fn responses_saves_context_only_when_enabled() {
+        let output = format!(
+            "begin test run\n{}final assertion failure\n",
+            "running tests for the public fixture\n".repeat(450),
+        );
+        let structured = format!("{{\"values\":[{}0]}}", "42,".repeat(4000));
+        let patch = format!(
+            "diff --git a/code b/code\n{}",
+            "+example line\n".repeat(4000)
+        );
+        let body = serde_json::json!({
+            "model":"gpt-5-codex",
+            "stream":true,
+            "input":[
+                {"type":"function_call","name":"exec_command","call_id":"shell","arguments":"{}"},
+                {"type":"function_call_output","call_id":"shell","output":output},
+                {"type":"custom_tool_call","name":"exec","call_id":"bridge","input":"{}"},
+                {"type":"custom_tool_call_output","call_id":"bridge","output":output},
+                {"type":"function_call_output","call_id":"other","output":output},
+                {"type":"function_call_output","call_id":"shell","output":structured},
+                {"type":"function_call_output","call_id":"shell","output":patch},
+                {"type":"function_call_output","call_id":"shell","output":[
+                    {"type":"input_text","text":output}
+                ]}
+            ]
+        });
+        let mut request = req(Provider::OpenaiResponses, body.clone());
+        let mut transform = IngestFilterTransform::fixed(CompressionLevel::Balanced);
+        transform.on_request(&mut request).await.unwrap();
+        assert_eq!(request.body, body);
+        assert_eq!(request.tokens_saved, 0);
+
+        transform.responses_shell = true;
+        transform.on_request(&mut request).await.unwrap();
+        let short = request.body["input"][1]["output"].as_str().unwrap();
+        assert!(short.starts_with("begin test run"));
+        assert!(short.ends_with("final assertion failure\n"));
+        assert!(short.contains(TRUNC_MARKER_TAG));
+        assert!(short.len() < output.len() / 4);
+        assert_eq!(request.body["input"][3]["output"], short);
+        assert!(request.tokens_saved > 0);
+        assert_eq!(request.body["input"][2], body["input"][2]);
+        assert_eq!(
+            request.body["input"].as_array().unwrap()[4..],
+            body["input"].as_array().unwrap()[4..]
+        );
+
+        let shortened = request.body.clone();
+        let saved = request.tokens_saved;
+        transform.on_request(&mut request).await.unwrap();
+        assert_eq!(request.body, shortened);
+        assert_eq!(request.tokens_saved, saved);
+    }
 
     const BAL: Thresholds = Thresholds {
         max_tokens: 1500,
