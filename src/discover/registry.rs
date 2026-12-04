@@ -723,7 +723,7 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
             // env reads whatever word follows `-u`/`--unset` as the name to
             // unset, even one that spells a command.
             unset_value = false;
-            unsets_path = unsets_path || word.text == "PATH";
+            unsets_path = unsets_path || resolve_word_text(word.text) == "PATH";
             pos = word.next;
             continue;
         }
@@ -737,8 +737,9 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
                 unset_value = true;
                 true
             } else {
-                let attached = is_attached_unset(word.text);
-                if attached && attached_unset_name(word.text) == "PATH" {
+                let resolved = resolve_word_text(word.text);
+                let attached = is_attached_unset(&resolved);
+                if attached && attached_unset_name(&resolved) == "PATH" {
                     unsets_path = true;
                 }
                 attached
@@ -4298,11 +4299,27 @@ mod tests {
             None
         );
         assert_eq!(
+            rewrite_command_no_prefixes("env -u 'PATH' cargo test", &[]),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("env -u \"PATH\" cargo test", &[]),
+            None
+        );
+        assert_eq!(
             rewrite_command_no_prefixes("env --unset=PATH cargo test", &[]),
             None
         );
         assert_eq!(
+            rewrite_command_no_prefixes("env --unset='PATH' cargo test", &[]),
+            None
+        );
+        assert_eq!(
             rewrite_command_no_prefixes("env -uPATH cargo test", &[]),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("env -u'PATH' cargo test", &[]),
             None
         );
         assert_eq!(
@@ -4312,6 +4329,10 @@ mod tests {
         assert_eq!(
             rewrite_command_no_prefixes("env -u PATHNAME cargo test", &[]),
             Some("env -u PATHNAME rtk cargo test".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("env -u 'PATHNAME' cargo test", &[]),
+            Some("env -u 'PATHNAME' rtk cargo test".into())
         );
     }
 
