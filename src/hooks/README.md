@@ -93,6 +93,12 @@ Unsupported or ambiguous wrapper syntax is left unchanged for the host to
 evaluate. Line continuations are joined before the check, as the rewrite joins
 them.
 
+Deny and ask rules also read a line holding a continuation as bash joins it and
+as the rewrite joins it. A deny on either gives the verdict it gives on the line
+as written: `Deny`, or `Defer` inside a shell wrapper. An ask on either, from a
+rule or from a construct that is never auto-allowed, yields `Defer` when the line
+as written does not already ask.
+
 Unambiguously-fish scripts (a fish-only keyword such as `end`, `begin`,
 `switch`, `and`, `or`, or `not` at command position, with no POSIX
 disambiguator anywhere, comments excluded before anything is classified) can
@@ -191,7 +197,7 @@ commands. For those:
 | Ask | `permissions.ask` rule matched | 3 | Rewrite + let host tool prompt user |
 | Allow | `permissions.allow` rule matched | 0 | Rewrite + auto-allow |
 | Default | No rule matched | 3 | Rewrite + let host tool prompt user |
-| Defer | `permissions.deny` rule matched inside a shell wrapper | 1 | Passthrough — command runs as without RTK |
+| Defer | `permissions.deny` rule matched inside a shell wrapper, or an ask seen only once a line continuation is joined | 1 | Passthrough — command runs as without RTK |
 
 A deny or ask rule is matched against each segment as written, without the grammar a split leaves (`{`, `!`, `(`), and past each leading assignment or wrapper in turn (`registry::matching_readings`): `env HUSKY=0 git push` is read as `HUSKY=0 git push` and as `git push`, as Claude Code reads it. A reading need not be what the shell runs (`nohup HUSKY=0 git push` makes nohup look for a program named `HUSKY=0`), so it can only make a verdict stricter. Past 32 prefixes the command behind them is unread, and where a deny or ask rule exists the verdict is at least Ask. An allow rule matches the segment as written only, so a wrapper never inherits the allow of the command it runs.
 
