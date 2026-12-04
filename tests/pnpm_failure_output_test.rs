@@ -21,16 +21,18 @@ fn fake_pnpm(dir: &Path, body: &str) {
 }
 
 fn run_rtk(dir: &Path, args: &[&str]) -> Output {
+    rtk_with_pnpm(dir, args).output().expect("run rtk")
+}
+
+fn rtk_with_pnpm(dir: &Path, args: &[&str]) -> std::process::Command {
     let current = env::var_os("PATH").unwrap_or_default();
     let path =
         env::join_paths(std::iter::once(dir.to_path_buf()).chain(env::split_paths(&current)))
             .expect("join PATH");
     // rtk_command() keeps the child's tracking data off the real ~/.local/share/rtk.
-    common::rtk_command()
-        .args(args)
-        .env("PATH", path)
-        .output()
-        .expect("run rtk")
+    let mut cmd = common::rtk_command();
+    cmd.args(args).env("PATH", path);
+    cmd
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -340,4 +342,71 @@ fn run_typecheck_routes_through_typecheck_filter() {
         stdout.contains("L12: TS2322 Type 'number'"),
         "got: {stdout:?}"
     );
+}
+
+#[test]
+fn typecheck_keeps_mixed_workspace_failures_without_tee() {
+    // Captured from pnpm 10.32.1 and TypeScript 5.9.3 with
+    // `pnpm -r --stream --no-bail --workspace-concurrency=1 typecheck`.
+    let raw = include_str!("fixtures/pnpm_typecheck_mixed_failure_raw.txt");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = temp.path().join("pnpm-output.txt");
+    fs::write(&fixture, raw).expect("write fixture");
+    fake_pnpm(temp.path(), &format!("cat '{}'\nexit 1", fixture.display()));
+
+    let output = rtk_with_pnpm(temp.path(), &["pnpm", "-r", "typecheck"])
+        .env("RTK_TEE", "0")
+        .output()
+        .expect("run rtk");
+    let stdout = text(&output.stdout);
+
+    assert_eq!(output.status.code(), Some(1), "exit code must propagate");
+    assert!(
+        stdout.contains("TypeScript: 6 errors in 2 files"),
+        "{stdout}"
+    );
+    assert_eq!(stdout.matches("TS2322").count(), 6, "{stdout}");
+    for (workspace, expected_type) in [("apps/web", "string"), ("packages/api", "boolean")] {
+        let group = stdout
+            .split("\n\n")
+            .find(|group| group.starts_with(&format!("{workspace}/src/index.ts (3 errors)\n")))
+            .unwrap_or_else(|| panic!("missing {workspace} group in:\n{stdout}"));
+        for line in 1..=3 {
+            assert!(
+                group.contains(&format!(
+                    "L{line}: TS2322 Type 'number' is not assignable to type '{expected_type}'."
+                )),
+                "{group}"
+            );
+        }
+    }
+    assert!(
+        stdout.contains("packages/codegen typecheck: sh: 1: rtk-fixture-codegen: not found"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("spawn ENOENT"), "{stdout}");
+    assert!(
+        !stdout.contains("const workspaceTypecheckValue"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Scope:"), "{stdout}");
+    assert!(
+        rtk_text::estimate_tokens(&stdout) * 5 <= rtk_text::estimate_tokens(raw) * 4,
+        "expected at least 20% token savings, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn typecheck_keeps_short_mixed_output_on_guard_fallback() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let raw = "a(1,1): error TS1: x\nscript failed\n";
+    fake_pnpm(temp.path(), &format!("printf '%s' '{raw}'\nexit 7"));
+
+    let output = rtk_with_pnpm(temp.path(), &["pnpm", "typecheck"])
+        .env("RTK_TEE", "0")
+        .output()
+        .expect("run rtk");
+
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(text(&output.stdout), raw);
 }

@@ -52,8 +52,8 @@ static TURBO_TASK_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
 /// `tsc` footer: `Found 4 errors in 2 files.` / `Found 0 errors. Watching for file changes.`
 static TSC_FOUND_FOOTER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^Found \d+ errors?\b").unwrap());
-/// `--pretty` summary table row under `Errors  Files`: `     5  src/api/auth.ts:8`
-static PRETTY_SUMMARY_ROW: LazyLock<Regex> =
+/// A numbered `--pretty` source frame or error-summary row.
+static PRETTY_NUMBERED_ROW: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*\d+\s+\S+.*$").unwrap());
 /// `--pretty` related-span location pointer: `  src/index.ts:2:17`
 static PRETTY_RELATED_LOC: LazyLock<Regex> =
@@ -64,6 +64,7 @@ struct Diagnostic<'a> {
     line: Option<&'a str>,
     code: &'a str,
     message: &'a str,
+    pretty: bool,
 }
 
 struct TsError {
@@ -82,6 +83,7 @@ fn parse_diagnostic(line: &str) -> Option<Diagnostic<'_>> {
             line: caps.get(2).map(|value| value.as_str()),
             code: caps.get(5)?.as_str(),
             message: caps.get(6)?.as_str(),
+            pretty: false,
         });
     }
     if let Some(caps) = TSC_PRETTY_ERROR.captures(line) {
@@ -90,6 +92,7 @@ fn parse_diagnostic(line: &str) -> Option<Diagnostic<'_>> {
             line: caps.get(2).map(|value| value.as_str()),
             code: caps.get(5)?.as_str(),
             message: caps.get(6)?.as_str(),
+            pretty: true,
         });
     }
     let caps = TSC_GLOBAL_ERROR.captures(line)?;
@@ -98,6 +101,7 @@ fn parse_diagnostic(line: &str) -> Option<Diagnostic<'_>> {
         line: None,
         code: caps.get(2)?.as_str(),
         message: caps.get(3)?.as_str(),
+        pretty: false,
     })
 }
 
@@ -246,7 +250,7 @@ fn normalize_slashes(path: &str) -> String {
     }
 }
 
-fn longest_common_dir<'a>(dirs: &[&'a str]) -> Option<String> {
+fn longest_common_dir(dirs: &[&str]) -> Option<String> {
     let first = *dirs.first()?;
     let first_parts: Vec<&str> = first.split('/').collect();
     let mut shared_len = first_parts.len();
@@ -482,8 +486,7 @@ fn is_script_lifecycle_noise(trimmed: &str, after_lifecycle_header: &mut bool) -
     }
 
     (trimmed.starts_with("Scope: ") && trimmed.contains("workspace project"))
-        || trimmed.contains("ELIFECYCLE")
-        || trimmed.contains("ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL")
+        || trimmed.starts_with("ELIFECYCLE")
         || trimmed.starts_with("Watching for file changes.")
         || trimmed.starts_with("Starting compilation in watch mode")
         || trimmed.starts_with("File change detected. Starting incremental compilation")
@@ -589,7 +592,7 @@ fn parse_tsc_stream(output: &str, cwd: Option<&Path>) -> ParsedTscOutput {
         }
 
         if in_pretty_summary_table {
-            if PRETTY_SUMMARY_ROW.is_match(line) {
+            if PRETTY_NUMBERED_ROW.is_match(line) {
                 i += 1;
                 continue;
             }
@@ -634,31 +637,47 @@ fn parse_tsc_stream(output: &str, cwd: Option<&Path>) -> ParsedTscOutput {
             // frames, tilde carets, related-span blocks, and `"The expected type
             // comes from..."` lines.
             i += 1;
-            let mut skipping_related_span = false;
+            let mut after_blank = false;
             while i < lines.len() {
                 let next_unwrapped = unwrap_workspace_line(&lines[i], active_pkg);
-                if next_unwrapped.is_boilerplate || next_unwrapped.set_active_pkg.is_some() {
+                if next_unwrapped.is_boilerplate || next_unwrapped.pkg != unwrapped.pkg {
                     break;
                 }
                 let next = next_unwrapped.text;
-                if next.trim().is_empty() {
-                    break;
-                }
-                if !(next.starts_with("  ") || next.starts_with('\t'))
-                    || parse_diagnostic(next).is_some()
-                {
-                    break;
+                let next_trimmed = next.trim();
+                if next_trimmed.is_empty() {
+                    if !diagnostic.pretty {
+                        break;
+                    }
+                    after_blank = true;
+                    i += 1;
+                    continue;
                 }
 
-                let next_trimmed = next.trim();
-                if PRETTY_RELATED_LOC.is_match(next_trimmed) {
-                    skipping_related_span = true;
+                // Pretty output can put a blank line before unindented source frames.
+                if diagnostic.pretty
+                    && PRETTY_NUMBERED_ROW.is_match(next)
+                    && let Some(marker_line) = lines.get(i + 1)
+                    && {
+                        let marker = unwrap_workspace_line(marker_line, active_pkg);
+                        let underline = marker.text.trim();
+                        marker.pkg == unwrapped.pkg
+                            && !underline.is_empty()
+                            && underline.chars().all(|c| c == '~' || c == '^')
+                    }
+                {
+                    i += 2;
+                    after_blank = true;
+                    continue;
+                }
+
+                let indented = next.starts_with("  ") || next.starts_with('\t');
+                if indented && is_pretty_or_verbose_followup(next_trimmed) {
                     i += 1;
                     continue;
                 }
-                if skipping_related_span || is_pretty_or_verbose_followup(next_trimmed) {
-                    i += 1;
-                    continue;
+                if after_blank || !indented || parse_diagnostic(next).is_some() {
+                    break;
                 }
 
                 err.context_lines.push(next_trimmed.to_string());
@@ -667,7 +686,15 @@ fn parse_tsc_stream(output: &str, cwd: Option<&Path>) -> ParsedTscOutput {
 
             errors.push(err);
         } else {
-            other_lines.push(line.to_string());
+            let original = &lines[i];
+            // The box reporter puts the workspace name only on the start banner.
+            if let Some(pkg) = unwrapped.pkg
+                && original.starts_with("│ ")
+            {
+                other_lines.push(format!("{pkg}: {line}"));
+            } else {
+                other_lines.push(original.clone());
+            }
             i += 1;
         }
     }
@@ -767,7 +794,12 @@ pub(crate) fn filter_tsc_output_with_exit(raw: &str, exit_code: i32) -> String {
 fn filter_tsc_output_with_cwd_and_exit(raw: &str, cwd: Option<&Path>, exit_code: i32) -> String {
     let parsed = parse_tsc_stream(raw, cwd);
     if !parsed.errors.is_empty() {
-        return render_grouped_errors(&parsed.errors);
+        let mut result = render_grouped_errors(&parsed.errors);
+        if !parsed.other_lines.is_empty() {
+            result.push_str("\n\n");
+            result.push_str(&parsed.other_lines.join("\n"));
+        }
+        return result;
     }
 
     if exit_code != 0 {
@@ -1010,9 +1042,7 @@ src/app.tsx(20,5): error TS2345: Argument of type 'number' is not assignable to 
             "Scope: 4 of 4",
             "packages/shared",
             "packages/config",
-            "ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL",
             "Failed in 640ms",
-            "Exit status 2",
         ] {
             assert!(!out.contains(noise), "leaked {noise:?} in:\n{out}");
         }
@@ -1023,6 +1053,30 @@ src/app.tsx(20,5): error TS2345: Argument of type 'number' is not assignable to 
         assert!(
             savings_pct >= 40.0,
             "expected >= 40% token reduction on monorepo fixture, got {savings_pct:.1}% ({before} -> {after})"
+        );
+    }
+
+    #[test]
+    fn test_mixed_workspace_output_keeps_boxed_and_indented_failures() {
+        let raw = "\
+apps/web typecheck: src/index.ts(1,1): error TS2322: Type 'number' is not assignable to type 'string'.
+packages/schema typecheck:   Schema validation could not read schema.json.
+packages/codegen typecheck$ node check-generated.js
+│ Error: generated files are out of date
+└─ Failed in 1ms at /project/packages/codegen
+";
+        let out = filter_tsc_output_with_exit(raw, 1);
+
+        assert!(out.contains("apps/web/src/index.ts (1 errors)"), "{out}");
+        assert!(
+            out.contains(
+                "packages/schema typecheck:   Schema validation could not read schema.json."
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("packages/codegen: Error: generated files are out of date"),
+            "{out}"
         );
     }
 
