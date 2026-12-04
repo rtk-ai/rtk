@@ -1,15 +1,23 @@
 //! Matches shell commands against known RTK rewrite rules to decide how to handle them.
 
+// A tool's flag grammar lives with its filter, next to the `run` grammar defined as its superset,
+// so discover borrows golangci-lint's table from `cmds` rather than moving it into `core`.
+use crate::cmds::go::golangci_cmd;
+use crate::cmds::system::search::{Engine, is_bare_file_list};
+use crate::core::arg_tokenizer::{self, Dialect, Grammar, TokenKind as ArgTokenKind};
 use crate::core::utils::composer_bin_dirs;
 use regex::{Regex, RegexSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
 use super::lexer::{
-    advance_quote_state, coalesce_words, is_crlf_at, redirect_has_file_target, shell_split,
-    split_on_operators, tokenize, tokenize_with_newlines, ParsedToken, PipeKind, TokenKind,
+    ParsedToken, PipeKind, QuoteScan, TokenKind, ansi_c_quote_defeats_lexer,
+    contains_unattestable_construct_in, is_crlf_at, is_word_boundary_whitespace,
+    redirect_has_file_target, resolve_word_text, shell_split, split_on_operators, tokenize,
+    tokenize_with_newlines, words_and_spans,
 };
-use super::rules::{RtkRule, IGNORED_EXACT, IGNORED_PREFIXES, RULES};
+use super::rules::{IGNORED_EXACT, IGNORED_PREFIXES, RULES, RtkRule};
+use super::shell_wrapper::parse_shell_wrapper;
 
 const PHP_TOOL_NAMES: [&str; 6] = ["phpunit", "phpstan", "ecs", "pest", "paratest", "pint"];
 
@@ -60,30 +68,96 @@ static COMPILED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         .map(|r| Regex::new(r.pattern).expect("invalid regex"))
         .collect()
 });
-static ENV_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    let double_quoted = r#""(?:[^"\\]|\\.)*""#;
-    let single_quoted = r#"'(?:[^'\\]|\\.)*'"#;
-    let unquoted = r#"[^\s]*"#;
-    let env_value = format!("(?:{}|{}|{})", double_quoted, single_quoted, unquoted);
-    let env_assign = format!(r#"[A-Z_][A-Z0-9_]*={}"#, env_value);
-    // NOTE: `sudo` is intentionally NOT stripped here. Rewriting `sudo docker ps`
-    // to `sudo rtk docker ps` breaks at runtime because `rtk` is not on root's
-    // secure_path, and (where it is) would run rtk itself as root. sudo commands
-    // are left untouched so they pass through unchanged. See #146.
-    Regex::new(&format!(r#"^(?:env\s+|{}\s+)+"#, env_assign)).unwrap()
-});
+/// One assignment word, in bash's own sense: a name of letters, digits and `_`
+/// not starting with a digit, then `=` or `+=`, in any case. The value is
+/// whatever the rest of the word is, since the word's end has already been
+/// found — quotes included.
+///
+/// Anything else before the `=` makes the word a command: bash runs `1a=b`,
+/// `foo-bar=x` and `"foo"=x` rather than assigning them.
+static ENV_ASSIGN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*\+?=").unwrap());
+/// The assignment words the pattern this replaced recognised: uppercase names and `=`. A value
+/// the scan cannot read ([`WordEnd::Guess`]) is read as that pattern read it for these, so a
+/// line it rewrote is still rewritten, and left alone for the names only [`ENV_ASSIGN`] knows.
+static UPPERCASE_ASSIGN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Z_][A-Z0-9_]*=").unwrap());
 // Git global options that appear before the subcommand: -C <path>, -c <key=val>,
 // --git-dir <dir>, --work-tree <dir>, and flag-only options (#163)
 static GIT_GLOBAL_OPT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|--no-pager|--no-optional-locks|--bare|--literal-pathspecs)\s+)+").unwrap()
 });
+// Strip pnpm global options that precede the subcommand so `pnpm -r install`,
+// `pnpm --filter @app install`, `pnpm -w list` route to the same rules as their
+// bare forms. Only a fixed, known set is stripped — never an unknown `-x`, so a
+// non-install flag-first command can't be mis-rewritten into a filter with savings.
+static PNPM_GLOBAL_OPT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:(?:-r|--recursive|-w|--workspace-root|--filter(?:=\S+|\s+\S+)|-F(?:=\S+|\s+\S+))\s+)+").unwrap()
+});
 // Issue #1362: each capture expects a SINGLE file argument (`\S+$`). Multi-file
 // invocations like `head -3 a b c` fail to match so the segment is passed through
 // to the native `head`/`tail` binary — which already handles multi-file with
-// `==> name <==` banners that `rtk read --max-lines` cannot reproduce.
+// `==> name <==` banners that a single `rtk read` window cannot reproduce.
 static HEAD_N: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^head\s+-(\d+)\s+(\S+)$").unwrap());
 static HEAD_LINES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^head\s+--lines=(\d+)\s+(\S+)$").unwrap());
+// `-n N` and `--lines N` are the spellings `tail` already accepted below; `head`
+// silently fell through to no rewrite at all without them.
+static HEAD_N_SPACE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^head\s+-n\s+(\d+)\s+(\S+)$").unwrap());
+static HEAD_LINES_SPACE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^head\s+--lines\s+(\d+)\s+(\S+)$").unwrap());
+// Bare `head FILE` means ten lines, not the whole file. Restricted to a single
+// operand: multi-file and optioned forms stay with the native binary.
+static HEAD_BARE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^head\s+(\S+)$").unwrap());
+
+/// Re-attach a trailing redirect to a rewritten head/tail command.
+///
+/// `head -n 1 f>out` strips to a suffix with no leading space, and these
+/// rewrites end in a bare number, so plain concatenation yields
+/// `--head-lines 1>out` — which the shell reads as an fd-1 redirect, leaving
+/// `--head-lines` with no value. A separating space keeps the flag intact.
+///
+/// Deliberately not applied to the shared prefix rewrites: those keep the
+/// original argument/redirect boundary, where inserting a space could split a
+/// descriptor-duplication form such as `1>&2` and demote the descriptor number
+/// into an argument.
+fn join_redirect_suffix(rewritten: &str, redirect_suffix: &str) -> String {
+    if redirect_suffix.is_empty() || redirect_suffix.starts_with(char::is_whitespace) {
+        format!("{}{}", rewritten, redirect_suffix)
+    } else {
+        format!("{} {}", rewritten, redirect_suffix)
+    }
+}
+
+/// Whether an operand is safe to hand to `rtk read` as one concrete file.
+///
+/// One whitespace-delimited token is not one shell operand: `*.rs`, `{a,b}` and
+/// `$FILES` each expand to several at execution time, and `rtk read`
+/// concatenates files where `head`/`tail` print `==> name <==` banners.
+///
+/// The token is raw shell source, not the argument the callee receives, so
+/// character-class blocklists kept missing cases: `'--'` and `\--help` hide an
+/// option behind a quote or backslash, and a leading `#` opens a comment that
+/// swallows the flags this rewrite appends. Hence an allowlist: only characters
+/// that cannot change the operand's word count or turn it into an option are
+/// accepted, and anything else is left to the native binary. `~` is the one
+/// shell-active character kept, because tilde expansion yields exactly one word
+/// and the operand is passed through unchanged. Unicode alphanumerics stay
+/// eligible so non-ASCII filenames still route.
+///
+/// The cost is deliberate: a quoted literal like `'literal*.txt'` also stays
+/// native even though the quoting would prevent expansion. Losing a rewrite is
+/// recoverable; changing what the user's command does is not.
+fn is_single_file_operand(operand: &str) -> bool {
+    if operand.is_empty() || operand.starts_with('-') {
+        return false;
+    }
+    operand.chars().all(|c| {
+        c.is_alphanumeric()
+            || matches!(c, '.' | '_' | '/' | '-' | '~' | '+' | '@' | ':' | ',' | '=')
+    })
+}
 static TAIL_N: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^tail\s+-(\d+)\s+(\S+)$").unwrap());
 static TAIL_N_SPACE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^tail\s+-n\s+(\d+)\s+(\S+)$").unwrap());
@@ -91,15 +165,6 @@ static TAIL_LINES_EQ: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^tail\s+--lines=(\d+)\s+(\S+)$").unwrap());
 static TAIL_LINES_SPACE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^tail\s+--lines\s+(\d+)\s+(\S+)$").unwrap());
-
-const GOLANGCI_GLOBAL_OPT_WITH_VALUE: &[&str] = &[
-    "-c",
-    "--color",
-    "--config",
-    "--cpu-profile-path",
-    "--mem-profile-path",
-    "--trace-path",
-];
 
 #[derive(Debug, Clone, Copy)]
 struct GolangciRunParts<'a> {
@@ -127,8 +192,7 @@ pub fn classify_command(cmd: &str) -> Classification {
     }
 
     // Strip env prefixes (env VAR=val, VAR=val); sudo is left untouched (#146)
-    let stripped = ENV_PREFIX.replace(trimmed, "");
-    let cmd_clean = stripped.trim();
+    let cmd_clean = split_env_prefix(trimmed).1;
     if cmd_clean.is_empty() {
         return Classification::Ignored;
     }
@@ -143,6 +207,23 @@ pub fn classify_command(cmd: &str) -> Classification {
     // Strip golangci-lint global options before `run` so classify/rewrite stays
     // aligned with the runtime wrapper behavior.
     let cmd_normalized = strip_golangci_global_opts(&cmd_normalized);
+    // Strip pnpm global options (-r, --filter, -w) before the subcommand so
+    // `pnpm -r install` classifies like `pnpm install` — but only adopt the
+    // stripped form when it routes to the `rtk pnpm` rule itself. For the tool
+    // rules reachable via `pnpm exec`/`pnpm run` (`pnpm -r exec vitest`,
+    // `pnpm -r lint`, …) the rewrite matches the original flag-first text and
+    // never fires, so classifying the stripped form there would report a
+    // Supported saving the hook can't deliver — misleading `rtk discover` and
+    // `rtk session`, which count `Supported` as covered. See #3275.
+    let cmd_pnpm_stripped = strip_pnpm_global_opts(&cmd_normalized);
+    let cmd_normalized =
+        if cmd_pnpm_stripped != cmd_normalized && matches_pnpm_rule(&cmd_pnpm_stripped) {
+            cmd_pnpm_stripped
+        } else {
+            cmd_normalized
+        };
+    // Match on the canonical Cargo command, but emit the original shell text when rewriting.
+    let cmd_normalized = normalize_cargo_command(&cmd_normalized);
     let cmd_clean = cmd_normalized.as_str();
 
     // Exclude cat/head/tail with redirect operators — these are writes, not reads (#315)
@@ -341,13 +422,12 @@ fn normalize_php_tool_path(path: &str) -> String {
         normalized = stripped.to_string();
     }
 
-    if let Some((stem, ext)) = normalized.rsplit_once('.') {
-        if ["bat", "cmd", "exe", "ps1"]
+    if let Some((stem, ext)) = normalized.rsplit_once('.')
+        && ["bat", "cmd", "exe", "ps1"]
             .iter()
             .any(|candidate| ext.eq_ignore_ascii_case(candidate))
-        {
-            normalized = stem.to_string();
-        }
+    {
+        normalized = stem.to_string();
     }
 
     normalized
@@ -366,6 +446,61 @@ fn strip_git_global_opts(cmd: &str) -> String {
     format!("git {}", stripped.trim())
 }
 
+fn normalize_cargo_command(cmd: &str) -> String {
+    // Bash blanks separate the command name; other whitespace can belong to it.
+    // https://www.gnu.org/software/bash/manual/html_node/Definitions.html
+    if cmd
+        .strip_prefix("cargo")
+        .is_some_and(|tail| tail.starts_with([' ', '\t']))
+    {
+        let (raw_words, starts) = words_and_spans(cmd);
+        let words: Vec<_> = raw_words[1..]
+            .iter()
+            .map(|word| resolve_word_text(word))
+            .collect();
+        if let Some((command, index)) = crate::cmds::rust::cargo_cmd::CargoCommand::parse(&words) {
+            // Preserve the raw suffix so argument-specific exclusions still see its
+            // original quoting and spacing after the canonical command name.
+            let (word, offset) = (raw_words[index + 1], starts[index + 1]);
+            return format!("cargo {}{}", command.as_str(), &cmd[offset + word.len()..]);
+        }
+    }
+    cmd.to_owned()
+}
+
+/// Strip pnpm global options before the subcommand (mirror of `strip_git_global_opts`).
+/// `pnpm -r install` → `pnpm install`; `pnpm --filter @app list` → `pnpm list`.
+/// Classification only — the rewrite re-emits the ORIGINAL command, so the stripped
+/// flags are preserved (e.g. `pnpm -r install` → `rtk pnpm -r install`).
+/// Returns the original string unchanged if not a pnpm command.
+fn strip_pnpm_global_opts(cmd: &str) -> String {
+    // Require a single ASCII space after `pnpm` — the exact boundary the rewrite's
+    // `strip_word_prefix` enforces — so classify and rewrite can never diverge on a
+    // tab or other whitespace separator (that would resurrect the class of bug
+    // #3275 closes: Supported on one side, un-rewritable on the other). Extra
+    // spaces are still tolerated via `trim_start` (`pnpm  -r  install`), since
+    // `PNPM_GLOBAL_OPT` is `^`-anchored and a leading space would skip the strip.
+    if !cmd.starts_with("pnpm ") {
+        return cmd.to_string();
+    }
+    let after_pnpm = cmd[5..].trim_start(); // skip "pnpm ", then any extra spaces
+    let stripped = PNPM_GLOBAL_OPT.replace(after_pnpm, "");
+    format!("pnpm {}", stripped.trim())
+}
+
+/// True when `cmd` (already normalized) routes to the `rtk pnpm` rule rather than
+/// a tool rule reachable through `pnpm exec`/`pnpm run`. Gates the pnpm
+/// global-option strip in `classify_command`: adopting the stripped form for a
+/// tool rule would diverge from the rewrite, which matches the original
+/// flag-first text and never fires there. See #3275.
+fn matches_pnpm_rule(cmd: &str) -> bool {
+    REGEX_SET
+        .matches(cmd)
+        .into_iter()
+        .next_back()
+        .is_some_and(|idx| RULES[idx].rtk_cmd == "rtk pnpm")
+}
+
 /// Strip golangci-lint global options before the `run` subcommand.
 /// `golangci-lint --color never run ./...` → `golangci-lint run ./...`
 /// Returns the original string unchanged if this is not a supported compact `run` invocation.
@@ -376,79 +511,56 @@ fn strip_golangci_global_opts(cmd: &str) -> String {
     }
 }
 
+/// golangci-lint's global flag grammar, built from [`golangci_cmd::GLOBAL_FLAGS_CLAIMING_DASH_DASH`]
+/// so the flag names live in one place. A value-taking flag also claims a literal `--`:
+/// cobra/pflag reads `--config --` as the config path `--`, not as an end-of-options boundary
+/// (2.13.1: "can't read viper config: open --").
+const GOLANGCI_GLOBAL_GRAMMAR: Grammar = Grammar::new(
+    Dialect::Posix,
+    &[golangci_cmd::GLOBAL_FLAGS_CLAIMING_DASH_DASH],
+);
+
 /// Parse supported golangci-lint invocations with optional global flags before `run`.
+///
+/// The words come from the shell lexer (quote-aware, so `--config "a path/x.yml"` stays one
+/// word) and are then classified by the shared tokenizer under golangci-lint's own global flag
+/// grammar; `spans` maps the `run` token back to a byte offset in `cmd`.
+///
+/// Those words keep their quotes and escapes, so no flag's value is read here -- only the
+/// `run` keyword is compared, and the segments are re-sliced out of `cmd` by offset.
 fn parse_golangci_run_parts(cmd: &str) -> Option<GolangciRunParts<'_>> {
-    let tokens = split_token_spans(cmd);
-    let first = tokens.first()?;
-    if first.0 != "golangci-lint" && first.0 != "golangci" {
+    let (words, spans) = words_and_spans(cmd);
+    let binary = *words.first()?;
+    if binary != "golangci-lint" && binary != "golangci" {
         return None;
     }
 
-    let mut i = 1;
-    while i < tokens.len() {
-        let token = tokens[i].0;
+    let tokens = arg_tokenizer::tokenize_grammar(&words[1..], &GOLANGCI_GLOBAL_GRAMMAR);
 
-        if token == "--" {
-            return None;
-        }
-
-        if !token.starts_with('-') {
-            if token == "run" {
-                let global_segment = if i > 1 {
-                    cmd[tokens[1].1..tokens[i].1].trim()
-                } else {
-                    ""
-                };
-                let run_segment = cmd[tokens[i].1..].trim();
+    for token in &tokens {
+        match token.kind {
+            ArgTokenKind::DashDash => return None,
+            // A bare "-" is unrecognized-flag-like rather than a subcommand, matching
+            // golangci_cmd::find_subcommand_index.
+            ArgTokenKind::Positional if token.is_free_positional() && token.text != "-" => {
+                if token.text != "run" {
+                    return None;
+                }
+                // `source_index` indexes `words[1..]`, `spans` indexes `words`. The globals
+                // run from the first argument up to `run`, so they come out empty when `run`
+                // is itself the first argument.
+                let run_start = *spans.get(token.source_index + 1)?;
+                let args_start = *spans.get(1)?;
                 return Some(GolangciRunParts {
-                    global_segment,
-                    run_segment,
+                    global_segment: cmd.get(args_start..run_start).unwrap_or("").trim(),
+                    run_segment: cmd.get(run_start..).unwrap_or("").trim(),
                 });
             }
-            return None;
+            _ => {}
         }
-
-        if let Some(flag) = split_golangci_flag_name(token) {
-            if golangci_flag_takes_separate_value(token, flag) {
-                i += 1;
-            }
-        }
-
-        i += 1;
     }
 
     None
-}
-
-fn split_golangci_flag_name(arg: &str) -> Option<&str> {
-    if arg.starts_with("--") {
-        return Some(arg.split_once('=').map(|(flag, _)| flag).unwrap_or(arg));
-    }
-
-    if arg.starts_with('-') {
-        return Some(arg);
-    }
-
-    None
-}
-
-fn golangci_flag_takes_separate_value(arg: &str, flag: &str) -> bool {
-    if !GOLANGCI_GLOBAL_OPT_WITH_VALUE.contains(&flag) {
-        return false;
-    }
-
-    if arg.starts_with("--") && arg.contains('=') {
-        return false;
-    }
-
-    true
-}
-
-/// Quote-aware word splitting for golangci-lint's flag/value parsing: "was
-/// there a space here", not shell syntax — an unquoted glob like `*.yml`
-/// must stay one word rather than split on `*`.
-fn split_token_spans(cmd: &str) -> Vec<(&str, usize)> {
-    coalesce_words(cmd, &tokenize(cmd))
 }
 
 /// Normalize absolute binary paths: `/usr/bin/grep -rn foo` → `grep -rn foo` (#485)
@@ -474,26 +586,323 @@ fn strip_absolute_path(cmd: &str) -> String {
     }
 }
 
-pub fn prefix_contains_rtk_disabled(prefix_part: &str) -> bool {
-    prefix_part.contains("RTK_DISABLED=")
+/// Whether one of the words of an env prefix is the `RTK_DISABLED=` assignment, or its
+/// appending form `RTK_DISABLED+=`. By words, because the prefix can hold a whole quoted
+/// value: `MSG='use RTK_DISABLED=1'` assigns `MSG` and disables nothing.
+pub(crate) fn prefix_contains_rtk_disabled(prefix_part: &str) -> bool {
+    env_words(prefix_part).any(|word| is_rtk_disabled_word(word.text))
 }
 
-/// Check if a command has RTK_DISABLED= prefix in its env prefix portion.
+/// The variable whose assignment bypasses the rewrite (#345).
+const RTK_DISABLED_NAME: &str = "RTK_DISABLED";
+
+/// Whether a word is the `RTK_DISABLED=` assignment or its appending form `RTK_DISABLED+=`.
+pub(crate) fn is_rtk_disabled_word(word: &str) -> bool {
+    word.strip_prefix(RTK_DISABLED_NAME)
+        .is_some_and(|rest| rest.starts_with('=') || rest.starts_with("+="))
+}
+
+/// Whether a token is allowed in an analytics env/sudo prefix before/after
+/// `RTK_DISABLED=`. Deliberately shallow: no sudo flag-arity table — only
+/// `sudo`, `env`, `KEY=VALUE`, and `-flags`. Value-taking sudo options like
+/// `-u root` are therefore not treated as a bypass prefix (see #3808 review).
+fn is_analytics_env_wrapper_token(value: &str) -> bool {
+    value == "sudo" || value == "env" || value.contains('=') || value.starts_with('-')
+}
+
+/// Strip an `RTK_DISABLED=` prefix for analytics, including a shallow `sudo` /
+/// `env` / assign / `-flag` wrapper around it.
+///
+/// Unlike [`strip_disabled_prefix`] (rewrite path), this recognizes
+/// `sudo RTK_DISABLED=1 …` and `RTK_DISABLED=1 sudo …` so discover can find
+/// them; whether one counts as a bypass is `judge_disabled_segment`'s call. It is intentionally stricter than a full shell parse:
+/// - never looks past `|` / `&&` / other non-`Arg` tokens for `RTK_DISABLED=`
+/// - prefix before `RTK_DISABLED=` may only be wrapper tokens (above)
+/// - after `RTK_DISABLED=`, takes the first non-wrapper command word and
+///   stops — no scanning into wrapper arguments (`ssh host docker …`)
+pub fn strip_disabled_prefix_for_analytics(cmd: &str) -> (&str, &str) {
+    let trimmed = cmd.trim();
+    let tokens = tokenize(trimmed);
+
+    let mut disabled_index = None;
+    for (i, token) in tokens.iter().enumerate() {
+        // A non-`Arg` token (operator, redirect) ends the prefix: an
+        // `RTK_DISABLED=` after it belongs to another command.
+        if token.kind != TokenKind::Arg {
+            break;
+        }
+        if is_rtk_disabled_word(&token.value) {
+            disabled_index = Some(i);
+            break;
+        }
+        if !is_analytics_env_wrapper_token(&token.value) {
+            // A real command word before RTK_DISABLED= (e.g. `docker run -e
+            // RTK_DISABLED=1 …`) — not an RTK bypass prefix.
+            return strip_disabled_prefix(trimmed);
+        }
+    }
+
+    let Some(disabled_index) = disabled_index else {
+        return strip_disabled_prefix(trimmed);
+    };
+
+    // Walk past RTK_DISABLED= and any remaining wrapper tokens; the next Arg
+    // is the command word. If it isn't Supported, give up — do not keep
+    // searching for an inner Supported command (ssh/xargs/watch/script args).
+    let mut i = disabled_index + 1;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if token.kind != TokenKind::Arg {
+            break;
+        }
+        if is_analytics_env_wrapper_token(&token.value) {
+            i += 1;
+            continue;
+        }
+        let candidate = trimmed[token.offset..].trim();
+        if matches!(
+            classify_command(candidate),
+            Classification::Supported { .. }
+        ) {
+            return (&trimmed[..token.offset], candidate);
+        }
+        break;
+    }
+
+    strip_disabled_prefix(trimmed)
+}
+
+/// Whether some command of `cmd` has `RTK_DISABLED=` in its env prefix, with a command behind it.
+///
+/// `gain` has no coverage gate, so this stays on the syntactic rewrite-path stripper; the
+/// wrapper-aware peel is for discover, where the gate judges it. `gain` hands over a whole line,
+/// so each of its commands is read as the rewrite reads it: `RTK_DISABLED=1; git status` has a
+/// command behind the `;` that is rewritten, and `A=1;RTK_DISABLED=1 git status` has one that is
+/// not.
 pub fn cmd_has_rtk_disabled_prefix(cmd: &str) -> bool {
-    let (prefix_part, _) = strip_disabled_prefix(cmd);
-    prefix_contains_rtk_disabled(prefix_part)
+    // A line without the name has no such prefix, and that is nearly every line: no need to lex it.
+    cmd.contains(RTK_DISABLED_NAME)
+        && split_command_chain(cmd)
+            .into_iter()
+            .any(|segment| prefix_contains_rtk_disabled(strip_disabled_prefix(segment).0))
+}
+
+/// Split the leading `env` and `NAME=value` assignments off a command, as
+/// `(prefix, command)`.
+///
+/// By words, because a quoted value is one word: `D='# shellcheck disable=SC2034'`
+/// is an assignment whole, and the `shellcheck` inside it is not a command. A
+/// pattern cannot hold that line — its alternation for the value backtracks into
+/// the quotes as soon as the quoted form is not followed by a blank, which is
+/// what happens at the end of a line or before a `;`, and the rewrite then edits
+/// inside the literal (#3262).
+///
+/// An assignment with no command behind it is a statement of its own and sets a shell
+/// variable, so a line that is nothing but assignments has no prefix: the whole of it comes
+/// back as the command. That is the `RTK_DISABLED=1` of `RTK_DISABLED=1 && git status` once the
+/// chain has been cut at the `&&`.
+///
+/// `sudo` is deliberately not stripped. `sudo rtk docker ps` fails at runtime
+/// because `rtk` is not on root's `secure_path`, and where it is, it would run
+/// rtk as root (#146).
+pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
+    let trimmed = cmd.trim();
+    let mut pos = 0;
+    for word in env_words(trimmed) {
+        if !word.is_assignment() {
+            break;
+        }
+        // Where the command starts, not where the last assignment ends, so that
+        // whoever puts the two back together need not know what separated them.
+        pos = word.next;
+    }
+    if pos == trimmed.len() {
+        return ("", trimmed);
+    }
+    (&trimmed[..pos], trimmed[pos..].trim())
+}
+
+/// The command behind the first word of `cmd`, when that word is `env` or an
+/// assignment ([`split_env_prefix`] one word at a time), so the permission
+/// gate can read the command behind each in turn ([`matching_readings`]).
+/// `None` when the word is neither, or when no command follows it: an
+/// assignment that is a whole statement (`MSG="chore: rm -rf build"`) runs
+/// nothing.
+fn split_env_word(cmd: &str) -> Option<&str> {
+    let trimmed = cmd.trim();
+    // The gate takes a guess at its word as the word end, so that the command behind it is read.
+    let first = env_words(trimmed).next()?;
+    if !is_env_word(first.text) {
+        return None;
+    }
+    Some(trimmed[first.next..].trim()).filter(|rest| !rest.is_empty())
+}
+
+/// Whether `word` is `env` or an assignment, by any name bash accepts. The gate passes a word
+/// whose end is a guess as well, to read the command behind it; [`EnvWord::is_assignment`]
+/// asks only for the names the replaced pattern knew in that case.
+fn is_env_word(word: &str) -> bool {
+    word == "env" || ENV_ASSIGN.is_match(word)
+}
+
+/// One word of an env prefix.
+struct EnvWord<'a> {
+    text: &'a str,
+    /// Whether the scan was sure where the word ends.
+    known: bool,
+    /// Where the next word starts: after the blanks that follow this one.
+    next: usize,
+}
+
+impl EnvWord<'_> {
+    fn is_assignment(&self) -> bool {
+        if self.known {
+            is_env_word(self.text)
+        } else {
+            // The word's end is a guess, taken at the first blank as the pattern took it. A name
+            // that pattern did not know is not an assignment here either, so `a=(git diff)`
+            // stays a word and nothing in it is rewritten.
+            UPPERCASE_ASSIGN.is_match(self.text)
+        }
+    }
+}
+
+/// The words of `s`, a quoted value being one word.
+fn env_words(s: &str) -> impl Iterator<Item = EnvWord<'_>> {
+    let mut pos = skip_blanks(s, 0);
+    std::iter::from_fn(move || {
+        if pos >= s.len() {
+            return None;
+        }
+        let found = word_end_from(s, pos);
+        let end = found.end();
+        let word = EnvWord {
+            text: &s[pos..end],
+            known: matches!(found, WordEnd::Known(_)),
+            next: skip_blanks(s, end),
+        };
+        pos = word.next;
+        Some(word)
+    })
+}
+
+/// Where a word ends, and whether the scan could tell.
+#[derive(Clone, Copy)]
+enum WordEnd {
+    /// The first blank that is not inside quotes.
+    Known(usize),
+    /// The scan met something it does not read (`(`, a backtick, `${`, `$[`, a quote with no
+    /// closing), where a blank belongs to the word and where it ends is not settled. The
+    /// position is the first blank, as a pattern for the value would end it.
+    Guess(usize),
+}
+
+impl WordEnd {
+    /// The position, whether the scan was sure of it or not.
+    fn end(self) -> usize {
+        match self {
+            Self::Known(end) | Self::Guess(end) => end,
+        }
+    }
+}
+
+/// Where the word starting at `start` ends. Arrays, substitutions and expansions hold blanks
+/// in ways reading them is the lexer's job, so a word with one in it is a [`WordEnd::Guess`],
+/// taken at the first blank as the pattern this replaced took it: a word that swallowed the
+/// rest of the line would hide a command from a deny rule. The rewrite reads a guess that way
+/// only for the names that pattern knew ([`UPPERCASE_ASSIGN`]); for a name this change adds,
+/// such as `a=(git diff --stat)`, it finds no assignment and leaves the line alone.
+fn word_end_from(s: &str, start: usize) -> WordEnd {
+    match scan_word(s.as_bytes(), start) {
+        Some(end) => WordEnd::Known(end),
+        None => WordEnd::Guess(
+            s.as_bytes()[start..]
+                .iter()
+                .position(|&b| is_blank(b))
+                .map_or(s.len(), |blank| start + blank),
+        ),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Quote {
+    Double,
+    Single,
+    /// `$'…'`: a backslash escapes in it, as it does in double quotes.
+    Ansi,
+}
+
+/// The first blank that is not inside quotes, or `None` when the scan meets something it does
+/// not read.
+///
+/// A quoted value is one word however many blanks it contains, which is the whole difficulty —
+/// `D='# shellcheck disable=SC2034'` is an assignment, and the `shellcheck` within it is not a
+/// command anybody ran. A backslash escapes inside double quotes and is literal inside single
+/// ones, so `FOO="he said \"hi\""` is one word and `FOO='it\'` ends at the quote.
+fn scan_word(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut quote: Option<Quote> = None;
+    // Whether the byte before is a `$` that is neither escaped nor half of `$$`.
+    let mut dollar = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        let after_dollar = std::mem::take(&mut dollar);
+        match quote {
+            Some(Quote::Double) => {
+                if c == b'\\' {
+                    i += 1;
+                } else if c == b'"' {
+                    quote = None;
+                }
+            }
+            Some(open) => {
+                if open == Quote::Ansi && c == b'\\' {
+                    i += 1;
+                } else if c == b'\'' {
+                    quote = None;
+                }
+            }
+            None => match c {
+                b'\'' => {
+                    quote = Some(if after_dollar {
+                        Quote::Ansi
+                    } else {
+                        Quote::Single
+                    })
+                }
+                b'"' => quote = Some(Quote::Double),
+                // A backslash before a newline is a continuation, which the rewrite joins
+                // as a blank where bash joins nothing: where the word ends is not settled.
+                b'\\' if matches!(bytes.get(i + 1), Some(b'\n' | b'\r')) => return None,
+                b'\\' => i += 1,
+                b'$' => dollar = !after_dollar,
+                b'(' | b'`' => return None,
+                b'[' | b'{' if after_dollar => return None,
+                b if is_blank(b) => return Some(i),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    quote.is_none().then_some(bytes.len())
+}
+
+fn skip_blanks(s: &str, from: usize) -> usize {
+    from + s.as_bytes()[from..]
+        .iter()
+        .take_while(|&&b| is_blank(b))
+        .count()
+}
+
+/// A blank between words of an env prefix: bash's word boundary, and a carriage return so that
+/// a CRLF line ends a word too.
+fn is_blank(b: u8) -> bool {
+    b == b'\r' || is_word_boundary_whitespace(char::from(b))
 }
 
 /// Strip RTK_DISABLED=X and other env prefixes, returns `(env_prefix, actual_command)`.
 pub fn strip_disabled_prefix(cmd: &str) -> (&str, &str) {
-    let trimmed = cmd.trim();
-    let stripped = ENV_PREFIX.replace(trimmed, "");
-    // stripped is a Cow<str> that borrows from trimmed when no replacement happens.
-    // We need to return a &str into the original, so compute the offset.
-    let prefix_len = trimmed.len() - stripped.len();
-    let prefix_part = &trimmed[..prefix_len];
-    let rest = trimmed[prefix_len..].trim();
-    (prefix_part, rest)
+    split_env_prefix(cmd)
 }
 
 fn strip_trailing_redirects(cmd: &str) -> (&str, &str) {
@@ -547,13 +956,13 @@ static BASH_JOIN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\\r?\n").u
 /// Replace every bash line continuation with a single space, mirroring what
 /// bash does before dispatching the command. Returns a borrowed `&str` when the
 /// input contains no continuations, so the common fast path allocates nothing.
-fn collapse_line_continuations(s: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn collapse_line_continuations(s: &str) -> std::borrow::Cow<'_, str> {
     LINE_CONTINUATION_RE.replace_all(s, " ")
 }
 
 /// Returns `None` if the command is unsupported or ignored (hook should pass through).
 ///
-/// Handles compound commands (`&&`, `||`, `;`) by rewriting each segment independently.
+/// Handles compound commands (`&&`, `||`, `;`, `;;`, `;&`, `;;&`) by rewriting each segment independently.
 /// For pipelines, preserves intermediate stages and only rewrites a pipeline-safe final stage,
 /// then continues rewriting segments after subsequent `&&`/`||`/`;` operators.
 /// Also strips user-configured transparent wrapper prefixes
@@ -642,7 +1051,7 @@ fn rewrite_single(
         return Some(trimmed.to_string());
     }
 
-    rewrite_compound(trimmed, excluded, transparent_prefixes)
+    rewrite_compound(trimmed, excluded, transparent_prefixes, 0)
 }
 
 /// Shell keywords that open or close a multi-line construct. A line inside a
@@ -652,55 +1061,6 @@ const BLOCK_KEYWORDS: &[&str] = &[
     "for", "while", "until", "if", "then", "else", "elif", "fi", "do", "done", "case", "esac",
     "select", "function", "coproc", "{", "}", "(", ")",
 ];
-
-/// Shared quote-state byte walker used by all line scanners. Yields
-/// `(offset, byte, in_single_before, in_double_before)`, skipping backslash
-/// escape pairs outside single quotes and toggling quote state — the same
-/// model the lexer applies.
-struct QuoteScan<'a> {
-    bytes: &'a [u8],
-    i: usize,
-    // Same `Option<char>` model `tokenize_inner`/`shell_split` use, driven by
-    // the shared `advance_quote_state` — not an independently-maintained pair
-    // of bools, so this can't drift from the lexer's own quote handling.
-    quote: Option<char>,
-}
-
-impl<'a> QuoteScan<'a> {
-    fn new(s: &'a str) -> Self {
-        Self {
-            bytes: s.as_bytes(),
-            i: 0,
-            quote: None,
-        }
-    }
-
-    fn balanced(&self) -> bool {
-        self.quote.is_none()
-    }
-}
-
-impl Iterator for QuoteScan<'_> {
-    type Item = (usize, u8, bool, bool);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.i < self.bytes.len() {
-            let i = self.i;
-            let b = self.bytes[i];
-            if b == b'\\' && self.quote != Some('\'') {
-                self.i += 2;
-                continue;
-            }
-            let item = (i, b, self.quote == Some('\''), self.quote == Some('"'));
-            if b == b'\'' || b == b'"' {
-                self.quote = advance_quote_state(self.quote, b as char);
-            }
-            self.i += 1;
-            return Some(item);
-        }
-        None
-    }
-}
 
 /// Byte offset where an unquoted `#` at the start of a word begins a trailing
 /// comment, if any. The lexer has no comment state, so the independence checks
@@ -765,31 +1125,6 @@ fn line_has_unbalanced_test_brackets(code: &str) -> bool {
         }
     }
     depth != 0
-}
-
-// Only `\'` inside `$'…'` diverges: bash keeps the string open, the lexer
-// closes it — an extra split point the newline-count check can't see (#3188).
-fn ansi_c_quote_defeats_lexer(cmd: &str) -> bool {
-    let bytes = cmd.as_bytes();
-    let mut ansi_span = false;
-    let mut backslash_run = 0u32;
-    for (i, b, in_single, in_double) in QuoteScan::new(cmd) {
-        if b == b'\'' && !in_double {
-            if !in_single {
-                ansi_span = i > 0 && bytes[i - 1] == b'$';
-                backslash_run = 0;
-            } else if ansi_span && backslash_run % 2 == 1 {
-                return true;
-            }
-        } else if in_single {
-            if b == b'\\' {
-                backslash_run += 1;
-            } else {
-                backslash_run = 0;
-            }
-        }
-    }
-    false
 }
 
 fn quotes_balanced(cmd: &str) -> bool {
@@ -952,20 +1287,17 @@ fn rewrite_multiline_block(
         match rewrite_single(line, excluded, transparent_prefixes) {
             Some(rewritten) if rewritten != line => {
                 any_changed = true;
-                let indent = &seg[..seg.len() - seg.trim_start().len()];
+                let indent = &unit[..unit.len() - unit.trim_start().len()];
                 result.push_str(indent);
                 result.push_str(&rewritten);
+                result.push_str(&unit[indent.len() + line.len()..]);
             }
             _ => result.push_str(unit),
         }
         i = end + 1;
     }
 
-    if any_changed {
-        Some(result)
-    } else {
-        None
-    }
+    if any_changed { Some(result) } else { None }
 }
 
 /// Pipeline boundaries used to rewrite its final stage.
@@ -1053,11 +1385,19 @@ fn rewrite_pipeline_stage(
     context: RewriteContext,
     excluded: &[ExcludePattern],
     transparent_prefixes: &[String],
+    shell_wrapper_depth: usize,
 ) -> Option<String> {
     let stage = cmd[stage_start..stage_end].trim();
 
-    rewrite_segment_inner(stage, excluded, transparent_prefixes, context, 0)
-        .filter(|rewritten| rewritten != stage)
+    rewrite_segment_inner(
+        stage,
+        excluded,
+        transparent_prefixes,
+        context,
+        0,
+        shell_wrapper_depth,
+    )
+    .filter(|rewritten| rewritten != stage)
 }
 
 fn rewrite_pipeline_final_stage(
@@ -1066,6 +1406,7 @@ fn rewrite_pipeline_final_stage(
     analysis: PipelineAnalysis,
     excluded: &[ExcludePattern],
     transparent_prefixes: &[String],
+    shell_wrapper_depth: usize,
 ) -> Option<String> {
     let final_stage_start = analysis.final_stage_start?;
 
@@ -1076,13 +1417,16 @@ fn rewrite_pipeline_final_stage(
         RewriteContext::PipelineFinal,
         excluded,
         transparent_prefixes,
+        shell_wrapper_depth,
     )
     .map(|rewritten| {
-        format!(
-            "{} {}",
-            cmd[segment_start..final_stage_start].trim(),
-            rewritten
-        )
+        // The earlier stages and the `|` between them are the author's text,
+        // not this rewrite's to respace. The gap after the `|` sits inside the
+        // final stage's own range, which the rewrite returns trimmed.
+        let head = &cmd[segment_start..final_stage_start];
+        let stage = &cmd[final_stage_start..analysis.end_offset];
+        let lead = &stage[..stage.len() - stage.trim_start().len()];
+        format!("{}{}{}", head.trim_start(), lead, rewritten)
     })
 }
 
@@ -1094,6 +1438,7 @@ fn rewrite_pipeline_producer(
     analysis: PipelineAnalysis,
     excluded: &[ExcludePattern],
     transparent_prefixes: &[String],
+    shell_wrapper_depth: usize,
 ) -> Option<String> {
     if !analysis.all_consumers_safe {
         return None;
@@ -1106,13 +1451,15 @@ fn rewrite_pipeline_producer(
         RewriteContext::PipelineProducer,
         excluded,
         transparent_prefixes,
+        shell_wrapper_depth,
     )
     .map(|rewritten| {
-        format!(
-            "{} {}",
-            rewritten,
-            cmd[first_pipe_offset..analysis.end_offset].trim()
-        )
+        // The gap between the producer and the `|` sits in neither piece:
+        // the rewrite is trimmed and the tail starts at the pipe itself.
+        let producer = &cmd[segment_start..first_pipe_offset];
+        let gap = &producer[producer.trim_end().len()..];
+        let tail = &cmd[first_pipe_offset..analysis.end_offset];
+        format!("{}{}{}", rewritten, gap, tail.trim_end())
     })
 }
 
@@ -1121,10 +1468,38 @@ fn rewrite_pipeline_producer(
 /// table on [`crate::discover::lexer::split_for_permissions`]. Deliberately
 /// less conservative than that gate: standalone `(`/`)` isn't a segment
 /// boundary, and redirects are preserved verbatim rather than truncated.
+/// Rewrite the command occupying `cmd[start..end]`, keeping the whitespace
+/// that surrounds it inside that range.
+///
+/// The rewrite replaces a command, not the text around it. Emitting the gaps
+/// from the source rather than rebuilding them is what keeps `echo 1;;esac`
+/// and `a  &&  b` intact: an operator's own spacing is nobody's to normalise.
+fn emit_segment(
+    out: &mut String,
+    cmd: &str,
+    start: usize,
+    end: usize,
+    excluded: &[ExcludePattern],
+    transparent_prefixes: &[String],
+    shell_wrapper_depth: usize,
+) -> bool {
+    let raw = &cmd[start..end];
+    let trimmed = raw.trim();
+    let lead = raw.len() - raw.trim_start().len();
+
+    out.push_str(&raw[..lead]);
+    let rewritten = rewrite_segment(trimmed, excluded, transparent_prefixes, shell_wrapper_depth)
+        .unwrap_or_else(|| trimmed.to_string());
+    out.push_str(&rewritten);
+    out.push_str(&raw[lead + trimmed.len()..]);
+    rewritten != trimmed
+}
+
 fn rewrite_compound(
     cmd: &str,
     excluded: &[ExcludePattern],
     transparent_prefixes: &[String],
+    shell_wrapper_depth: usize,
 ) -> Option<String> {
     let tokens = tokenize(cmd);
     let has_pipe = tokens
@@ -1147,38 +1522,33 @@ fn rewrite_compound(
         }
         match tok.kind {
             TokenKind::Operator => {
-                let seg = cmd[seg_start..tok.offset].trim();
-                let rewritten = rewrite_segment(seg, excluded, transparent_prefixes)
-                    .unwrap_or_else(|| seg.to_string());
-                if rewritten != seg {
-                    any_changed = true;
-                }
-                result.push_str(&rewritten);
-                if tok.value == ";" {
-                    result.push(';');
-                    let after = tok.offset + tok.value.len();
-                    if after < cmd.len() {
-                        result.push(' ');
-                    }
-                } else {
-                    result.push(' ');
-                    result.push_str(&tok.value);
-                    result.push(' ');
-                }
+                any_changed |= emit_segment(
+                    &mut result,
+                    cmd,
+                    seg_start,
+                    tok.offset,
+                    excluded,
+                    transparent_prefixes,
+                    shell_wrapper_depth,
+                );
                 seg_start = tok.offset + tok.value.len();
-                while seg_start < cmd.len() && cmd.as_bytes().get(seg_start) == Some(&b' ') {
-                    seg_start += 1;
-                }
+                result.push_str(&cmd[tok.offset..seg_start]);
             }
             TokenKind::Pipe(_) => {
                 let analysis = analyze_pipeline(cmd, &tokens, seg_start, tok.offset);
-                let pipeline = cmd[seg_start..analysis.end_offset].trim();
+                // The pipeline rewriters work on trimmed text, so the gap on
+                // either side is emitted here rather than rebuilt by them.
+                let raw_pipeline = &cmd[seg_start..analysis.end_offset];
+                let lead = raw_pipeline.len() - raw_pipeline.trim_start().len();
+                let pipeline = raw_pipeline.trim();
+                result.push_str(&raw_pipeline[..lead]);
                 let rewritten_pipeline = rewrite_pipeline_final_stage(
                     cmd,
                     seg_start,
                     analysis,
                     excluded,
                     transparent_prefixes,
+                    shell_wrapper_depth,
                 )
                 .or_else(|| {
                     rewrite_pipeline_producer(
@@ -1188,6 +1558,7 @@ fn rewrite_compound(
                         analysis,
                         excluded,
                         transparent_prefixes,
+                        shell_wrapper_depth,
                     )
                 });
 
@@ -1197,6 +1568,7 @@ fn rewrite_compound(
                 } else {
                     result.push_str(pipeline);
                 }
+                result.push_str(&raw_pipeline[lead + pipeline.len()..]);
 
                 match analysis.next_clause_offset {
                     Some(next_clause_offset) => {
@@ -1209,47 +1581,53 @@ fn rewrite_compound(
                 }
             }
             TokenKind::Shellism if tok.value == "&" => {
-                let seg = cmd[seg_start..tok.offset].trim();
-                let rewritten = rewrite_segment(seg, excluded, transparent_prefixes)
-                    .unwrap_or_else(|| seg.to_string());
-                if rewritten != seg {
-                    any_changed = true;
-                }
-                result.push_str(&rewritten);
-                result.push_str(" & ");
+                any_changed |= emit_segment(
+                    &mut result,
+                    cmd,
+                    seg_start,
+                    tok.offset,
+                    excluded,
+                    transparent_prefixes,
+                    shell_wrapper_depth,
+                );
                 seg_start = tok.offset + tok.value.len();
-                while seg_start < cmd.len() && cmd.as_bytes().get(seg_start) == Some(&b' ') {
-                    seg_start += 1;
-                }
+                result.push_str(&cmd[tok.offset..seg_start]);
             }
             _ => {}
         }
     }
 
-    let seg = cmd[seg_start..].trim();
-    let rewritten =
-        rewrite_segment(seg, excluded, transparent_prefixes).unwrap_or_else(|| seg.to_string());
-    if rewritten != seg {
-        any_changed = true;
-    }
-    result.push_str(&rewritten);
+    any_changed |= emit_segment(
+        &mut result,
+        cmd,
+        seg_start,
+        cmd.len(),
+        excluded,
+        transparent_prefixes,
+        shell_wrapper_depth,
+    );
 
-    if any_changed {
-        Some(result)
-    } else {
-        None
-    }
+    if any_changed { Some(result) } else { None }
 }
 
 fn rewrite_line_range(cmd: &str) -> Option<String> {
-    for re in [&*HEAD_N, &*HEAD_LINES] {
+    for re in [&*HEAD_N, &*HEAD_LINES, &*HEAD_N_SPACE, &*HEAD_LINES_SPACE] {
         if let Some(caps) = re.captures(cmd) {
             let n = caps.get(1)?.as_str();
             let file = caps.get(2)?.as_str();
-            return Some(format!("rtk read {} --max-lines {}", file, n));
+            if is_single_file_operand(file) {
+                return Some(format!("rtk read {} --head-lines {}", file, n));
+            }
+            return None;
         }
     }
-    if cmd.starts_with("head -") {
+    if let Some(caps) = HEAD_BARE.captures(cmd) {
+        let file = caps.get(1)?.as_str();
+        if is_single_file_operand(file) {
+            return Some(format!("rtk read {} --head-lines 10", file));
+        }
+    }
+    if cmd.starts_with("head") {
         return None;
     }
     for re in [
@@ -1261,7 +1639,10 @@ fn rewrite_line_range(cmd: &str) -> Option<String> {
         if let Some(caps) = re.captures(cmd) {
             let n = caps.get(1)?.as_str();
             let file = caps.get(2)?.as_str();
-            return Some(format!("rtk read {} --tail-lines {}", file, n));
+            if is_single_file_operand(file) {
+                return Some(format!("rtk read {} --tail-lines {}", file, n));
+            }
+            return None;
         }
     }
     None
@@ -1319,6 +1700,33 @@ const PROCESS_WRAPPERS: &[ProcessWrapper] = &[
     },
     ProcessWrapper {
         name: "nohup",
+        value_opts: &[],
+        flag_opts: &[],
+        attached_opts: &[],
+        positionals: 0,
+        numeric_opts: false,
+    },
+];
+
+/// Wrappers a permission rule looks past but the rewrite does not go through.
+///
+/// `stdbuf` exists to make the wrapped command emit output incrementally, and
+/// routing through rtk buffers that output until the child exits, so it is
+/// never rewritten — but `stdbuf -oL git push` is still `git push` to a deny
+/// rule. A bare `xargs` is the same: it runs the command it is given, and the
+/// option-less form is the one Claude Code matches past. Any option makes the
+/// grammar below give up, which is what keeps `xargs -I{} …` out.
+const MATCH_ONLY_WRAPPERS: &[ProcessWrapper] = &[
+    ProcessWrapper {
+        name: "stdbuf",
+        value_opts: &["-i", "-o", "-e", "--input", "--output", "--error"],
+        flag_opts: &[],
+        attached_opts: &["-i", "-o", "-e"],
+        positionals: 0,
+        numeric_opts: false,
+    },
+    ProcessWrapper {
+        name: "xargs",
         value_opts: &[],
         flag_opts: &[],
         attached_opts: &[],
@@ -1390,6 +1798,9 @@ fn builtin_transparent_prefixes() -> impl Iterator<Item = (&'static str, bool)> 
 
 const MAX_PREFIX_DEPTH: usize = 10;
 
+/// A wrapper's script may be rewritten, but a script inside that script may not.
+const MAX_SHELL_WRAPPER_DEPTH: usize = 1;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RewriteContext {
     Normal,
@@ -1415,6 +1826,35 @@ fn search_uses_pattern_file(cmd: &str) -> bool {
 
 fn pipeline_command_is_safe(rtk_cmd: &str, cmd: &str) -> bool {
     !matches!(rtk_cmd, "rtk grep" | "rtk rg") || !search_uses_pattern_file(cmd)
+}
+
+/// A folded file list (`-l`/`-L`/`--files`) carries its shared prefix in a header line, so a
+/// display consumer that keeps only some lines (`tail`) would return tails with no prefix.
+/// A folded `git ls-tree` path list puts many paths on one line, so `head -5` or `cat` would
+/// no longer see git's lines either.
+fn producer_output_is_line_faithful(rtk_cmd: &str, cmd: &str) -> bool {
+    let engine = match rtk_cmd {
+        "rtk grep" => Engine::Grep,
+        "rtk rg" => Engine::Rg,
+        "rtk git" => return !git_ls_tree_folds(cmd),
+        _ => return true,
+    };
+    let args: Vec<String> = shell_split(cmd).into_iter().skip(1).collect();
+    !is_bare_file_list(engine, &args)
+}
+
+/// True when `cmd` is a `git ls-tree` whose arguments rtk folds, using the classifier's
+/// git global-option pattern.
+fn git_ls_tree_folds(cmd: &str) -> bool {
+    let Some((_, args)) = cmd.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let normalized = GIT_GLOBAL_OPT.replace(args.trim_start(), "");
+    let words = shell_split(&normalized);
+    if words.first().map(String::as_str) != Some("ls-tree") {
+        return false;
+    }
+    crate::cmds::git::git_cmd::ls_tree_folds(&words[1..])
 }
 
 pub(crate) enum ExcludePattern {
@@ -1471,6 +1911,7 @@ fn rewrite_segment(
     seg: &str,
     excluded: &[ExcludePattern],
     transparent_prefixes: &[String],
+    shell_wrapper_depth: usize,
 ) -> Option<String> {
     rewrite_segment_inner(
         seg,
@@ -1478,7 +1919,62 @@ fn rewrite_segment(
         transparent_prefixes,
         RewriteContext::Normal,
         0,
+        shell_wrapper_depth,
     )
+}
+
+/// Rewrite the portable commands inside an exact quoted `sh|bash|zsh|fish -c`
+/// script, leaving the wrapper's own bytes — shell path, quote delimiters,
+/// spacing, suffix arguments, redirects — untouched. Refs: #2767.
+fn rewrite_shell_wrapper(
+    command: &str,
+    excluded: &[ExcludePattern],
+    transparent_prefixes: &[String],
+    shell_wrapper_depth: usize,
+) -> Option<String> {
+    let wrapper = parse_shell_wrapper(command)?;
+    let script = wrapper.script(command)?;
+    if script.contains(['\n', '\r'])
+        || has_heredoc(script)
+        || script.contains("$((")
+        // The wrapper names the shell, so the script is checked under that
+        // shell's grammar: fish's `(cmd)` substitution and `and`/`or`/`end`
+        // control flow defer here, where bash's subshells and keywords do not.
+        || contains_unattestable_construct_in(script, wrapper.dialect())
+    {
+        return None;
+    }
+
+    let rewritten = rewrite_compound(
+        script,
+        excluded,
+        transparent_prefixes,
+        shell_wrapper_depth + 1,
+    )?;
+    wrapper.replace_script(command, &rewritten)
+}
+
+#[cfg(feature = "engine")]
+pub(crate) fn chain_mentions_excluded(cmd: &str, excluded: &[String]) -> bool {
+    let compiled = compile_exclude_patterns(excluded);
+    split_on_operators(cmd, false).iter().any(|segment| {
+        let segment = segment.trim();
+        let words: String = segment
+            .chars()
+            .map(|c| match c {
+                '\'' | '"' | '`' | '(' | ')' | '{' | '}' => ' ',
+                other => other,
+            })
+            .collect();
+        is_excluded(segment, &compiled)
+            || words
+                .char_indices()
+                .filter(|&(i, c)| {
+                    !c.is_whitespace()
+                        && (i == 0 || words[..i].ends_with(|p: char| p.is_whitespace() || p == '/'))
+                })
+                .any(|(i, _)| is_excluded(&words[i..], &compiled))
+    })
 }
 
 fn is_excluded(cmd: &str, excluded: &[ExcludePattern]) -> bool {
@@ -1488,16 +1984,125 @@ fn is_excluded(cmd: &str, excluded: &[ExcludePattern]) -> bool {
     })
 }
 
+/// Whether `cmd` is a quoted shell wrapper whose script runs a command the
+/// user opted out of, through an `RTK_DISABLED=` prefix or `exclude_commands`.
+/// A routable wrapper must not fall through to its own filter then, since that
+/// filter would see the opted-out command's output anyway. Nested quoted
+/// shells are inspected too, up to `MAX_PREFIX_DEPTH`. Refs: #4704.
+fn shell_wrapper_script_opts_out(cmd: &str, excluded: &[ExcludePattern], depth: usize) -> bool {
+    if depth >= MAX_PREFIX_DEPTH {
+        return false;
+    }
+    let Some(wrapper) = parse_shell_wrapper(cmd) else {
+        return false;
+    };
+    let Some(script) = wrapper.script(cmd) else {
+        return false;
+    };
+    split_on_operators(script, false).into_iter().any(|seg| {
+        let mut seg = seg;
+        loop {
+            let (env_prefix, rest) = strip_disabled_prefix(seg);
+            if prefix_contains_rtk_disabled(env_prefix) || is_excluded(rest, excluded) {
+                return true;
+            }
+            match strip_process_wrapper_prefix(rest) {
+                Some((_, inner)) => seg = inner,
+                None => return shell_wrapper_script_opts_out(rest, excluded, depth + 1),
+            }
+        }
+    })
+}
+
+/// Every position in `seg` where [`rewrite_segment_inner`] would try a quoted
+/// shell wrapper: the segment itself and each tail reached by stripping one
+/// prefix the rewriter is transparent to, following the same branches and
+/// depth bound. The permission gate checks exactly these, so a wrapper a
+/// rewrite can reach is never auto-allowed on the outer rule, and a shell name
+/// that is merely an argument (`grep -rn bash -c src`) is never a wrapper.
+pub(crate) fn shell_wrapper_positions<'a>(
+    seg: &'a str,
+    normalized_transparent_prefixes: &[String],
+) -> Vec<&'a str> {
+    let mut positions = Vec::new();
+    collect_shell_wrapper_positions(seg, normalized_transparent_prefixes, 0, &mut positions);
+    positions
+}
+
+fn collect_shell_wrapper_positions<'a>(
+    seg: &'a str,
+    transparent_prefixes: &[String],
+    depth: usize,
+    positions: &mut Vec<&'a str>,
+) {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    positions.push(trimmed);
+    if depth >= MAX_PREFIX_DEPTH {
+        return;
+    }
+
+    let (env_prefix, rest_after_env) = strip_disabled_prefix(trimmed);
+    if !env_prefix.is_empty() {
+        if prefix_contains_rtk_disabled(env_prefix) {
+            return;
+        }
+        collect_shell_wrapper_positions(rest_after_env, transparent_prefixes, depth + 1, positions);
+        return;
+    }
+
+    for (prefix, routable) in builtin_transparent_prefixes() {
+        if let Some(rest) = strip_word_prefix(trimmed, prefix) {
+            if rest.is_empty() {
+                return;
+            }
+            collect_shell_wrapper_positions(rest, transparent_prefixes, depth + 1, positions);
+            if !routable {
+                return;
+            }
+            break;
+        }
+    }
+
+    if let Some((_, rest)) = strip_process_wrapper_prefix(trimmed) {
+        collect_shell_wrapper_positions(rest, transparent_prefixes, depth + 1, positions);
+        return;
+    }
+
+    for prefix in transparent_prefixes {
+        if let Some(rest) = strip_word_prefix(trimmed, prefix) {
+            if rest.is_empty() {
+                return;
+            }
+            collect_shell_wrapper_positions(rest, transparent_prefixes, depth + 1, positions);
+            return;
+        }
+    }
+}
+
 fn rewrite_segment_inner(
     seg: &str,
     excluded: &[ExcludePattern],
     transparent_prefixes: &[String],
     context: RewriteContext,
     depth: usize,
+    shell_wrapper_depth: usize,
 ) -> Option<String> {
     let trimmed = seg.trim();
     if trimmed.is_empty() {
         return None;
+    }
+
+    // Reached at any prefix depth, so a wrapper behind a transparent prefix
+    // (`direnv exec . bash -c '…'`) is still seen. `shell_wrapper_depth` is the
+    // only recursion bound that matters here.
+    if shell_wrapper_depth < MAX_SHELL_WRAPPER_DEPTH
+        && let Some(rewritten) =
+            rewrite_shell_wrapper(trimmed, excluded, transparent_prefixes, shell_wrapper_depth)
+    {
+        return Some(rewritten);
     }
 
     if depth >= MAX_PREFIX_DEPTH {
@@ -1507,8 +2112,10 @@ fn rewrite_segment_inner(
     let (env_prefix, rest_after_env) = strip_disabled_prefix(trimmed);
     if !env_prefix.is_empty() {
         // #345: RTK_DISABLED=1 in env prefix → skip rewrite entirely
-        // #508: warn on stderr so agents learn to stop overusing it
-        if env_prefix.contains("RTK_DISABLED=") {
+        // #508: warn on stderr so agents learn to stop overusing it. Only when a command
+        // follows: `RTK_DISABLED=1; git status` assigns a shell variable, and the command
+        // behind the `;` is rewritten.
+        if prefix_contains_rtk_disabled(env_prefix) {
             eprintln!(
                 "[rtk] RTK_DISABLED=1 detected — skipping filter for this command. \
                  Remove RTK_DISABLED=1 to restore token savings."
@@ -1521,6 +2128,7 @@ fn rewrite_segment_inner(
             transparent_prefixes,
             context,
             depth + 1,
+            shell_wrapper_depth,
         )?;
         return Some(format!("{}{}", env_prefix, rewritten));
     }
@@ -1530,10 +2138,20 @@ fn rewrite_segment_inner(
             if rest.is_empty() {
                 return None;
             }
-            if let Some(rewritten) =
-                rewrite_segment_inner(rest, excluded, transparent_prefixes, context, depth + 1)
-            {
-                return Some(format!("{} {}", prefix, rewritten));
+            if let Some(rewritten) = rewrite_segment_inner(
+                rest,
+                excluded,
+                transparent_prefixes,
+                context,
+                depth + 1,
+                shell_wrapper_depth,
+            ) {
+                return Some(format!(
+                    "{}{}{}",
+                    prefix,
+                    prefix_gap(trimmed, prefix, rest),
+                    rewritten
+                ));
             }
             // #2768: falling through re-tests the full prefixed string, which is
             // only valid when the wrapper is itself a routable command.
@@ -1543,7 +2161,9 @@ fn rewrite_segment_inner(
             // The inner command may have been dropped because it is excluded.
             // Re-testing the wrapped form would route it through the wrapper's
             // own filter, defeating the exclusion.
-            if is_excluded(ENV_PREFIX.replace(rest, "").trim(), excluded) {
+            if is_excluded(split_env_prefix(rest).1, excluded)
+                || shell_wrapper_script_opts_out(rest, excluded, 0)
+            {
                 return None;
             }
             break;
@@ -1552,8 +2172,22 @@ fn rewrite_segment_inner(
 
     // #2375
     if let Some((prefix, rest)) = strip_process_wrapper_prefix(trimmed) {
-        return rewrite_segment_inner(rest, excluded, transparent_prefixes, context, depth + 1)
-            .map(|rewritten| format!("{} {}", prefix, rewritten));
+        return rewrite_segment_inner(
+            rest,
+            excluded,
+            transparent_prefixes,
+            context,
+            depth + 1,
+            shell_wrapper_depth,
+        )
+        .map(|rewritten| {
+            format!(
+                "{}{}{}",
+                prefix,
+                prefix_gap(trimmed, prefix, rest),
+                rewritten
+            )
+        });
     }
 
     // User-configured wrapper prefixes (e.g. `docker exec mycontainer`). These
@@ -1563,8 +2197,22 @@ fn rewrite_segment_inner(
             if rest.is_empty() {
                 return None;
             }
-            return rewrite_segment_inner(rest, excluded, transparent_prefixes, context, depth + 1)
-                .map(|rewritten| format!("{} {}", prefix, rewritten));
+            return rewrite_segment_inner(
+                rest,
+                excluded,
+                transparent_prefixes,
+                context,
+                depth + 1,
+                shell_wrapper_depth,
+            )
+            .map(|rewritten| {
+                format!(
+                    "{}{}{}",
+                    prefix,
+                    prefix_gap(trimmed, prefix, rest),
+                    rewritten
+                )
+            });
         }
     }
 
@@ -1578,7 +2226,7 @@ fn rewrite_segment_inner(
     }
 
     if context == RewriteContext::Normal
-        && (cmd_part.starts_with("head -") || cmd_part.starts_with("tail "))
+        && (cmd_part.starts_with("head ") || cmd_part.starts_with("tail "))
     {
         // head/tail rewrite to `rtk read`, so honour exclude_commands here too:
         // this branch returns before the checks below. Any env prefix has already
@@ -1586,7 +2234,7 @@ fn rewrite_segment_inner(
         if is_excluded(cmd_part, excluded) {
             return None;
         }
-        return rewrite_line_range(cmd_part).map(|r| format!("{}{}", r, redirect_suffix));
+        return rewrite_line_range(cmd_part).map(|r| join_redirect_suffix(&r, redirect_suffix));
     }
 
     // Most cat flags (-v, -A, -e, -t, -s, -b, --show-all, etc.) have different
@@ -1602,8 +2250,7 @@ fn rewrite_segment_inner(
     // Use classify_command for correct ignore/prefix handling
     let rtk_equivalent = match classify_command(cmd_part) {
         Classification::Supported { rtk_equivalent, .. } => {
-            let stripped = ENV_PREFIX.replace(cmd_part, "");
-            let cmd_clean = stripped.trim();
+            let cmd_clean = split_env_prefix(cmd_part).1;
             if !excluded.is_empty()
                 && (is_excluded(cmd_clean, excluded)
                     || is_excluded(&tool_form(cmd_clean, rtk_equivalent), excluded))
@@ -1646,12 +2293,31 @@ fn rewrite_segment_inner(
     // #3171
     if context == RewriteContext::PipelineProducer
         && (!rule.pipeline_safety.producer_safe()
-            || !pipeline_command_is_safe(rule.rtk_cmd, cmd_part))
+            || !pipeline_command_is_safe(rule.rtk_cmd, cmd_part)
+            || !producer_output_is_line_faithful(rule.rtk_cmd, cmd_part))
     {
         return None;
     }
 
-    if let Some(parts) = parse_golangci_run_parts(cmd_part) {
+    // The trailing redirect is the shell's, not the tool's: every rewrite of a
+    // supported command re-attaches it here, once, exactly as typed.
+    rewrite_command_part(rule, cmd_part)
+        .map(|rewritten| format!("{}{}", rewritten, redirect_suffix))
+}
+
+/// Rewrite the command part of a segment (trailing redirects already split
+/// off) with `rule`, or `None` when this rule does not rewrite it.
+fn rewrite_command_part(rule: &RtkRule, cmd_part: &str) -> Option<String> {
+    if rule.rtk_cmd == "rtk cargo"
+        && cmd_part
+            .strip_prefix("cargo")
+            .is_some_and(|tail| tail.starts_with([' ', '\t']))
+    {
+        return Some(format!("rtk {cmd_part}"));
+    }
+    if rule.rtk_cmd == "rtk golangci-lint run"
+        && let Some(parts) = parse_golangci_run_parts(cmd_part)
+    {
         let rewritten = if parts.global_segment.is_empty() {
             format!("rtk golangci-lint {}", parts.run_segment)
         } else {
@@ -1692,9 +2358,9 @@ fn rewrite_segment_inner(
     for &prefix in rule.rewrite_prefixes {
         if let Some(rest) = strip_word_prefix(strip_target, prefix) {
             let rewritten = if rest.is_empty() {
-                format!("{}{}", rule.rtk_cmd, redirect_suffix)
+                rule.rtk_cmd.to_string()
             } else {
-                format!("{} {}{}", rule.rtk_cmd, rest, redirect_suffix)
+                format!("{} {}", rule.rtk_cmd, rest)
             };
             return Some(rewritten);
         }
@@ -1748,6 +2414,9 @@ fn tool_form(cmd_clean: &str, rtk_equivalent: &str) -> String {
     let normalized = strip_absolute_path(
         &php_tool_form(cmd_clean, rtk_equivalent).unwrap_or_else(|| cmd_clean.to_string()),
     );
+    if rtk_equivalent == "rtk cargo" {
+        return normalize_cargo_command(&normalized);
+    }
     RULES
         .iter()
         .find(|r| r.rtk_cmd == rtk_equivalent)
@@ -1768,13 +2437,23 @@ fn tool_form(cmd_clean: &str, rtk_equivalent: &str) -> String {
 }
 
 fn strip_process_wrapper_prefix(cmd: &str) -> Option<(&str, &str)> {
+    strip_wrapper_prefix_from_any(&[PROCESS_WRAPPERS], cmd)
+}
+
+/// Peel one wrapper from any of `tables` off the front of `cmd`, giving
+/// `(wrapper text, wrapped command)`; `cmd` is tokenized once.
+fn strip_wrapper_prefix_from_any<'a>(
+    tables: &[&[ProcessWrapper]],
+    cmd: &'a str,
+) -> Option<(&'a str, &'a str)> {
     let tokens = tokenize(cmd);
     let first = tokens.first()?;
     if first.kind != TokenKind::Arg {
         return None;
     }
-    let wrapper = PROCESS_WRAPPERS
+    let wrapper = tables
         .iter()
+        .flat_map(|table| table.iter())
         .find(|candidate| candidate.name == command_basename(&first.value))?;
     let inner = wrapper_inner_command(wrapper, &tokens)?;
     if tokens[..inner_index(&tokens, inner)]
@@ -1789,6 +2468,106 @@ fn strip_process_wrapper_prefix(cmd: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((prefix, rest))
+}
+
+/// The command a line runs, read past each prefix a deny or ask rule should
+/// see past, one reading per prefix peeled ([`MatchingReadings`]).
+///
+/// Claude Code matches those rules past any leading assignment and past a
+/// fixed set of wrappers — `timeout`, `time`, `nice`, `nohup`, `stdbuf`,
+/// `command`, `builtin`, `noglob` and a bare `xargs` — so a rule written for
+/// `git push` also stops `HUSKY=0 timeout 30 git push`. Every peel here is one
+/// the rewrite already applies — its env peel, its keyword prefixes, its
+/// wrapper table — so where both look through a prefix they read the same
+/// command behind it, plus the two wrappers RTK looks through without
+/// rewriting through. The rewrite also looks through `uv run` and a user's
+/// `transparent_prefixes`, which the host does not strip and neither does
+/// this.
+///
+/// The line is drawn at the shell: anything that only runs the next word as
+/// the command is peeled, which also takes in `env`, `exec` and `nocorrect`
+/// where the host's list stops short. A program's own arguments are not —
+/// `git -C . push` stays `git`, as the host documents — since that would
+/// mean knowing every program's option grammar. Nor is `env` or a keyword
+/// prefix written with an option of its own (`env -i`, `command -p`,
+/// `exec -a x`), or `env` written as a path (`/usr/bin/env`): the peel stops
+/// there, as the rewrite's does. The process wrappers are read with their
+/// options and through a path (`timeout -s KILL 30`, `/usr/bin/nohup`).
+///
+/// Deny and ask only. Allow matches past known-safe variables alone, and
+/// peeling a wrapper for it would let `timeout 30 <cmd>` inherit `<cmd>`'s
+/// allow rule.
+pub(crate) fn matching_readings(cmd: &str) -> MatchingReadings<'_> {
+    let mut readings = vec![cmd.trim()];
+    let mut rest = cmd.trim();
+    loop {
+        let before = rest;
+        for step in [PeelStep::Assignments, PeelStep::Keyword, PeelStep::Wrapper] {
+            if let Some(inner) = step.peel(rest) {
+                if readings.len() > MAX_MATCHING_PEELS {
+                    return MatchingReadings {
+                        readings,
+                        complete: false,
+                    };
+                }
+                rest = inner;
+                readings.push(rest);
+            }
+        }
+        if rest == before {
+            return MatchingReadings {
+                readings,
+                complete: true,
+            };
+        }
+    }
+}
+
+/// One kind of prefix [`matching_readings`] peels: the rewrite's env peel,
+/// its keyword prefixes, and its wrapper table plus the match-only wrappers.
+#[derive(Clone, Copy)]
+enum PeelStep {
+    Assignments,
+    Keyword,
+    Wrapper,
+}
+
+impl PeelStep {
+    /// What is left of `cmd` once this prefix is peeled, `None` when it has
+    /// none.
+    fn peel(self, cmd: &str) -> Option<&str> {
+        match self {
+            PeelStep::Assignments => split_env_word(cmd),
+            PeelStep::Keyword => SHELL_KEYWORD_PREFIXES
+                .iter()
+                .find_map(|prefix| strip_word_prefix(cmd, prefix)),
+            PeelStep::Wrapper => {
+                strip_wrapper_prefix_from_any(&[PROCESS_WRAPPERS, MATCH_ONLY_WRAPPERS], cmd)
+                    .map(|(_, inner)| inner)
+            }
+        }
+    }
+}
+
+/// How many prefixes [`matching_readings`] peels before it stops. Each
+/// assignment is one, so the cap sits well above the longest run of
+/// variables a line sets before its command; deeper stacks are no command
+/// anyone types. Past the cap the command behind them is unread, which the
+/// gate answers with a prompt where a deny or ask rule exists, never an
+/// allow.
+pub(crate) const MAX_MATCHING_PEELS: usize = 32;
+
+/// The command a line runs read every way a deny or ask rule may name it:
+/// as written, then after each prefix peeled in turn (`env HUSKY=0 git
+/// push` is also `HUSKY=0 git push` and `git push`). A reading need not be
+/// a command the shell would run as written — `nohup HUSKY=0 git push` makes
+/// nohup look for a program named `HUSKY=0` — so a rule naming it can only
+/// make the verdict stricter.
+pub(crate) struct MatchingReadings<'a> {
+    pub(crate) readings: Vec<&'a str>,
+    /// False when the peel stopped at [`MAX_MATCHING_PEELS`] with prefixes
+    /// left: the innermost command was not read.
+    pub(crate) complete: bool,
 }
 
 fn inner_index(tokens: &[ParsedToken], inner: &ParsedToken) -> usize {
@@ -1867,6 +2646,15 @@ fn takes_attached_value(wrapper: &ProcessWrapper, arg: &str) -> bool {
 
 /// Strip a command prefix with word-boundary check.
 /// Returns the remainder of the command after the prefix, or `None` if no match.
+/// The whitespace `strip_word_prefix` skipped between `prefix` and `rest`.
+///
+/// It trims the remainder so the inner command can be matched, and rejoining
+/// with a single space would respace text the author wrote: `uv run  ls` is
+/// one gap, not one space.
+fn prefix_gap<'a>(cmd: &'a str, prefix: &str, rest: &str) -> &'a str {
+    &cmd[prefix.len()..cmd.len() - rest.len()]
+}
+
 fn strip_word_prefix<'a>(cmd: &'a str, prefix: &str) -> Option<&'a str> {
     if cmd == prefix {
         Some("")
@@ -1884,9 +2672,84 @@ fn strip_word_prefix<'a>(cmd: &'a str, prefix: &str) -> Option<&'a str> {
 mod tests {
     use super::super::report::RtkStatus;
     use super::*;
+    use crate::core::test_isolation;
 
     fn rewrite_command_no_prefixes(cmd: &str, excluded: &[String]) -> Option<String> {
         super::rewrite_command(cmd, excluded, &[])
+    }
+
+    #[test]
+    fn ng_build_rewrite_keeps_native_arguments_and_a_narrow_command_scope() {
+        assert_eq!(
+            rewrite_command_no_prefixes("ng build app --output-path 'dist folder'", &[]),
+            Some("rtk ng build app --output-path 'dist folder'".into())
+        );
+        for command in [
+            "ng test",
+            "ng serve",
+            "ng b",
+            "ng builder",
+            "ng-build",
+            "nginx build",
+            "yarn ng build",
+            "npm run ng -- build",
+            "npx ng build",
+            "node_modules/.bin/ng build",
+            "./node_modules/.bin/ng build",
+            "/opt/bin/ng build",
+        ] {
+            let rewritten = rewrite_command_no_prefixes(command, &[]);
+            assert!(
+                !rewritten
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("rtk ng ")),
+                "{command}: {rewritten:?}"
+            );
+        }
+        assert_eq!(rewrite_command_no_prefixes("ng build | cat", &[]), None);
+    }
+
+    #[test]
+    fn test_shell_wrapper_positions_match_where_the_rewrite_reaches() {
+        let prefixes = normalize_transparent_prefixes(&["direnv exec .".to_string()]);
+        for (cmd, reached) in [
+            ("bash -c 'git status'", true),
+            ("env bash -c 'git status'", true),
+            ("FOO=1 bash -c 'git status'", true),
+            ("env FOO=1 timeout 5 bash -c 'git status'", true),
+            ("nice -n 5 bash -c 'git status'", true),
+            ("time bash -c 'git status'", true),
+            ("nohup sh -c 'git status'", true),
+            ("command bash -c 'git status'", true),
+            ("exec bash -c 'git status'", true),
+            ("uv run bash -c 'git status'", true),
+            ("direnv exec . bash -c 'git status'", true),
+            ("echo bash -c 'git status'", false),
+            ("ssh host bash -c 'git status'", false),
+            ("find . -exec bash -c 'git status' \\;", false),
+            ("sudo bash -c 'git status'", false),
+            ("RTK_DISABLED=1 bash -c 'git status'", false),
+            ("docker exec c bash -c 'git status'", false),
+        ] {
+            let rewritten = rewrite_command(cmd, &[], &prefixes)
+                .is_some_and(|rewritten| rewritten.contains("-c 'rtk git status'"));
+            let seen = shell_wrapper_positions(cmd, &prefixes)
+                .into_iter()
+                .any(|position| parse_shell_wrapper(position).is_some());
+            assert_eq!(rewritten, reached, "rewrite {cmd:?}");
+            assert_eq!(seen, reached, "positions {cmd:?}");
+        }
+    }
+
+    #[test]
+    fn test_shell_wrapper_positions_stop_at_the_command_word() {
+        let cmd = format!("echo {}bash -c 'git status'", "a ".repeat(50_000));
+        assert_eq!(shell_wrapper_positions(&cmd, &[]), vec![cmd.as_str()]);
+        let nested = format!("{}bash -c 'git status'", "command ".repeat(15));
+        assert_eq!(
+            shell_wrapper_positions(&nested, &[]).len(),
+            MAX_PREFIX_DEPTH + 1
+        );
     }
 
     // Three compound-command segmenters look at the same kind of input for
@@ -2226,7 +3089,7 @@ mod tests {
         fn test_cross_line_and_list_joins_and_rewrites() {
             assert_eq!(
                 rewrite_command_no_prefixes("git status &&\ngit log -3", &[]),
-                Some("rtk git status && rtk git log -3".into())
+                Some("rtk git status &&\nrtk git log -3".into())
             );
         }
 
@@ -2234,7 +3097,7 @@ mod tests {
         fn test_cross_line_pipeline_joins_and_rewrites() {
             assert_eq!(
                 rewrite_command_no_prefixes("git log |\ngrep feat", &[]),
-                Some("git log | rtk grep feat".into())
+                Some("git log |\nrtk grep feat".into())
             );
             assert_eq!(
                 rewrite_command_no_prefixes("cargo test |&\ngrep FAILED", &[]),
@@ -2254,7 +3117,7 @@ mod tests {
         fn test_mixed_independent_and_continued_lines() {
             assert_eq!(
                 rewrite_command_no_prefixes("grep -rn foo src\ngit status &&\ngit log -3", &[]),
-                Some("rtk grep -rn foo src\nrtk git status && rtk git log -3".into())
+                Some("rtk grep -rn foo src\nrtk git status &&\nrtk git log -3".into())
             );
         }
 
@@ -2262,7 +3125,7 @@ mod tests {
         fn test_blank_line_inside_continuation_joins() {
             assert_eq!(
                 rewrite_command_no_prefixes("git status &&\n\ngit log -3", &[]),
-                Some("rtk git status && rtk git log -3".into())
+                Some("rtk git status &&\n\nrtk git log -3".into())
             );
         }
 
@@ -2298,7 +3161,7 @@ mod tests {
         fn test_balanced_conditional_line_still_rewrites() {
             assert_eq!(
                 rewrite_command_no_prefixes("[[ -x foo ]] &&\ngit status", &[]),
-                Some("[[ -x foo ]] && rtk git status".into())
+                Some("[[ -x foo ]] &&\nrtk git status".into())
             );
         }
 
@@ -2417,6 +3280,7 @@ mod tests {
         assert_eq!(
             safe_rules,
             vec![
+                "rtk ast-grep",
                 "rtk brew",
                 "rtk bundle",
                 "rtk cargo",
@@ -2746,7 +3610,7 @@ mod tests {
         // Verify that every GitCommand subcommand has a matching pattern
         for subcmd in [
             "status", "log", "diff", "show", "add", "commit", "push", "pull", "branch", "fetch",
-            "stash", "worktree",
+            "stash", "worktree", "ls-tree",
         ] {
             let cmd = format!("git {subcmd}");
             match classify_command(&cmd) {
@@ -2911,6 +3775,179 @@ mod tests {
         );
     }
 
+    // --- pnpm global option stripping (-r / --filter / -w) ---
+
+    #[test]
+    fn test_rewrite_pnpm_recursive_install() {
+        assert_eq!(
+            rewrite_command_no_prefixes("pnpm -r install", &[]),
+            Some("rtk pnpm -r install".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pnpm_filter_install() {
+        assert_eq!(
+            rewrite_command_no_prefixes("pnpm --filter @app install", &[]),
+            Some("rtk pnpm --filter @app install".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pnpm_filter_short_install() {
+        assert_eq!(
+            rewrite_command_no_prefixes("pnpm -F @app install", &[]),
+            Some("rtk pnpm -F @app install".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pnpm_filter_eq_install() {
+        assert_eq!(
+            rewrite_command_no_prefixes("pnpm --filter=@app install", &[]),
+            Some("rtk pnpm --filter=@app install".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pnpm_workspace_root_install() {
+        assert_eq!(
+            rewrite_command_no_prefixes("pnpm -w install", &[]),
+            Some("rtk pnpm -w install".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pnpm_recursive_filter_combo() {
+        assert_eq!(
+            rewrite_command_no_prefixes("pnpm -r --filter @app list", &[]),
+            Some("rtk pnpm -r --filter @app list".into())
+        );
+    }
+
+    // No-regression: bare forms behave exactly as before.
+    #[test]
+    fn test_rewrite_pnpm_bare_install_unchanged() {
+        assert_eq!(
+            rewrite_command_no_prefixes("pnpm install", &[]),
+            Some("rtk pnpm install".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pnpm_run_build_unchanged() {
+        assert_eq!(
+            rewrite_command_no_prefixes("pnpm run build", &[]),
+            Some("rtk pnpm run build".into())
+        );
+    }
+
+    // Bare `pnpm build` is still NOT rewritten: it would only hit the passthrough
+    // (no output parser), so rewriting it would add false-positive surface for zero
+    // savings. Stripping global opts must not change this.
+    #[test]
+    fn test_rewrite_pnpm_bare_build_none() {
+        assert_eq!(rewrite_command_no_prefixes("pnpm build", &[]), None);
+    }
+
+    // False-positive guards.
+    #[test]
+    fn test_rewrite_pnpm_filter_no_subcommand_none() {
+        // A filter with no subcommand must not be rewritten.
+        assert_eq!(rewrite_command_no_prefixes("pnpm --filter @app", &[]), None);
+    }
+
+    #[test]
+    fn test_rewrite_pnpm_unknown_flag_not_stripped() {
+        // `-x` is not a known global opt → not stripped → no subcommand → None.
+        assert_eq!(rewrite_command_no_prefixes("pnpm -x build", &[]), None);
+        // Load-bearing case for the fixed-set design: `install` IS a routed
+        // subcommand, so if `-x` were stripped this would rewrite to
+        // `rtk pnpm -x install`, which reaches clap and dies. Only the fixed
+        // allowlist keeps it a safe passthrough (None).
+        assert_eq!(rewrite_command_no_prefixes("pnpm -x install", &[]), None);
+    }
+
+    #[test]
+    fn test_rewrite_pnpm_recursive_lint_safe_noop() {
+        // `pnpm lint` classifies as Supported, but the ORIGINAL `pnpm -r lint`
+        // matches no lint rewrite-prefix → safe no-op (never a malformed rewrite).
+        assert_eq!(rewrite_command_no_prefixes("pnpm -r lint", &[]), None);
+    }
+
+    #[test]
+    fn test_classify_pnpm_flag_first_tool_stays_unsupported() {
+        // #3275 blocker: the strip must not make a tool rule reachable via
+        // `pnpm exec`/`pnpm run` classify as Supported — its rewrite matches the
+        // original flag-first text and never fires, so a Supported verdict would
+        // advertise savings `rtk discover`/`rtk session` can never deliver. These
+        // must classify exactly as on develop: Unsupported(pnpm).
+        for cmd in [
+            "pnpm -r lint",
+            "pnpm -r exec eslint .",
+            "pnpm --filter @app exec vitest run",
+            "pnpm -F web exec playwright test",
+            "pnpm -r exec tsc --noEmit",
+            "pnpm -w exec next build",
+        ] {
+            assert!(
+                matches!(classify_command(cmd), Classification::Unsupported { .. }),
+                "{cmd} must stay Unsupported (rewrite can't fire), got: {:?}",
+                classify_command(cmd)
+            );
+        }
+    }
+
+    #[test]
+    fn test_classify_pnpm_flag_first_install_still_supported() {
+        // The gate keeps everything the PR claims: flag-first forms that route to
+        // the `rtk pnpm` rule stay Supported.
+        for cmd in [
+            "pnpm -r install",
+            "pnpm --filter @app list",
+            "pnpm -w install",
+            "pnpm -r outdated",
+        ] {
+            assert!(
+                matches!(
+                    classify_command(cmd),
+                    Classification::Supported {
+                        rtk_equivalent: "rtk pnpm",
+                        ..
+                    }
+                ),
+                "{cmd} must classify as rtk pnpm, got: {:?}",
+                classify_command(cmd)
+            );
+        }
+    }
+
+    #[test]
+    fn test_rewrite_pnpm_extra_whitespace() {
+        // Extra spaces before the global flag must not skip the strip
+        // (`PNPM_GLOBAL_OPT` is `^`-anchored, so the slice is trimmed first).
+        assert_eq!(
+            rewrite_command_no_prefixes("pnpm  -r  install", &[]),
+            Some("rtk pnpm -r  install".into())
+        );
+    }
+
+    #[test]
+    fn test_pnpm_tab_separator_no_classify_rewrite_divergence() {
+        // A non-space separator must NOT be stripped: the rewrite's
+        // `strip_word_prefix` only accepts an ASCII space, so classify has to
+        // agree and stay Unsupported. If the strip tolerated `\t` (or any other
+        // whitespace), classify would say Supported(rtk pnpm) while rewrite
+        // returned None — the exact classify/rewrite divergence #3275 closes.
+        let cmd = "pnpm\t-r install";
+        assert!(
+            matches!(classify_command(cmd), Classification::Unsupported { .. }),
+            "tab-separated pnpm must stay Unsupported, got: {:?}",
+            classify_command(cmd)
+        );
+        assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None);
+    }
+
     #[test]
     fn test_rewrite_cargo_test() {
         assert_eq!(
@@ -2938,6 +3975,32 @@ mod tests {
             rewrite_command_no_prefixes("ctest -R smoke --output-on-failure", &[]),
             Some("rtk ctest -R smoke --output-on-failure".into())
         );
+    }
+
+    #[test]
+    fn test_rewrite_dotnet_subcommands() {
+        for sub in ["build", "restore"] {
+            assert_eq!(
+                rewrite_command_no_prefixes(&format!("dotnet {}", sub), &[]),
+                Some(format!("rtk dotnet {}", sub)),
+                "dotnet {} should rewrite",
+                sub
+            );
+        }
+        // Trailing args are preserved (the \b stops at the subcommand).
+        assert_eq!(
+            rewrite_command_no_prefixes("dotnet restore --force", &[]),
+            Some("rtk dotnet restore --force".into())
+        );
+        // `rtk dotnet test` and `rtk dotnet format` change what the native
+        // command does (#4603, #4602), so they are not routed until fixed.
+        assert_eq!(rewrite_command_no_prefixes("dotnet test", &[]), None);
+        assert_eq!(rewrite_command_no_prefixes("dotnet format", &[]), None);
+        // Subcommands without a proxy must NOT be rewritten.
+        assert_eq!(rewrite_command_no_prefixes("dotnet publish", &[]), None);
+        assert_eq!(rewrite_command_no_prefixes("dotnet run", &[]), None);
+        // Word boundary guards against false prefixes.
+        assert_eq!(rewrite_command_no_prefixes("dotnet builder", &[]), None);
     }
 
     #[test]
@@ -3053,8 +4116,13 @@ mod tests {
     #[test]
     fn test_rewrite_toml_compound() {
         assert_eq!(
+            rewrite_command_no_prefixes("jj log && jq .", &[]),
+            Some("rtk jj log && rtk jq .".into())
+        );
+        // #5132: the jj filter covers log only, so `jj diff` is left as is.
+        assert_eq!(
             rewrite_command_no_prefixes("jj diff && jq .", &[]),
-            Some("rtk jj diff && rtk jq .".into())
+            Some("jj diff && rtk jq .".into())
         );
     }
 
@@ -3160,6 +4228,236 @@ mod tests {
             rewrite_command_no_prefixes("rg \"fn main\"", &[]),
             Some("rtk rg \"fn main\"".into())
         );
+    }
+
+    /// `;;`, `;&` and `;;&` terminate a `case` arm. The rewrite rebuilds the
+    /// text around each operator it splits on, so a terminator that lexes as
+    /// two operators comes back as `; ;` — which bash rejects — or as `; &`,
+    /// which runs the arm in the background instead of falling through.
+    #[test]
+    fn test_case_terminators_survive_a_rewrite() {
+        for (cmd, expected) in [
+            (
+                "ls /tmp; case x in a) echo 1;; *) echo 2;; esac",
+                "rtk ls /tmp; case x in a) echo 1;; *) echo 2;; esac",
+            ),
+            (
+                "ls /tmp; case x in a) echo 1;& *) echo 2;; esac",
+                "rtk ls /tmp; case x in a) echo 1;& *) echo 2;; esac",
+            ),
+            (
+                "ls /tmp; case x in a) echo 1;;& *) echo 2;; esac",
+                "rtk ls /tmp; case x in a) echo 1;;& *) echo 2;; esac",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]).as_deref(),
+                Some(expected),
+                "case terminator was not preserved: {cmd}"
+            );
+        }
+    }
+
+    /// A `case` reached through a block keyword is the shape this was reported
+    /// from, and it is not the shape above: there the rewritable command comes
+    /// first and the `case` trails it, here the `case` is passed over on the
+    /// way to the command. Both have to keep their terminators, so both are
+    /// pinned, and `while`/`until` are here because they broke the same way.
+    #[test]
+    fn test_case_terminators_survive_inside_a_block() {
+        for (cmd, expected) in [
+            (
+                "for f in a.mjs b.test.mjs; do case \"$f\" in *.test.mjs) continue;; esac; grep -q x README.md || echo miss; done",
+                "for f in a.mjs b.test.mjs; do case \"$f\" in *.test.mjs) continue;; esac; rtk grep -q x README.md || echo miss; done",
+            ),
+            (
+                "case x in x) echo A;; esac; ls /tmp",
+                "case x in x) echo A;; esac; rtk ls /tmp",
+            ),
+            (
+                "if true; then case x in x) echo a;; esac; ls /tmp; fi",
+                "if true; then case x in x) echo a;; esac; rtk ls /tmp; fi",
+            ),
+            (
+                "while read -r l; do case \"$l\" in a) continue;; esac; ls /tmp; done",
+                "while read -r l; do case \"$l\" in a) continue;; esac; rtk ls /tmp; done",
+            ),
+            (
+                "until false; do case x in a) break;; esac; ls /tmp; done",
+                "until false; do case x in a) break;; esac; rtk ls /tmp; done",
+            ),
+            // A function body is a block too, and `f()` is the one place a
+            // `()` pair defines rather than groups.
+            (
+                "f() { case x in x) echo a;; esac; }; f; ls /tmp",
+                "f() { case x in x) echo a;; esac; }; f; rtk ls /tmp",
+            ),
+            (
+                "f () { case x in x) echo a;; esac; }; f; ls /tmp",
+                "f () { case x in x) echo a;; esac; }; f; rtk ls /tmp",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]).as_deref(),
+                Some(expected),
+                "case terminator was not preserved: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_case_terminators_lex_as_one_operator() {
+        for (input, expected) in [(";;", ";;"), (";&", ";&"), (";;&", ";;&"), (";", ";")] {
+            let tokens = tokenize(input);
+            assert_eq!(tokens.len(), 1, "{input} should lex as one token");
+            assert_eq!(tokens[0].kind, TokenKind::Operator);
+            assert_eq!(tokens[0].value, expected);
+            assert_eq!(tokens[0].offset, 0);
+        }
+
+        // No gap before `esac` does not glue it into the operator: bash reads
+        // `;;esac` as two words, and so must the lexer, or the terminator
+        // swallows the keyword that closes the statement.
+        let tokens = tokenize(";;esac");
+        assert_eq!(tokens.len(), 2, ";;esac should lex as two tokens");
+        assert_eq!(
+            (tokens[0].kind, tokens[0].value.as_str()),
+            (TokenKind::Operator, ";;")
+        );
+        assert_eq!(
+            (tokens[1].kind, tokens[1].value.as_str()),
+            (TokenKind::Arg, "esac")
+        );
+        assert_eq!(tokens[1].offset, 2);
+
+        // A separator followed by a real background operator is still two
+        // tokens, since the `&` is not glued to the `;`.
+        let tokens = tokenize("a ; & b");
+        assert_eq!(
+            tokens
+                .iter()
+                .filter(|t| matches!(t.kind, TokenKind::Operator | TokenKind::Shellism))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn test_subcommand_rules_require_token_boundaries() {
+        // The pnpm case is covered separately. The sbt rule is included here
+        // because it is already boundary-safe and guards the full issue family
+        // against future regressions.
+        let false_positives = [
+            "git branchless status",
+            "gh prs",
+            "glab mrs",
+            "cargo builder",
+            "prettierish",
+            "next builder",
+            "playwrighting",
+            "prismax",
+            "docker psql",
+            "kubectl getall",
+            "oc status-check",
+            "ruff checker",
+            "sqlfluff linting",
+            "pip installer",
+            "uv pip installer",
+            "go vetting",
+            "sbt tester",
+            "rake tester",
+            "rails tester",
+            "pio runner",
+            "quarto renderer",
+            "shopify themepark",
+            "terraform planner",
+            "trunk builder",
+        ];
+
+        for command in false_positives {
+            assert!(
+                matches!(
+                    classify_command(command),
+                    Classification::Unsupported { .. }
+                ),
+                "{command} must not classify as a supported command"
+            );
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &[]),
+                None,
+                "{command} must not be rewritten"
+            );
+        }
+
+        let valid_commands = [
+            ("git branch status", "rtk git"),
+            ("gh pr list", "rtk gh"),
+            ("glab mr list", "rtk glab"),
+            ("cargo build --release", "rtk cargo"),
+            ("prettier --check .", "rtk prettier"),
+            ("next build --turbo", "rtk next"),
+            ("playwright test", "rtk playwright"),
+            ("prisma migrate status", "rtk prisma"),
+            ("docker ps", "rtk docker"),
+            ("kubectl get pods", "rtk kubectl"),
+            ("oc status", "rtk oc"),
+            ("ruff check .", "rtk ruff"),
+            ("sqlfluff lint .", "rtk sqlfluff"),
+            ("pip install flask", "rtk pip"),
+            ("uv pip install flask", "rtk uv"),
+            ("go test ./...", "rtk go"),
+            ("sbt test", "rtk sbt"),
+            ("rake test", "rtk rake"),
+            ("rake test:unit", "rtk rake"),
+            ("rails test:system", "rtk rake"),
+            ("bundle exec rake test:models", "rtk rake"),
+            ("bin/rails test:integration", "rtk rake"),
+            ("pio run", "rtk pio"),
+            ("quarto render docs", "rtk quarto"),
+            ("shopify theme push", "rtk shopify"),
+            ("terraform plan", "rtk terraform"),
+            ("trunk build", "rtk trunk"),
+        ];
+
+        for (command, expected_rtk_command) in valid_commands {
+            match classify_command(command) {
+                Classification::Supported { rtk_equivalent, .. } => {
+                    assert_eq!(rtk_equivalent, expected_rtk_command, "{command}");
+                }
+                classification => panic!("{command} classified as {classification:?}"),
+            }
+        }
+    }
+
+    /// Only `nix search` is filtered: build, shell and eval output (builder logs,
+    /// inner commands, error locations) must reach the agent as nix printed it.
+    #[test]
+    fn test_rewrite_nix_search_only() {
+        for command in [
+            "nix --offline search nixpkgs jq",
+            "nix -L search nixpkgs jq",
+            "nix search nixpkgs jq",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &[]),
+                Some(format!("rtk {command}")),
+                "{command}"
+            );
+        }
+        for command in [
+            "nix build nixpkgs#hello",
+            "nix eval --expr 1",
+            "nix flake show",
+            "nix searchx",
+            "nix -- search nixpkgs jq",
+            "nix shell nixpkgs#cargo -c cargo build",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &[]),
+                None,
+                "{command} must not be rewritten"
+            );
+        }
     }
 
     #[test]
@@ -3306,6 +4604,104 @@ mod tests {
             rewrite_command_no_prefixes("RUST_BACKTRACE=1 cargo test 2>&1 | tail -50", &[]),
             Some("RUST_BACKTRACE=1 rtk cargo test 2>&1 | tail -50".into())
         );
+    }
+
+    #[test]
+    fn test_rewrite_git_ls_tree_folds_only_where_nothing_reads_its_lines() {
+        for (cmd, expected) in [
+            (
+                "git ls-tree -r --name-only HEAD",
+                Some("rtk git ls-tree -r --name-only HEAD"),
+            ),
+            (
+                "git ls-tree HEAD | head -3",
+                Some("rtk git ls-tree HEAD | head -3"),
+            ),
+            (
+                "git ls-tree -r -z --name-only HEAD | cat",
+                Some("rtk git ls-tree -r -z --name-only HEAD | cat"),
+            ),
+            ("git ls-tree -r --name-only HEAD | head -5", None),
+            ("git ls-tree -r --name-only HEAD | cat", None),
+            ("git ls-tree --name-status HEAD | tail -2", None),
+            ("git -C src ls-tree -r --name-only HEAD | head -5", None),
+            ("yadm -C src ls-tree -r --name-only HEAD | head -5", None),
+            (
+                "yadm -c core.quotePath=false ls-tree -r --name-only HEAD | cat",
+                None,
+            ),
+            (
+                "git  -C src ls-tree -r -z --name-only HEAD | head -5",
+                Some("rtk git -C src ls-tree -r -z --name-only HEAD | head -5"),
+            ),
+            ("git  -C src ls-tree -r --name-only HEAD | head -5", None),
+            (
+                "git  -c core.quotePath=false ls-tree -r --name-only HEAD | cat",
+                None,
+            ),
+            (
+                "git show --name-only HEAD | head -5",
+                Some("rtk git show --name-only HEAD | head -5"),
+            ),
+            (
+                "git diff --name-status HEAD~3 | cat",
+                Some("rtk git diff --name-status HEAD~3 | cat"),
+            ),
+            ("git\tls-tree -r --name-only HEAD | cat", None),
+            (
+                "git ls-tree -r --name-only HEAD | while read f; do echo \"$f\"; done",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]).as_deref(),
+                expected,
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rewrite_git_ls_tree_globals_preserve_pipeline_lines() {
+        for globals in [
+            "-c core.quotePath=false",
+            "-C src",
+            "--git-dir=.git",
+            "--git-dir .git",
+            "--work-tree=.",
+            "--work-tree .",
+            "--no-pager",
+            "--no-optional-locks",
+            "--bare",
+            "--literal-pathspecs",
+            "--no-pager -c core.quotePath=false",
+        ] {
+            for format in ["--name-only", "--name-status"] {
+                let cmd = format!("git {globals} ls-tree -r {format} HEAD");
+                assert_eq!(
+                    rewrite_command_no_prefixes(&cmd, &[]),
+                    Some(format!("rtk {cmd}")),
+                    "{cmd}"
+                );
+                for consumer in ["head -5", "tail -2", "cat"] {
+                    let piped = format!("{cmd} | {consumer}");
+                    assert_eq!(rewrite_command_no_prefixes(&piped, &[]), None, "{piped}");
+                    let raw = format!("git {globals} ls-tree -r -z {format} HEAD | {consumer}");
+                    assert_eq!(
+                        rewrite_command_no_prefixes(&raw, &[]),
+                        Some(format!("rtk {raw}")),
+                        "{raw}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_git_ls_tree_declares_measured_savings() {
+        let (status, savings) = status_and_savings("git ls-tree -r --name-only HEAD");
+        assert_eq!(status, RtkStatus::Existing);
+        assert_eq!(savings, 37.0);
     }
 
     #[test]
@@ -3526,6 +4922,28 @@ mod tests {
     }
 
     #[test]
+    fn test_rewrite_pipe_producer_file_list_stays_raw() {
+        // A folded list keeps its prefix in the first line, which `tail` drops.
+        for cmd in [
+            "grep -rl foo src | tail -3",
+            "grep -rL foo . | head -5",
+            "rg -l foo | tail",
+            "rg --files src | cat",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+        // `-c` with `-l` is not folded, and `-e -l` makes `-l` the pattern.
+        assert_eq!(
+            rewrite_command_no_prefixes("grep -rlc foo src | tail -3", &[]),
+            Some("rtk grep -rlc foo src | tail -3".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("grep -e -l src | tail -3", &[]),
+            Some("rtk grep -e -l src | tail -3".into())
+        );
+    }
+
+    #[test]
     fn test_rewrite_pipe_producer_batch_rules_rewritten() {
         assert_eq!(
             rewrite_command_no_prefixes("pytest | tail -20", &[]),
@@ -3613,27 +5031,11 @@ mod tests {
 
     #[test]
     fn test_rewrite_rtk_disabled_subprocess_warns() {
-        let rtk_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("debug")
-            .join("rtk");
-        if !rtk_bin.exists() {
+        if !test_isolation::rtk_binary_is_built() {
             return;
         }
-        let rtk_mtime = std::fs::metadata(&rtk_bin)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        let test_mtime = std::env::current_exe()
-            .ok()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .and_then(|m| m.modified().ok());
-        if let (Some(rtk_t), Some(test_t)) = (rtk_mtime, test_mtime) {
-            if rtk_t < test_t {
-                return;
-            }
-        }
 
-        let output = std::process::Command::new(&rtk_bin)
+        let output = test_isolation::rtk_command()
             .args(["rewrite", "RTK_DISABLED=1 git status"])
             .output()
             .expect("Failed to run rtk");
@@ -3648,6 +5050,80 @@ mod tests {
             "Should warn on stderr, got: {}",
             stderr
         );
+    }
+
+    /// The appending spelling disables like the plain one: the command is left alone.
+    #[test]
+    fn test_rewrite_rtk_disabled_append_assignment_skips() {
+        assert_eq!(
+            rewrite_command_no_prefixes("RTK_DISABLED+=1 git status", &[]),
+            None
+        );
+    }
+
+    /// An assignment that is a statement of its own, with nothing after it to skip, only sets a
+    /// shell variable: the command behind the `;` or `&&` is rewritten as usual. So is a command
+    /// behind a quoted value that only mentions the variable.
+    #[test]
+    fn test_rewrite_rtk_disabled_statement_is_not_a_prefix() {
+        for (cmd, rewritten) in [
+            (
+                "FOO=1 RTK_DISABLED=1; git status",
+                "FOO=1 RTK_DISABLED=1; rtk git status",
+            ),
+            (
+                "MSG='use RTK_DISABLED=1' git status",
+                "MSG='use RTK_DISABLED=1' rtk git status",
+            ),
+            (
+                "MSG='use RTK_DISABLED=1'; git status",
+                "MSG='use RTK_DISABLED=1'; rtk git status",
+            ),
+            (
+                "RTK_DISABLED=1 && git status",
+                "RTK_DISABLED=1 && rtk git status",
+            ),
+            (
+                "RTK_DISABLED=1; git status",
+                "RTK_DISABLED=1; rtk git status",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(rewritten.into()),
+                "{cmd}"
+            );
+        }
+        assert_eq!(rewrite_command_no_prefixes("RTK_DISABLED=1", &[]), None);
+    }
+
+    /// `rtk rewrite` warns an agent that a command was skipped, so it stays silent when no
+    /// command followed the assignment, and when the variable is only mentioned in a quoted value
+    /// (a commit message). What it prints is pinned in process, by the rewrite tests.
+    #[test]
+    fn test_rewrite_rtk_disabled_statement_does_not_warn() {
+        if !test_isolation::rtk_binary_is_built() {
+            return;
+        }
+
+        for cmd in [
+            "FOO=1 RTK_DISABLED=1; git status",
+            "MSG='use RTK_DISABLED=1' git status",
+            "MSG='use RTK_DISABLED=1'; git status",
+            "RTK_DISABLED=1",
+            "RTK_DISABLED=1 && git status",
+            "RTK_DISABLED=1; git status",
+        ] {
+            let output = test_isolation::rtk_command()
+                .args(["rewrite", cmd])
+                .output()
+                .expect("Failed to run rtk");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !stderr.contains("RTK_DISABLED=1 detected"),
+                "no warning for {cmd:?}, got: {stderr}"
+            );
+        }
     }
 
     #[test]
@@ -3682,6 +5158,14 @@ mod tests {
         assert_eq!(
             rewrite_command_no_prefixes(r#"FOO="bar baz" BAR=1 git status"#, &[]),
             Some(r#"FOO="bar baz" BAR=1 rtk git status"#.into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_env_concatenated_quoted_and_unquoted_value() {
+        assert_eq!(
+            rewrite_command_no_prefixes("FOO='bar baz'qux git status", &[]),
+            Some("FOO='bar baz'qux rtk git status".into())
         );
     }
 
@@ -3831,7 +5315,71 @@ mod tests {
         // A non-excluded inner command still rewrites through the wrapper.
         assert_eq!(
             rewrite_command_no_prefixes("uv run head -20 src/main.rs", &["cat".to_string()]),
-            Some("uv run rtk read src/main.rs --max-lines 20".into())
+            Some("uv run rtk read src/main.rs --head-lines 20".into())
+        );
+    }
+
+    #[test]
+    fn test_routable_wrapper_honours_opt_outs_inside_shell_script() {
+        // #4704: a quoted script that holds an excluded command or an
+        // `RTK_DISABLED=` prefix must not be routed whole through `rtk uv run`.
+        let excluded = vec!["pytest".to_string()];
+        assert_eq!(
+            rewrite_command_no_prefixes("uv run bash -c 'pytest'", &excluded),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("uv run bash -c 'timeout 5 pytest -q'", &excluded),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("uv run bash -c 'RTK_DISABLED=1 git status'", &[]),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("uv run sh -c \"FOO=1 RTK_DISABLED=1 git status\"", &[]),
+            None
+        );
+        // The exclusion is matched past an env prefix.
+        assert_eq!(
+            rewrite_command_no_prefixes("uv run bash -c 'FOO=1 pytest'", &excluded),
+            None
+        );
+        // Every segment of the script is read, not only the first, and past a
+        // pipe in an earlier segment.
+        assert_eq!(
+            rewrite_command_no_prefixes("uv run bash -c 'echo hi; pytest'", &excluded),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("uv run bash -c 'echo hi | head -1; pytest'", &excluded),
+            None
+        );
+        // The script's other commands are still rewritten in place.
+        assert_eq!(
+            rewrite_command_no_prefixes("uv run bash -c 'pytest && git status'", &excluded),
+            Some("uv run bash -c 'pytest && rtk git status'".into())
+        );
+        // A nested quoted shell is inspected too.
+        assert_eq!(
+            rewrite_command_no_prefixes("uv run bash -c 'bash -c \"pytest\"'", &excluded),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes(
+                "uv run bash -c 'bash -c \"RTK_DISABLED=1 git status\"'",
+                &[]
+            ),
+            None
+        );
+        // A script with nothing opted out keeps the existing fall-through.
+        assert_eq!(
+            rewrite_command_no_prefixes("uv run bash -c 'pytest'", &[]),
+            Some("uv run bash -c 'rtk pytest'".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("uv run bash -c 'python script.py'", &excluded),
+            Some("rtk uv run bash -c 'python script.py'".into())
         );
     }
 
@@ -3839,33 +5387,317 @@ mod tests {
     fn test_head_tail_rewrite_when_not_excluded() {
         assert_eq!(
             rewrite_command_no_prefixes("head -20 src/main.rs", &["cat".to_string()]),
-            Some("rtk read src/main.rs --max-lines 20".into())
+            Some("rtk read src/main.rs --head-lines 20".into())
         );
     }
 
     #[test]
     fn test_rewrite_head_numeric_flag() {
-        // head -20 file → rtk read file --max-lines 20 (not rtk read -20 file)
+        // head -20 file → rtk read file --head-lines 20 (not rtk read -20 file)
         assert_eq!(
             rewrite_command_no_prefixes("head -20 src/main.rs", &[]),
-            Some("rtk read src/main.rs --max-lines 20".into())
+            Some("rtk read src/main.rs --head-lines 20".into())
         );
+    }
+
+    /// A single token that the shell expands into several operands must stay
+    /// native: `rtk read` concatenates files, losing `head`'s `==> name <==`
+    /// banners. Covers the newly added `-n N` / `--lines N` routes, which had
+    /// no matcher at all before and so were native by accident.
+    #[test]
+    fn test_rewrite_head_expanding_operand_stays_native() {
+        for cmd in [
+            "head src/core/*.rs",
+            "head -1 src/core/*.rs",
+            "head -n 1 src/core/*.rs",
+            "head --lines 1 src/core/*.rs",
+            "head --lines=1 src/core/*.rs",
+            "head -n 1 src/core/{a,b}.rs",
+            "head -n 1 $FILES",
+            "head -n 1 src/core/?.rs",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                None,
+                "expanding operand must stay native: {}",
+                cmd
+            );
+        }
+    }
+
+    /// `head -n 1 --help` must reach `head`, not print `rtk read`'s help. The
+    /// quoted and escaped spellings matter as much as the bare one: the matcher
+    /// sees shell source, so `'--'` and `\--help` slip past a leading-`-` test
+    /// while still reaching the tool as options.
+    #[test]
+    fn test_rewrite_head_option_operand_stays_native() {
+        for cmd in [
+            "head -n 1 --help",
+            "head --lines 1 --version",
+            "head --help",
+            "head -n 1 '--'",
+            "head -n 1 \"--\"",
+            "head -n 1 '--help'",
+            "head -n 1 \"--help\"",
+            "head -n 1 \\--help",
+            "head '--'",
+            "head -n 1 #comment",
+            "head #comment",
+            "head -n 1 a|b",
+            "head -n 1 (x)",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                None,
+                "option-like operand must stay native: {}",
+                cmd
+            );
+        }
+    }
+
+    /// The same expansion hazard applied to `tail`, which shared the code path.
+    #[test]
+    fn test_rewrite_tail_expanding_operand_stays_native() {
+        for cmd in [
+            "tail -20 src/core/*.rs",
+            "tail -n 20 src/core/*.rs",
+            "tail --lines 20 $FILES",
+            "tail -n 1 '--'",
+            "tail -n 1 \\--help",
+            "tail -n 1 #comment",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                None,
+                "expanding operand must stay native: {}",
+                cmd
+            );
+        }
+    }
+
+    /// `;` and `&` are operators the lexer splits on before the operand is ever
+    /// examined, so the trailing text is a separate command and the real operand
+    /// is just `f`. These rewrite, and should: the allowlist only has to judge
+    /// characters that survive segmentation.
+    #[test]
+    fn test_rewrite_head_operand_after_operator_split() {
+        assert_eq!(
+            rewrite_command_no_prefixes("head -n 1 f;rm", &[]),
+            Some("rtk read f --head-lines 1;rm".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("head -n 1 a&b", &[]),
+            Some("rtk read a --head-lines 1&b".into())
+        );
+    }
+
+    /// The rewrite replaces commands, so everything that is not a command must
+    /// come through untouched. Removing each inserted `rtk ` has to give back
+    /// the input exactly — no operator respaced, no newline collapsed, no
+    /// separator invented.
+    ///
+    /// Stated as a property because what it catches is spacing, and nobody
+    /// writes a case for the spacing they did not think of.
+    #[test]
+    fn test_rewrite_changes_commands_and_nothing_else() {
+        const COMMANDS: &[&str] = &["ls", "ls -la", "cargo build", "echo hi", "nosuchtool x"];
+        const GAPS: &[&str] = &["", " ", "  ", "\t"];
+        const JOINERS: &[&str] = &[
+            " && ", "&&", "  &&  ", " || ", "||", "; ", ";", "  ;  ", " & ", "&", " | ", "|",
+            " ;; ", ";;", ";&", ";;&", "\n", " \n ", "\n\n", "\t&&\t",
+        ];
+
+        let mut corpus: Vec<String> = Vec::new();
+        for left in COMMANDS {
+            for joiner in JOINERS {
+                for right in COMMANDS {
+                    corpus.push(format!("{left}{joiner}{right}"));
+                }
+            }
+        }
+        // Derived from the tables the production code reads, not listed by
+        // hand: a wrapper or consumer added later is covered without anyone
+        // remembering to add it here. Every one of these rejoins text around
+        // a command, and every one of them collapsed the gap at some point.
+        let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
+
+        let mut wrapped = Vec::new();
+        let wrappers = ROUTABLE_WRAPPER_PREFIXES
+            .iter()
+            .copied()
+            .chain(SHELL_KEYWORD_PREFIXES.iter().copied())
+            .chain(PROCESS_WRAPPERS.iter().map(|w| w.name));
+        for wrapper in wrappers {
+            // `timeout`/`time` take a duration before the command they wrap.
+            let operand = if PROCESS_WRAPPERS.iter().any(|w| w.name == wrapper) {
+                "5 "
+            } else {
+                ""
+            };
+            for gap in GAPS {
+                wrapped.push(format!("{wrapper} {operand}{gap}ls -la"));
+                wrapped.push(format!("{wrapper} {operand}{gap}ls -la && ls"));
+            }
+        }
+        groups.push(("wrapper prefixes", wrapped));
+
+        let mut piped = Vec::new();
+        for consumer in SAFE_PIPE_CONSUMERS {
+            for gap in GAPS {
+                for pipe_gap in GAPS {
+                    piped.push(format!("ls -la{gap}|{pipe_gap}{} -3", consumer.name));
+                }
+            }
+        }
+        groups.push(("safe pipe consumers", piped));
+
+        // A `case` arm's terminator may sit flush against `esac`. The
+        // terminator is one operator and `esac` the word after it, so the gap
+        // between them — including no gap at all — is text the emitter has
+        // to leave exactly as written, or `;;esac` comes back as `;; esac`.
+        let mut cased = Vec::new();
+        for terminator in [";;", ";&", ";;&"] {
+            for gap in GAPS {
+                cased.push(format!("case x in x) echo 1{terminator}{gap}esac; ls -la"));
+                cased.push(format!("ls -la; case x in x) echo 1{terminator}{gap}esac"));
+            }
+        }
+        groups.push(("case terminators against esac", cased));
+
+        for (label, group) in &groups {
+            let rewritten = group
+                .iter()
+                .filter(|c| rewrite_command_no_prefixes(c, &[]).is_some())
+                .count();
+            // A group that stops rewriting asserts nothing. That is how the
+            // pipe cases sat here proving nothing while a real bug lived
+            // behind them.
+            assert!(
+                rewritten * 2 >= group.len(),
+                "{label}: only {rewritten} of {} inputs rewrite, so this group \
+                 no longer exercises the emitter",
+                group.len()
+            );
+            corpus.extend(group.iter().cloned());
+        }
+
+        for cmd in &corpus {
+            let Some(out) = rewrite_command_no_prefixes(cmd, &[]) else {
+                continue;
+            };
+            // The whole command is trimmed on the way in, which is separate
+            // from what the emitter owns: the text between one command and
+            // the next.
+            let restored = out.replace("rtk ", "");
+            assert_eq!(
+                restored,
+                cmd.trim().replace("rtk ", ""),
+                "rewrite altered text outside a command\n  in:  {cmd:?}\n  out: {out:?}"
+            );
+        }
+    }
+
+    /// A trailing redirect is stripped before the operand is judged, so `a>b`
+    /// rewrites with operand `a` — but the suffix must not fuse onto the numeric
+    /// flag value, or the shell reads `1>b` as an fd-1 redirect and
+    /// `--head-lines` loses its argument.
+    #[test]
+    fn test_rewrite_head_redirect_suffix_keeps_flag_value() {
+        assert_eq!(
+            rewrite_command_no_prefixes("head -n 1 a>b", &[]),
+            Some("rtk read a --head-lines 1 >b".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("tail -n 1 a>b", &[]),
+            Some("rtk read a --tail-lines 1 >b".into())
+        );
+        // An already-spaced suffix must not gain a second space.
+        assert_eq!(
+            rewrite_command_no_prefixes("head -n 1 a > b", &[]),
+            Some("rtk read a --head-lines 1 > b".into())
+        );
+    }
+
+    /// Shapes the allowlist must keep accepting, including a non-ASCII name.
+    #[test]
+    fn test_rewrite_head_accepts_ordinary_paths() {
+        for (cmd, want) in [
+            (
+                "head -10 /tmp/seq.txt",
+                "rtk read /tmp/seq.txt --head-lines 10",
+            ),
+            ("head ./a-b_c.txt", "rtk read ./a-b_c.txt --head-lines 10"),
+            ("head ~/x.txt", "rtk read ~/x.txt --head-lines 10"),
+            (
+                "head /tmp/a.b.c-d_e.txt",
+                "rtk read /tmp/a.b.c-d_e.txt --head-lines 10",
+            ),
+            (
+                "head src/日本語.rs",
+                "rtk read src/日本語.rs --head-lines 10",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(want.into()),
+                "must still rewrite: {}",
+                cmd
+            );
+        }
+    }
+
+    #[test]
+    fn test_rewrite_tail_plain_operand_still_rewrites() {
+        assert_eq!(
+            rewrite_command_no_prefixes("tail -20 src/main.rs", &[]),
+            Some("rtk read src/main.rs --tail-lines 20".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_head_n_space_flag() {
+        assert_eq!(
+            rewrite_command_no_prefixes("head -n 50 src/lib.rs", &[]),
+            Some("rtk read src/lib.rs --head-lines 50".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_head_lines_space_flag() {
+        assert_eq!(
+            rewrite_command_no_prefixes("head --lines 50 src/lib.rs", &[]),
+            Some("rtk read src/lib.rs --head-lines 50".into())
+        );
+    }
+
+    /// Multi-file and optioned bare forms stay native: the rewrite emits one
+    /// path (see `is_single_file_operand`), and `head` prints `==> name <==`
+    /// banners for several files, which a concatenated read cannot reproduce.
+    #[test]
+    fn test_rewrite_head_bare_multifile_stays_native() {
+        assert_eq!(rewrite_command_no_prefixes("head a.txt b.txt", &[]), None);
+    }
+
+    #[test]
+    fn test_rewrite_head_unsupported_option_stays_native() {
+        assert_eq!(rewrite_command_no_prefixes("head -c 10 f.bin", &[]), None);
     }
 
     #[test]
     fn test_rewrite_head_lines_long_flag() {
         assert_eq!(
             rewrite_command_no_prefixes("head --lines=50 src/lib.rs", &[]),
-            Some("rtk read src/lib.rs --max-lines 50".into())
+            Some("rtk read src/lib.rs --head-lines 50".into())
         );
     }
 
     #[test]
     fn test_rewrite_head_no_flag_still_rewrites() {
-        // plain `head file` → `rtk read file` (no numeric flag)
+        // plain `head file` means ten lines, so the rewrite must bound the read
+        // rather than dumping the whole file.
         assert_eq!(
             rewrite_command_no_prefixes("head src/main.rs", &[]),
-            Some("rtk read src/main.rs".into())
+            Some("rtk read src/main.rs --head-lines 10".into())
         );
     }
 
@@ -3925,7 +5757,8 @@ mod tests {
 
     // --- Issue #1362: head/tail with multiple files falls back to native command ---
     //
-    // `rtk read <file> --max-lines N` only accepts a single positional file path in
+    // The head/tail rewrite emits a single positional path (see
+    // `is_single_file_operand`), even though `rtk read` itself accepts several, in
     // a shape that maps cleanly to `head -N`. Rewriting `head -N a b c` to
     // `rtk read a b c --max-lines N` previously produced a command where `rtk read`
     // would concatenate the files without the `==> name <==` banners that native
@@ -4679,6 +6512,112 @@ mod tests {
     }
 
     #[test]
+    fn test_golangci_global_grammar_matches_its_table() {
+        use crate::core::arg_tokenizer::{TokenKind, ValueSpec, assert_takes_value_table};
+        assert_takes_value_table(
+            &GOLANGCI_GLOBAL_GRAMMAR,
+            &[
+                (
+                    TokenKind::Long,
+                    &[
+                        "color",
+                        "config",
+                        "cpu-profile-path",
+                        "mem-profile-path",
+                        "trace-path",
+                    ],
+                    Some(ValueSpec::value().claiming_dash_dash()),
+                ),
+                (
+                    TokenKind::Short,
+                    &["c"],
+                    Some(ValueSpec::solo_only().claiming_dash_dash()),
+                ),
+            ],
+        );
+    }
+
+    /// The full grammar of `parse_golangci_run_parts`, pinned case by case: what the
+    /// hand-rolled scan this function replaced produced for each of these inputs.
+    #[test]
+    fn test_golangci_run_parts_grammar() {
+        let cases: &[(&str, Option<(&str, &str)>)] = &[
+            ("golangci-lint run", Some(("", "run"))),
+            ("golangci-lint run ./...", Some(("", "run ./..."))),
+            ("golangci run ./...", Some(("", "run ./..."))),
+            ("golangci-lint -v run ./...", Some(("-v", "run ./..."))),
+            (
+                "golangci-lint --color never run ./...",
+                Some(("--color never", "run ./...")),
+            ),
+            (
+                "golangci-lint --color=never run ./...",
+                Some(("--color=never", "run ./...")),
+            ),
+            (
+                "golangci-lint --config=foo.yml run ./...",
+                Some(("--config=foo.yml", "run ./...")),
+            ),
+            (
+                "golangci-lint --config= run ./...",
+                Some(("--config=", "run ./...")),
+            ),
+            (
+                "golangci-lint -c a.yml run ./...",
+                Some(("-c a.yml", "run ./...")),
+            ),
+            // Quoted value with a space, and an unquoted glob: both stay one word.
+            (
+                r#"golangci-lint --config "a path/x.yml" run ./..."#,
+                Some((r#"--config "a path/x.yml""#, "run ./...")),
+            ),
+            (
+                "golangci-lint --config *.yml run ./...",
+                Some(("--config *.yml", "run ./...")),
+            ),
+            // Cobra rejects a value-taking shorthand inside a cluster, so `-vc` does not
+            // swallow a.yml -- which then reads as the subcommand and isn't `run`.
+            ("golangci-lint -vc a.yml run ./...", None),
+            (
+                "golangci-lint -cfoo.yml run ./...",
+                Some(("-cfoo.yml", "run ./...")),
+            ),
+            (
+                "golangci-lint --trace-path p run",
+                Some(("--trace-path p", "run")),
+            ),
+            (
+                "golangci-lint --mem-profile-path p --cpu-profile-path q run ./...",
+                Some(("--mem-profile-path p --cpu-profile-path q", "run ./...")),
+            ),
+            (
+                "golangci-lint -v -c a.yml run ./... --fix",
+                Some(("-v -c a.yml", "run ./... --fix")),
+            ),
+            // pflag reads the `--` as --config's value, not as an end-of-options boundary.
+            (
+                "golangci-lint --config -- run ./...",
+                Some(("--config --", "run ./...")),
+            ),
+            // A bare "-" is flag-like, not a subcommand.
+            ("golangci-lint - run ./...", Some(("-", "run ./..."))),
+            ("golangci-lint -- run ./...", None),
+            ("golangci-lint --unknown value run ./...", None),
+            ("golangci-lint --config", None),
+            ("golangci-lint --config a.yml version", None),
+            ("golangci-lint version", None),
+            ("golangci-lint fmt", None),
+            ("golangci-lint", None),
+            ("go build ./...", None),
+        ];
+
+        for (cmd, expected) in cases {
+            let actual = parse_golangci_run_parts(cmd).map(|p| (p.global_segment, p.run_segment));
+            assert_eq!(actual, *expected, "parse of {cmd:?}");
+        }
+    }
+
+    #[test]
     fn test_classify_golangci_lint() {
         assert!(matches!(
             classify_command("golangci-lint run"),
@@ -4725,15 +6664,25 @@ mod tests {
     #[test]
     fn test_classify_golangci_lint_with_quoted_value_flag_before_run() {
         // A quoted global-flag value containing a space (`--config "a path/x.yml"`)
-        // must not be split at the space inside the quotes — split_token_spans
-        // (whitespace-only, quote-blind) used to mis-split this into "\"a" and
-        // "path/x.yml\"", which made parse_golangci_run_parts miss `run` entirely.
+        // must not be split at the space inside the quotes: a whitespace-only,
+        // quote-blind split yields "\"a" and "path/x.yml\"", which makes
+        // parse_golangci_run_parts miss `run` entirely.
         assert!(matches!(
             classify_command(r#"golangci-lint --config "a path/x.yml" run ./..."#),
             Classification::Supported {
                 rtk_equivalent: "rtk golangci-lint run",
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn test_classify_golangci_lint_quoted_subcommand_is_not_rewritten() {
+        // The lexer's words keep their quotes, so a quoted `run` never equals the
+        // keyword. Passthrough (unfiltered but correct), not a misrewrite.
+        assert!(!matches!(
+            classify_command(r#"golangci-lint "run" ./..."#),
+            Classification::Supported { .. }
         ));
     }
 
@@ -4819,6 +6768,79 @@ mod tests {
             rewrite_command_no_prefixes("golangci-lint run ./...", &[]),
             Some("rtk golangci-lint run ./...".into())
         );
+    }
+
+    #[test]
+    fn test_rewrite_golangci_lint_keeps_trailing_redirects() {
+        // The redirect belongs to the shell, not to golangci-lint: dropping it
+        // sends output meant for a file or /dev/null to the terminal.
+        for (input, expected) in [
+            ("golangci-lint run 2>&1", "rtk golangci-lint run 2>&1"),
+            (
+                "golangci-lint run ./... >/dev/null",
+                "rtk golangci-lint run ./... >/dev/null",
+            ),
+            (
+                "golangci-lint run 2>/dev/null",
+                "rtk golangci-lint run 2>/dev/null",
+            ),
+            (
+                "golangci-lint run &>/dev/null",
+                "rtk golangci-lint run &>/dev/null",
+            ),
+            (
+                "FOO=1 golangci-lint run 2>&1",
+                "FOO=1 rtk golangci-lint run 2>&1",
+            ),
+            (
+                "golangci-lint --color never run ./... 2>&1",
+                "rtk golangci-lint --color never run ./... 2>&1",
+            ),
+            (
+                "golangci-lint run ./... 2>&1 | tail -5",
+                "rtk golangci-lint run ./... 2>&1 | tail -5",
+            ),
+            // No space before the redirect: the boundary is kept exactly as
+            // typed, so a word ending in digits is not turned into a
+            // descriptor number and vice versa.
+            (
+                "golangci-lint run -c x.yml>/dev/null",
+                "rtk golangci-lint run -c x.yml>/dev/null",
+            ),
+            (
+                "golangci-lint run ${PKG}2>/dev/null",
+                "rtk golangci-lint run ${PKG}2>/dev/null",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(input, &[]).as_deref(),
+                Some(expected),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rewrite_supported_commands_reattach_redirects_as_typed() {
+        for (input, expected) in [
+            (
+                "git status ${PKG}2>/dev/null",
+                Some("rtk git status ${PKG}2>/dev/null"),
+            ),
+            ("git status 2>&1", Some("rtk git status 2>&1")),
+            // gh's structured-output flags still skip the rewrite with a redirect.
+            ("gh pr list --json number 2>&1", None),
+            (
+                "vendor/bin/phpunit tests 2>&1",
+                Some("rtk phpunit tests 2>&1"),
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(input, &[]).as_deref(),
+                expected,
+                "{input}"
+            );
+        }
     }
 
     #[test]
@@ -5646,6 +7668,96 @@ mod tests {
     }
 
     #[test]
+    fn test_rewrite_compound_preserves_quoted_assignment_data() {
+        let command = r#"D='# shellcheck disable=SC2034  # comment'; for f in hooks/*.sh; do sed -i '' -e "s|^TS_BACKUP=|${D}\nTS_BACKUP=|" "$f"; done"#;
+
+        assert_eq!(rewrite_command_no_prefixes(command, &[]), None);
+    }
+
+    #[test]
+    fn test_rewrite_compound_only_rewrites_commands_outside_assignment_quotes() {
+        let command = "D='# shellcheck | git status; $(whoami)' ; cargo test";
+
+        assert_eq!(
+            rewrite_command_no_prefixes(command, &[]),
+            Some("D='# shellcheck | git status; $(whoami)' ; rtk cargo test".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_compound_preserves_double_quoted_assignment_data() {
+        let command = r#"D="run shellcheck later"; git status"#;
+
+        assert_eq!(
+            rewrite_command_no_prefixes(command, &[]),
+            Some(r#"D="run shellcheck later"; rtk git status"#.into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_compound_preserves_double_quoted_prose_assignment() {
+        let command =
+            r#"T="chore(skills): make every Pocock skill model-invocable"; echo "len=${#T}""#;
+
+        assert_eq!(rewrite_command_no_prefixes(command, &[]), None);
+    }
+
+    #[test]
+    fn test_rewrite_compound_preserves_single_quoted_prose_assignment() {
+        let command = r#"T='please make a cake'; printf '%s' "$T""#;
+
+        assert_eq!(rewrite_command_no_prefixes(command, &[]), None);
+    }
+
+    #[test]
+    fn test_rewrite_compound_preserves_quoted_git_diff_with_argument() {
+        let command = "X='git diff --stat'; cargo test";
+
+        assert_eq!(
+            rewrite_command_no_prefixes(command, &[]),
+            Some("X='git diff --stat'; rtk cargo test".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_compound_preserves_embedded_quoted_git_diff() {
+        let command = "X='a git diff --stat b'; echo hi";
+
+        assert_eq!(rewrite_command_no_prefixes(command, &[]), None);
+    }
+
+    #[test]
+    fn test_rewrite_compound_preserves_bare_quoted_git_diff() {
+        let command = "X='git diff'; echo hi";
+
+        assert_eq!(rewrite_command_no_prefixes(command, &[]), None);
+    }
+
+    #[test]
+    fn test_rewrite_single_preserves_inline_title_prose() {
+        let command =
+            r#"gh pr edit 1476 --title "chore(skills): make every Pocock skill model-invocable""#;
+
+        assert_eq!(
+            rewrite_command_no_prefixes(command, &[]),
+            Some(
+                r#"rtk gh pr edit 1476 --title "chore(skills): make every Pocock skill model-invocable""#
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn test_rewrite_compound_preserves_title_before_gh_edit() {
+        let command = r#"T="chore(skills): make every Pocock skill model-invocable"; echo "len=${#T}"; [ ${#T} -le 100 ] && gh pr edit 1476 --title "$T""#;
+
+        assert_eq!(
+            rewrite_command_no_prefixes(command, &[]),
+            Some(r#"T="chore(skills): make every Pocock skill model-invocable"; echo "len=${#T}"; [ ${#T} -le 100 ] && rtk gh pr edit 1476 --title "$T""#.into())
+        );
+    }
+
+    #[test]
     fn test_rewrite_compound_pipe_raw_filter() {
         // Producers stay raw; only a pipeline-safe final stage is rewritten.
         assert_eq!(
@@ -5815,6 +7927,70 @@ mod tests {
     }
 
     #[test]
+    fn test_exclude_cargo_command_covers_toolchain_and_global_prefixes() {
+        for command in [
+            "cargo test",
+            "cargo +stable test",
+            "cargo --locked test",
+            "cargo --config 'build.rustflags=[\"--cfg\", \"demo\"]' test --lib",
+            "cargo +nightly -Zunstable-options -C 'some path' test",
+            "cargo\t+stable\ttest --lib",
+            "cargo +stable 'te'\"st\" --lib",
+            "RUSTUP_TOOLCHAIN=nightly cargo +stable test",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &["cargo test".to_string()]),
+                None,
+                "{command}"
+            );
+        }
+        for command in ["cargo +stable check", "cargo --config test check"] {
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &["cargo test".to_string()]),
+                Some(format!("rtk {command}")),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            rewrite_command_no_prefixes("cargo +stable test", &["cargo +stable test".to_string()]),
+            None
+        );
+    }
+
+    #[test]
+    fn test_exclude_cargo_arguments_keep_their_raw_spelling() {
+        for (pattern, command, excluded) in [
+            ("^cargo test$", "cargo +stable test", true),
+            ("^cargo test$", "cargo +stable test --lib", false),
+            ("cargo test --lib", "cargo --locked test --lib", true),
+            ("cargo test --lib", "cargo --locked test --bins", false),
+            ("^cargo test  --lib$", "cargo +stable test  --lib", true),
+            (
+                "^cargo test --package 'some package'$",
+                "cargo --locked test --package 'some package'",
+                true,
+            ),
+            (
+                "^cargo test --package 'some package'$",
+                "cargo --locked test --package \"some package\"",
+                false,
+            ),
+            (
+                "^cargo test$",
+                "cargo +nightly -Zunstable-options -C 'some path' test",
+                true,
+            ),
+        ] {
+            let expected = (!excluded).then(|| format!("rtk {command}"));
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &[pattern.to_string()]),
+                expected,
+                "{pattern}: {command}"
+            );
+        }
+    }
+
+    #[test]
     fn test_exclude_regex_pattern() {
         let excluded = vec!["^curl".to_string()];
         assert_eq!(
@@ -5848,11 +8024,13 @@ mod tests {
             );
         }
         // A different PHP tool is untouched.
-        assert!(rewrite_command_no_prefixes(
-            "php vendor/bin/phpstan analyse src",
-            &["phpunit".to_string()]
-        )
-        .is_some());
+        assert!(
+            rewrite_command_no_prefixes(
+                "php vendor/bin/phpstan analyse src",
+                &["phpunit".to_string()]
+            )
+            .is_some()
+        );
     }
 
     #[test]
@@ -6060,9 +8238,125 @@ mod tests {
         assert!(cmd_has_rtk_disabled_prefix(
             "RTK_DISABLED=true git log --oneline"
         ));
+        // `gain`'s warning has no coverage gate, so this predicate stays purely
+        // syntactic (`split_env_prefix`): a `sudo`-first bypass is not counted there.
+        // The wrapper-aware peel is discover-only, where the gate can judge it.
+        assert!(!cmd_has_rtk_disabled_prefix(
+            "sudo RTK_DISABLED=1 docker ps"
+        ));
+        assert!(!cmd_has_rtk_disabled_prefix(
+            "sudo -E RTK_DISABLED=1 docker ps"
+        ));
+        assert!(cmd_has_rtk_disabled_prefix("RTK_DISABLED=1 sudo docker ps"));
+        assert!(cmd_has_rtk_disabled_prefix(
+            "RTK_DISABLED=1 sudo -E docker ps"
+        ));
         assert!(!cmd_has_rtk_disabled_prefix("git status"));
         assert!(!cmd_has_rtk_disabled_prefix("rtk git status"));
         assert!(!cmd_has_rtk_disabled_prefix("SOME_VAR=1 git status"));
+        assert!(!cmd_has_rtk_disabled_prefix("sudo docker ps"));
+
+        // Leading RTK_DISABLED= still reports true via strip_disabled_prefix
+        // fallthrough when the command word is unsupported (pre-existing gain
+        // behavior). Discover only counts Supported actual commands, so this
+        // does not create a false bypass example — see analytics strip tests
+        // for the "do not peel into docker/git" guarantee.
+        assert!(cmd_has_rtk_disabled_prefix(
+            "RTK_DISABLED=1 ssh host docker ps"
+        ));
+
+        // sudo-wrapped disabled + unsupported command word: rewrite helper does
+        // not strip sudo, so this is not a detected bypass prefix.
+        assert!(!cmd_has_rtk_disabled_prefix(
+            "sudo -E RTK_DISABLED=1 ./deploy.sh docker ps"
+        ));
+
+        // KuSh #3808: sudo -flag must not make later -e RTK_DISABLED= a prefix.
+        assert!(!cmd_has_rtk_disabled_prefix(
+            "sudo -E docker run -e RTK_DISABLED=1 myimage npm run build"
+        ));
+        assert!(!cmd_has_rtk_disabled_prefix(
+            "sudo docker run -e RTK_DISABLED=1 myimage npm run build"
+        ));
+
+        // KuSh #3808: do not look past && (gain passes unsplit lines).
+        assert!(!cmd_has_rtk_disabled_prefix(
+            "sudo -E ls && docker run -e RTK_DISABLED=1 img git status"
+        ));
+
+        // Shallow parse: value-taking sudo flags (`-u root`) are not a prefix.
+        assert!(!cmd_has_rtk_disabled_prefix(
+            "sudo -E -u root RTK_DISABLED=1 docker ps"
+        ));
+    }
+
+    /// The variable is an assignment word of the prefix, not text anywhere in it: a quoted
+    /// value that mentions it, or a name that merely ends with it, disables nothing.
+    #[test]
+    fn test_prefix_contains_rtk_disabled_reads_words() {
+        for prefix in [
+            "env RTK_DISABLED=1 ",
+            "FOO='a b' RTK_DISABLED=1 ",
+            "FOO=1 RTK_DISABLED=1 ",
+            "RTK_DISABLED+=1 ",
+            "RTK_DISABLED= ",
+            "RTK_DISABLED='1 2' ",
+            "RTK_DISABLED=1 ",
+            "RTK_DISABLED=1\\ 2 ",
+        ] {
+            assert!(prefix_contains_rtk_disabled(prefix), "{prefix:?}");
+        }
+        for prefix in [
+            "",
+            "\"RTK_DISABLED=1\" ",
+            r#"MSG="use RTK_DISABLED=1" FOO=1 "#,
+            "MSG='use RTK_DISABLED=1'",
+            "MSG='use RTK_DISABLED=1' ",
+            "MSG=use\\ RTK_DISABLED=1 ",
+            "NOT_RTK_DISABLED=1 ",
+        ] {
+            assert!(!prefix_contains_rtk_disabled(prefix), "{prefix:?}");
+        }
+    }
+
+    /// Both readers of an env prefix, `rtk gain`'s and `rtk discover`'s, see a message that
+    /// only mentions the variable as data, in a prefix with a command behind it.
+    #[test]
+    fn test_quoted_rtk_disabled_data_is_not_a_bypass() {
+        let message = "MSG='use RTK_DISABLED=1' git status";
+
+        assert!(!cmd_has_rtk_disabled_prefix(message));
+        assert!(!prefix_contains_rtk_disabled(
+            strip_disabled_prefix_for_analytics(message).0
+        ));
+        assert!(cmd_has_rtk_disabled_prefix(
+            "MSG='use RTK_DISABLED=1' RTK_DISABLED=1 git status"
+        ));
+    }
+
+    /// The readers of a quoted shell wrapper (what a rewrite reaches, what the permission gate
+    /// checks) look past an assignment that only mentions the variable.
+    #[test]
+    fn test_quoted_rtk_disabled_data_does_not_hide_a_shell_wrapper() {
+        assert_eq!(
+            rewrite_command_no_prefixes(r#"bash -c "MSG='use RTK_DISABLED=1'; git status""#, &[]),
+            Some(r#"bash -c "MSG='use RTK_DISABLED=1'; rtk git status""#.into())
+        );
+
+        // A routable wrapper around such a script is still routed whole.
+        assert_eq!(
+            rewrite_command_no_prefixes(
+                r#"uv run bash -c 'MSG="use RTK_DISABLED=1"; echo hi'"#,
+                &[]
+            ),
+            Some(r#"rtk uv run bash -c 'MSG="use RTK_DISABLED=1"; echo hi'"#.into())
+        );
+
+        let segment = "MSG='use RTK_DISABLED=1' bash -c 'git status'";
+        assert_eq!(
+            shell_wrapper_positions(segment, &[]),
+            vec![segment, "bash -c 'git status'"]
+        );
     }
 
     #[test]
@@ -6076,6 +8370,344 @@ mod tests {
             ("FOO=1 RTK_DISABLED=1 ", "cargo test")
         );
         assert_eq!(strip_disabled_prefix("git status"), ("", "git status"));
+        // Rewrite helper still does not strip sudo (see `split_env_prefix` / #146).
+        assert_eq!(
+            strip_disabled_prefix("sudo RTK_DISABLED=1 docker ps"),
+            ("", "sudo RTK_DISABLED=1 docker ps")
+        );
+    }
+
+    /// An assignment with no command after it is a statement of its own: the reader of a quoted
+    /// script and the splitter agree with `rtk rewrite` that it disables nothing. (`rtk gain`
+    /// and `rtk discover` are covered by their own tests.)
+    #[test]
+    fn test_a_bare_rtk_disabled_statement_opts_nothing_out() {
+        assert_eq!(
+            rewrite_command_no_prefixes("uv run bash -c 'RTK_DISABLED=1; echo hi'", &[]),
+            Some("rtk uv run bash -c 'RTK_DISABLED=1; echo hi'".into())
+        );
+        assert_eq!(
+            shell_wrapper_positions("RTK_DISABLED=1", &[]),
+            vec!["RTK_DISABLED=1"]
+        );
+        assert_eq!(split_env_prefix("RTK_DISABLED=1"), ("", "RTK_DISABLED=1"));
+    }
+
+    /// An array, a substitution and an expansion hold blanks the way a quote does, and reading
+    /// them is the lexer's job. For a name this change adds the rewrite does not guess where the
+    /// value ends: it finds no assignment, and leaves the line alone rather than edit inside it.
+    #[test]
+    fn test_the_rewrite_leaves_an_array_or_expansion_value_alone() {
+        for cmd in [
+            "a+=(git diff --stat)",
+            "a=$(case x in a) git status;; esac) git diff",
+            "a=${X} git status",
+            "a=(git diff --stat)",
+            "x=$(git diff --stat) git status",
+            "x=${y:-git diff x}",
+            "x=`git diff --stat`",
+        ] {
+            assert_eq!(split_env_prefix(cmd), ("", cmd), "{cmd}");
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+        assert_eq!(
+            rewrite_command_no_prefixes("cmd=(git diff --stat); \"${cmd[@]}\"", &[]),
+            None
+        );
+    }
+
+    /// For the names the pattern this replaced knew, a value the scan cannot read is read as that
+    /// pattern read it, at the first blank: a line it rewrote is still rewritten, and an
+    /// `RTK_DISABLED=` after such a value still disables the rewrite. An escaped or doubled `$`
+    /// opens nothing, so the `{` after it is an ordinary character and the value ends at its
+    /// blank.
+    #[test]
+    fn test_an_unreadable_value_is_read_as_before_for_an_uppercase_name() {
+        for (cmd, rewritten) in [
+            ("A=$${ git status", "A=$${ rtk git status"),
+            ("A=${X:-d} git status", "A=${X:-d} rtk git status"),
+            ("A=\\${ git status", "A=\\${ rtk git status"),
+            (
+                "FLAGS=${FLAGS:-\"-v\"} cargo test",
+                "FLAGS=${FLAGS:-\"-v\"} rtk cargo test",
+            ),
+            (
+                "GIT_DIR=${PWD}/.git git log",
+                "GIT_DIR=${PWD}/.git rtk git log",
+            ),
+            (
+                "OUT=${OUT:-$PWD/out} cargo test",
+                "OUT=${OUT:-$PWD/out} rtk cargo test",
+            ),
+            (
+                "RUST_LOG=${LEVEL} cargo test",
+                "RUST_LOG=${LEVEL} rtk cargo test",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(rewritten.into()),
+                "{cmd}"
+            );
+        }
+        assert!(matches!(
+            classify_command("FOO=${X} git status"),
+            Classification::Supported { .. }
+        ));
+        for cmd in [
+            "A=${arr[0]} RTK_DISABLED=1 git status",
+            "RTK_DISABLED=1 A=${X:-$Y} git status",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+    }
+
+    /// The permission gate peels an assignment one word at a time and reads the command behind
+    /// it. A word the scan cannot read ends at the first blank, so the command is never hidden;
+    /// a word it can read ends where bash ends it, and an escaped or doubled `$` opens nothing,
+    /// so the `{` after it is an ordinary character.
+    #[test]
+    fn test_the_gate_reads_the_command_behind_an_assignment_word() {
+        for (cmd, command) in [
+            ("A=$${ ls x", "ls x"),
+            ("A=$${ ls } rm -rf x", "ls } rm -rf x"),
+            ("A=$(echo hi) ls z", "hi) ls z"),
+            ("A=${B:-x y} ls z", "y} ls z"),
+            ("A=\\${ ls x", "ls x"),
+            ("A=\\${ ls } rm -rf x", "ls } rm -rf x"),
+            ("env A=\\${ ls x", "A=\\${ ls x"),
+            ("X=a\\\nls x", "ls x"),
+            ("x=\"unterminated ls x", "ls x"),
+            ("x=$(git diff git status", "diff git status"),
+        ] {
+            assert_eq!(split_env_word(cmd), Some(command), "{cmd}");
+        }
+    }
+
+    /// `gain` reads a whole line, command by command, as the rewrite does: an assignment with no
+    /// command behind it disables nothing, a newline ends an assignment as a blank does, and an
+    /// `RTK_DISABLED=` counts wherever its command sits in the line.
+    #[test]
+    fn test_gain_reads_each_command_of_a_line() {
+        for (cmd, disabled) in [
+            ("A=${arr[0]} RTK_DISABLED=1 git status", true),
+            ("A=1;RTK_DISABLED=1 git status", true),
+            ("echo hi && RTK_DISABLED=1 git status", true),
+            ("FOO=1 RTK_DISABLED=1", false),
+            ("RTK_DISABLED=1", false),
+            ("RTK_DISABLED=1 && git status", false),
+            ("RTK_DISABLED=1 A=${X:-$Y} git status", true),
+            ("RTK_DISABLED=1 git status", true),
+            ("RTK_DISABLED=1; git status", false),
+            ("X=1\nRTK_DISABLED=1 git status", true),
+        ] {
+            assert_eq!(cmd_has_rtk_disabled_prefix(cmd), disabled, "{cmd:?}");
+        }
+    }
+
+    /// A newline ends an assignment as a blank does, so the command on the next line is the
+    /// command: a line that holds a heredoc or `$((` reaches this splitter whole.
+    #[test]
+    fn test_env_prefix_ends_at_a_newline() {
+        assert_eq!(
+            split_env_prefix("FOO=1\ngit status"),
+            ("FOO=1\n", "git status")
+        );
+        assert_eq!(
+            split_env_prefix("A=1 B=2\r\ngit status"),
+            ("A=1 B=2\r\n", "git status")
+        );
+    }
+
+    /// `rtk discover` reads the appending spelling like the rewrite does, so a line the hook
+    /// skips is a bypass in the report and not a saving that was missed.
+    #[test]
+    fn test_analytics_reads_the_appending_rtk_disabled() {
+        for (cmd, prefix, command) in [
+            (
+                "RTK_DISABLED+=1 sudo docker ps",
+                "RTK_DISABLED+=1 sudo ",
+                "docker ps",
+            ),
+            (
+                "sudo RTK_DISABLED+=1 docker ps",
+                "sudo RTK_DISABLED+=1 ",
+                "docker ps",
+            ),
+        ] {
+            assert_eq!(
+                strip_disabled_prefix_for_analytics(cmd),
+                (prefix, command),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_strip_disabled_prefix_for_analytics() {
+        assert_eq!(
+            strip_disabled_prefix_for_analytics("sudo RTK_DISABLED=1 docker ps"),
+            ("sudo RTK_DISABLED=1 ", "docker ps")
+        );
+        assert_eq!(
+            strip_disabled_prefix_for_analytics("sudo -E RTK_DISABLED=1 docker ps"),
+            ("sudo -E RTK_DISABLED=1 ", "docker ps")
+        );
+        assert_eq!(
+            strip_disabled_prefix_for_analytics("RTK_DISABLED=1 sudo docker ps"),
+            ("RTK_DISABLED=1 sudo ", "docker ps")
+        );
+        assert_eq!(
+            strip_disabled_prefix_for_analytics("RTK_DISABLED=1 sudo -E docker ps"),
+            ("RTK_DISABLED=1 sudo -E ", "docker ps")
+        );
+
+        // Wrapper commands: do not peel into arguments / inner Supported cmds.
+        for cmd in [
+            "RTK_DISABLED=1 ssh host docker ps",
+            "RTK_DISABLED=1 xargs -n1 git show",
+            "RTK_DISABLED=1 watch -n1 git status",
+            "sudo -E RTK_DISABLED=1 ./deploy.sh docker ps",
+        ] {
+            let (prefix, actual) = strip_disabled_prefix_for_analytics(cmd);
+            assert_eq!((prefix, actual), strip_disabled_prefix(cmd), "{cmd}");
+            assert!(
+                !actual.starts_with("docker") && !actual.starts_with("git "),
+                "must not attribute inner command for {cmd}: {actual}"
+            );
+        }
+
+        // Every wrapper class is peeled: an assignment after `sudo`, and `env`.
+        assert_eq!(
+            strip_disabled_prefix_for_analytics("sudo FOO=1 RTK_DISABLED=1 docker ps"),
+            ("sudo FOO=1 RTK_DISABLED=1 ", "docker ps")
+        );
+        assert_eq!(
+            strip_disabled_prefix_for_analytics("sudo env RTK_DISABLED=1 docker ps"),
+            ("sudo env RTK_DISABLED=1 ", "docker ps")
+        );
+        // An operator ends the prefix even when only wrapper words precede it.
+        assert_eq!(
+            strip_disabled_prefix_for_analytics("sudo -v && RTK_DISABLED=1 docker ps"),
+            ("", "sudo -v && RTK_DISABLED=1 docker ps")
+        );
+
+        // Buried -e / && cases fall back to the rewrite stripper (no sudo peel).
+        assert_eq!(
+            strip_disabled_prefix_for_analytics(
+                "sudo -E docker run -e RTK_DISABLED=1 myimage npm run build"
+            ),
+            strip_disabled_prefix("sudo -E docker run -e RTK_DISABLED=1 myimage npm run build")
+        );
+        assert_eq!(
+            strip_disabled_prefix_for_analytics(
+                "sudo -E ls && docker run -e RTK_DISABLED=1 img git status"
+            ),
+            strip_disabled_prefix("sudo -E ls && docker run -e RTK_DISABLED=1 img git status")
+        );
+    }
+
+    /// A quoted value is one word however many blanks it holds. Reading it with
+    /// a pattern let the value alternation backtrack into the quotes whenever
+    /// the quoted form was not followed by a blank — at the end of a line, or
+    /// before a `;` — so `D='# shellcheck disable=SC2034'` was read as the
+    /// assignment `D='# ` and a command `shellcheck`, and the rewrite edited
+    /// inside the literal (#3262).
+    #[test]
+    fn test_a_quoted_value_is_one_word() {
+        for (cmd, prefix, rest) in [
+            // The three shapes of the same backtrack: before a `;`, at the end
+            // of the line, either quote. Nothing follows the assignment, so it is a
+            // statement of its own and the line has no prefix.
+            (
+                "D='# shellcheck disable=SC2034'",
+                "",
+                "D='# shellcheck disable=SC2034'",
+            ),
+            ("D=\"x y\"", "", "D=\"x y\""),
+            ("D='no trailing space'", "", "D='no trailing space'"),
+            // The same holds when the last word is `env`, which has nothing behind it either.
+            ("FOO=1 env", "", "FOO=1 env"),
+            ("env", "", "env"),
+            // And the forms that always worked, which must keep working.
+            ("FOO=bar git status", "FOO=bar ", "git status"),
+            (
+                "GIT_SSH_COMMAND='ssh -o X=no' git push",
+                "GIT_SSH_COMMAND='ssh -o X=no' ",
+                "git push",
+            ),
+            ("env FOO=1 cargo test", "env FOO=1 ", "cargo test"),
+            ("FOO=a\\ b git status", "FOO=a\\ b ", "git status"),
+            // A backslash escapes inside double quotes, not inside single ones.
+            (
+                "FOO=\"he said \\\"hi\\\"\" git status",
+                "FOO=\"he said \\\"hi\\\"\" ",
+                "git status",
+            ),
+            // An assignment is bash's: any case, `+=`, and a quoted value
+            // that ends the line is still one word.
+            ("foo=bar git status", "foo=bar ", "git status"),
+            ("Foo_1=bar git status", "Foo_1=bar ", "git status"),
+            ("_x=1 git status", "_x=1 ", "git status"),
+            ("foo+=x git status", "foo+=x ", "git status"),
+            ("a=1 B=2 git status", "a=1 B=2 ", "git status"),
+            ("env foo=1 cargo test", "env foo=1 ", "cargo test"),
+            (
+                "d='# shellcheck disable=SC2034'",
+                "",
+                "d='# shellcheck disable=SC2034'",
+            ),
+            // And what bash runs as a command rather than assigning.
+            ("1a=b git status", "", "1a=b git status"),
+            ("=x git status", "", "=x git status"),
+            ("foo-bar=x git status", "", "foo-bar=x git status"),
+            ("\"foo\"=x git status", "", "\"foo\"=x git status"),
+            // `sudo` is never stripped (#146).
+            ("sudo docker ps", "", "sudo docker ps"),
+        ] {
+            assert_eq!(split_env_prefix(cmd), (prefix, rest), "{cmd}");
+        }
+    }
+
+    /// The value belongs to the assignment, so a command inside it is not a
+    /// command — but the real one after it still is.
+    #[test]
+    fn test_a_command_after_a_quoted_assignment_is_still_rewritten() {
+        assert_eq!(
+            rewrite_command_no_prefixes("D='# shellcheck disable=SC2034'; git status", &[]),
+            Some("D='# shellcheck disable=SC2034'; rtk git status".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("D='x shellcheck y'; echo hi", &[]),
+            None,
+            "nothing here is a command RTK handles"
+        );
+        // The same holds for a lowercase name, which bash assigns just the same.
+        assert_eq!(
+            rewrite_command_no_prefixes("d='# shellcheck disable=SC2034'; git status", &[]),
+            Some("d='# shellcheck disable=SC2034'; rtk git status".into())
+        );
+    }
+
+    /// An assignment prefix is bash's, whatever the case of its name: the
+    /// command after it is the command, and the assignment is carried over
+    /// byte for byte. A word bash runs rather than assigns is left alone.
+    #[test]
+    fn test_any_assignment_bash_accepts_is_looked_past() {
+        for (cmd, expected) in [
+            ("foo=bar git status", Some("foo=bar rtk git status")),
+            ("foo+=x git status", Some("foo+=x rtk git status")),
+            ("a=1 B=2 git status", Some("a=1 B=2 rtk git status")),
+            ("foo='a b' git status", Some("foo='a b' rtk git status")),
+            ("1a=b git status", None),
+            ("foo-bar=x git status", None),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]).as_deref(),
+                expected,
+                "{cmd}"
+            );
+        }
     }
 
     // --- #485: absolute path normalization ---
@@ -6531,6 +9163,13 @@ mod tests {
             rewrite_command_no_prefixes("stdbuf -oL cargo test", &[]),
             None
         );
+    }
+
+    /// The gate reads past `xargs`; the rewrite never does, since `xargs rtk
+    /// git status` would run rtk once per input item.
+    #[test]
+    fn test_xargs_is_not_a_process_wrapper() {
+        assert_eq!(rewrite_command_no_prefixes("xargs git status", &[]), None);
     }
 
     #[test]
@@ -7134,6 +9773,183 @@ mod tests {
         assert_eq!(
             rewrite_command_no_prefixes("/usr/bin/liquibase update", &[]),
             None,
+        );
+    }
+
+    // --- quoted shell wrapper tests ---
+
+    #[test]
+    fn test_shell_wrapper_rewrites_bash_command_string() {
+        assert_eq!(
+            rewrite_command_no_prefixes(r#"bash -c "head foo && grep -R bar .""#, &[]),
+            Some(r#"bash -c "rtk read foo --head-lines 10 && rtk grep -R bar .""#.into())
+        );
+    }
+
+    #[test]
+    fn test_shell_wrapper_rewrites_fish_portable_command_string() {
+        assert_eq!(
+            rewrite_command_no_prefixes("fish -c 'git status; cargo test'", &[]),
+            Some("fish -c 'rtk git status; rtk cargo test'".into())
+        );
+    }
+
+    #[test]
+    fn test_shell_wrapper_defers_fish_specific_scripts() {
+        // `(cmd)` is substitution and `and`/`if`/`end` are control flow in the
+        // script's own shell, so the wrapper hands them back untouched.
+        for command in [
+            "fish -c 'git status; and cargo test'",
+            "fish -c 'git status (pwd)'",
+            "fish -c 'if test -d src; git status; end'",
+            "fish -c 'not git status'",
+            "fish -c 'git status &| cargo test'",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &[]),
+                None,
+                "fish-specific script must pass through: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fish_rules_do_not_reach_bash_commands() {
+        // The same shapes outside a fish wrapper are ordinary bash, and stay
+        // rewritable: a subshell, a keyword block, and both inside a POSIX
+        // wrapper's script.
+        for (command, expected) in [
+            (
+                "git log -20 && (cd www && npm test)",
+                "rtk git log -20 && (cd www && npm test)",
+            ),
+            ("(cd sub && git status)", "(cd sub && rtk git status)"),
+            (
+                "git status; if true; then echo x; fi",
+                "rtk git status; if true; then echo x; fi",
+            ),
+            (
+                // In bash `and` is just a command name, so only `git status`
+                // rewrites — but the script is still attested and rewritten.
+                "bash -c 'git status; and cargo test'",
+                "bash -c 'rtk git status; and cargo test'",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &[]),
+                Some(expected.into()),
+                "bash command must still rewrite: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_shell_wrapper_preserves_path_quotes_and_suffix_arguments() {
+        assert_eq!(
+            rewrite_command_no_prefixes("/bin/bash -c 'git status' command-name 'a b'", &[]),
+            Some("/bin/bash -c 'rtk git status' command-name 'a b'".into())
+        );
+    }
+
+    #[test]
+    fn test_shell_wrapper_supports_sh_zsh_and_horizontal_spacing() {
+        assert_eq!(
+            rewrite_command_no_prefixes("sh\t-c\t'git status'\tname", &[]),
+            Some("sh\t-c\t'rtk git status'\tname".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("zsh -c 'cargo test'", &[]),
+            Some("zsh -c 'rtk cargo test'".into())
+        );
+    }
+
+    #[test]
+    fn test_shell_wrapper_rewrites_inside_outer_compound_command() {
+        assert_eq!(
+            rewrite_command_no_prefixes(r#"bash -c "git status && cargo test" || git status"#, &[]),
+            Some(r#"bash -c "rtk git status && rtk cargo test" || rtk git status"#.into())
+        );
+    }
+
+    #[test]
+    fn test_shell_wrapper_applies_inner_exclusions() {
+        let excluded = vec!["git".to_string()];
+        assert_eq!(
+            rewrite_command_no_prefixes("bash -c 'git status; cargo test'", &excluded),
+            Some("bash -c 'git status; rtk cargo test'".into())
+        );
+    }
+
+    #[test]
+    fn test_shell_wrapper_preserves_fd_redirect() {
+        assert_eq!(
+            rewrite_command_no_prefixes("bash -c 'git status' 2>&1", &[]),
+            Some("bash -c 'rtk git status' 2>&1".into())
+        );
+    }
+
+    #[test]
+    fn test_shell_wrapper_rejects_unsafe_or_unsupported_scripts() {
+        for command in [
+            "bash -c 'git status $(whoami)'",
+            "bash -c 'git status > /tmp/out'",
+            "bash -c 'git status\ncargo test'",
+            "fish -c 'git status; and cargo test'",
+            "bash -lc 'git status'",
+            r#"bash -c "git status $HOME""#,
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &[]),
+                None,
+                "unsafe or unsupported wrapper must pass through: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_shell_wrapper_rewrites_behind_a_strippable_prefix() {
+        assert_eq!(
+            rewrite_command_no_prefixes("command bash -c 'git status'", &[]),
+            Some("command bash -c 'rtk git status'".into())
+        );
+    }
+
+    #[test]
+    fn test_shell_wrapper_behind_sudo_is_not_rewritten() {
+        // The inner `rtk` would run as root, where it is off secure_path — the
+        // same reason a bare `sudo docker ps` is left alone. See #146.
+        assert_eq!(
+            rewrite_command_no_prefixes("sudo bash -c 'git status'", &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn test_shell_wrapper_rewrites_behind_a_transparent_prefix() {
+        let prefixes = vec!["direnv exec .".to_string(), "devenv shell --".to_string()];
+        assert_eq!(
+            super::rewrite_command("direnv exec . bash -c 'git status'", &[], &prefixes),
+            Some("direnv exec . bash -c 'rtk git status'".into())
+        );
+        assert_eq!(
+            super::rewrite_command(
+                "devenv shell -- bash -c 'cargo test; git status'",
+                &[],
+                &prefixes
+            ),
+            Some("devenv shell -- bash -c 'rtk cargo test; rtk git status'".into())
+        );
+    }
+
+    #[test]
+    fn test_shell_wrapper_does_not_rewrite_nested_wrapper() {
+        assert_eq!(
+            rewrite_command_no_prefixes("bash -c 'bash -c \"git status\"'", &[]),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("bash -c 'git status && bash -c \"cargo test\"'", &[]),
+            Some("bash -c 'rtk git status && bash -c \"cargo test\"'".into())
         );
     }
 }
