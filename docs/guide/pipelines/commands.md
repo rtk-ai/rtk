@@ -231,7 +231,7 @@ Every recipe pins an exact version and its hash, and RTK checks the hash before 
 
 After that, nothing needs starting or stopping by hand:
 
-- When a tool call needs the dependency and finds it stopped, that call goes ahead without the rules that need it, and RTK starts it in the background for the calls that follow. Claude Code shows a one-line message when this happens. After a failed start, RTK waits 30 minutes before trying again.
+- When a tool call needs the dependency and finds it stopped, that call goes ahead without the rules that need it, and RTK starts it in the background for the calls that follow. Claude Code shows a one-line message when this happens. A start fails when the dependency cannot be launched, or when it stops before RTK sees it ready. RTK then waits 30 minutes before trying again, and `rtk pipeline status` shows where its output is. A dependency that stops after it was ready is started again by the next tool call that uses it.
 - If another program answers on the dependency's address, RTK leaves it alone.
 - `rtk pipeline status` shows each dependency: running, starting (with its progress), stopped, not installed, or not installable on this computer.
 - Dependencies stay installed when you switch pipelines, so switching back costs nothing; `rtk pipeline status` lists the unused ones. `rtk init -g --uninstall` stops and removes every dependency RTK installed. Data a dependency keeps elsewhere, such as Laya's model weights in `~/.cache/receptron-laya`, is not removed.

@@ -32,6 +32,8 @@ const MARKER: &str = ".rtk-dependency.json";
 const PID: &str = ".pid";
 const STAMP: &str = ".start-attempt";
 const START_LOCK: &str = ".start.lock";
+const CLAIMED: &str = "claimed";
+const READY: &str = "ready";
 const FAILED: &str = "failed";
 const LOG: &str = "service.log";
 const RETRY_AFTER_START: Duration = Duration::from_secs(60);
@@ -1250,25 +1252,42 @@ pub fn wake(upstream: &UpstreamDef) {
     let Some(found) = installed(name) else {
         return;
     };
-    if recently_claimed(&found.dir) || health_of(&found.dir, &found.def) != Health::Down {
-        return;
+    if let Some(message) = wake_installed(name, &found) {
+        crate::core::notice::push(message);
     }
-    let Some(_held) = claim_start(&found.dir) else {
-        return;
+}
+
+fn wake_installed(name: &str, found: &Installed) -> Option<String> {
+    if recently_claimed(&found.dir) {
+        return None;
+    }
+    match health_of(&found.dir, &found.def) {
+        Health::Down => {}
+        Health::Ready => {
+            mark_ready(&found.dir);
+            return None;
+        }
+        Health::Starting(_) | Health::Foreign => return None,
+    }
+    let Claim::Launch(_held) = claim_start(&found.dir)? else {
+        return Some(format!(
+            "rtk started {name}, a local service your pipeline uses, but it stopped soon after. Tool calls run without the rules that need it; its output is in {}, and rtk tries again in {} minutes.",
+            found.dir.join(LOG).display(),
+            RETRY_AFTER_FAILURE.as_secs() / 60
+        ));
     };
-    let message = match launch(name, &found) {
-        Ok(Started::Launched) => format!(
+    match launch(name, found) {
+        Ok(Started::Launched) => Some(format!(
             "rtk started {name}, a local service your pipeline uses. Until it is ready, tool calls run without the rules that need it."
-        ),
-        Ok(Started::AlreadyRunning) => return,
+        )),
+        Ok(Started::AlreadyRunning) => None,
         Err(e) => {
             let _ = std::fs::write(found.dir.join(STAMP), format!("{FAILED}\n"));
-            format!(
+            Some(format!(
                 "rtk could not start {name}, a local service your pipeline uses ({e:#}). Tool calls run without the rules that need it; `rtk pipeline status` shows more."
-            )
+            ))
         }
-    };
-    crate::core::notice::push(message);
+    }
 }
 
 fn recently_claimed(dir: &Path) -> bool {
@@ -1277,24 +1296,49 @@ fn recently_claimed(dir: &Path) -> bool {
     } else {
         RETRY_AFTER_START
     };
+    stamp_age(dir).is_some_and(|age| age < wait)
+}
+
+fn stamp_age(dir: &Path) -> Option<Duration> {
     std::fs::metadata(dir.join(STAMP))
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|at| at.elapsed().ok())
-        .is_some_and(|age| age < wait)
 }
 
-fn claim_start(dir: &Path) -> Option<std::fs::File> {
+enum Claim {
+    Launch(std::fs::File),
+    StoppedSoonAfterStart,
+}
+
+fn claim_start(dir: &Path) -> Option<Claim> {
     let held = start_lock(dir).ok().flatten()?;
     if recently_claimed(dir) {
         return None;
     }
-    std::fs::write(dir.join(STAMP), "claimed\n").ok()?;
-    Some(held)
+    if stamp_is(dir, CLAIMED) && stamp_age(dir).is_some_and(|age| age < RETRY_AFTER_FAILURE) {
+        std::fs::write(dir.join(STAMP), format!("{FAILED}\n")).ok()?;
+        return Some(Claim::StoppedSoonAfterStart);
+    }
+    std::fs::write(dir.join(STAMP), format!("{CLAIMED}\n")).ok()?;
+    Some(Claim::Launch(held))
+}
+
+fn mark_ready(dir: &Path) {
+    if !stamp_is(dir, CLAIMED) {
+        return;
+    }
+    if let Some(_held) = start_lock(dir).ok().flatten() {
+        let _ = std::fs::write(dir.join(STAMP), format!("{READY}\n"));
+    }
 }
 
 fn last_start_failed(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join(STAMP)).is_ok_and(|s| s.trim() == FAILED)
+    stamp_is(dir, FAILED)
+}
+
+fn stamp_is(dir: &Path, kind: &str) -> bool {
+    std::fs::read_to_string(dir.join(STAMP)).is_ok_and(|s| s.trim() == kind)
 }
 
 pub fn status_lines(resolved: &Resolved) -> Vec<String> {
@@ -2371,29 +2415,101 @@ mod tests {
         assert!(!dir("never-installed").expect("dir").exists());
     }
 
+    fn age_stamp(dir: &Path, by: Duration) {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(STAMP))
+            .expect("stamp")
+            .set_modified(std::time::SystemTime::now() - by)
+            .expect("age");
+    }
+
     #[test]
     fn a_start_is_tried_once_then_waits() {
         let _guard = root_lock();
         let tmp = tempfile::tempdir().expect("tempdir");
-        assert!(claim_start(tmp.path()).is_some());
+        assert!(matches!(claim_start(tmp.path()), Some(Claim::Launch(_))));
         assert!(claim_start(tmp.path()).is_none());
-        let stamp = std::fs::File::options()
-            .write(true)
-            .open(tmp.path().join(STAMP))
-            .expect("stamp");
-        stamp
-            .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
-            .expect("age");
-        assert!(claim_start(tmp.path()).is_some());
         std::fs::write(tmp.path().join(STAMP), FAILED).expect("fail");
-        let stamp = std::fs::File::options()
-            .write(true)
-            .open(tmp.path().join(STAMP))
-            .expect("stamp");
-        stamp
-            .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
-            .expect("age");
+        age_stamp(tmp.path(), Duration::from_secs(120));
         assert!(claim_start(tmp.path()).is_none());
+        age_stamp(tmp.path(), RETRY_AFTER_FAILURE + Duration::from_secs(60));
+        assert!(matches!(claim_start(tmp.path()), Some(Claim::Launch(_))));
+    }
+
+    #[test]
+    fn a_service_never_seen_ready_waits_like_a_failed_start() {
+        let _guard = root_lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert!(matches!(claim_start(tmp.path()), Some(Claim::Launch(_))));
+        age_stamp(tmp.path(), Duration::from_secs(120));
+        assert!(matches!(
+            claim_start(tmp.path()),
+            Some(Claim::StoppedSoonAfterStart)
+        ));
+        assert!(last_start_failed(tmp.path()));
+        assert!(claim_start(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn a_service_seen_ready_starts_again_when_it_stops() {
+        let _guard = root_lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert!(matches!(claim_start(tmp.path()), Some(Claim::Launch(_))));
+        mark_ready(tmp.path());
+        assert!(stamp_is(tmp.path(), READY));
+        age_stamp(tmp.path(), Duration::from_secs(120));
+        assert!(matches!(claim_start(tmp.path()), Some(Claim::Launch(_))));
+        std::fs::write(tmp.path().join(STAMP), FAILED).expect("fail");
+        mark_ready(tmp.path());
+        assert!(last_start_failed(tmp.path()));
+    }
+
+    #[test]
+    fn a_claim_older_than_the_failure_wait_starts_again() {
+        let _guard = root_lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert!(matches!(claim_start(tmp.path()), Some(Claim::Launch(_))));
+        age_stamp(tmp.path(), RETRY_AFTER_FAILURE + Duration::from_secs(60));
+        assert!(matches!(claim_start(tmp.path()), Some(Claim::Launch(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_service_that_exits_right_after_its_start_is_not_started_every_minute() {
+        let _guard = root_lock();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port")
+            .port();
+        let mut def = recipe("exits-at-once", "server.mjs");
+        def.installer = Some(Installer::Binary {
+            platforms: Default::default(),
+        });
+        def.run = vec!["./false".to_string()];
+        def.listen = Some(format!("127.0.0.1:{port}"));
+        def.health = None;
+        let dir = record("exits-at-once", &def);
+        std::os::unix::fs::symlink("/usr/bin/false", dir.join("false")).expect("stand-in service");
+        let found = installed("exits-at-once").expect("installed");
+
+        let first = wake_installed("exits-at-once", &found).expect("a first start");
+        assert!(first.contains("Until it is ready"), "{first}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while health_of(&dir, &def) != Health::Down && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        age_stamp(&dir, Duration::from_secs(120));
+        let second = wake_installed("exits-at-once", &found).expect("a notice");
+        assert!(second.contains("but it stopped soon after"), "{second}");
+        assert!(
+            second.contains(&dir.join(LOG).display().to_string()),
+            "{second}"
+        );
+        assert!(wake_installed("exits-at-once", &found).is_none());
+        age_stamp(&dir, Duration::from_secs(600));
+        assert!(wake_installed("exits-at-once", &found).is_none());
+        remove_inside_root(&dir).expect("cleanup");
     }
 
     #[test]
