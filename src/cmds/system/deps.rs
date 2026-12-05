@@ -208,30 +208,17 @@ fn summarize_requirements_str(path: &Path) -> Result<String> {
 }
 
 fn summarize_pyproject_str(path: &Path) -> Result<String> {
-    let content =
+    let mut content =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let mut in_deps = false;
-    let mut deps = Vec::new();
+    let Some(deps) = pyproject_dependencies(&content) else {
+        // A manifest being edited must not discard this scan's other manifest sections.
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+        return Ok(content);
+    };
+
     let mut out = String::new();
-
-    for line in content.lines() {
-        if line.contains("dependencies") && line.contains("[") {
-            in_deps = true;
-            continue;
-        }
-        if in_deps {
-            if line.trim() == "]" {
-                break;
-            }
-            let line = line
-                .trim()
-                .trim_matches(|c| c == '"' || c == '\'' || c == ',');
-            if !line.is_empty() {
-                deps.push(line.to_string());
-            }
-        }
-    }
-
     if !deps.is_empty() {
         out.push_str(&format!("  Dependencies ({}):\n", deps.len()));
         for d in deps.iter().take(MAX_DEPS) {
@@ -242,6 +229,36 @@ fn summarize_pyproject_str(path: &Path) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+fn pyproject_dependencies(content: &str) -> Option<Vec<String>> {
+    let manifest = crate::core::utils::strip_leading_bom(content)
+        .parse::<toml_edit::DocumentMut>()
+        .ok()?;
+    if let Some(deps) = manifest.get("project").and_then(|p| p.get("dependencies")) {
+        return deps
+            .as_array()?
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect();
+    }
+
+    // Older Poetry projects declare their direct requirements as an ordered table.
+    let Some(deps) = manifest
+        .get("tool")
+        .and_then(|t| t.get("poetry"))
+        .and_then(|p| p.get("dependencies"))
+    else {
+        return Some(Vec::new());
+    };
+    deps.as_table_like()?
+        .iter()
+        .map(|(name, item)| {
+            let mut constraint = item.clone().into_value().ok()?;
+            constraint.decor_mut().clear();
+            Some(format!("{name} = {constraint}"))
+        })
+        .collect()
 }
 
 fn summarize_gomod_str(path: &Path) -> Result<String> {
@@ -300,6 +317,64 @@ mod tests {
         let path = dir.path().join("package.json");
         fs::write(&path, content).expect("write package.json");
         summarize_package_json_str(&path)
+    }
+
+    #[test]
+    fn pyproject_dependencies_are_independent_of_toml_layout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pyproject.toml");
+        for array in [
+            r#"["httpx[http2]>=0.27,<1", "rich>=13; python_version >= '3.10'"]"#,
+            "[\n  \"httpx[http2]>=0.27,<1\", # HTTP client\n  \"rich>=13; python_version >= '3.10'\",\n] # end",
+        ] {
+            let manifest = format!(
+                "[project]\nname = 'demo'\ndependencies = {array}\n\n\
+                 [project.optional-dependencies]\ndev = ['pytest']\n\n[tool.ruff]\nline-length = 100\n"
+            );
+            fs::write(&path, manifest).expect("write pyproject");
+            let summary = summarize_pyproject_str(&path).expect("summarize");
+            assert_eq!(
+                summary,
+                "  Dependencies (2):\n    httpx[http2]>=0.27,<1\n    rich>=13; python_version >= '3.10'\n"
+            );
+        }
+        fs::write(
+            &path,
+            "[project]\ndependencies = []\n[tool.ruff]\nline-length = 100\n",
+        )
+        .expect("write empty list");
+        assert_eq!(summarize_pyproject_str(&path).expect("summarize"), "");
+    }
+
+    #[test]
+    fn pyproject_legacy_poetry_dependencies_stop_at_their_table() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pyproject.toml");
+        let manifest = "[tool.poetry.dependencies]\nzebra = '^1'\nhttpx = {version = '^0.27'}\n\
+                        [tool.poetry.group.dev.dependencies]\npytest = '^8'\n[tool.ruff]\nline-length = 100\n";
+        fs::write(&path, manifest).expect("write Poetry project");
+        let summary = summarize_pyproject_str(&path).expect("summarize");
+        let lines: Vec<_> = summary.lines().collect();
+        assert_eq!(lines.len(), 3, "{summary}");
+        assert_eq!(lines[0], "  Dependencies (2):");
+        assert!(lines[1].contains("zebra") && lines[1].contains("^1"));
+        assert!(lines[2].contains("httpx") && lines[2].contains("^0.27"));
+    }
+
+    #[test]
+    fn pyproject_unreadable_declarations_fall_back_to_manifest_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pyproject.toml");
+        for manifest in [
+            "[project]\ndependencies = [",
+            "[project]\ndependencies = [42]",
+        ] {
+            fs::write(&path, manifest).expect("write invalid declaration");
+            assert_eq!(
+                summarize_pyproject_str(&path).expect("summarize"),
+                format!("{manifest}\n")
+            );
+        }
     }
 
     #[test]
