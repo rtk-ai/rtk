@@ -224,6 +224,7 @@ impl BlockHandler for CargoBuildHandler {
 struct CargoTestHandler {
     in_failure_section: bool,
     in_failure_names: bool,
+    in_inline_panic: bool,
     summary_lines: Vec<String>,
     has_compile_errors: bool,
 }
@@ -233,6 +234,7 @@ impl CargoTestHandler {
         Self {
             in_failure_section: false,
             in_failure_names: false,
+            in_inline_panic: false,
             summary_lines: Vec::new(),
             has_compile_errors: false,
         }
@@ -319,6 +321,7 @@ impl BlockHandler for CargoTestHandler {
         }
         // "failures:" toggles section state
         if line == "failures:" {
+            self.in_inline_panic = false;
             if self.in_failure_section {
                 // Second "failures:" = list of failure names — skip them
                 self.in_failure_names = true;
@@ -331,6 +334,7 @@ impl BlockHandler for CargoTestHandler {
             if line.starts_with("test result:") {
                 self.in_failure_names = false;
                 self.in_failure_section = false;
+                self.in_inline_panic = false;
                 self.summary_lines.push(line.to_string());
                 return true;
             }
@@ -339,17 +343,43 @@ impl BlockHandler for CargoTestHandler {
         if line.starts_with("test result:") {
             self.summary_lines.push(line.to_string());
             self.in_failure_section = false;
+            self.in_inline_panic = false;
             return true;
         }
         false
     }
 
     fn is_block_start(&mut self, line: &str) -> bool {
-        self.in_failure_section && line.starts_with("---- ")
+        if self.in_failure_section && line.starts_with("---- ") {
+            self.in_inline_panic = false;
+            return true;
+        }
+        if !self.in_failure_section {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("thread ") && trimmed.contains(" panicked at ") {
+                self.in_inline_panic = true;
+                return true;
+            }
+        }
+        false
     }
 
     fn is_block_continuation(&mut self, line: &str, _block: &[String]) -> bool {
-        self.in_failure_section && !line.starts_with("---- ")
+        if self.in_failure_section {
+            return !line.starts_with("---- ");
+        }
+        if self.in_inline_panic {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty()
+                || (trimmed.starts_with("test ")
+                    && (trimmed.ends_with("... FAILED") || trimmed.ends_with("... ok")))
+            {
+                self.in_inline_panic = false;
+                return false;
+            }
+            return true;
+        }
+        false
     }
 
     fn format_summary(&self, _exit_code: i32, raw: &str) -> Option<String> {
@@ -3558,6 +3588,39 @@ error: could not compile `rtk` (test "repro_compile_fail") due to 1 previous err
         let result = run_block_filter(&mut f, input, 1);
         assert!(result.contains("cargo test:"), "got: {}", result);
         assert!(result.contains("1 errors"), "got: {}", result);
+    }
+
+    #[test]
+    fn test_cargo_test_nocapture_preserves_inline_panic_message() {
+        let input = r#"running 3 tests
+test tests::ok_one ... ok
+test tests::ok_two ... ok
+
+thread 'tests::fails' panicked at src/main.rs:10:26:
+assertion `left == right` failed: boom
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test tests::fails ... FAILED
+
+failures:
+    tests::fails
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+"#;
+        let mut f = BlockStreamFilter::new(CargoTestHandler::new());
+        let result = run_block_filter(&mut f, input, 101);
+        assert!(
+            result.contains("thread 'tests::fails' panicked at src/main.rs:10:26:"),
+            "got: {result}"
+        );
+        assert!(
+            result.contains("assertion `left == right` failed: boom"),
+            "got: {result}"
+        );
+        assert!(result.contains("left: 1"), "got: {result}");
+        assert!(result.contains("right: 2"), "got: {result}");
+        assert!(result.contains("test result: FAILED."), "got: {result}");
     }
 
     #[test]
