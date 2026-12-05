@@ -788,14 +788,15 @@ fn is_unset_option_like(word: &str) -> bool {
     word.starts_with("-u") || word.starts_with("--unset")
 }
 
-/// Whether a raw unset word contains shell expansion or unquoted brace/glob
-/// metacharacters that can shift argv or resolve to `PATH` at runtime.
+/// Whether a raw unset word contains shell expansion or unquoted
+/// brace/glob/redirection/tilde metacharacters that can shift argv, truncate
+/// permission parsing, or resolve to `PATH` at runtime.
 fn unset_has_expansion(raw: &str) -> bool {
     for (_, b, in_single, in_double) in QuoteScan::new(raw) {
         if !in_single && matches!(b, b'$' | b'`') {
             return true;
         }
-        if !in_single && !in_double && matches!(b, b'{' | b'*' | b'?' | b'[') {
+        if !in_single && !in_double && matches!(b, b'{' | b'*' | b'?' | b'[' | b'<' | b'>' | b'~') {
             return true;
         }
     }
@@ -4385,17 +4386,50 @@ mod tests {
             "env -u $VAR ls",
             "env -u {A,echo} git status",
             "env -u `echo PATH` ls",
+            "env -u \"`echo PATH`\" ls",
+            "env -u P* ls",
+            "env -u PAT? ls",
+            "env -u [P]ATH ls",
+            "env -u 2>/dev/null git status",
+            "env -u 2>&1 git status",
+            "env -u >/dev/null git status",
+            "env -u </dev/null git status",
+            "env -u>/dev/null git status",
+            "env '-u'>/dev/null git status",
+            "env -u PATH>/dev/null ls",
+            "env -uPATH>/dev/null ls",
+            "env --unset=PATH>/dev/null ls",
+            "env -u FOO>/dev/null git push -f",
+            "env -u ~ ls",
         ] {
             assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
         }
-        assert_eq!(
-            rewrite_command_no_prefixes("env -u '$FOO' cargo test", &[]),
-            Some("env -u '$FOO' rtk cargo test".into())
-        );
-        assert_eq!(
-            rewrite_command_no_prefixes("env -u \"\\$FOO\" cargo test", &[]),
-            Some("env -u \"\\$FOO\" rtk cargo test".into())
-        );
+        for (cmd, expected) in [
+            ("env -u '$FOO' cargo test", "env -u '$FOO' rtk cargo test"),
+            (
+                "env -u \"\\$FOO\" cargo test",
+                "env -u \"\\$FOO\" rtk cargo test",
+            ),
+            (
+                "env -u '2>/dev/null' cargo test",
+                "env -u '2>/dev/null' rtk cargo test",
+            ),
+            (
+                "env -u \"FOO>BAR\" cargo test",
+                "env -u \"FOO>BAR\" rtk cargo test",
+            ),
+            (
+                "env -u 2\\>/dev/null cargo test",
+                "env -u 2\\>/dev/null rtk cargo test",
+            ),
+            ("env -u '~' cargo test", "env -u '~' rtk cargo test"),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(expected.into()),
+                "{cmd}"
+            );
+        }
     }
 
     #[test]
