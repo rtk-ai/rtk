@@ -78,25 +78,40 @@ where
     Some(std::thread::spawn(move || work(&marker)))
 }
 
-/// The send-thread half: prepares the payload, then claims the marker, then
-/// sends. Claiming last means a command that exits during preparation leaves
-/// the ping for the next one, and re-checking at the claim means a process
-/// that claimed in the meantime wins. Returns whether a request went out.
+/// The send-thread half: acquires the process-scoped in-flight lock,
+/// prepares the payload, sends the request, and only then records
+/// `.telemetry_last_ping`. If the command exits or the request fails before
+/// `send` returns `Ok`, the OS drops the lock on exit and the marker stays
+/// untouched so the next invocation can still send. Returns whether a request
+/// went out.
 fn run_ping<P, E>(
     marker: &Path,
     prepare: impl FnOnce() -> P,
     send: impl FnOnce(P) -> Result<(), E>,
 ) -> Result<bool, E> {
+    let Some(_guard) = try_acquire_inflight_lock(marker) else {
+        return Ok(false);
+    };
+    if !ping_due(marker) {
+        return Ok(false);
+    }
     let payload = prepare();
-    if !claim_ping(marker) {
+    // Re-check after payload preparation in case another process updated the
+    // marker directly while we were building stats.
+    if !ping_due(marker) {
         return Ok(false);
     }
     send(payload)?;
+    touch_marker(marker);
     Ok(true)
 }
 
 fn send_ping(marker: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let url = endpoint_url().ok_or("no telemetry URL")?;
+    send_ping_to(marker, url)
+}
+
+fn send_ping_to(marker: &Path, url: &str) -> Result<(), Box<dyn std::error::Error>> {
     run_ping(marker, build_payload, |payload| {
         let mut req = ureq::post(url);
         if let Some(token) = TELEMETRY_TOKEN {
@@ -571,6 +586,14 @@ pub fn telemetry_marker_path() -> PathBuf {
     data_dir.join(".telemetry_last_ping")
 }
 
+pub fn telemetry_lock_path() -> PathBuf {
+    telemetry_lock_path_for(&telemetry_marker_path())
+}
+
+fn telemetry_lock_path_for(marker: &Path) -> PathBuf {
+    marker.with_file_name(".telemetry_ping.lock")
+}
+
 fn ping_due(marker: &Path) -> bool {
     let fresh = std::fs::metadata(marker)
         .and_then(|m| m.modified())
@@ -580,15 +603,26 @@ fn ping_due(marker: &Path) -> bool {
     !fresh
 }
 
-/// Marks today's ping as sent, unless another process already did so after
-/// `maybe_ping` checked. Called right before the request goes out, so the
-/// marker only records a send that was actually attempted.
-fn claim_ping(marker: &Path) -> bool {
-    if !ping_due(marker) {
-        return false;
+/// Acquires an exclusive non-blocking OS lock for an in-flight ping.
+/// The lock is bound to the open file handle, so if the CLI process exits
+/// while DNS/TCP/TLS is still running, the kernel releases it immediately
+/// without marking `.telemetry_last_ping`.
+fn try_acquire_inflight_lock(marker: &Path) -> Option<std::fs::File> {
+    let lock_path = telemetry_lock_path_for(marker);
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = crate::core::utils::create_private_dir(parent);
     }
-    touch_marker(marker);
-    true
+    let file = crate::core::utils::open_private(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true),
+        &lock_path,
+    )
+    .ok()?;
+    file.try_lock().ok().map(|()| file)
 }
 
 fn touch_marker(path: &Path) {
@@ -715,17 +749,30 @@ mod tests {
     }
 
     #[test]
-    fn claiming_a_ping_writes_the_marker_once() {
+    fn successful_ping_writes_the_marker_once() {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join(".telemetry_last_ping");
+        let mut sends = 0usize;
 
-        assert!(claim_ping(&marker));
+        let first = run_ping(
+            &marker,
+            || "payload",
+            |_| {
+                sends += 1;
+                Ok::<(), ()>(())
+            },
+        );
+        let second = run_ping(
+            &marker,
+            || panic!("fresh marker must skip payload preparation"),
+            |()| -> Result<(), ()> { panic!("a second process must not send the same day's ping") },
+        );
+
+        assert_eq!(first, Ok(true));
+        assert_eq!(second, Ok(false));
+        assert_eq!(sends, 1);
         assert!(marker.exists());
         assert!(!ping_due(&marker));
-        assert!(
-            !claim_ping(&marker),
-            "a second process must not send the same day's ping"
-        );
     }
 
     #[test]
@@ -739,12 +786,15 @@ mod tests {
         drop(file);
 
         assert!(ping_due(&marker));
-        assert!(claim_ping(&marker));
+        assert_eq!(
+            run_ping(&marker, || "payload", |_| Ok::<(), ()>(())),
+            Ok(true)
+        );
         assert!(!ping_due(&marker));
     }
 
     #[test]
-    fn the_marker_is_claimed_after_the_payload_and_before_the_request() {
+    fn marker_is_not_written_until_send_succeeds() {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join(".telemetry_last_ping");
         let mut posted = None;
@@ -760,8 +810,8 @@ mod tests {
             },
             |payload| {
                 assert!(
-                    marker.exists(),
-                    "the marker must be written before the request goes out"
+                    !marker.exists(),
+                    "the marker must stay absent while the request is in flight"
                 );
                 posted = Some(payload);
                 Ok::<(), ()>(())
@@ -770,6 +820,111 @@ mod tests {
 
         assert_eq!(sent, Ok(true));
         assert_eq!(posted, Some("payload"), "the claimed ping must be sent");
+        assert!(marker.exists());
+        assert!(!ping_due(&marker));
+    }
+
+    #[test]
+    fn failed_send_leaves_marker_untouched_so_next_run_retries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join(".telemetry_last_ping");
+
+        let failed = run_ping(&marker, || "payload", |_| Err("connect failed"));
+        assert_eq!(failed, Err("connect failed"));
+        assert!(
+            !marker.exists(),
+            "a failed or aborted send must not spend the day's ping"
+        );
+        assert!(ping_due(&marker));
+
+        let retried = run_ping(&marker, || "payload", |_| Ok::<(), &str>(()));
+        assert_eq!(retried, Ok(true));
+        assert!(marker.exists());
+        assert!(!ping_due(&marker));
+    }
+
+    #[test]
+    fn inflight_lock_blocks_concurrent_send_and_releases_on_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join(".telemetry_last_ping");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let marker_first = marker.clone();
+        let first = std::thread::spawn(move || {
+            run_ping(
+                &marker_first,
+                || "payload",
+                |_| {
+                    entered_tx.send(()).expect("signal entered");
+                    release_rx.recv().expect("wait release");
+                    Err::<(), &str>("aborted")
+                },
+            )
+        });
+
+        entered_rx.recv().expect("first thread inside send");
+
+        let concurrent = run_ping(
+            &marker,
+            || panic!("concurrent caller must skip payload build while lock is held"),
+            |()| -> Result<(), &str> { panic!("concurrent caller must not send duplicate ping") },
+        );
+        assert_eq!(concurrent, Ok(false));
+
+        release_tx.send(()).expect("release first thread");
+        assert_eq!(first.join().expect("join first"), Err("aborted"));
+        assert!(!marker.exists());
+
+        let after = run_ping(&marker, || "payload", |_| Ok::<(), &str>(()));
+        assert_eq!(after, Ok(true));
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn failed_http_post_does_not_spend_marker_and_subsequent_post_succeeds() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join(".telemetry_last_ping");
+
+        // First server closes immediately without responding, simulating an aborted/failed POST.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").expect("bind closed listener");
+        let closed_addr = closed_listener.local_addr().expect("local addr");
+        let closed_handle = std::thread::spawn(move || {
+            if let Ok((stream, _)) = closed_listener.accept() {
+                drop(stream);
+            }
+        });
+
+        let err = send_ping_to(&marker, &format!("http://{closed_addr}/ping"));
+        closed_handle.join().expect("join closed listener");
+        assert!(err.is_err());
+        assert!(
+            !marker.exists(),
+            "connection reset before HTTP 200 must leave marker untouched"
+        );
+
+        // Second server accepts the POST and answers 200 OK.
+        let ok_listener = TcpListener::bind("127.0.0.1:0").expect("bind ok listener");
+        let ok_addr = ok_listener.local_addr().expect("local addr");
+        let ok_handle = std::thread::spawn(move || {
+            let (mut stream, _) = ok_listener.accept().expect("accept ok");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).expect("read request");
+            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .expect("write 200");
+            req_text
+        });
+
+        send_ping_to(&marker, &format!("http://{ok_addr}/ping")).expect("second post succeeds");
+        let req_text = ok_handle.join().expect("join ok listener");
+        assert!(req_text.starts_with("POST /ping HTTP/"));
+        assert!(marker.exists());
         assert!(!ping_due(&marker));
     }
 
