@@ -474,13 +474,17 @@ fn run_build(args: &[OsString], command_args: &[String], verbose: u8) -> Result<
 
 /// libtest's value-taking options, per its `optgroups()`. `--report-time` is a
 /// boolean flag: treating it as value-taking would swallow `--format` after it.
-const LIBTEST_COLOR: Flag = Flag::long("color").takes(ValueSpec::value());
-const LIBTEST_FORMAT: Flag = Flag::long("format").takes(ValueSpec::value());
-const LIBTEST_LOGFILE: Flag = Flag::long("logfile").takes(ValueSpec::value());
-const LIBTEST_SHUFFLE_SEED: Flag = Flag::long("shuffle-seed").takes(ValueSpec::value());
-const LIBTEST_SKIP: Flag = Flag::long("skip").takes(ValueSpec::value());
-const LIBTEST_TEST_THREADS: Flag = Flag::long("test-threads").takes(ValueSpec::value());
-const LIBTEST_UNSTABLE: Flag = Flag::short("Z").takes(ValueSpec::value());
+const LIBTEST_VALUE: ValueSpec = ValueSpec::value().claiming_dash_dash();
+const LIBTEST_COLOR: Flag = Flag::long("color").takes(LIBTEST_VALUE);
+const LIBTEST_FORMAT: Flag = Flag::long("format").takes(LIBTEST_VALUE);
+const LIBTEST_LOGFILE: Flag = Flag::long("logfile").takes(LIBTEST_VALUE);
+const LIBTEST_SHUFFLE_SEED: Flag = Flag::long("shuffle-seed").takes(LIBTEST_VALUE);
+const LIBTEST_SKIP: Flag = Flag::long("skip").takes(LIBTEST_VALUE);
+const LIBTEST_TEST_THREADS: Flag = Flag::long("test-threads").takes(LIBTEST_VALUE);
+const LIBTEST_UNSTABLE: Flag = Flag::short("Z").takes(LIBTEST_VALUE);
+const LIBTEST_EXACT: Flag = Flag::long("exact");
+const LIBTEST_REPORT_TIME: Flag = Flag::long("report-time");
+const LIBTEST_SHOW_OUTPUT: Flag = Flag::long("show-output");
 const LIBTEST_GRAMMAR: Grammar = Grammar::new(
     Dialect::Posix,
     &[&[
@@ -491,33 +495,19 @@ const LIBTEST_GRAMMAR: Grammar = Grammar::new(
         LIBTEST_SKIP,
         LIBTEST_TEST_THREADS,
         LIBTEST_UNSTABLE,
+        LIBTEST_EXACT,
+        LIBTEST_REPORT_TIME,
+        LIBTEST_SHOW_OUTPUT,
     ]],
 );
-
-/// getopts hands the next argument to a value-taking option even when it is `--`.
-fn libtest_takes_value(arg: &str) -> bool {
-    (arg.starts_with('-') && !arg.starts_with("--") && arg.starts_with("-Z"))
-        || matches!(
-            arg,
-            "--color" | "--format" | "--logfile" | "--shuffle-seed" | "--skip" | "--test-threads"
-        )
-}
 
 fn has_machine_readable_libtest_format(args: &[String]) -> bool {
     let Some(dash_pos) = args.iter().position(|a| a == "--") else {
         return false;
     };
-    let mut tail: Vec<String> = args[dash_pos + 1..].to_vec();
-    // `--skip -- --format json` still prints JSON: getopts consumes `--` as
-    // skip's value, so it is not the boundary that makes --format a filter.
-    for i in 1..tail.len() {
-        if tail[i] == "--" && libtest_takes_value(&tail[i - 1]) {
-            tail[i].clear();
-        }
-    }
-    // A second `--` ends libtest's own options: everything after it is a test
-    // name filter, not a flag. Dialect::Posix models exactly that boundary.
-    let tokens = arg_tokenizer::tokenize_grammar(&tail, &LIBTEST_GRAMMAR);
+    // A `--` not claimed as a flag value ends libtest's own options: everything
+    // after it is a test name filter, not a flag.
+    let tokens = arg_tokenizer::tokenize_grammar(&args[dash_pos + 1..], &LIBTEST_GRAMMAR);
     tokens.iter().any(|token| {
         token.flag() == Some(&LIBTEST_FORMAT)
             && token.value(&tokens).is_some_and(|value| {
@@ -3527,6 +3517,29 @@ error: aborting due to 1 previous error
 
     #[test]
     fn test_libtest_flag_table_matches_optgroups() {
+        assert_takes_value_table(
+            &LIBTEST_GRAMMAR,
+            &[
+                (
+                    TokenKind::Long,
+                    &[
+                        "color",
+                        "format",
+                        "logfile",
+                        "shuffle-seed",
+                        "skip",
+                        "test-threads",
+                    ],
+                    Some(LIBTEST_VALUE),
+                ),
+                (
+                    TokenKind::Long,
+                    &["exact", "report-time", "show-output"],
+                    None,
+                ),
+                (TokenKind::Short, &["Z"], Some(LIBTEST_VALUE)),
+            ],
+        );
         for flag in [
             "--color",
             "--format",
@@ -3572,6 +3585,38 @@ error: aborting due to 1 previous error
             "--format".into(),
             "json".into(),
         ]));
+        // When `-Z` has an attached value or a prior flag already consumed the word
+        // before `--`, the `--` is a real end-of-options terminator.
+        for args in [
+            vec![
+                "--".into(),
+                "-Zunstable-options".into(),
+                "--".into(),
+                "--format".into(),
+                "json".into(),
+            ],
+            vec![
+                "--".into(),
+                "--skip".into(),
+                "--skip".into(),
+                "--".into(),
+                "--format".into(),
+                "json".into(),
+            ],
+            vec![
+                "--".into(),
+                "--skip".into(),
+                "--format".into(),
+                "--".into(),
+                "--format".into(),
+                "json".into(),
+            ],
+        ] {
+            assert!(
+                !has_machine_readable_libtest_format(&args),
+                "-- must terminate libtest options for {args:?}"
+            );
+        }
     }
 
     #[test]
