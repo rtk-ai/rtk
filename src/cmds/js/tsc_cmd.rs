@@ -119,15 +119,74 @@ fn is_tsc_binary(token: &str) -> bool {
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(token);
-    let stem = base.split('.').next().unwrap_or(base);
+    // Only real executable suffixes name the binary: `vue-tsc.js` is the
+    // compiler, while `src/tsc.py` is a user script that happens to contain
+    // `tsc` in its name.
+    let stem = match base.rsplit_once('.') {
+        Some((stem, "js" | "mjs" | "cjs" | "cmd" | "bat" | "exe")) => stem,
+        _ => base,
+    };
     matches!(stem, "tsc" | "tsgo" | "tsc-watch") || stem.ends_with("-tsc")
+}
+
+/// Commands that hand the rest of their arguments to another binary
+/// (`npx tsc`, `pnpm exec tsc`, `node .../vue-tsc.js`).
+const SCRIPT_COMMAND_RUNNERS: &[&str] = &[
+    "npx",
+    "pnpx",
+    "bunx",
+    "pnpm",
+    "npm",
+    "yarn",
+    "bun",
+    "node",
+    "env",
+    "cross-env",
+    "exec",
+];
+
+/// Shell operators that start a new simple command in a script body.
+static SCRIPT_COMMAND_SEPARATOR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s*(?:&&|\|\||;|\n|\|)\s*").unwrap());
+
+/// True when the first real command word of `segment` is a tsc-family binary.
+/// Arguments are never inspected: `pyright src/tsc.py` names pyright, and a
+/// path argument that contains `tsc` does not make the segment a tsc run.
+fn segment_runs_tsc(segment: &str) -> bool {
+    let tokens = segment
+        .split_whitespace()
+        .map(|token| token.trim_matches(|c: char| matches!(c, '"' | '\'' | '`')))
+        .filter(|token| !token.is_empty());
+    for token in tokens {
+        // `NODE_OPTIONS=... tsc --noEmit`
+        if token.contains('=') && !token.starts_with('-') {
+            continue;
+        }
+        if SCRIPT_COMMAND_RUNNERS.contains(&token) {
+            continue;
+        }
+        // A runner flag: `npx --yes tsc --noEmit`.
+        if token.starts_with('-') {
+            continue;
+        }
+        return is_tsc_binary(token);
+    }
+    false
 }
 
 /// True when a script command (`tsc --noEmit`, `npx tsc -p .`,
 /// `node ./node_modules/vue-tsc/bin/vue-tsc.js`) runs a tsc-family compiler.
+/// Every simple command in a `&&`/`||`/`;`/`|` chain must be tsc-family: a
+/// `typecheck` script that also runs pyright keeps its own output.
 fn is_tsc_script_command(command: &str) -> bool {
     let command = command.trim().trim_start_matches('>').trim();
-    command.split_whitespace().any(is_tsc_binary)
+    if command.is_empty() {
+        return false;
+    }
+    SCRIPT_COMMAND_SEPARATOR
+        .split(command)
+        .filter(|segment| !segment.trim().is_empty())
+        .all(segment_runs_tsc)
 }
 
 /// True when the lifecycle header names a script that checks TypeScript.
@@ -457,7 +516,6 @@ fn unwrap_workspace_line<'a>(line: &'a str, active_pkg: Option<&'a str>) -> Unwr
         if payload_trimmed.is_empty()
             || payload_trimmed.starts_with("cache miss,")
             || payload_trimmed.starts_with("cache hit,")
-            || payload_trimmed.starts_with("> ")
         {
             return UnwrappedLine {
                 text: "",
@@ -595,7 +653,7 @@ fn format_unparsed_failure(raw: &str, exit_code: i32) -> String {
 /// is zero; that line is the run's result, not boilerplate.
 fn footer_reports_warnings(trimmed: &str) -> bool {
     static FOOTER_WARNINGS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"and (\d+) warnings?").unwrap());
+        LazyLock::new(|| Regex::new(r"(?:\band\s+|,\s*)(\d+) warnings?").unwrap());
     FOOTER_WARNINGS
         .captures(trimmed)
         .and_then(|caps| caps.get(1))
@@ -671,7 +729,9 @@ fn parse_tsc_stream(output: &str, cwd: Option<&Path>) -> ParsedTscOutput {
             }
             let echo = lines
                 .get(next)
-                .map(|line| line.trim())
+                .map(|line| unwrap_workspace_line(line, active_pkg))
+                .filter(|unwrapped| !unwrapped.is_boilerplate)
+                .map(|unwrapped| unwrapped.text.trim())
                 .filter(|line| line.starts_with("> "));
             if let Some(echo) = echo {
                 if is_tsc_script_command(echo) {
@@ -691,6 +751,21 @@ fn parse_tsc_stream(output: &str, cwd: Option<&Path>) -> ParsedTscOutput {
             }
             non_tsc_script = true;
             other_lines.push(trimmed.to_string());
+            i += 1;
+            continue;
+        }
+
+        // A bare echoed script command (`> tsc --noEmit`, or `> pyright` after
+        // a workspace/turbo prefix was unwrapped). It is boilerplate only when
+        // it runs a tsc-family compiler; otherwise the run belongs to another
+        // checker whose output must survive.
+        if let Some(command) = trimmed.strip_prefix("> ") {
+            if is_tsc_script_command(command) {
+                saw_boilerplate = true;
+            } else {
+                non_tsc_script = true;
+                other_lines.push(trimmed.to_string());
+            }
             i += 1;
             continue;
         }
@@ -756,6 +831,12 @@ fn parse_tsc_stream(output: &str, cwd: Option<&Path>) -> ParsedTscOutput {
                         break;
                     }
                     after_blank = true;
+                    // A related span ends at a blank line. Consecutive spans each
+                    // re-open their own block via `PRETTY_RELATED_LOC`, so clearing
+                    // here keeps skipping them while letting a following indented
+                    // non-TS line (`  at Object.<anonymous> ...`, `  FATAL: ...`)
+                    // survive as output context.
+                    skipping_related_span = false;
                     i += 1;
                     continue;
                 }
@@ -1529,6 +1610,212 @@ Use npm install typescript before using npx
             "got:\n{out}"
         );
         assert!(out.contains("0 errors, 0 warnings"), "got:\n{out}");
+        assert!(!out.contains("No errors found"), "got:\n{out}");
+    }
+
+    #[test]
+    fn test_pretty_related_span_blank_keeps_indented_non_tsc_lines() {
+        // A related span ends at a blank line; the indented stack trace and
+        // post-check failure that follow are the only failure context and must
+        // not be swallowed by the stale related-span flag.
+        let raw = "\
+src/index.ts:1:7 - error TS2322: Type 'string' is not assignable to type 'number'.
+
+1 const x: number = \"hello\";
+        ~
+
+  src/index.ts:2:17
+    2 interface Foo { a: number; b: string }
+                    ~
+    The expected type comes from property 'a' which is declared here on type 'Foo'
+
+  at Object.<anonymous> (/app/scripts/check.js:10:5)
+  FATAL: post-check step failed
+";
+        let out = filter_tsc_output_with_exit(raw, 2);
+
+        assert!(
+            out.contains("TypeScript: 1 errors in 1 files"),
+            "got:\n{out}"
+        );
+        assert!(out.contains("TS2322"), "got:\n{out}");
+        assert!(
+            out.contains("at Object.<anonymous> (/app/scripts/check.js:10:5)"),
+            "stack line swallowed, got:\n{out}"
+        );
+        assert!(
+            out.contains("FATAL: post-check step failed"),
+            "failure line swallowed, got:\n{out}"
+        );
+        assert!(!out.contains("The expected type comes from"), "got:\n{out}");
+        assert!(!out.contains("interface Foo"), "got:\n{out}");
+    }
+
+    #[test]
+    fn test_pretty_consecutive_related_spans_stay_stripped_across_blank_lines() {
+        let raw = "\
+src/index.ts:4:16 - error TS2322: Type 'number' is not assignable to type 'string'.
+
+4 take({ a: \"x\", b: 1 });
+               ~
+
+  src/index.ts:2:17
+    2 interface Foo { a: number; b: string }
+                    ~
+    The expected type comes from property 'a' which is declared here on type 'Foo'
+
+  src/index.ts:2:28
+    2 interface Foo { a: number; b: string }
+                               ~
+    The expected type comes from property 'b' which is declared here on type 'Foo'
+";
+        let out = filter_tsc_output_with_exit(raw, 2);
+
+        assert!(
+            out.contains("TypeScript: 1 errors in 1 files"),
+            "got:\n{out}"
+        );
+        assert!(!out.contains("interface Foo"), "got:\n{out}");
+        assert!(!out.contains("The expected type comes from"), "got:\n{out}");
+    }
+
+    #[test]
+    fn test_tsc_script_command_ignores_arguments_and_command_chains() {
+        for command in [
+            "tsc --noEmit",
+            "npx tsc -p .",
+            "pnpm exec tsc --noEmit",
+            "node ./node_modules/vue-tsc/bin/vue-tsc.js --noEmit",
+            "tsc --noEmit && tsc -p tsconfig.build.json",
+        ] {
+            assert!(is_tsc_script_command(command), "expected tsc: {command}");
+        }
+        for command in [
+            "pyright",
+            "pyright src/tsc.py",
+            "tsc --noEmit && pyright",
+            "tsc --noEmit || pyright",
+            "eslint .",
+            "node ./scripts/tsc.py",
+        ] {
+            assert!(
+                !is_tsc_script_command(command),
+                "must not be treated as tsc: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tsc_family_binary_names_are_recognized() {
+        for token in [
+            "tsc",
+            "tsgo",
+            "tsc-watch",
+            "vue-tsc",
+            "./node_modules/.bin/vue-tsc",
+            "node_modules\\.bin\\tsc.cmd",
+            "vue-tsc.js",
+            "vue-tsc.mjs",
+        ] {
+            assert!(is_tsc_binary(token), "expected tsc-family: {token}");
+        }
+        for token in [
+            "pyright",
+            "eslint",
+            "typescript",
+            "tsc.py",
+            "src/tsc.py",
+            "tsc.json",
+        ] {
+            assert!(!is_tsc_binary(token), "not a tsc binary: {token}");
+        }
+    }
+
+    #[test]
+    fn test_turbo_prefixed_non_tsc_echo_is_kept() {
+        let raw = "@acme/py:typecheck: > pyright\n\
+                   @acme/py:typecheck: 0 errors, 0 warnings, 0 informations\n";
+        let out = filter_tsc_output_with_exit(raw, 0);
+
+        assert!(out.contains("@acme/py:typecheck: > pyright"), "got:\n{out}");
+        assert!(out.contains("0 errors, 0 warnings"), "got:\n{out}");
+        assert!(!out.contains("No errors found"), "got:\n{out}");
+    }
+
+    #[test]
+    fn test_prefixed_lifecycle_echo_marks_non_tsc_script() {
+        // The lifecycle header and its echo are stripped by a pnpm workspace
+        // prefix; the lookahead must unwrap that prefix before classifying.
+        let raw = "\
+apps/web typecheck: > @acme/web@1.0.0 typecheck /project/apps/web
+apps/web typecheck: > pyright
+apps/web typecheck: src/index.ts(1,1): error TS2322: Type 'number' is not assignable to type 'string'.
+";
+        let out = filter_tsc_output_with_exit(raw, 1);
+
+        assert!(
+            out.contains("TypeScript: 1 errors in 1 files"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("> @acme/web@1.0.0 typecheck /project/apps/web"),
+            "non-tsc header lost, got:\n{out}"
+        );
+        assert!(out.contains("> pyright"), "got:\n{out}");
+    }
+
+    #[test]
+    fn test_prefixed_lifecycle_tsc_echo_does_not_leak() {
+        let raw = "\
+apps/web typecheck: > @acme/web@1.0.0 typecheck /project/apps/web
+apps/web typecheck: > tsc --noEmit
+";
+        let out = filter_tsc_output_with_exit(raw, 0);
+
+        assert_eq!(out, "TypeScript: No errors found", "got:\n{out}");
+    }
+
+    #[test]
+    fn test_long_diagnostic_message_is_shown_whole() {
+        let message = "Type 'VeryLongSourceTypeName' is not assignable to type \
+                       'EvenLongerTargetTypeName' because property \
+                       'someVeryLongPropertyName' is missing in the target type, \
+                       and the source declares it on every one of its members.";
+        let raw = format!("src/app.ts(10,3): error TS2322: {message}\n");
+        let out = filter_tsc_output_with_exit(&raw, 2);
+
+        assert!(out.contains(message), "message was cut, got:\n{out}");
+        assert!(
+            !out.contains("..."),
+            "truncation marker leaked, got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn test_pipe_filter_non_tsc_script_passes_raw_output() {
+        let raw = "\
+Scope: 1 of 1 workspace projects
+packages/api typecheck$ pyright
+packages/api typecheck: 0 errors, 0 warnings, 0 informations
+";
+        let out = filter_tsc_output(raw);
+
+        assert_eq!(out, raw.trim_end_matches('\n'), "got:\n{out}");
+        assert!(!out.contains("No errors found"), "got:\n{out}");
+    }
+
+    #[test]
+    fn test_exit_zero_zero_warning_footer_stays_clean() {
+        let out = filter_tsc_output_with_exit("Found 0 errors and 0 warnings.\n", 0);
+
+        assert_eq!(out, "TypeScript: No errors found", "got:\n{out}");
+    }
+
+    #[test]
+    fn test_exit_zero_comma_warning_footer_is_not_collapsed_to_clean() {
+        let out = filter_tsc_output_with_exit("Found 0 errors, 3 warnings.\n", 0);
+
+        assert!(out.contains("3 warnings"), "got:\n{out}");
         assert!(!out.contains("No errors found"), "got:\n{out}");
     }
 }
