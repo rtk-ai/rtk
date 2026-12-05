@@ -126,7 +126,7 @@ pub fn run(args: &[OsString], verbose: u8) -> Result<i32> {
         .collect();
     match command {
         CargoCommand::Build => run_build(args, &command_args, verbose),
-        CargoCommand::Test => run_test(args, verbose),
+        CargoCommand::Test => run_test(args, &command_args, verbose),
         CargoCommand::Clippy => run_clippy(args, &command_args, verbose),
         CargoCommand::Check => run_check(args, &command_args, verbose),
         CargoCommand::Install => run_install(args, verbose),
@@ -472,7 +472,56 @@ fn run_build(args: &[OsString], command_args: &[String], verbose: u8) -> Result<
     )
 }
 
-fn run_test(args: &[OsString], verbose: u8) -> Result<i32> {
+/// libtest's value-taking options, per its `optgroups()`. `--report-time` is a
+/// boolean flag: treating it as value-taking would swallow `--format` after it.
+const LIBTEST_VALUE: ValueSpec = ValueSpec::value().claiming_dash_dash();
+const LIBTEST_COLOR: Flag = Flag::long("color").takes(LIBTEST_VALUE);
+const LIBTEST_FORMAT: Flag = Flag::long("format").takes(LIBTEST_VALUE);
+const LIBTEST_LOGFILE: Flag = Flag::long("logfile").takes(LIBTEST_VALUE);
+const LIBTEST_SHUFFLE_SEED: Flag = Flag::long("shuffle-seed").takes(LIBTEST_VALUE);
+const LIBTEST_SKIP: Flag = Flag::long("skip").takes(LIBTEST_VALUE);
+const LIBTEST_TEST_THREADS: Flag = Flag::long("test-threads").takes(LIBTEST_VALUE);
+const LIBTEST_UNSTABLE: Flag = Flag::short("Z").takes(LIBTEST_VALUE);
+const LIBTEST_EXACT: Flag = Flag::long("exact");
+const LIBTEST_REPORT_TIME: Flag = Flag::long("report-time");
+const LIBTEST_SHOW_OUTPUT: Flag = Flag::long("show-output");
+const LIBTEST_GRAMMAR: Grammar = Grammar::new(
+    Dialect::Posix,
+    &[&[
+        LIBTEST_COLOR,
+        LIBTEST_FORMAT,
+        LIBTEST_LOGFILE,
+        LIBTEST_SHUFFLE_SEED,
+        LIBTEST_SKIP,
+        LIBTEST_TEST_THREADS,
+        LIBTEST_UNSTABLE,
+        LIBTEST_EXACT,
+        LIBTEST_REPORT_TIME,
+        LIBTEST_SHOW_OUTPUT,
+    ]],
+);
+
+fn has_machine_readable_libtest_format(args: &[String]) -> bool {
+    let Some(dash_pos) = args.iter().position(|a| a == "--") else {
+        return false;
+    };
+    // A `--` not claimed as a flag value ends libtest's own options: everything
+    // after it is a test name filter, not a flag.
+    let tokens = arg_tokenizer::tokenize_grammar(&args[dash_pos + 1..], &LIBTEST_GRAMMAR);
+    tokens.iter().any(|token| {
+        token.flag() == Some(&LIBTEST_FORMAT)
+            && token.value(&tokens).is_some_and(|value| {
+                matches!(value.to_ascii_lowercase().as_str(), "json" | "junit")
+            })
+    })
+}
+
+fn run_test(args: &[OsString], command_args: &[String], verbose: u8) -> Result<i32> {
+    // Machine-readable libtest reports (--format json or junit) are meant for tools/CI;
+    // filtering would drop the test names, panics, and the structured report itself.
+    if has_machine_readable_libtest_format(command_args) {
+        return runner::run_passthrough("cargo", args, verbose);
+    }
     // No json branch here on purpose: --message-format=json only reformats the
     // build phase, the test harness output stays human-readable. CargoTestHandler
     // reads both — it aggregates the `test result:` lines and, on a compile error,
@@ -3385,6 +3434,189 @@ error: aborting due to 1 previous error
             "--message-format=human".into(),
             "--message-format=json".into(),
         ]));
+    }
+
+    #[test]
+    fn test_machine_readable_libtest_format() {
+        // Formats after "--" must be detected
+        assert!(has_machine_readable_libtest_format(&[
+            "--".into(),
+            "--format=json".into(),
+        ]));
+        assert!(has_machine_readable_libtest_format(&[
+            "--".into(),
+            "--format".into(),
+            "json".into(),
+        ]));
+        assert!(has_machine_readable_libtest_format(&[
+            "--".into(),
+            "--format=JSON".into(),
+        ]));
+        assert!(has_machine_readable_libtest_format(&[
+            "--".into(),
+            "--format=junit".into(),
+        ]));
+        assert!(has_machine_readable_libtest_format(&[
+            "--".into(),
+            "--format".into(),
+            "junit".into(),
+        ]));
+        assert!(has_machine_readable_libtest_format(&[
+            "-p".into(),
+            "crate".into(),
+            "--".into(),
+            "-Zunstable-options".into(),
+            "--format".into(),
+            "json".into(),
+        ]));
+
+        // Non-machine-readable formats or formats before "--" must not trigger passthrough
+        assert!(!has_machine_readable_libtest_format(&[
+            "--".into(),
+            "--format=pretty".into(),
+        ]));
+        assert!(!has_machine_readable_libtest_format(&[
+            "--".into(),
+            "--format=terse".into(),
+        ]));
+        assert!(!has_machine_readable_libtest_format(&[
+            "--format=json".into(),
+        ]));
+        assert!(!has_machine_readable_libtest_format(&[
+            "--format".into(),
+            "json".into(),
+            "--".into(),
+            "my_test".into(),
+        ]));
+        assert!(!has_machine_readable_libtest_format(&[
+            "--".into(),
+            "--format".into(),
+        ]));
+        assert!(!has_machine_readable_libtest_format(&[]));
+    }
+
+    #[test]
+    fn test_machine_readable_format_after_skip_flag_value_is_not_detected() {
+        assert!(!has_machine_readable_libtest_format(&[
+            "--".into(),
+            "--skip".into(),
+            "--format".into(),
+            "json".into(),
+        ]));
+    }
+
+    #[test]
+    fn test_machine_readable_format_after_second_dashdash_is_not_detected() {
+        assert!(!has_machine_readable_libtest_format(&[
+            "--".into(),
+            "--".into(),
+            "--format".into(),
+            "json".into(),
+        ]));
+    }
+
+    #[test]
+    fn test_libtest_flag_table_matches_optgroups() {
+        assert_takes_value_table(
+            &LIBTEST_GRAMMAR,
+            &[
+                (
+                    TokenKind::Long,
+                    &[
+                        "color",
+                        "format",
+                        "logfile",
+                        "shuffle-seed",
+                        "skip",
+                        "test-threads",
+                    ],
+                    Some(LIBTEST_VALUE),
+                ),
+                (
+                    TokenKind::Long,
+                    &["exact", "report-time", "show-output"],
+                    None,
+                ),
+                (TokenKind::Short, &["Z"], Some(LIBTEST_VALUE)),
+            ],
+        );
+        for flag in [
+            "--color",
+            "--format",
+            "--logfile",
+            "--shuffle-seed",
+            "--skip",
+            "--test-threads",
+            "-Z",
+        ] {
+            let args = vec!["--".into(), flag.into(), "--format".into(), "json".into()];
+            assert!(
+                !has_machine_readable_libtest_format(&args),
+                "{flag} takes the next argument, so --format is its value, not a format flag"
+            );
+        }
+        for (flag, format) in [
+            ("--exact", "--format"),
+            ("--report-time", "--format"),
+            ("--show-output", "--format"),
+            ("--exact", "--format=junit"),
+            ("--report-time", "--format=junit"),
+            ("--show-output", "--format=junit"),
+        ] {
+            let mut args = vec![
+                "--".into(),
+                "-Zunstable-options".into(),
+                flag.into(),
+                format.into(),
+            ];
+            if format == "--format" {
+                args.push("json".into());
+            }
+            assert!(
+                has_machine_readable_libtest_format(&args),
+                "{flag} is a boolean flag, so {format} must still be detected"
+            );
+        }
+        assert!(has_machine_readable_libtest_format(&[
+            "--".into(),
+            "-Zunstable-options".into(),
+            "--skip".into(),
+            "--".into(),
+            "--format".into(),
+            "json".into(),
+        ]));
+        // When `-Z` has an attached value or a prior flag already consumed the word
+        // before `--`, the `--` is a real end-of-options terminator.
+        for args in [
+            vec![
+                "--".into(),
+                "-Zunstable-options".into(),
+                "--".into(),
+                "--format".into(),
+                "json".into(),
+            ],
+            vec![
+                "--".into(),
+                "--skip".into(),
+                "--skip".into(),
+                "--".into(),
+                "--format".into(),
+                "json".into(),
+            ],
+            vec![
+                "--".into(),
+                "--skip".into(),
+                "--format".into(),
+                "--".into(),
+                "--format".into(),
+                "json".into(),
+            ],
+        ] {
+            assert!(
+                !has_machine_readable_libtest_format(&args),
+                "-- must terminate libtest options for {args:?}"
+            );
+        }
     }
 
     #[test]
