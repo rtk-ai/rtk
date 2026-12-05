@@ -217,6 +217,10 @@ fn run_forget() -> Result<()> {
     if marker_path.exists() {
         let _ = std::fs::remove_file(&marker_path);
     }
+    let lock_path = super::telemetry::telemetry_lock_path();
+    if lock_path.exists() {
+        let _ = std::fs::remove_file(&lock_path);
+    }
 
     // Purge local tracking database (GDPR Art. 17 — right to erasure applies to local data too)
     let db_path = super::user_dirs::data_under(".").join(super::constants::HISTORY_DB);
