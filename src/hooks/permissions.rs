@@ -1588,6 +1588,8 @@ mod tests {
         let allow = vec!["env *".to_string(), "timeout *".to_string()];
         for cmd in [
             "env -u FOO git push -f",
+            "env -u FOO -u BAR git push -f",
+            "env \"-u\" FOO git push -f",
             "env --unset FOO git push -f",
             "env --unset=FOO git push -f",
             "env -uFOO git push -f",

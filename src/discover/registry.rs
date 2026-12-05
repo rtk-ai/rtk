@@ -745,7 +745,7 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
             true
         } else if env_open {
             let resolved = resolve_word_text(word.text);
-            if !word.known && (is_unset_option_like(word.text) || is_unset_option_like(&resolved)) {
+            if !word.known && is_unset_option_like(&resolved) {
                 uncertain_unset = true;
                 false
             } else if resolved == "-u" || resolved == "--unset" {
@@ -788,19 +788,31 @@ fn is_unset_option_like(word: &str) -> bool {
     word.starts_with("-u") || word.starts_with("--unset")
 }
 
-/// Whether unsetting this name means the rewrite must defer. ANSI-C and
-/// locale dollar quotes are opaque here: they can spell `PATH` after shell
-/// expansion, so any use of one in an unset name is left for env itself.
+/// Whether a raw unset word contains shell expansion or unquoted brace/glob
+/// metacharacters that can shift argv or resolve to `PATH` at runtime.
+fn unset_has_expansion(raw: &str) -> bool {
+    for (_, b, in_single, in_double) in QuoteScan::new(raw) {
+        if !in_single && matches!(b, b'$' | b'`') {
+            return true;
+        }
+        if !in_single && !in_double && matches!(b, b'{' | b'*' | b'?' | b'[') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether unsetting this name means the rewrite must defer. Dynamic shell
+/// expansions and unquoted brace/glob words can shift `env`'s argv or spell
+/// `PATH` at runtime, so any use of them in an unset name is left for env.
 fn unset_defers_rewrite(raw_name: &str) -> bool {
-    raw_name.contains("$'") || raw_name.contains("$\"") || resolve_word_text(raw_name) == "PATH"
+    unset_has_expansion(raw_name) || resolve_word_text(raw_name) == "PATH"
 }
 
 /// The attached form of [`unset_defers_rewrite`], with `resolved_word` already
 /// quote-resolved for the ordinary `-uPATH` and `--unset=PATH` spellings.
 fn attached_unset_defers_rewrite(raw_word: &str, resolved_word: &str) -> bool {
-    raw_word.contains("$'")
-        || raw_word.contains("$\"")
-        || attached_unset_name(resolved_word) == "PATH"
+    unset_has_expansion(raw_word) || attached_unset_name(resolved_word) == "PATH"
 }
 
 /// The name an attached unset option carries: `PATH` in `-uPATH` or
@@ -4354,9 +4366,36 @@ mod tests {
         for cmd in [
             "env -u ${UNSET_VAR:- git status } sink hi",
             "env --unset=${UNSET_VAR:- git status } sink hi",
+            "env -u${UNSET_VAR:- git status } sink hi",
+            "env '-u'${UNSET_VAR:- git status } sink hi",
         ] {
             assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
         }
+    }
+
+    #[test]
+    fn test_no_rewrite_env_unset_with_shell_expansion() {
+        for cmd in [
+            "env -u $EMPTY git status",
+            "env -u$EMPTY git status",
+            "env -u \"${P:-PATH}\" ls",
+            "env --unset=\"${P:-PATH}\" ls",
+            "env -u\"${P:-PATH}\" ls",
+            "env -u \"$VAR\" ls",
+            "env -u $VAR ls",
+            "env -u {A,echo} git status",
+            "env -u `echo PATH` ls",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+        assert_eq!(
+            rewrite_command_no_prefixes("env -u '$FOO' cargo test", &[]),
+            Some("env -u '$FOO' rtk cargo test".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("env -u \"\\$FOO\" cargo test", &[]),
+            Some("env -u \"\\$FOO\" rtk cargo test".into())
+        );
     }
 
     #[test]
@@ -4432,7 +4471,9 @@ mod tests {
             "env -u $'PATH' cargo test",
             "env -u $\"PATH\" cargo test",
             "env -u$'PATH' cargo test",
+            "env -u$\"PATH\" cargo test",
             "env --unset=$'PATH' cargo test",
+            "env --unset=$\"PATH\" cargo test",
         ] {
             assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
         }
@@ -4443,6 +4484,14 @@ mod tests {
         assert_eq!(
             rewrite_command_no_prefixes("env -u 'PATHNAME' cargo test", &[]),
             Some("env -u 'PATHNAME' rtk cargo test".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("env -uPATHNAME cargo test", &[]),
+            Some("env -uPATHNAME rtk cargo test".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("env --unset=PATHNAME cargo test", &[]),
+            Some("env --unset=PATHNAME rtk cargo test".into())
         );
     }
 
