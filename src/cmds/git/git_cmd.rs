@@ -4101,12 +4101,16 @@ const BRANCH_ACTIONS: &[Flag] = &[
 /// listing is then theirs: it has none of the `* ` and `remotes/` markers the compact form
 /// reads.
 const BRANCH_FORMAT: Flag = Flag::long("format").takes(VALUE);
+const BRANCH_ALL: Flag = Flag::pair("a", "all");
+const BRANCH_REMOTES: Flag = Flag::pair("r", "remotes");
+const BRANCH_SORT: Flag = Flag::long("sort").takes(VALUE);
+const BRANCH_VERBOSE: Flag = Flag::pair("v", "verbose");
 
 /// The `git branch` flags that select or format a list. `-l`/`--list` lists the local
 /// branches, matching its patterns when given some, where a bare pattern would create a
 /// branch; `-a`/`--all` and `-r`/`--remotes` add the remote-tracking ones.
 const BRANCH_LIST_MODES: &[Flag] = &[
-    Flag::pair("a", "all"),
+    BRANCH_ALL,
     Flag::long("contains").takes(VALUE),
     BRANCH_FORMAT,
     Flag::pair("l", "list"),
@@ -4114,8 +4118,8 @@ const BRANCH_LIST_MODES: &[Flag] = &[
     Flag::long("no-contains").takes(VALUE),
     Flag::long("no-merged").takes(VALUE),
     Flag::long("points-at").takes(VALUE),
-    Flag::pair("r", "remotes"),
-    Flag::long("sort").takes(VALUE),
+    BRANCH_REMOTES,
+    BRANCH_SORT,
 ];
 
 /// `git branch --show-current`, which prints one name rather than a list.
@@ -4125,7 +4129,11 @@ const SHOW_CURRENT: Flag = Flag::long("show-current");
 /// booleans RTK checks for.
 const BRANCH_GRAMMAR: Grammar = Grammar::new(
     Dialect::Posix,
-    &[BRANCH_ACTIONS, BRANCH_LIST_MODES, &[SHOW_CURRENT]],
+    &[
+        BRANCH_ACTIONS,
+        BRANCH_LIST_MODES,
+        &[SHOW_CURRENT, BRANCH_VERBOSE],
+    ],
 );
 
 fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i32> {
@@ -4225,11 +4233,17 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
     }
 
     let compact;
-    let filtered: &str = if tokens.iter().any(|t| t.is(&BRANCH_FORMAT)) {
-        &result.stdout
-    } else {
+    // Only a mixed listing has the remote-tracking rows the compact form
+    // recognizes. Local listings can contain names beginning with "remotes/".
+    let mixed = tokens.iter().any(|t| t.is(&BRANCH_ALL));
+    let preserve = tokens
+        .iter()
+        .any(|t| t.is_one_of(&[BRANCH_FORMAT, BRANCH_REMOTES, BRANCH_SORT, BRANCH_VERBOSE]));
+    let filtered: &str = if mixed && !preserve {
         compact = filter_branch_output(&result.stdout);
         never_worse(&result.stdout, &compact)
+    } else {
+        &result.stdout
     };
     print!("{}", filtered);
 
@@ -4256,51 +4270,35 @@ fn branch_list_cmd(args: &[String], global_args: &[String]) -> Command {
 /// whose every line is a remote's `HEAD -> ...` alias, which the compact form leaves out
 /// (`-a --list '*HEAD*'`), leaves nothing to compact, so it is git's listing unchanged.
 fn filter_branch_output(output: &str) -> String {
-    let mut current = String::new();
-    let mut local: Vec<String> = Vec::new();
-    let mut remote: Vec<String> = Vec::new();
-    let mut seen_remote: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut result = Vec::new();
+    let mut local = std::collections::HashSet::new();
+    let mut remote = Vec::new();
+    let mut seen_remote = std::collections::HashSet::new();
 
     for line in output.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        if let Some(branch) = line.strip_prefix("* ") {
-            current = branch.to_string();
-        } else if let Some(rest) = line.strip_prefix("remotes/") {
-            if let Some(slash_pos) = rest.find('/') {
-                let branch = &rest[slash_pos + 1..];
-                if branch.starts_with("HEAD ") {
-                    continue;
-                }
-                if seen_remote.insert(branch.to_string()) {
-                    remote.push(branch.to_string());
-                }
+        if let Some((_, branch)) = line
+            .strip_prefix("  remotes/")
+            .and_then(|rest| rest.split_once('/'))
+        {
+            if !branch.starts_with("HEAD ") && seen_remote.insert(branch) {
+                remote.push(branch);
             }
         } else {
-            local.push(line.to_string());
-        }
-    }
-
-    let mut result = Vec::new();
-    // A filtered list (`--list 'feat*'`, `--merged X`) can leave the current branch out, and
-    // git then prints no `* ` line either.
-    if !current.is_empty() {
-        result.push(format!("* {}", current));
-    }
-
-    if !local.is_empty() {
-        for b in &local {
-            result.push(format!("  {}", b));
+            result.push(line.to_owned());
+            let name = line
+                .strip_prefix("* ")
+                .or_else(|| line.strip_prefix("+ "))
+                .unwrap_or(line)
+                .trim_start();
+            local.insert(name);
         }
     }
 
     if !remote.is_empty() {
-        let remote_only: Vec<&String> = remote
+        let remote_only: Vec<&str> = remote
             .iter()
-            .filter(|r| *r != &current && !local.contains(r))
+            .copied()
+            .filter(|branch| !local.contains(branch))
             .collect();
         if !remote_only.is_empty() {
             const MAX_REMOTE_BRANCHES: usize = CAP_WARNINGS;
@@ -6470,6 +6468,15 @@ mod tests {
         // `git branch -l 'feat*'` on main (git 2.53): only the matching branches, no `* ` line.
         let output = "  feat-a\n  feature\n";
         assert_eq!(filter_branch_output(output), "  feat-a\n  feature\n");
+    }
+
+    #[test]
+    fn test_filter_branch_output_keeps_worktree_marker_and_deduplicates_its_remote() {
+        let output = "+ linked\n* main\n  remotes/origin/linked\n  remotes/origin/main\n  remotes/origin/shared\n";
+        assert_eq!(
+            filter_branch_output(output),
+            "+ linked\n* main\n  remote-only (1):\n    shared\n"
+        );
     }
 
     /// `git branch -r` with no remotes and `git branch --list 'nomatch*'` print nothing (git
@@ -9880,12 +9887,13 @@ To https://github.com/foo/bar.git
                         "remotes",
                         "show-current",
                         "unset-upstream",
+                        "verbose",
                     ],
                     None,
                 ),
                 (
                     TokenKind::Short,
-                    &["a", "C", "c", "D", "d", "l", "M", "m", "r"],
+                    &["a", "C", "c", "D", "d", "l", "M", "m", "r", "v"],
                     None,
                 ),
             ],
