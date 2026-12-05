@@ -44,6 +44,28 @@ fn child_home() -> PathBuf {
     scratch_dir().join("home")
 }
 
+pub fn put_binary_on_path(cmd: &mut Command) {
+    let Some(dir) = Path::new(cmd.get_program()).parent().map(Path::to_path_buf) else {
+        return;
+    };
+    let inherited = cmd
+        .get_envs()
+        .find(|(name, _)| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case("PATH")
+            } else {
+                *name == "PATH"
+            }
+        })
+        .and_then(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+        .unwrap_or_default();
+    if let Ok(path) =
+        std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&inherited)))
+    {
+        cmd.env("PATH", path);
+    }
+}
+
 /// [`isolate_rtk`], with `root` standing in for the scratch directory:
 /// a unit test that has its own root hands the child the same one, so what it
 /// writes in-process and what the child reads are the same files.

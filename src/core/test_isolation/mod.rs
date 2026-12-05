@@ -267,6 +267,7 @@ pub fn rtk_command() -> Command {
     // nosemgrep: dynamic-command-execution — rtk_bin's own build artefact, not a caller's program name
     let mut cmd = Command::new(bin);
     isolate_rtk_in(&mut cmd, &root());
+    scratch::put_binary_on_path(&mut cmd);
     cmd
 }
 
@@ -466,7 +467,10 @@ fn call_text<'a>(code: &'a str, head: regex::Match<'_>) -> (&'a str, &'a str) {
 
 /// The environment reads that stay direct, as written, each with its reason.
 /// Each covers one read: a second identical call in the same file is refused.
-const DIRECT_READS: [(&str, &str); 10] = [
+const DIRECT_READS: [(&str, &str); 13] = [
+    ("src/core/deps.rs", r#"var_os("PATH")"#),
+    ("src/core/deps.rs", "vars_os()"),
+    ("src/core/proxy_download.rs", "var_os(STAND_IN)"),
     // Builds the `PATH` a Windows test hands a child, extending the one it runs
     // under so the child still finds its tools.
     ("src/core/utils.rs", r#"var_os("PATH")"#),

@@ -14,12 +14,12 @@
 #
 # A. Laya, local (no key, no tokens, nothing leaves your machine)
 #    https://github.com/receptron/laya — an open-source Jev-compatible
-#    decision model on ONNX (requires ~1.7 GB of disk for its weights).
-#    Expose it on loopback in the systemone wire format with a ~60-line
-#    Node wrapper around its `systemOne` call (request: {state, questions},
-#    response: {answers} — the shapes match natively; normalize `score` to
-#    0..1), then: export RTK_LAYA_TOKEN=local  (rtk requires a declared
-#    credential per classifier upstream; a local service ignores it).
+#    decision model on ONNX (requires ~1.7 GB of disk for its weights,
+#    pinned to one Hugging Face commit and checked by sha256 before use).
+#    This file declares it under [dependency.laya] below: the pinned npm
+#    package plus a small server that speaks the systemone wire format.
+#    `rtk init -g` and `rtk pipeline add` ask before installing it, and rtk
+#    starts it again when a tool call finds it stopped. It needs no key.
 #
 # B. TypeSafe Jev, hosted (no local model, needs an API key)
 #    Swap the judge upstream below for classify-routing.toml's
@@ -29,7 +29,7 @@
 # Workers bill your Anthropic account: with the rtk llm-proxy running they
 # borrow the credential your agent already relays, else ANTHROPIC_API_KEY.
 #
-# Fail-open end to end: endpoint down, token unset, timeout, or an unsure
+# Fail-open end to end: endpoint down, key unset, timeout, or an unsure
 # answer inserts no fact, no rule matches, output passes untouched.
 # One consequence of memoization: verdicts are cached per content, and cache
 # hits apply without consulting the endpoint — so removing the credential
@@ -59,8 +59,449 @@ extends = "rtk:posthook"
 provider     = "laya"
 model        = "laya"
 base_url     = "http://127.0.0.1:41733/v1/systemone"
-api_key_env  = "RTK_LAYA_TOKEN"
+dependency   = "laya"
 timeout_secs = 4
+
+# Laya runs on this computer, installed only after you say yes. npm_lock
+# pins every package with its sha512 (from `npm install @receptron/laya@0.2.0
+# --save-exact --package-lock-only`); rtk installs exactly those with
+# `npm ci --ignore-scripts`, so no install script runs. It serves Laya on
+# 127.0.0.1:41733 with the server below, and it exits after 30 idle minutes.
+[dependency.laya]
+about     = "Laya, an open-source decision model the judge asks"
+needs     = "Node.js 20+, ~1.7 GB of model weights downloaded on first start from one pinned Hugging Face commit and checked by sha256 (kept in ~/.cache/receptron-laya), ~2 GB of RAM while running"
+npm       = "@receptron/laya@0.2.0"
+integrity = "sha512-C7eBcUUj/S4Mn2ccQoqflZghEi9OPu6RBUbSjcbnuPbQQAWTVFGxDRoLyyP59hm2t4oF8JbE+dP0IaUE58XsJQ=="
+node      = 20
+npm_lock  = '''
+{
+  "name": "laya-lock",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "laya-lock",
+      "dependencies": {
+        "@receptron/laya": "0.2.0"
+      }
+    },
+    "node_modules/@huggingface/tokenizers": {
+      "version": "0.2.0",
+      "resolved": "https://registry.npmjs.org/@huggingface/tokenizers/-/tokenizers-0.2.0.tgz",
+      "integrity": "sha512-LidMHe1FpcSYH4vcSjXooda34pC0M8m1gmDOv7SQi6Iv+ib1zX7J3sHBCC9/3FPCkn2k1b55FneVqMRxrr99pg==",
+      "license": "Apache-2.0"
+    },
+    "node_modules/@receptron/laya": {
+      "version": "0.2.0",
+      "resolved": "https://registry.npmjs.org/@receptron/laya/-/laya-0.2.0.tgz",
+      "integrity": "sha512-C7eBcUUj/S4Mn2ccQoqflZghEi9OPu6RBUbSjcbnuPbQQAWTVFGxDRoLyyP59hm2t4oF8JbE+dP0IaUE58XsJQ==",
+      "license": "MIT",
+      "dependencies": {
+        "@huggingface/tokenizers": "^0.2.0",
+        "onnxruntime-node": "^1.22.0"
+      },
+      "engines": {
+        "node": ">=20"
+      }
+    },
+    "node_modules/adm-zip": {
+      "version": "0.6.1",
+      "resolved": "https://registry.npmjs.org/adm-zip/-/adm-zip-0.6.1.tgz",
+      "integrity": "sha512-Xwrja8nx9e5o2N1my4DsKCeKpdrnACyr1wtbPxBDgGzKzKyE9kRtBFA8mWldI+RVlD7CBZNWY/wQ2+ydwOR6kQ==",
+      "license": "MIT",
+      "engines": {
+        "node": ">=14.0"
+      }
+    },
+    "node_modules/define-data-property": {
+      "version": "1.1.4",
+      "resolved": "https://registry.npmjs.org/define-data-property/-/define-data-property-1.1.4.tgz",
+      "integrity": "sha512-rBMvIzlpA8v6E+SJZoo++HAYqsLrkg7MSfIinMPFhmkorw7X+dOXVJQs+QT69zGkzMyfDnIMN2Wid1+NbL3T+A==",
+      "license": "MIT",
+      "dependencies": {
+        "es-define-property": "^1.0.0",
+        "es-errors": "^1.3.0",
+        "gopd": "^1.0.1"
+      },
+      "engines": {
+        "node": ">= 0.4"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/ljharb"
+      }
+    },
+    "node_modules/define-properties": {
+      "version": "1.2.1",
+      "resolved": "https://registry.npmjs.org/define-properties/-/define-properties-1.2.1.tgz",
+      "integrity": "sha512-8QmQKqEASLd5nx0U1B1okLElbUuuttJ/AnYmRXbbbGDWh6uS208EjD4Xqq/I9wK7u0v6O08XhTWnt5XtEbR6Dg==",
+      "license": "MIT",
+      "dependencies": {
+        "define-data-property": "^1.0.1",
+        "has-property-descriptors": "^1.0.0",
+        "object-keys": "^1.1.1"
+      },
+      "engines": {
+        "node": ">= 0.4"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/ljharb"
+      }
+    },
+    "node_modules/es-define-property": {
+      "version": "1.0.1",
+      "resolved": "https://registry.npmjs.org/es-define-property/-/es-define-property-1.0.1.tgz",
+      "integrity": "sha512-e3nRfgfUZ4rNGL232gUgX06QNyyez04KdjFrF+LTRoOXmrOgFKDg4BCdsjW8EnT69eqdYGmRpJwiPVYNrCaW3g==",
+      "license": "MIT",
+      "engines": {
+        "node": ">= 0.4"
+      }
+    },
+    "node_modules/es-errors": {
+      "version": "1.3.0",
+      "resolved": "https://registry.npmjs.org/es-errors/-/es-errors-1.3.0.tgz",
+      "integrity": "sha512-Zf5H2Kxt2xjTvbJvP2ZWLEICxA6j+hAmMzIlypy4xcBg1vKVnx89Wy0GbS+kf5cwCVFFzdCFh2XSCFNULS6csw==",
+      "license": "MIT",
+      "engines": {
+        "node": ">= 0.4"
+      }
+    },
+    "node_modules/escape-string-regexp": {
+      "version": "4.0.0",
+      "resolved": "https://registry.npmjs.org/escape-string-regexp/-/escape-string-regexp-4.0.0.tgz",
+      "integrity": "sha512-TtpcNJ3XAzx3Gq8sWRzJaVajRs0uVxA2YAkdb1jm2YkPz4G6egUFAyA3n5vtEIZefPk5Wa4UXbKuS5fKkJWdgA==",
+      "license": "MIT",
+      "engines": {
+        "node": ">=10"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/sindresorhus"
+      }
+    },
+    "node_modules/global-agent": {
+      "version": "4.1.8",
+      "resolved": "https://registry.npmjs.org/global-agent/-/global-agent-4.1.8.tgz",
+      "integrity": "sha512-w0d9uka6hldJV85fYj/FsKNsGoUNQzJiWdUxWYYbIlHZVoZEhybFJO4XlkJ6uhAG2qytMfNOyLhN8zQxXYjfjg==",
+      "license": "BSD-3-Clause",
+      "dependencies": {
+        "globalthis": "^1.0.2",
+        "matcher": "^4.0.0",
+        "semver": "^7.3.5",
+        "serialize-error": "^8.1.0"
+      },
+      "engines": {
+        "node": ">=10.0"
+      }
+    },
+    "node_modules/globalthis": {
+      "version": "1.0.4",
+      "resolved": "https://registry.npmjs.org/globalthis/-/globalthis-1.0.4.tgz",
+      "integrity": "sha512-DpLKbNU4WylpxJykQujfCcwYWiV/Jhm50Goo0wrVILAv5jOr9d+H+UR3PhSCD2rCCEIg0uc+G+muBTwD54JhDQ==",
+      "license": "MIT",
+      "dependencies": {
+        "define-properties": "^1.2.1",
+        "gopd": "^1.0.1"
+      },
+      "engines": {
+        "node": ">= 0.4"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/ljharb"
+      }
+    },
+    "node_modules/gopd": {
+      "version": "1.2.0",
+      "resolved": "https://registry.npmjs.org/gopd/-/gopd-1.2.0.tgz",
+      "integrity": "sha512-ZUKRh6/kUFoAiTAtTYPZJ3hw9wNxx+BIBOijnlG9PnrJsCcSjs1wyyD6vJpaYtgnzDrKYRSqf3OO6Rfa93xsRg==",
+      "license": "MIT",
+      "engines": {
+        "node": ">= 0.4"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/ljharb"
+      }
+    },
+    "node_modules/has-property-descriptors": {
+      "version": "1.0.2",
+      "resolved": "https://registry.npmjs.org/has-property-descriptors/-/has-property-descriptors-1.0.2.tgz",
+      "integrity": "sha512-55JNKuIW+vq4Ke1BjOTjM2YctQIvCT7GFzHwmfZPGo5wnrgkid0YQtnAleFSqumZm4az3n2BS+erby5ipJdgrg==",
+      "license": "MIT",
+      "dependencies": {
+        "es-define-property": "^1.0.0"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/ljharb"
+      }
+    },
+    "node_modules/matcher": {
+      "version": "4.0.0",
+      "resolved": "https://registry.npmjs.org/matcher/-/matcher-4.0.0.tgz",
+      "integrity": "sha512-S6x5wmcDmsDRRU/c2dkccDwQPXoFczc5+HpQ2lON8pnvHlnvHAHj5WlLVvw6n6vNyHuVugYrFohYxbS+pvFpKQ==",
+      "license": "MIT",
+      "dependencies": {
+        "escape-string-regexp": "^4.0.0"
+      },
+      "engines": {
+        "node": ">=10"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/sindresorhus"
+      }
+    },
+    "node_modules/object-keys": {
+      "version": "1.1.1",
+      "resolved": "https://registry.npmjs.org/object-keys/-/object-keys-1.1.1.tgz",
+      "integrity": "sha512-NuAESUOUMrlIXOfHKzD6bpPu3tYt3xvjNdRIQ+FeT0lNb4K8WR70CaDxhuNguS2XG+GjkyMwOzsN5ZktImfhLA==",
+      "license": "MIT",
+      "engines": {
+        "node": ">= 0.4"
+      }
+    },
+    "node_modules/onnxruntime-common": {
+      "version": "1.31.1",
+      "resolved": "https://registry.npmjs.org/onnxruntime-common/-/onnxruntime-common-1.31.1.tgz",
+      "integrity": "sha512-F+nnYNiQtmNJ95V6R/isBJqiVpdANCrsMEg1OaF+Bkbl3GAtzWLR7Ng17Ld0QtYtYJyotOHPJzOQn1Y6PLZjpg==",
+      "license": "MIT"
+    },
+    "node_modules/onnxruntime-node": {
+      "version": "1.31.1",
+      "resolved": "https://registry.npmjs.org/onnxruntime-node/-/onnxruntime-node-1.31.1.tgz",
+      "integrity": "sha512-ijnSghbDHVWaQ2nDPmVccPlCHI8kH1Mx1aJ4a/qzRP16bBcVs4E3EqZQKZCkhWnbqN1tuQWxagimFtDpbPYYQw==",
+      "hasInstallScript": true,
+      "license": "MIT",
+      "os": [
+        "win32",
+        "darwin",
+        "linux"
+      ],
+      "dependencies": {
+        "adm-zip": "^0.6.0",
+        "global-agent": "^4.1.3",
+        "onnxruntime-common": "1.31.1"
+      }
+    },
+    "node_modules/semver": {
+      "version": "7.8.6",
+      "resolved": "https://registry.npmjs.org/semver/-/semver-7.8.6.tgz",
+      "integrity": "sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==",
+      "license": "ISC",
+      "bin": {
+        "semver": "bin/semver.js"
+      },
+      "engines": {
+        "node": ">=10"
+      }
+    },
+    "node_modules/serialize-error": {
+      "version": "8.1.0",
+      "resolved": "https://registry.npmjs.org/serialize-error/-/serialize-error-8.1.0.tgz",
+      "integrity": "sha512-3NnuWfM6vBYoy5gZFvHiYsVbafvI9vZv/+jlIigFn4oP4zjNPK3LhcY0xSCgeb1a5L8jO71Mit9LlNoi2UfDDQ==",
+      "license": "MIT",
+      "dependencies": {
+        "type-fest": "^0.20.2"
+      },
+      "engines": {
+        "node": ">=10"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/sindresorhus"
+      }
+    },
+    "node_modules/type-fest": {
+      "version": "0.20.2",
+      "resolved": "https://registry.npmjs.org/type-fest/-/type-fest-0.20.2.tgz",
+      "integrity": "sha512-Ne+eE4r0/iWnpAxD852z3A+N0Bt5RN//NjJwRd2VFHEmrywxf5vsZlh4R6lixl6B+wz/8d+maTSAkN1FIkI3LQ==",
+      "license": "(MIT OR CC0-1.0)",
+      "engines": {
+        "node": ">=10"
+      },
+      "funding": {
+        "url": "https://github.com/sponsors/sindresorhus"
+      }
+    }
+  }
+}
+'''
+run       = ["node", "server.mjs"]
+listen    = "127.0.0.1:41733"
+health    = "/health"
+env       = { LAYA_PORT = "41733", LAYA_IDLE_SECS = "1800", ONNXRUNTIME_NODE_INSTALL = "skip" }
+
+[dependency.laya.files]
+"server.mjs" = '''
+import { createHash } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
+import { copyFile, link, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { Laya, defaultCacheDir } from "@receptron/laya";
+
+const REPO = "receptron/laya-onnx";
+const REVISION = "d42786bdff8a7550316339c5fbf8f46caa83ea1b";
+const BUNDLE = {
+  "laya.onnx": "a874eb254b58b0fcb1e7ad56fbb188c29d64e08c9a46b689433e1f52c66dba1e",
+  "laya.onnx.data": "487746363a8da57bcadb4345352997d22a0fb90d70aa22c6856668d023242aba",
+  "laya_config.json": "c4fab3dd16b6ffdb432ae99334c77fca31e1b4beb0b81be76ca45f707709706a",
+  "tokenizer/tokenizer.json": "6c8aaa9a542084f2457eab775d4eeb51f92a70c0fd9de28d5edb0ddec3c08d30",
+  "tokenizer/tokenizer_config.json": "50044de60daaa73df97d262e15a40d4faf0160e7d742df64b377877a1320dd12",
+};
+
+const PORT = Number(process.env.LAYA_PORT ?? 41733);
+const HOST = process.env.LAYA_HOST ?? "127.0.0.1";
+const IDLE_SECS = Number(process.env.LAYA_IDLE_SECS ?? 1800);
+const state = { phase: "loading", file: "", received: 0, total: 0 };
+let laya = null;
+let lastUse = Date.now();
+let logged = { file: "", pct: -10 };
+
+const server = createServer((req, res) => {
+  if (req.method === "GET" && req.url === "/health") {
+    if (laya) return res.end("ok");
+    const pct = state.total ? Math.floor((state.received / state.total) * 100) : 0;
+    res.statusCode = 503;
+    if (state.phase === "downloading") return res.end(`downloading ${state.file} ${pct}%`);
+    return res.end(state.phase === "checking" ? "checking the model files" : "loading the model");
+  }
+  if (req.method !== "POST" || !req.url.startsWith("/v1/systemone")) {
+    res.statusCode = 404;
+    return res.end();
+  }
+  if (!laya) {
+    res.statusCode = 503;
+    return res.end(JSON.stringify({ error: "loading" }));
+  }
+  lastUse = Date.now();
+  let body = "";
+  req.setEncoding("utf8");
+  req.on("data", (c) => { body += c; if (body.length > 1_000_000) req.destroy(); });
+  req.on("end", async () => {
+    try {
+      const { state: input, questions } = JSON.parse(body);
+      const t0 = Date.now();
+      const result = await laya.systemOne(input ?? "", questions ?? {});
+      const answers = {};
+      for (const [name, a] of Object.entries(result.answers)) {
+        if (a.type === "score") {
+          const levels = Object.keys(a.probabilities ?? {}).length;
+          answers[name] = { ...a, score: levels > 1 ? a.score / (levels - 1) : a.score };
+        } else answers[name] = a;
+      }
+      console.log(`laya: verdict ${Date.now() - t0}ms chars=${(input ?? "").length}`);
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ model: result.model, answers, usage: result.usage }));
+    } catch (e) {
+      console.error("laya: request failed", e);
+      res.statusCode = 400;
+      res.end(JSON.stringify({ error: "Bad request" }));
+    }
+  });
+});
+server.on("error", (e) => {
+  console.error(`laya: cannot listen on ${HOST}:${PORT}: ${e.message}`);
+  process.exit(1);
+});
+server.listen(PORT, HOST, () => console.log(`laya: listening on ${HOST}:${PORT}/v1/systemone`));
+
+function progress(file, received, total) {
+  state.phase = "downloading";
+  state.file = file;
+  state.received = received;
+  state.total = total;
+  const pct = total ? Math.floor((received / total) * 100) : 0;
+  if (file !== logged.file || pct >= logged.pct + 10) {
+    logged = { file, pct };
+    console.log(`laya: downloading ${file} ${pct}%`);
+  }
+}
+
+async function sha256Of(file) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+async function matches(file, expected) {
+  return (await stat(file).catch(() => null)) !== null && (await sha256Of(file)) === expected;
+}
+
+async function download(name, dest, expected) {
+  const url = `https://huggingface.co/${REPO}/resolve/${REVISION}/${name}`;
+  const res = await fetch(url, { redirect: "follow" });
+  if (!res.ok || !res.body) throw new Error(`failed to download ${url}: ${res.status} ${res.statusText}`);
+  const total = Number(res.headers.get("content-length"));
+  const tmp = `${dest}.part-${process.pid}`;
+  const hash = createHash("sha256");
+  let received = 0;
+  const body = Readable.fromWeb(res.body);
+  body.on("data", (chunk) => {
+    hash.update(chunk);
+    received += chunk.length;
+    progress(name, received, Number.isFinite(total) ? total : 0);
+  });
+  try {
+    await pipeline(body, createWriteStream(tmp));
+  } catch (e) {
+    await unlink(tmp).catch(() => undefined);
+    throw e;
+  }
+  const got = hash.digest("hex");
+  if (got !== expected) {
+    await unlink(tmp).catch(() => undefined);
+    throw new Error(`${name} does not match its pinned sha256 (expected ${expected}, got ${got})`);
+  }
+  await rename(tmp, dest);
+}
+
+async function pinnedBundle() {
+  const root = path.join(defaultCacheDir(), REPO.replace("/", "--"));
+  const dir = path.join(root, REVISION);
+  const record = path.join(dir, ".rtk-checked.json");
+  const checked = JSON.parse(await readFile(record, "utf8").catch(() => "{}"));
+  const known = (info) => `${info.size}:${info.mtimeMs}`;
+  state.phase = "checking";
+  for (const [name, expected] of Object.entries(BUNDLE)) {
+    const dest = path.join(dir, name);
+    await mkdir(path.dirname(dest), { recursive: true });
+    const info = await stat(dest).catch(() => null);
+    if (info && checked[name] === known(info)) continue;
+    if (info && (await sha256Of(dest)) === expected) {
+      checked[name] = known(info);
+      continue;
+    }
+    if (info) await unlink(dest);
+    const earlier = path.join(root, "main", name);
+    if (await matches(earlier, expected)) {
+      await link(earlier, dest).catch(() => copyFile(earlier, dest));
+    } else {
+      await download(name, dest, expected);
+    }
+    checked[name] = known(await stat(dest));
+  }
+  await writeFile(record, JSON.stringify(checked));
+  state.phase = "loading";
+  return dir;
+}
+
+try {
+  laya = await Laya.load({ modelDir: await pinnedBundle() });
+} catch (e) {
+  console.error("laya: model failed to load", e);
+  process.exit(1);
+}
+state.phase = "ready";
+lastUse = Date.now();
+console.log("laya: model warm");
+
+if (IDLE_SECS > 0) {
+  setInterval(() => {
+    if (Date.now() - lastUse > IDLE_SECS * 1000) {
+      console.log(`laya: idle ${IDLE_SECS}s, exiting`);
+      process.exit(0);
+    }
+  }, 60000).unref();
+}
+'''
 
 # The WORKERS: where `action = "route"` sends the work.
 [upstream.haiku]

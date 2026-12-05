@@ -5,7 +5,7 @@ use super::*;
 use crate::core::user_dirs;
 use crate::hooks::constants::{
     CLAUDE_DIR, CLAUDE_HOOK_COMMAND, CURSOR_DIR, HOOKS_SUBDIR, POST_TOOL_USE_KEY, PRE_TOOL_USE_KEY,
-    REWRITE_HOOK_FILE, SESSION_START_KEY, SETTINGS_JSON,
+    REWRITE_HOOK_FILE, SESSION_START_KEY, SETTINGS_JSON, SUBAGENT_STOP_KEY,
 };
 
 /// Legacy mode (--claude-md): inject the full RTK_INSTRUCTIONS block into CLAUDE.md.
@@ -131,7 +131,12 @@ fn patch_claude_md(path: &Path, ctx: InitContext) -> Result<bool> {
 
 pub(super) fn remove_hook_from_json(root: &mut serde_json::Value) -> bool {
     let mut modified = false;
-    for event_key in [PRE_TOOL_USE_KEY, POST_TOOL_USE_KEY, SESSION_START_KEY] {
+    for event_key in [
+        PRE_TOOL_USE_KEY,
+        POST_TOOL_USE_KEY,
+        SESSION_START_KEY,
+        SUBAGENT_STOP_KEY,
+    ] {
         if !remove_hook_entries(root, event_key, HookEntries::Grouped, |hook| {
             is_command_hook(hook, |cmd| {
                 is_claude_hook_command(cmd) || is_legacy_rewrite_hook(cmd)
@@ -168,11 +173,18 @@ pub(super) fn remove_hook_from_json(root: &mut serde_json::Value) -> bool {
 /// Claude Code request to a daemon that uninstall no longer starts (#4604). A
 /// base URL aimed anywhere else belongs to the user and is kept.
 pub(super) fn remove_proxy_env_from_json(root: &mut serde_json::Value) -> bool {
-    let rtk_url = format!("http://{}", crate::llm_proxy::DEFAULT_BIND);
+    let rtk_urls = [
+        format!("http://{}", crate::llm_proxy::DEFAULT_BIND),
+        format!("http://{}", crate::llm_proxy::daemon_bind()),
+    ];
     let Some(env) = root.get_mut("env").and_then(|e| e.as_object_mut()) else {
         return false;
     };
-    if env.get("ANTHROPIC_BASE_URL").and_then(|v| v.as_str()) != Some(rtk_url.as_str()) {
+    let ours = env
+        .get("ANTHROPIC_BASE_URL")
+        .and_then(|v| v.as_str())
+        .is_some_and(|url| rtk_urls.iter().any(|rtk| rtk == url));
+    if !ours {
         return false;
     }
     env.remove("ANTHROPIC_BASE_URL");
@@ -366,9 +378,7 @@ fn patch_settings_json_command(
                 }
             }
         }
-        PatchMode::Auto => {
-            // Proceed without prompting
-        }
+        PatchMode::Auto | PatchMode::Picked => {}
     }
 
     for (event_key, matcher) in &missing {
@@ -467,13 +477,33 @@ pub(super) fn claude_events_of(
             rtk_engine::block::Event::AfterTool => POST_TOOL_USE_KEY,
             rtk_engine::block::Event::Request => continue,
         };
-        let subjects = loaded.resolved.subjects_used(site, event);
+        let mut subjects = loaded.resolved.subjects_used(site, event);
+        if key == POST_TOOL_USE_KEY
+            && crate::core::delegation::routes_to_subagents(&loaded.resolved)
+        {
+            subjects.extend(SUBAGENT_READS);
+        }
         if let Some(matcher) = crate::hooks::constants::claude_matcher(&subjects) {
             out.push((key, matcher));
         }
     }
+    if crate::core::delegation::routes_to_subagents(&loaded.resolved) {
+        if !out.iter().any(|(key, _)| *key == POST_TOOL_USE_KEY)
+            && let Some(matcher) = crate::hooks::constants::claude_matcher(&SUBAGENT_READS)
+        {
+            out.push((POST_TOOL_USE_KEY, matcher));
+        }
+        out.push((SUBAGENT_STOP_KEY, String::new()));
+    }
     out
 }
+
+#[cfg(feature = "engine")]
+const SUBAGENT_READS: [rtk_engine::block::Subject; 3] = [
+    rtk_engine::block::Subject::Shell,
+    rtk_engine::block::Subject::Read,
+    rtk_engine::block::Subject::Search,
+];
 
 #[cfg(feature = "engine")]
 pub(super) fn required_claude_events_scoped(
@@ -506,6 +536,9 @@ pub(super) fn refresh_hook_matcher(
     event_key: &str,
     matcher: &str,
 ) -> bool {
+    if matcher.is_empty() {
+        return false;
+    }
     let entries = match root
         .get_mut("hooks")
         .and_then(|h| h.get_mut(event_key))
@@ -670,29 +703,6 @@ pub(super) fn run_default_mode(
     // 3. Patch CLAUDE.md (add @RTK.md, migrate if needed)
     let migrated = patch_claude_md(&claude_md_path, ctx)?;
 
-    // 4. Print success message (skip in dry-run)
-    if !dry_run {
-        println!("\nRTK hook registered (global).\n");
-        println!("  Command:   {}", CLAUDE_HOOK_COMMAND);
-        println!(
-            "  RTK.md:    {} (awareness: {})",
-            rtk_md_path.display(),
-            ctx.awareness
-        );
-        if let Some(path) = opencode_plugin {
-            println!("  OpenCode:  {}", path.display());
-        }
-        println!("  CLAUDE.md: @RTK.md reference added");
-
-        if migrated {
-            println!("\n  [ok] Migrated: removed 137-line RTK block from CLAUDE.md");
-            println!(
-                "              replaced with @RTK.md (awareness: {})",
-                ctx.awareness
-            );
-        }
-    }
-
     // 5. Patch settings.json with binary command — global registration from
     // the user pipeline; a project pipeline's extra events go into the
     // project's own .claude/settings.json, tied to the directory they came from.
@@ -734,6 +744,25 @@ pub(super) fn run_default_mode(
                 // Cannot happen outside dry_run
             }
         }
+        print_registration_header(patch_result, "global");
+        println!("  Command:   {}", CLAUDE_HOOK_COMMAND);
+        println!(
+            "  RTK.md:    {} (awareness: {})",
+            rtk_md_path.display(),
+            ctx.awareness
+        );
+        if let Some(path) = opencode_plugin {
+            println!("  OpenCode:  {}", path.display());
+        }
+        println!("  CLAUDE.md: @RTK.md reference added");
+
+        if migrated {
+            println!("\n  [ok] Migrated: removed 137-line RTK block from CLAUDE.md");
+            println!(
+                "              replaced with @RTK.md (awareness: {})",
+                ctx.awareness
+            );
+        }
     }
 
     // 6. Generate user-global filters template (~/.config/rtk/filters.toml)
@@ -748,9 +777,6 @@ pub(super) fn run_default_mode(
         {
             if let Err(e) = offer_proxy_onramp(&claude_dir.join(SETTINGS_JSON), patch_mode, ctx) {
                 eprintln!("  [warn] proxy on-ramp skipped: {e}");
-            }
-            if let Err(e) = offer_delegation_onramp(patch_mode, ctx) {
-                eprintln!("  [warn] delegation on-ramp skipped: {e}");
             }
         }
     }
@@ -906,17 +932,6 @@ pub(super) fn run_hook_only_mode(
     // Migrate old hook script if present
     migrate_old_hook_script(ctx);
 
-    if !dry_run {
-        println!("\nRTK hook registered (hook-only mode).\n");
-        println!("  Command: {}", CLAUDE_HOOK_COMMAND);
-        if let Some(path) = opencode_plugin {
-            println!("  OpenCode: {}", path.display());
-        }
-        println!(
-            "  Note: No RTK.md created. Claude won't know about meta commands (gain, discover, bypass)."
-        );
-    }
-
     // Patch settings.json with binary command (scope-matched, as above).
     let patch_result = patch_settings_json_command(
         CLAUDE_HOOK_COMMAND,
@@ -956,6 +971,14 @@ pub(super) fn run_hook_only_mode(
                 // Cannot happen outside dry_run
             }
         }
+        print_registration_header(patch_result, "hook-only mode");
+        println!("  Command: {}", CLAUDE_HOOK_COMMAND);
+        if let Some(path) = opencode_plugin {
+            println!("  OpenCode: {}", path.display());
+        }
+        println!(
+            "  Note: No RTK.md created. Claude won't know about meta commands (gain, discover, bypass)."
+        );
     }
 
     if !dry_run {
@@ -963,6 +986,17 @@ pub(super) fn run_hook_only_mode(
     }
 
     Ok(())
+}
+
+fn print_registration_header(result: PatchResult, scope: &str) {
+    if matches!(result, PatchResult::Patched | PatchResult::AlreadyPresent) {
+        println!("\nRTK hook registered ({scope}).\n");
+    } else {
+        println!(
+            "\nRTK hook NOT registered ({scope}): Claude Code rewrites no command until the hook is in settings.json."
+        );
+        println!("  Add it as shown above, or run: rtk init -g --auto-patch\n");
+    }
 }
 
 /// Detailed hook status for Claude Code (used by `rtk discover` and warning coordinator).
@@ -1450,6 +1484,48 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "engine")]
+    #[test]
+    fn a_routing_pipeline_registers_subagent_stop_and_subagent_reads() {
+        let routing = crate::core::pipeline_config::load_candidate(
+            "schema_version = 1\n[pipeline]\nname = \"p\"\nextends = [\"rtk:default\"]\n[task.t]\nkind = \"digest\"\nupstream = \"u\"\n[upstream.u]\nprovider = \"anthropic\"\nmodel = \"m\"\n[[hook.before_tool.shell]]\nname = \"delegate\"\naction = \"route\"\ntask = \"t\"\n",
+            "p",
+        );
+        let events = claude_events_of(&routing);
+        assert!(
+            events.contains(&(SUBAGENT_STOP_KEY, String::new())),
+            "{events:?}"
+        );
+        let post = events
+            .iter()
+            .find(|(k, _)| *k == POST_TOOL_USE_KEY)
+            .map(|(_, m)| m.clone())
+            .expect("PostToolUse");
+        for tool in ["Bash", "Read", "Grep", "Glob"] {
+            assert!(post.split('|').any(|t| t == tool), "{post}");
+        }
+        let default = crate::core::pipeline_config::load_candidate(
+            "schema_version = 1\n[pipeline]\nname = \"d\"\nextends = [\"rtk:default\"]\n",
+            "d",
+        );
+        assert_eq!(
+            claude_events_of(&default),
+            vec![(PRE_TOOL_USE_KEY, "Bash".to_string())]
+        );
+    }
+
+    #[test]
+    fn subagent_stop_is_written_without_a_matcher_and_removed_on_uninstall() {
+        let mut root = serde_json::json!({});
+        super::super::insert_hook_entry(&mut root, SUBAGENT_STOP_KEY, "", CLAUDE_HOOK_COMMAND)
+            .expect("insert");
+        let entry = &root["hooks"][SUBAGENT_STOP_KEY][0];
+        assert!(entry.get("matcher").is_none(), "{entry}");
+        assert!(!refresh_hook_matcher(&mut root, SUBAGENT_STOP_KEY, ""));
+        assert!(remove_hook_from_json(&mut root));
+        assert!(root["hooks"].get(SUBAGENT_STOP_KEY).is_none(), "{root}");
+    }
+
     #[test]
     fn test_remove_hook_from_json_absolute_new_command() {
         let mut json_content = serde_json::json!({
@@ -1636,6 +1712,20 @@ mod tests {
                 Some("kept")
             );
             assert_eq!(root.get("hooks"), None, "{root}");
+        });
+    }
+
+    #[test]
+    fn uninstall_takes_back_a_base_url_at_a_moved_daemon_and_keeps_others() {
+        crate::core::user_env::with_vars(&[("RTK_PROXY_BIND", Some("127.0.0.1:8580"))], || {
+            for (url, removed) in [
+                ("http://127.0.0.1:8580", true),
+                ("http://127.0.0.1:8080", true),
+                ("http://127.0.0.1:9999", false),
+            ] {
+                let mut root = serde_json::json!({ "env": { "ANTHROPIC_BASE_URL": url } });
+                assert_eq!(remove_proxy_env_from_json(&mut root), removed, "{url}");
+            }
         });
     }
 
@@ -2062,6 +2152,8 @@ mod tests {
 
     #[test]
     fn test_global_uninstall_removes_artifacts() {
+        #[cfg(feature = "engine")]
+        let _deps = crate::core::deps::test_root_lock();
         let tmp = test_isolation::tempdir();
         with_claude_dir_override(&tmp, |claude_dir| {
             run_default_mode(true, PatchMode::Auto, None, InitContext::default()).unwrap();
@@ -2214,6 +2306,8 @@ mod tests {
 
     #[test]
     fn test_uninstall_dry_run_preserves_artifacts() {
+        #[cfg(feature = "engine")]
+        let _deps = crate::core::deps::test_root_lock();
         let tmp = test_isolation::tempdir();
         with_claude_dir_override(&tmp, |claude_dir| {
             // Stage a real install first
@@ -2772,7 +2866,7 @@ mod tests {
                 remove_settings_entries(InitContext::default()).expect("remove settings"),
                 SettingsRemoval {
                     hook: true,
-                    proxy_base_url: false,
+                    proxy_base_url: false
                 }
             );
 
