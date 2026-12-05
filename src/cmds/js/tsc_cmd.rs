@@ -7,7 +7,7 @@ use crate::core::runner;
 use crate::core::shell::display_args;
 use crate::core::truncate::{CAP_WARNINGS, reduced};
 use crate::core::user_dirs;
-use crate::core::utils::{MissingTool, exec_runner, strip_ansi, tool_exec, tool_exists, truncate};
+use crate::core::utils::{MissingTool, exec_runner, strip_ansi, tool_exec, tool_exists};
 use anyhow::Result;
 use regex::Regex;
 use std::borrow::Cow;
@@ -35,11 +35,12 @@ static TSC_GLOBAL_ERROR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(error|warning)\s+(TS\d+):\s+(.+)$").unwrap());
 
 /// npm/pnpm lifecycle header: `> @scope/pkg@1.0.0 typecheck /abs/path/to/pkg`
+/// (the second group is the script directory).
 static LIFECYCLE_HEADER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^>\s+\S+@\S+\s+\S+(?:\s+(.+))?$").unwrap());
+    LazyLock::new(|| Regex::new(r"^>\s+\S+@\S+\s+(\S+)(?:\s+(.+))?$").unwrap());
 /// pnpm recursive start banner: `packages/api typecheck$ tsc --noEmit`
 static PNPM_WORKSPACE_START: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^([A-Za-z0-9_./@-]+)\s+(?:typecheck|check-types|tsc|check)\$\s+.+$").unwrap()
+    Regex::new(r"^([A-Za-z0-9_./@-]+)\s+(?:typecheck|check-types|tsc|check)\$\s+(.+)$").unwrap()
 });
 /// pnpm recursive stream prefix: `apps/web typecheck: src/index.ts(1,1): error TS...`
 static PNPM_WORKSPACE_STREAM: LazyLock<Regex> = LazyLock::new(|| {
@@ -105,8 +106,37 @@ fn parse_diagnostic(line: &str) -> Option<Diagnostic<'_>> {
     })
 }
 
+/// Script names that run a TypeScript check. Used only when npm/pnpm prints the
+/// lifecycle header without echoing the command it runs.
+const TSC_SCRIPT_NAMES: &[&str] = &["typecheck", "type-check", "check-types", "tsc", "check"];
+
+/// True when `token` names a tsc-family compiler (`tsc`, `vue-tsc`,
+/// `node_modules/.bin/tsc`, `.../vue-tsc.js`). Checkers with their own output
+/// format (`pyright`, `eslint`, codegen wrappers) do not qualify.
+fn is_tsc_binary(token: &str) -> bool {
+    let base = token
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(token);
+    let stem = base.split('.').next().unwrap_or(base);
+    matches!(stem, "tsc" | "tsgo" | "tsc-watch") || stem.ends_with("-tsc")
+}
+
+/// True when a script command (`tsc --noEmit`, `npx tsc -p .`,
+/// `node ./node_modules/vue-tsc/bin/vue-tsc.js`) runs a tsc-family compiler.
+fn is_tsc_script_command(command: &str) -> bool {
+    let command = command.trim().trim_start_matches('>').trim();
+    command.split_whitespace().any(is_tsc_binary)
+}
+
+/// True when the lifecycle header names a script that checks TypeScript.
+fn is_tsc_script_name(script: &str) -> bool {
+    TSC_SCRIPT_NAMES.contains(&script)
+}
+
 fn push_dump_line(summary: &mut String, line: &str) {
-    summary.push_str(&truncate(line, 120));
+    summary.push_str(line);
     summary.push('\n');
 }
 
@@ -287,7 +317,7 @@ fn collect_strip_roots(cwd: Option<&Path>, lines: &[String]) -> Vec<String> {
     for line in lines {
         let trimmed = line.trim();
         if let Some(caps) = LIFECYCLE_HEADER.captures(trimmed)
-            && let Some(dir_match) = caps.get(1)
+            && let Some(dir_match) = caps.get(2)
         {
             let norm = normalize_slashes(dir_match.as_str().trim());
             if !norm.is_empty() && norm != "/" && !lifecycle_dirs.contains(&norm) {
@@ -360,20 +390,34 @@ struct UnwrappedLine<'a> {
     is_boilerplate: bool,
     reset_active_pkg: bool,
     set_active_pkg: Option<&'a str>,
+    /// The banner names a script that runs a non-tsc checker, so the line is not
+    /// pnpm boilerplate and the output must not be described as TypeScript.
+    non_tsc_script: bool,
 }
 
 fn unwrap_workspace_line<'a>(line: &'a str, active_pkg: Option<&'a str>) -> UnwrappedLine<'a> {
     let trimmed = line.trim();
 
     if let Some(caps) = PNPM_WORKSPACE_START.captures(trimmed)
-        && let Some(pkg) = caps.get(1)
+        && let (Some(pkg), Some(command)) = (caps.get(1), caps.get(2))
     {
+        if !is_tsc_script_command(command.as_str()) {
+            return UnwrappedLine {
+                text: trimmed,
+                pkg: Some(pkg.as_str()),
+                is_boilerplate: false,
+                reset_active_pkg: false,
+                set_active_pkg: Some(pkg.as_str()),
+                non_tsc_script: true,
+            };
+        }
         return UnwrappedLine {
             text: "",
             pkg: None,
             is_boilerplate: true,
             reset_active_pkg: false,
             set_active_pkg: Some(pkg.as_str()),
+            non_tsc_script: false,
         };
     }
 
@@ -392,6 +436,7 @@ fn unwrap_workspace_line<'a>(line: &'a str, active_pkg: Option<&'a str>) -> Unwr
                 is_boilerplate: true,
                 reset_active_pkg: matches!(payload_trimmed, "Done" | "Failed"),
                 set_active_pkg: None,
+                non_tsc_script: false,
             };
         }
         return UnwrappedLine {
@@ -400,6 +445,7 @@ fn unwrap_workspace_line<'a>(line: &'a str, active_pkg: Option<&'a str>) -> Unwr
             is_boilerplate: false,
             reset_active_pkg: false,
             set_active_pkg: None,
+            non_tsc_script: false,
         };
     }
 
@@ -419,6 +465,7 @@ fn unwrap_workspace_line<'a>(line: &'a str, active_pkg: Option<&'a str>) -> Unwr
                 is_boilerplate: true,
                 reset_active_pkg: false,
                 set_active_pkg: None,
+                non_tsc_script: false,
             };
         }
         return UnwrappedLine {
@@ -427,6 +474,7 @@ fn unwrap_workspace_line<'a>(line: &'a str, active_pkg: Option<&'a str>) -> Unwr
             is_boilerplate: false,
             reset_active_pkg: false,
             set_active_pkg: None,
+            non_tsc_script: false,
         };
     }
 
@@ -440,6 +488,7 @@ fn unwrap_workspace_line<'a>(line: &'a str, active_pkg: Option<&'a str>) -> Unwr
             is_boilerplate: false,
             reset_active_pkg: false,
             set_active_pkg: None,
+            non_tsc_script: false,
         };
     }
 
@@ -450,6 +499,7 @@ fn unwrap_workspace_line<'a>(line: &'a str, active_pkg: Option<&'a str>) -> Unwr
             is_boilerplate: true,
             reset_active_pkg: true,
             set_active_pkg: None,
+            non_tsc_script: false,
         };
     }
 
@@ -459,6 +509,7 @@ fn unwrap_workspace_line<'a>(line: &'a str, active_pkg: Option<&'a str>) -> Unwr
         is_boilerplate: false,
         reset_active_pkg: false,
         set_active_pkg: None,
+        non_tsc_script: false,
     }
 }
 
@@ -472,19 +523,10 @@ fn is_pretty_or_verbose_followup(trimmed: &str) -> bool {
         || trimmed.ends_with(" is declared here.")
 }
 
-fn is_script_lifecycle_noise(trimmed: &str, after_lifecycle_header: &mut bool) -> bool {
-    if LIFECYCLE_HEADER.is_match(trimmed) {
-        *after_lifecycle_header = true;
-        return true;
-    }
-    if *after_lifecycle_header && trimmed.starts_with("> ") {
-        *after_lifecycle_header = false;
-        return true;
-    }
-    if !trimmed.is_empty() {
-        *after_lifecycle_header = false;
-    }
-
+/// pnpm/turbo footer noise that carries no diagnostic, plus watch-mode banners.
+/// Script lifecycle headers and their `> command` echoes are handled separately:
+/// only the ones that actually run a tsc-family compiler are noise.
+fn is_pnpm_footer_noise(trimmed: &str) -> bool {
     (trimmed.starts_with("Scope: ") && trimmed.contains("workspace project"))
         || trimmed.starts_with("ELIFECYCLE")
         || trimmed.starts_with("Watching for file changes.")
@@ -549,11 +591,37 @@ fn format_unparsed_failure(raw: &str, exit_code: i32) -> String {
     summary
 }
 
+/// `Found 0 errors and 3 warnings.` reports warnings even though the error count
+/// is zero; that line is the run's result, not boilerplate.
+fn footer_reports_warnings(trimmed: &str) -> bool {
+    static FOOTER_WARNINGS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"and (\d+) warnings?").unwrap());
+    FOOTER_WARNINGS
+        .captures(trimmed)
+        .and_then(|caps| caps.get(1))
+        .is_some_and(|count| count.as_str() != "0")
+}
+
 struct ParsedTscOutput {
     errors: Vec<TsError>,
-    saw_zero_errors: bool,
     saw_boilerplate: bool,
     other_lines: Vec<String>,
+    /// Lines as printed (ANSI and pnpm frames already dropped).
+    raw_lines: Vec<String>,
+    /// A `typecheck` script that runs a checker RTK cannot interpret (pyright,
+    /// eslint, codegen, ...), so the run must not be described as TypeScript.
+    non_tsc_script: bool,
+}
+
+impl ParsedTscOutput {
+    /// The output of a non-tsc script, or `None` when there is nothing to show.
+    fn non_tsc_passthrough(&self) -> Option<String> {
+        if !self.non_tsc_script {
+            return None;
+        }
+        let joined = self.raw_lines.join("\n");
+        (!joined.trim().is_empty()).then_some(joined)
+    }
 }
 
 fn parse_tsc_stream(output: &str, cwd: Option<&Path>) -> ParsedTscOutput {
@@ -561,16 +629,16 @@ fn parse_tsc_stream(output: &str, cwd: Option<&Path>) -> ParsedTscOutput {
     let strip_roots = collect_strip_roots(cwd, &lines);
 
     let mut errors: Vec<TsError> = Vec::new();
-    let mut saw_zero_errors = false;
     let mut saw_boilerplate = false;
-    let mut after_lifecycle_header = false;
     let mut in_pretty_summary_table = false;
     let mut active_pkg: Option<&str> = None;
     let mut other_lines: Vec<String> = Vec::new();
+    let mut non_tsc_script = false;
 
     let mut i = 0;
     while i < lines.len() {
         let unwrapped = unwrap_workspace_line(&lines[i], active_pkg);
+        non_tsc_script |= unwrapped.non_tsc_script;
         if let Some(pkg) = unwrapped.set_active_pkg {
             active_pkg = Some(pkg);
         } else if unwrapped.reset_active_pkg {
@@ -591,6 +659,42 @@ fn parse_tsc_stream(output: &str, cwd: Option<&Path>) -> ParsedTscOutput {
             continue;
         }
 
+        // npm/pnpm lifecycle: `> pkg@version script /dir` followed by the echoed
+        // command. Both are boilerplate only when the command is a tsc-family
+        // compiler; a `typecheck` script that runs pyright/eslint keeps its own
+        // output, or RTK would report another tool's run as `No errors found`.
+        if let Some(caps) = LIFECYCLE_HEADER.captures(trimmed) {
+            let script = caps.get(1).map_or("", |value| value.as_str());
+            let mut next = i + 1;
+            while next < lines.len() && lines[next].trim().is_empty() {
+                next += 1;
+            }
+            let echo = lines
+                .get(next)
+                .map(|line| line.trim())
+                .filter(|line| line.starts_with("> "));
+            if let Some(echo) = echo {
+                if is_tsc_script_command(echo) {
+                    saw_boilerplate = true;
+                    i = next + 1;
+                    continue;
+                }
+                non_tsc_script = true;
+                other_lines.push(trimmed.to_string());
+                i += 1;
+                continue;
+            }
+            if is_tsc_script_name(script) {
+                saw_boilerplate = true;
+                i += 1;
+                continue;
+            }
+            non_tsc_script = true;
+            other_lines.push(trimmed.to_string());
+            i += 1;
+            continue;
+        }
+
         if in_pretty_summary_table {
             if PRETTY_NUMBERED_ROW.is_match(line) {
                 i += 1;
@@ -607,15 +711,16 @@ fn parse_tsc_stream(output: &str, cwd: Option<&Path>) -> ParsedTscOutput {
         }
 
         if TSC_FOUND_FOOTER.is_match(trimmed) {
-            if trimmed.starts_with("Found 0 errors") {
-                saw_zero_errors = true;
+            // `Found 0 errors and 3 warnings.` is the run's result, not noise.
+            if footer_reports_warnings(trimmed) {
+                other_lines.push(trimmed.to_string());
             }
             saw_boilerplate = true;
             i += 1;
             continue;
         }
 
-        if is_script_lifecycle_noise(trimmed, &mut after_lifecycle_header) {
+        if is_pnpm_footer_noise(trimmed) {
             saw_boilerplate = true;
             i += 1;
             continue;
@@ -638,6 +743,7 @@ fn parse_tsc_stream(output: &str, cwd: Option<&Path>) -> ParsedTscOutput {
             // comes from..."` lines.
             i += 1;
             let mut after_blank = false;
+            let mut skipping_related_span = false;
             while i < lines.len() {
                 let next_unwrapped = unwrap_workspace_line(&lines[i], active_pkg);
                 if next_unwrapped.is_boilerplate || next_unwrapped.pkg != unwrapped.pkg {
@@ -672,9 +778,16 @@ fn parse_tsc_stream(output: &str, cwd: Option<&Path>) -> ParsedTscOutput {
                 }
 
                 let indented = next.starts_with("  ") || next.starts_with('\t');
-                if indented && is_pretty_or_verbose_followup(next_trimmed) {
-                    i += 1;
-                    continue;
+                if indented {
+                    // A related-span pointer opens a block whose source lines and
+                    // `"The expected type comes from..."` tail are all noise.
+                    if PRETTY_RELATED_LOC.is_match(next_trimmed) {
+                        skipping_related_span = true;
+                    }
+                    if skipping_related_span || is_pretty_or_verbose_followup(next_trimmed) {
+                        i += 1;
+                        continue;
+                    }
                 }
                 if after_blank || !indented || parse_diagnostic(next).is_some() {
                     break;
@@ -701,9 +814,10 @@ fn parse_tsc_stream(output: &str, cwd: Option<&Path>) -> ParsedTscOutput {
 
     ParsedTscOutput {
         errors,
-        saw_zero_errors,
         saw_boilerplate,
         other_lines,
+        raw_lines: lines,
+        non_tsc_script,
     }
 }
 
@@ -752,9 +866,9 @@ fn render_grouped_errors(errors: &[TsError]) -> String {
     if !global_errors.is_empty() {
         result.push_str(&format!("global ({} errors)\n", global_errors.len()));
         for err in global_errors {
-            result.push_str(&format!("  {} {}\n", err.code, truncate(&err.message, 120)));
+            result.push_str(&format!("  {} {}\n", err.code, err.message));
             for ctx in &err.context_lines {
-                result.push_str(&format!("    {}\n", truncate(ctx, 120)));
+                result.push_str(&format!("    {}\n", ctx));
             }
         }
         result.push('\n');
@@ -773,10 +887,10 @@ fn render_grouped_errors(errors: &[TsError]) -> String {
                 "  L{}: {} {}\n",
                 err.line.unwrap_or(0),
                 err.code,
-                truncate(&err.message, 120)
+                err.message
             ));
             for ctx in &err.context_lines {
-                result.push_str(&format!("    {}\n", truncate(ctx, 120)));
+                result.push_str(&format!("    {}\n", ctx));
             }
         }
         result.push('\n');
@@ -793,6 +907,7 @@ pub(crate) fn filter_tsc_output_with_exit(raw: &str, exit_code: i32) -> String {
 
 fn filter_tsc_output_with_cwd_and_exit(raw: &str, cwd: Option<&Path>, exit_code: i32) -> String {
     let parsed = parse_tsc_stream(raw, cwd);
+
     if !parsed.errors.is_empty() {
         let mut result = render_grouped_errors(&parsed.errors);
         if !parsed.other_lines.is_empty() {
@@ -800,6 +915,13 @@ fn filter_tsc_output_with_cwd_and_exit(raw: &str, cwd: Option<&Path>, exit_code:
             result.push_str(&parsed.other_lines.join("\n"));
         }
         return result;
+    }
+
+    // `pnpm typecheck` may run pyright, eslint, or codegen under that script
+    // name. RTK cannot interpret their output, so it is shown as printed: a
+    // false `No errors found` is worse than the lines the script emitted.
+    if let Some(passthrough) = parsed.non_tsc_passthrough() {
+        return passthrough;
     }
 
     if exit_code != 0 {
@@ -810,10 +932,9 @@ fn filter_tsc_output_with_cwd_and_exit(raw: &str, cwd: Option<&Path>, exit_code:
         return String::new();
     }
 
-    if parsed.saw_zero_errors || (parsed.saw_boilerplate && parsed.other_lines.is_empty()) {
-        return "TypeScript: No errors found".to_string();
-    }
-
+    // Exit 0 still reports warnings (`Found 0 errors and 3 warnings.`,
+    // `WARN ...`): those lines are the run's result, so they beat the clean
+    // summary tsc itself prints only when nothing else survived.
     if !parsed.other_lines.is_empty() {
         return parsed.other_lines.join("\n");
     }
@@ -825,12 +946,31 @@ fn filter_tsc_output_with_cwd_and_exit(raw: &str, cwd: Option<&Path>, exit_code:
 pub(crate) fn filter_tsc_output(output: &str) -> String {
     let cwd = user_dirs::working_dir();
     let parsed = parse_tsc_stream(output, cwd.as_deref());
+
     if !parsed.errors.is_empty() {
-        return render_grouped_errors(&parsed.errors);
+        let mut rendered = render_grouped_errors(&parsed.errors);
+        // No exit status here, so the surrounding lines (`sh: codegen: not
+        // found`, `ERR_PNPM_RECURSIVE_FAIL`, `Summary: 3 fails`) are the only
+        // failure context the user would otherwise lose.
+        for line in &parsed.other_lines {
+            rendered.push('\n');
+            rendered.push_str(line);
+        }
+        return rendered;
     }
-    if parsed.saw_zero_errors || parsed.saw_boilerplate {
+
+    if let Some(passthrough) = parsed.non_tsc_passthrough() {
+        return passthrough;
+    }
+
+    if !parsed.other_lines.is_empty() {
+        return parsed.other_lines.join("\n");
+    }
+
+    if parsed.saw_boilerplate {
         return "TypeScript: No errors found".to_string();
     }
+
     "TypeScript compilation completed".to_string()
 }
 
@@ -1213,7 +1353,10 @@ src/app.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.
     }
 
     #[test]
-    fn test_failed_unparsed_output_caps_line_width() {
+    fn test_failed_unparsed_output_keeps_full_lines() {
+        // With tee disabled these lines are the only surviving copy of the
+        // failure, so a width cut would destroy the cause (long option values,
+        // type names, nested error messages).
         let long_line = "z".repeat(300);
         let padding = "x".repeat(30);
         let mut input = format!("{long_line}\n");
@@ -1223,8 +1366,8 @@ src/app.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.
 
         let result = filter_tsc_output_with_exit(&input, 1);
         let emitted_long_line = result.lines().nth(1).expect("long line should be emitted");
-        assert!(emitted_long_line.chars().count() <= 120, "got: {result}");
-        assert!(emitted_long_line.ends_with("..."), "got: {result}");
+        assert_eq!(emitted_long_line, long_line, "got: {result}");
+        assert!(!emitted_long_line.ends_with("..."), "got: {result}");
     }
 
     #[test]
@@ -1279,5 +1422,113 @@ Use npm install typescript before using npx
         assert!(check(&["--listFilesOnly"]));
         assert!(check(&["--help"]));
         assert!(check(&["--version"]));
+    }
+
+    #[test]
+    fn test_non_tsc_script_is_passed_through_not_reported_clean() {
+        // `"typecheck": "pyright"`: the lifecycle header names the script, the
+        // echo names the checker. RTK cannot read pyright's output, and claiming
+        // "No errors found" for a clean run would hide the fact it never looked.
+        let raw =
+            "> app@1.0.0 typecheck /tmp/app\n> pyright\n0 errors, 0 warnings, 0 informations \n";
+        let out = filter_tsc_output_with_exit(raw, 0);
+        assert!(
+            out.contains("> app@1.0.0 typecheck /tmp/app"),
+            "got:\n{out}"
+        );
+        assert!(out.contains("> pyright"), "got:\n{out}");
+        assert!(out.contains("0 errors, 0 warnings"), "got:\n{out}");
+        assert!(!out.contains("No errors found"), "got:\n{out}");
+    }
+
+    #[test]
+    fn test_failing_non_tsc_script_keeps_full_diagnostics() {
+        let raw = include_str!("../../../tests/fixtures/pnpm_typecheck_pyright_raw.txt");
+        let out = filter_tsc_output_with_exit(raw, 1);
+
+        assert!(!out.contains("compiler exited"), "got:\n{out}");
+        assert!(!out.contains("No errors found"), "got:\n{out}");
+        // Every pyright line survives whole; the failure path used to cut at 120 chars.
+        for line in raw.lines().filter(|line| !line.trim().is_empty()) {
+            assert!(
+                out.contains(line.trim()),
+                "dropped or cut {line:?} in:\n{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ansi_non_tsc_diagnostic_is_not_mistaken_for_tsc() {
+        let raw = "> app@1.0.0 typecheck /tmp/app\n> pyright\n\x1b[31m/tmp/app/src/index.ts:4:18 - error: Argument of type \"str\" is not assignable to parameter \"count\" (reportArgumentType)\x1b[0m\n1 error, 0 warnings, 0 informations\n";
+        let out = filter_tsc_output_with_exit(raw, 1);
+
+        assert!(!out.contains("\x1b["), "got:\n{out}");
+        assert!(out.contains("reportArgumentType"), "got:\n{out}");
+        assert!(!out.contains("compiler exited"), "got:\n{out}");
+    }
+
+    #[test]
+    fn test_exit_zero_warning_footer_is_not_collapsed_to_clean() {
+        let out = filter_tsc_output_with_exit("Found 0 errors and 3 warnings.\n", 0);
+        assert!(out.contains("3 warnings"), "got:\n{out}");
+        assert!(!out.contains("No errors found"), "got:\n{out}");
+    }
+
+    #[test]
+    fn test_exit_zero_warn_lines_survive_the_clean_footer() {
+        let raw = "> @acme/web@1.2.0 typecheck /project/apps/web\n> tsc --noEmit\nFound 0 errors.\nWARN  deprecated glob@7.2.3: this library no longer supports\n";
+        let out = filter_tsc_output_with_exit(raw, 0);
+
+        assert!(out.contains("WARN  deprecated glob@7.2.3"), "got:\n{out}");
+        assert!(!out.contains("No errors found"), "got:\n{out}");
+    }
+
+    #[test]
+    fn test_pipe_filter_keeps_non_diagnostic_lines() {
+        let raw =
+            "> app@1.0.0 typecheck /tmp\n> tsc\nERR_PNPM_NO_SCRIPT  Missing script: typecheck\n";
+        let out = filter_tsc_output(raw);
+
+        assert!(out.contains("ERR_PNPM_NO_SCRIPT"), "got:\n{out}");
+        assert!(out.contains("Missing script: typecheck"), "got:\n{out}");
+        assert!(!out.contains("No errors found"), "got:\n{out}");
+    }
+
+    #[test]
+    fn test_pipe_filter_mixed_failure_keeps_surrounding_lines() {
+        let raw = include_str!("../../../tests/fixtures/pnpm_typecheck_mixed_failure_raw.txt");
+        let out = filter_tsc_output(raw);
+
+        assert!(
+            out.contains("TypeScript: 6 errors in 2 files"),
+            "got:\n{out}"
+        );
+        for line in [
+            "sh: 1: rtk-fixture-codegen: not found",
+            "ERR_PNPM_RECURSIVE_FAIL",
+            "Summary: 3 fails, 0 passes",
+        ] {
+            assert!(out.contains(line), "dropped {line:?} in:\n{out}");
+        }
+        // Pretty source frames must not come back through the pipe path.
+        assert!(
+            !out.contains("const workspaceTypecheckValue"),
+            "leaked pretty frame in:\n{out}"
+        );
+    }
+
+    #[test]
+    fn test_workspace_banner_script_command_selects_non_tsc() {
+        // `pnpm -r typecheck` prints `<pkg> typecheck$ <command>`: the banner
+        // itself says which checker runs, so pyright packages are not boilerplate.
+        let raw = "Scope: 2 of 2 workspace projects\npackages/api typecheck$ pyright\npackages/api typecheck: 0 errors, 0 warnings, 0 informations\n";
+        let out = filter_tsc_output_with_exit(raw, 0);
+
+        assert!(
+            out.contains("packages/api typecheck$ pyright"),
+            "got:\n{out}"
+        );
+        assert!(out.contains("0 errors, 0 warnings"), "got:\n{out}");
+        assert!(!out.contains("No errors found"), "got:\n{out}");
     }
 }

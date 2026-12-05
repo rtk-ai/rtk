@@ -1,0 +1,6 @@
+> app@1.0.0 typecheck /tmp/app
+> pyright
+/tmp/app/src/index.ts
+  /tmp/app/src/index.ts:4:18 - error: Argument of type "str" cannot be assigned to parameter "count" of type "int" in function "repeat" (reportArgumentType)
+  /tmp/app/src/index.ts:5:15 - error: Operator "+" not supported for types "int" and "str" (reportOperatorIssue)
+2 errors, 0 warnings, 0 informations

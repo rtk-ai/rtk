@@ -410,3 +410,45 @@ fn typecheck_keeps_short_mixed_output_on_guard_fallback() {
     assert_eq!(output.status.code(), Some(7));
     assert_eq!(text(&output.stdout), raw);
 }
+
+#[test]
+fn typecheck_non_tsc_script_keeps_its_output() {
+    // `"typecheck": "pyright"`: RTK cannot read pyright output, so the run is
+    // shown as printed instead of being summarised as TypeScript success.
+    let temp = tempfile::tempdir().expect("tempdir");
+    fake_pnpm(
+        temp.path(),
+        "echo '> app@1.0.0 typecheck /tmp/app'\n\
+         echo '> pyright'\n\
+         echo '0 errors, 0 warnings, 0 informations'\n\
+         exit 0",
+    );
+
+    let output = run_rtk(temp.path(), &["pnpm", "typecheck"]);
+    let stdout = text(&output.stdout);
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stdout.contains("> pyright"), "got: {stdout:?}");
+    assert!(stdout.contains("0 errors, 0 warnings"), "got: {stdout:?}");
+    assert!(!stdout.contains("TypeScript"), "got: {stdout:?}");
+}
+
+#[test]
+fn typecheck_restores_the_double_dash_before_script_args() {
+    // clap consumes the `--` separating `typecheck` from the script flags;
+    // without restoring it pnpm parses `--watch` itself, and the passthrough
+    // check in `run_typecheck` never sees the watch flag.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let argv_file = temp.path().join("argv.txt");
+    fake_pnpm(
+        temp.path(),
+        &format!("printf '%s\\n' \"$@\" > '{}'\nexit 0", argv_file.display()),
+    );
+
+    let output = run_rtk(temp.path(), &["pnpm", "typecheck", "--", "--watch"]);
+    let recorded = fs::read_to_string(&argv_file).expect("read argv");
+    let argv: Vec<&str> = recorded.lines().collect();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(argv, vec!["typecheck", "--", "--watch"]);
+}
