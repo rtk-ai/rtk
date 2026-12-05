@@ -1,0 +1,14 @@
+packages/billing/src/handlers/webhookProcessor.ts(10,9): error TS2322: Type 'string' is not assignable to type 'number'.
+packages/billing/src/handlers/webhookProcessor.ts(11,9): error TS2322: Type 'number' is not assignable to type 'string'.
+packages/billing/src/handlers/webhookProcessor.ts(12,9): error TS2322: Type 'string' is not assignable to type 'boolean'.
+packages/billing/src/handlers/webhookProcessor.ts(13,36): error TS2322: Type 'number' is not assignable to type 'string'.
+packages/billing/src/handlers/webhookProcessor.ts(13,46): error TS2322: Type 'string' is not assignable to type 'number'.
+packages/billing/src/handlers/webhookProcessor.ts(13,77): error TS2322: Type 'string' is not assignable to type 'boolean'.
+packages/billing/src/handlers/webhookProcessor.ts(14,70): error TS2339: Property 'signature' does not exist on type 'WebhookEvent'.
+packages/billing/src/services/invoiceGenerator.ts(9,9): error TS2322: Type 'string' is not assignable to type 'number'.
+packages/billing/src/services/invoiceGenerator.ts(10,9): error TS2322: Type 'string' is not assignable to type 'number'.
+packages/billing/src/services/invoiceGenerator.ts(11,9): error TS2322: Type 'string' is not assignable to type 'boolean'.
+packages/billing/src/services/invoiceGenerator.ts(12,9): error TS2322: Type 'number' is not assignable to type 'string'.
+packages/billing/src/services/invoiceGenerator.ts(13,9): error TS2322: Type 'null' is not assignable to type 'number'.
+packages/billing/src/services/invoiceGenerator.ts(14,9): error TS2322: Type 'boolean' is not assignable to type 'string'.
+packages/billing/src/services/invoiceGenerator.ts(15,15): error TS2339: Property 'unitprice' does not exist on type 'InvoiceLine'.

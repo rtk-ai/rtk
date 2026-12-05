@@ -63,6 +63,7 @@ listing into `head`, `tail`, or `cat`.
 | `jest` | Failures only |
 | `vitest` | Failures only |
 | `tsc` | Type errors grouped by file |
+| `pnpm typecheck` | Type errors grouped by file, script boilerplate stripped |
 | `eslint` | Violations grouped by rule |
 | `pnpm list` | Compact dependency tree |
 | `pnpm outdated` | Package + current + latest only |
