@@ -197,6 +197,7 @@ mod tests {
              exit 0\n\
              fi\n"
         );
+        let cursor_shell_guard = shell_guard.replace("\nexit 0\n", "\necho '{}'\nexit 0\n");
         let pi_guard = format!(
             "\nconst parsed = parseSemver(ver.stdout.replace(/^rtk\\s+/, \"\"))\n\
              if (parsed) {{\n\
@@ -214,7 +215,7 @@ mod tests {
         let version = regex::Regex::new(r"\d+\.\d+\.\d+").expect("valid version pattern");
         for (path, guards) in [
             ("hooks/claude/rtk-rewrite.sh", vec![&shell_guard]),
-            ("hooks/cursor/rtk-rewrite.sh", vec![&shell_guard]),
+            ("hooks/cursor/rtk-rewrite.sh", vec![&cursor_shell_guard]),
             ("hooks/pi/rtk.ts", vec![&pi_floor, &pi_guard]),
         ] {
             let hook = unindent(&read(path));
