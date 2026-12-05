@@ -1470,11 +1470,11 @@ mod tests {
         let (busy_tx, busy_rx) = mpsc::channel();
         let worker_cfg = cfg.clone();
         let worker = std::thread::spawn(move || {
-            with_open(&worker_cfg, |conn| {
-                conn.busy_handler(Some(observe_busy))?;
-                Ok(())
-            })
-            .unwrap();
+            with_open(&worker_cfg, |_| Ok(())).unwrap();
+            CONN_CACHE.with_borrow_mut(|cache| {
+                let (_, _, opened) = cache.as_mut().expect("worker connection cached");
+                opened.conn.busy_handler(Some(observe_busy)).unwrap();
+            });
             BUSY.with(|sender| *sender.borrow_mut() = Some(busy_tx));
             ready_tx.send(()).unwrap();
             start_rx.recv_timeout(Duration::from_secs(10)).unwrap();
