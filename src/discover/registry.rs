@@ -822,8 +822,8 @@ fn attached_unset_name(word: &str) -> &str {
 fn split_env_word(cmd: &str) -> Option<&str> {
     let trimmed = cmd.trim();
     // The gate takes a guess at its word as the word end, so that the command behind it is read.
-    let words: Vec<_> = env_words(trimmed).collect();
-    let first = words.first()?;
+    let mut words = env_words(trimmed);
+    let first = words.next()?;
     if !is_env_word(first.text) {
         return None;
     }
@@ -834,18 +834,15 @@ fn split_env_word(cmd: &str) -> Option<&str> {
         // command behind them. Unlike the rewrite, this reading may use a
         // guessed word end: a wrong extra reading can only make deny/ask
         // stricter, never allow more.
-        let mut index = 1;
-        while let Some(word) = words.get(index) {
+        while let Some(word) = words.next() {
             let resolved = resolve_word_text(word.text);
             if resolved == "-u" || resolved == "--unset" {
-                let Some(value) = words.get(index + 1) else {
+                let Some(value) = words.next() else {
                     break;
                 };
                 end = value.next;
-                index += 2;
             } else if is_attached_unset(&resolved) {
                 end = word.next;
-                index += 1;
             } else {
                 break;
             }
