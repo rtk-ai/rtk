@@ -11,10 +11,10 @@ use crate::core::stream::{
     exec_capture_unguarded,
 };
 use crate::core::tracking;
-use crate::core::utils::{ChildArgExt, resolved_command, strip_ansi};
+use crate::core::utils::{ChildArgExt, resolved_command, strip_ansi, tool_exists};
 use crate::core::{args_utils, config};
 use anyhow::{Context, Result};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::process::Command;
@@ -569,6 +569,7 @@ impl Engine {
 
 /// Runs the agent's exact engine + flags for the grouping path, appending only the
 /// parse aids (see `Engine::parse_flags`).
+///
 fn engine_capture<T: AsRef<str>>(
     engine: Engine,
     extra_args: &[T],
@@ -703,6 +704,129 @@ fn run_streaming_search(
         &result.filtered,
     );
     Ok(result.exit_code)
+}
+
+/// Pure-Rust walk+match used only when the requested engine's binary is missing
+/// from PATH entirely. Emits the exact `file\0line_number:content` shape
+/// `parse_match_line` expects (always the match separator `:`, never `-`), so
+/// the rest of `run()`'s grouping/truncation/display logic is untouched.
+///
+/// Native grep accepts literal patterns only: its BRE dialect differs from Rust regex.
+fn fallback_capture<T: AsRef<str>>(
+    engine: Engine,
+    extra_args: &[T],
+    patterns: &[String],
+    paths: &[String],
+) -> Result<CaptureResult> {
+    let mut case_insensitive = false;
+    let mut invert_match = false;
+    let mut recursive = engine == Engine::Rg;
+    let mut max_count = usize::MAX;
+    let mut args = extra_args.iter().map(AsRef::as_ref);
+    while let Some(arg) = args.next() {
+        match arg {
+            "-m" | "--max-count" => {
+                max_count = args.next().context("missing max-count")?.parse()?
+            }
+            _ if arg.starts_with("--max-count=") => max_count = arg[12..].parse()?,
+            "--ignore-case" => case_insensitive = true,
+            "--invert-match" => invert_match = true,
+            "--recursive" if engine == Engine::Grep => recursive = true,
+            "--line-number" | "--with-filename" => {}
+            short if short.starts_with('-') && !short.starts_with("--") => {
+                for c in short[1..].chars() {
+                    match c {
+                        'i' => case_insensitive = true,
+                        'v' => invert_match = true,
+                        'r' if engine == Engine::Grep => recursive = true,
+                        'n' | 'H' => {}
+                        _ => anyhow::bail!("unsupported native option: {arg}"),
+                    }
+                }
+            }
+            _ => anyhow::bail!("unsupported native option: {arg}"),
+        }
+    }
+    let mut alternatives = Vec::new();
+    for pattern in patterns {
+        anyhow::ensure!(!pattern.contains('\n'), "unsupported multiline pattern");
+        if engine == Engine::Grep {
+            anyhow::ensure!(
+                !pattern.contains(['\\', '[', '.', '*', '^', '$']),
+                "native grep supports literal patterns only"
+            );
+            alternatives.push(regex::escape(pattern));
+        } else {
+            alternatives.push(format!("(?:{pattern})"));
+        }
+    }
+    let re = RegexBuilder::new(&alternatives.join("|"))
+        .case_insensitive(case_insensitive)
+        .build()
+        .context("invalid native search pattern")?;
+
+    let search_paths: Vec<String> = if paths.is_empty() {
+        vec![".".to_string()]
+    } else {
+        paths.to_vec()
+    };
+
+    let mut stdout = String::new();
+    for root in &search_paths {
+        let root_path = std::path::Path::new(root);
+        anyhow::ensure!(root != "-", "native search does not support stdin operands");
+        let meta = root_path.metadata().with_context(|| root.clone())?;
+        anyhow::ensure!(
+            recursive || !meta.is_dir(),
+            "{root}: is a directory (use -r)"
+        );
+        let walker = ignore::WalkBuilder::new(root)
+            .standard_filters(engine == Engine::Rg)
+            .follow_links(false)
+            .build();
+
+        for entry in walker {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.depth() != 0 && !entry.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            if path.is_dir() {
+                continue;
+            }
+            anyhow::ensure!(path.is_file(), "{}: unsupported file type", path.display());
+            let contents =
+                std::fs::read_to_string(path).with_context(|| path.display().to_string())?;
+            anyhow::ensure!(
+                !contents.contains('\0'),
+                "{}: binary input is unsupported",
+                path.display()
+            );
+            let display = path.to_str().context("non-UTF-8 path")?;
+            let mut matched = 0;
+            for (idx, line) in contents.lines().enumerate() {
+                if matched == max_count {
+                    break;
+                }
+                if re.is_match(line) != invert_match {
+                    matched += 1;
+                    stdout.push_str(display);
+                    stdout.push('\0');
+                    stdout.push_str(&(idx + 1).to_string());
+                    stdout.push(':');
+                    stdout.push_str(line);
+                    stdout.push('\n');
+                }
+            }
+        }
+    }
+
+    let exit_code = if stdout.is_empty() { 1 } else { 0 };
+    Ok(CaptureResult {
+        stdout,
+        stderr: String::new(),
+        exit_code,
+    })
 }
 
 /// Runs the agent's command verbatim for forms RTK does not group: format/shape
@@ -852,6 +976,24 @@ pub fn run(
     let dangling_value_flag = tokens
         .iter()
         .any(|t| t.value_spec().is_some() && t.value(&tokens).is_none());
+    let (patterns, paths, extra_args, extra_args_has_format_flag, detected_flags) =
+        extract_pattern_path(&tokens, engine);
+    let reads_piped_stdin =
+        stdin_is_readable() && (paths.is_empty() || paths.iter().any(|path| path == "-"));
+    let native = !tool_exists(engine.bin());
+    if native
+        && (dangling_value_flag
+            || asks_for_help
+            || patterns.is_empty()
+            || extra_args_has_format_flag
+            || reads_piped_stdin)
+    {
+        eprintln!(
+            "{}: this invocation requires the external executable",
+            engine.bin()
+        );
+        return Ok(2);
+    }
     if dangling_value_flag {
         let real_cmd = with_args(engine.bin(), &display_args(args));
         return passthrough(&timer, engine, args, &real_cmd, false, false);
@@ -871,9 +1013,6 @@ pub fn run(
     let real_cmd = with_args(engine.label(), &display_args(args));
     let rtk_label = format!("rtk {}", engine.label());
 
-    let (patterns, paths, extra_args, extra_args_has_format_flag, detected_flags) =
-        extract_pattern_path(&tokens, engine);
-
     if patterns.is_empty() {
         // `rg --files` lists paths without a pattern; fold it like `-l`.
         let fold = tokens_are_bare_file_list(engine, &tokens);
@@ -891,9 +1030,6 @@ pub fn run(
     if verbose > 0 {
         eprintln!("grep: '{}' in {}", pattern_display, path_display);
     }
-
-    let reads_piped_stdin =
-        stdin_is_readable() && (paths.is_empty() || paths.iter().any(|path| path == "-"));
 
     // format/shape flags (-c/-l/-o/...): already-minimal native output, passthrough.
     if extra_args_has_format_flag {
@@ -919,7 +1055,17 @@ pub fn run(
         );
     }
 
-    let result = engine_capture(engine, &extra_args, &patterns, &paths)?;
+    let result = if native {
+        match fallback_capture(engine, &extra_args, &patterns, &paths) {
+            Ok(result) => result,
+            Err(e) => {
+                eprintln!("{}: {e:#}", engine.bin());
+                return Ok(2);
+            }
+        }
+    } else {
+        engine_capture(engine, &extra_args, &patterns, &paths)?
+    };
 
     let exit_code = result.exit_code;
     let raw_output = result.stdout.clone();
@@ -2579,6 +2725,94 @@ mod tests {
         assert!(f(&["-C", "1"]));
         assert!(!f(&["-rn"]));
         assert!(!f(&["-i", "-w"]));
+    }
+
+    // --- fallback_capture (Windows: no rg/grep on PATH) ---
+
+    #[test]
+    fn test_fallback_capture_finds_matches_in_temp_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("a.txt"), "hello world\nfoo bar\n").expect("write a.txt");
+        std::fs::write(tmp.path().join("b.txt"), "nothing here\n").expect("write b.txt");
+
+        let patterns = vec!["hello".to_string()];
+        let paths = vec![tmp.path().to_string_lossy().to_string()];
+        let result = fallback_capture::<&str>(Engine::Rg, &[], &patterns, &paths)
+            .expect("fallback_capture ok");
+
+        assert_eq!(result.exit_code, 0);
+        assert!(result.stdout.contains("a.txt"));
+        assert!(result.stdout.contains("hello world"));
+        assert!(!result.stdout.contains("nothing here"));
+    }
+
+    #[test]
+    fn test_fallback_capture_case_insensitive() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("a.txt"), "HELLO world\n").expect("write a.txt");
+
+        let patterns = vec!["hello".to_string()];
+        let paths = vec![tmp.path().to_string_lossy().to_string()];
+
+        // Without -i: no match.
+        let no_flag = fallback_capture::<&str>(Engine::Rg, &[], &patterns, &paths)
+            .expect("fallback_capture ok");
+        assert_eq!(no_flag.exit_code, 1);
+        assert!(no_flag.stdout.is_empty());
+
+        // With -i: matches regardless of case.
+        let with_flag =
+            fallback_capture(Engine::Rg, &["-i"], &patterns, &paths).expect("fallback_capture ok");
+        assert_eq!(with_flag.exit_code, 0);
+        assert!(with_flag.stdout.contains("HELLO world"));
+    }
+
+    #[test]
+    fn test_fallback_capture_invert_match() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("a.txt"),
+            "matching line\nline selected by NotMatch\n",
+        )
+        .expect("write a.txt");
+
+        let patterns = vec!["matching".to_string()];
+        let paths = vec![tmp.path().to_string_lossy().to_string()];
+
+        let result =
+            fallback_capture(Engine::Rg, &["-v"], &patterns, &paths).expect("fallback_capture ok");
+
+        assert_eq!(result.exit_code, 0);
+        assert!(!result.stdout.contains("matching line"));
+        assert!(result.stdout.contains("line selected by NotMatch"));
+    }
+
+    #[test]
+    fn test_fallback_capture_output_round_trips_through_parse_match_line() {
+        // The seam that keeps this change minimal: fallback_capture's stdout
+        // must be fully consumable by the existing parse_match_line parser.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("c.txt"),
+            "line one\nmatch here\nline three\n",
+        )
+        .expect("write c.txt");
+
+        let patterns = vec!["match".to_string()];
+        let paths = vec![tmp.path().to_string_lossy().to_string()];
+        let result = fallback_capture::<&str>(Engine::Rg, &[], &patterns, &paths)
+            .expect("fallback_capture ok");
+
+        assert!(!result.stdout.is_empty());
+        for line in result.stdout.lines() {
+            let parsed = parse_match_line(line);
+            assert!(parsed.is_some(), "unparseable fallback line: {:?}", line);
+            let (file, line_num, is_match, content) = parsed.unwrap();
+            assert!(file.ends_with("c.txt"));
+            assert_eq!(line_num, 2);
+            assert!(is_match);
+            assert_eq!(content, "match here");
+        }
     }
 
     #[test]

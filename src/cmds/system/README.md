@@ -14,3 +14,18 @@
 ## Cross-command
 
 - `format_cmd` routes to `cmds/js/prettier_cmd` and `cmds/python/ruff_cmd`
+
+## Native fallbacks
+
+When the requested executable is missing, RTK can list files, count text,
+display a directory tree, or search UTF-8 files. Windows tree.com also uses
+the native tree walker. An unsupported native option produces a diagnostic.
+
+- `ls` groups explicit files first and labels directory listings for multiple
+  operands. It supports the compact and long listings and hidden entries.
+- `wc` counts lines, words, bytes and characters for files or piped input.
+- `tree` accepts one root, hidden entries, directories only and positive depth limits.
+- Grouped `grep` accepts literal patterns and `-r` for directories. Grouped
+  `rg` supports Rust regular expressions and respects ignore files. Both support
+  line numbers, case-insensitive matches, inversion and per-file match limits.
+  Piped search, help and passthrough modes such as `--files` require the executable.
