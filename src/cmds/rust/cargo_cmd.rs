@@ -529,6 +529,10 @@ fn format_crate_info(name: &str, version: &str, fallback: &str) -> String {
 
 /// Filter cargo install output - strip dep compilation, keep installed/replaced/errors
 fn filter_cargo_install(output: &str) -> String {
+    static WARNING_SUMMARY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"^warning: `[^`]+`(?: \((?:bin|lib)(?: "[^"]+")?\))? generated [0-9]+ warnings?(?: \(run `cargo fix[^`]*` to apply [0-9]+ suggestions?\))?$"#)
+            .expect("valid Cargo warning summary pattern")
+    });
     let mut errors: Vec<String> = Vec::new();
     let mut error_count = 0;
     let mut compiled = 0;
@@ -605,7 +609,7 @@ fn filter_cargo_install(output: &str) -> String {
         // Keep: actionable warnings (e.g., "be sure to add `/path` to your PATH")
         // Skip summary lines like "warning: `crate` generated N warnings"
         if plain.starts_with("warning:") {
-            if !(plain.contains("generated") && plain.contains("warning")) {
+            if !WARNING_SUMMARY.is_match(plain.trim_end()) {
                 replaced_lines.push(plain.clone());
             }
             continue;
@@ -2240,6 +2244,22 @@ warning: be sure to add `/Users/user/.cargo/bin` to your PATH
             result
         );
         assert!(result.contains("Replaced"), "got: {}", result);
+    }
+
+    #[test]
+    fn test_filter_cargo_install_keeps_diagnostic_about_generated_code() {
+        let output = r#"  Installing demo v0.1.0
+warning: unused import: `generated::Foo`
+warning: `demo` (bin "demo") generated 1 warning
+warning: `demo` (lib) generated 2 warnings (run `cargo fix --lib -p demo` to apply 2 suggestions)
+"#;
+        let result = filter_cargo_install(output);
+        assert!(
+            result.contains("unused import: `generated::Foo`"),
+            "{result}"
+        );
+        assert!(!result.contains("generated 1 warning"), "{result}");
+        assert!(!result.contains("generated 2 warnings"), "{result}");
     }
 
     #[test]
