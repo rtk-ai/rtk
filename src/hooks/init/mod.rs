@@ -4744,6 +4744,17 @@ level = "high"
         );
         assert_eq!(fallback_calls, 0);
 
+        // Not a F_FULLFSYNC target: a lost sync_all still fails without
+        // calling fsync.
+        let mut fallback_calls = 0;
+        let err = finish_sync(Err(lost()), false, || {
+            fallback_calls += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(lost_write(&err));
+        assert_eq!(fallback_calls, 0);
+
         // A successful sync_all does not consult fsync.
         let mut fallback_calls = 0;
         assert!(
@@ -4787,5 +4798,22 @@ level = "high"
         let mut file = fs::File::create(&path).expect("create file");
         file.write_all(b"{\"a\":1}").expect("write");
         fsync_fd(&file).expect("fsync");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_fsync_fd_reports_error_on_pipe() {
+        use std::os::fd::OwnedFd;
+
+        let (reader, _writer) = std::io::pipe().expect("create pipe");
+        let file = fs::File::from(OwnedFd::from(reader));
+        let err = fsync_fd(&file).unwrap_err();
+        assert!(
+            matches!(
+                err.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOTSUP | libc::EROFS)
+            ),
+            "unexpected fsync error on pipe: {err:?}"
+        );
     }
 }
