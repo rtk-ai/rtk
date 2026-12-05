@@ -1832,8 +1832,11 @@ fn pipeline_command_is_safe(rtk_cmd: &str, cmd: &str) -> bool {
 /// display consumer that keeps only some lines (`tail`) would return tails with no prefix.
 /// A folded `git ls-tree` path list puts many paths on one line, so `head -5` or `cat` would
 /// no longer see git's lines either.
+/// `rtk ls` always regroups and re-sorts its listing, so `head`, `tail` or `cat` would see
+/// different entries (and `ls -la` different columns) than `ls` prints.
 fn producer_output_is_line_faithful(rtk_cmd: &str, cmd: &str) -> bool {
     let engine = match rtk_cmd {
+        "rtk ls" => return false,
         "rtk grep" => Engine::Grep,
         "rtk rg" => Engine::Rg,
         "rtk git" => return !git_ls_tree_folds(cmd),
@@ -4555,6 +4558,51 @@ mod tests {
         );
     }
 
+    // `rtk ls` groups and re-sorts its listing, so a display consumer that keeps only some
+    // of the lines (`head`, `tail`) would show different entries than `ls` does.
+    #[test]
+    fn test_rewrite_ls_pipe_to_display_consumer_stays_raw() {
+        for cmd in [
+            "ls /etc | head -3",
+            "ls -la /etc | head -3",
+            "ls -1 /etc | tail -3",
+            "ls /etc | cat",
+            "ls /etc | head -20 | tail -5",
+            "env bash -c 'ls /etc | head -3'",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn test_rewrite_ls_still_rewritten_when_not_a_pipe_producer() {
+        assert_eq!(
+            rewrite_command_no_prefixes("ls -la /etc", &[]),
+            Some("rtk ls -la /etc".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("ls /etc && ls /tmp", &[]),
+            Some("rtk ls /etc && rtk ls /tmp".into())
+        );
+        // The consumer, not `ls`, is the stage rewritten here: grep reads raw `ls` lines.
+        assert_eq!(
+            rewrite_command_no_prefixes("ls /etc | grep conf", &[]),
+            Some("ls /etc | rtk grep conf".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_chain_rewrites_commands_around_an_ls_pipeline() {
+        assert_eq!(
+            rewrite_command_no_prefixes("git status && ls /etc | head -3", &[]),
+            Some("rtk git status && ls /etc | head -3".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("ls /etc | head -3 && git status", &[]),
+            Some("ls /etc | head -3 && rtk git status".into())
+        );
+    }
+
     #[test]
     fn test_rewrite_multi_pipe_with_wc_final_stays_raw() {
         assert_eq!(
@@ -5556,7 +5604,7 @@ mod tests {
         for consumer in SAFE_PIPE_CONSUMERS {
             for gap in GAPS {
                 for pipe_gap in GAPS {
-                    piped.push(format!("ls -la{gap}|{pipe_gap}{} -3", consumer.name));
+                    piped.push(format!("cargo build{gap}|{pipe_gap}{} -3", consumer.name));
                 }
             }
         }
