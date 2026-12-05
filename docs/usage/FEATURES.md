@@ -1444,7 +1444,7 @@ emoji = true                # Use emojis
 max_width = 120             # Maximum output width
 
 [filters]
-ignore_dirs = [".git", "node_modules", "target", "__pycache__", ".venv", "vendor"]
+ignore_dirs = [".git", "node_modules", "target", "__pycache__", ".venv", "vendor", ".claude/worktrees"]
 ignore_files = ["*.lock", "*.min.js", "*.min.css"]
 
 [retriever]
