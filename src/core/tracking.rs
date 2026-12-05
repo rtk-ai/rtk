@@ -931,6 +931,20 @@ impl Tracker {
         })
     }
 
+    /// A session report can use existing hook decisions without initializing a new or legacy store.
+    pub(crate) fn open_hook_history() -> Result<Option<Self>> {
+        let Some(conn) = db::open_read_only(&get_db_path()?, &SCHEMA)? else {
+            return Ok(None);
+        };
+        if !db::has_schema_object(&conn, "table", "hook_decisions")? {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            conn: Db { conn, behind: None },
+            history_days: DEFAULT_HISTORY_DAYS,
+        }))
+    }
+
     /// Create an isolated in-memory tracker for tests.
     ///
     /// Runs the same `run_schema_migrations` the real on-disk path uses, in
