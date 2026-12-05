@@ -167,7 +167,8 @@ pub const RULES: &[RtkRule] = &[
     RtkRule {
         pattern: r"^ls(\s|$)",
         rtk_cmd: "rtk ls",
-        pipeline_safety: PipelineSafety::ProducerOnly,
+        // Groups directories before files and caps the listing whatever the flags, so a
+        // consumer that keeps some lines would read different entries than `ls` prints.
         rewrite_prefixes: &["ls"],
         category: "Files",
         savings_pct: 65.0,

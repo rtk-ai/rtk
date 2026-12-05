@@ -1832,11 +1832,8 @@ fn pipeline_command_is_safe(rtk_cmd: &str, cmd: &str) -> bool {
 /// display consumer that keeps only some lines (`tail`) would return tails with no prefix.
 /// A folded `git ls-tree` path list puts many paths on one line, so `head -5` or `cat` would
 /// no longer see git's lines either.
-/// `rtk ls` always regroups and re-sorts its listing, so `head`, `tail` or `cat` would see
-/// different entries (and `ls -la` different columns) than `ls` prints.
 fn producer_output_is_line_faithful(rtk_cmd: &str, cmd: &str) -> bool {
     let engine = match rtk_cmd {
-        "rtk ls" => return false,
         "rtk grep" => Engine::Grep,
         "rtk rg" => Engine::Rg,
         "rtk git" => return !git_ls_tree_folds(cmd),
@@ -3303,7 +3300,6 @@ mod tests {
                 "rtk iptables",
                 "rtk lint",
                 "rtk liquibase",
-                "rtk ls",
                 "rtk markdownlint",
                 "rtk mix",
                 "rtk mvn",
