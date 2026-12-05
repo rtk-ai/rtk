@@ -161,9 +161,10 @@ export function appendRtkDirToPath(env: Record<string, any>, rtkDir: string): vo
  * without it, and a broken or wrong-arch binary fails to spawn at all. One
  * call, and it subsumes the "does this binary even run" check.
  *
- * Cached per binary — this runs once per OpenCode session, not per tool call.
+ * Cache successful probes. Return null for an inconclusive result, such as a
+ * spawn error or a timeout, so a transient failure can recover in-session.
  */
-export function probeRtkHookOpencode(rtkBin: string): Promise<boolean> {
+export function probeRtkHookOpencode(rtkBin: string): Promise<boolean | null> {
   if (probedBin?.bin === rtkBin) return Promise.resolve(probedBin.capable)
   return new Promise((resolve) => {
     execFile(
@@ -171,7 +172,7 @@ export function probeRtkHookOpencode(rtkBin: string): Promise<boolean> {
       ["hook", "opencode", "--help"],
       { encoding: "utf8", timeout: 3000, windowsHide: true },
       (error) => {
-        if (error) return resolve(false)
+        if (error) return resolve(error.code === 2 ? false : null)
         probedBin = { bin: rtkBin, capable: true }
         resolve(true)
       }
@@ -260,7 +261,7 @@ async function handleToolHook(tool: unknown, container: any, agent?: string) {
 }
 
 /**
- * Registers hooks only against an rtk that carries `rtk hook opencode`.
+ * Keep per-command rewriting available when a probe cannot confirm support.
  */
 async function ensureRtkUsable(): Promise<string | null> {
   const rtkBin = resolveRtkPath()
@@ -268,9 +269,13 @@ async function ensureRtkUsable(): Promise<string | null> {
     console.warn("[rtk] rtk binary not found (checked PATH, RTK_BIN and the standard install directories) — plugin disabled")
     return null
   }
-  if (!(await probeRtkHookOpencode(rtkBin))) {
+  const supported = await probeRtkHookOpencode(rtkBin)
+  if (supported === false) {
     console.warn(`[rtk] ${rtkBin} has no \`rtk hook opencode\` subcommand — plugin disabled`)
     return null
+  }
+  if (supported === null) {
+    console.warn(`[rtk] could not confirm \`rtk hook opencode\` at startup; will try again on each shell command`)
   }
   return rtkBin
 }
