@@ -472,6 +472,38 @@ exit "$CARGO_EXIT_CODE"
     }
 
     #[test]
+    fn direct_nextest_run_preserves_libtest_report_streams() {
+        let cargo = CargoStub::new();
+        let stdout = concat!(
+            "{\"type\":\"suite\",\"event\":\"started\",\"test_count\":1}\n",
+            "{\"type\":\"test\",\"event\":\"failed\",\"name\":\"some_test\"}\n",
+        );
+        let stderr = "     Summary [   0.500s] 1 test run: 0 passed, 1 failed\n";
+        for args in [
+            &[
+                "+stable",
+                "nextest",
+                "run",
+                "--message-format",
+                "libtest-json",
+            ][..],
+            &["nextest", "run", "--message-format=libtest-json-plus"][..],
+        ] {
+            let output = cargo.run(args, stdout, stderr, 100, false);
+            assert_eq!(output.stdout, stdout.as_bytes());
+            assert_eq!(output.stderr, stderr.as_bytes());
+        }
+
+        for args in [
+            &["nextest", "run", "--message-format=human"][..],
+            &["nextest", "run", "--", "--message-format=libtest-json"][..],
+        ] {
+            let output = cargo.run(args, stdout, stderr, 100, false);
+            assert!(combined(&output).contains("cargo nextest:"), "{output:?}");
+        }
+    }
+
+    #[test]
     fn execution_keeps_non_utf8_arguments() {
         let cargo = CargoStub::new();
         let args = [
