@@ -1742,8 +1742,10 @@ mod tests {
     }
 
     fn stats_count(conn: &Connection) -> usize {
-        conn.query_row("SELECT COUNT(*) FROM recall_stats", [], |r| r.get(0))
-            .expect("count statistics")
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM recall_stats", [], |r| r.get(0))
+            .expect("count statistics");
+        usize::try_from(count).expect("statistics count fits usize")
     }
 
     fn stats_counts(conn: &Connection, slug: &str, mode: &str) -> Option<(i64, i64)> {
