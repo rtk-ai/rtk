@@ -70,22 +70,23 @@ pub fn print_period_table<T: PeriodStats>(data: &[T]) {
 
     let period_width = T::period_width();
     let separator = "═".repeat(T::separator_width());
+    let (column_label, noun) = match T::label() {
+        "Weekly" => ("Week", "week"),
+        "Monthly" => ("Month", "month"),
+        _ => ("Date", "day"),
+    };
+    let plural = if data.len() == 1 { "" } else { "s" };
 
     println!(
-        "\n{} {} Breakdown ({} {}s)",
+        "\n{} {} Breakdown ({} {noun}{plural})",
         T::icon(),
         T::label(),
-        data.len(),
-        T::label().to_lowercase()
+        data.len()
     );
     println!("{}", separator);
     println!(
         "{:<width$} {:>7} {:>10} {:>10} {:>10} {:>7} {:>8}",
-        match T::label() {
-            "Weekly" => "Week",
-            "Monthly" => "Month",
-            _ => "Date",
-        },
+        column_label,
         "Cmds",
         "Input",
         "Output",
