@@ -82,7 +82,10 @@ fn patch_claude_md(path: &Path, ctx: InitContext) -> Result<bool> {
         }
     }
 
-    // Check if @RTK.md already present
+    // Check if @RTK.md already present. A substring, not the whole-line check
+    // AGENTS.md uses: Claude Code also imports an @RTK.md inside a sentence or
+    // a list item. The substring also accepts forms Claude skips, such as
+    // `Read @RTK.md.` or inline code.
     if content.contains(RTK_MD_REF) {
         if verbose > 0 {
             eprintln!("@RTK.md reference already present in CLAUDE.md");
@@ -397,8 +400,8 @@ fn patch_settings_json_command(
     super::ensure_parent_dir(&settings_path)?;
     // Backup original
     if settings_path.exists() {
-        let backup_path = settings_path.with_extension("json.bak");
-        fs::copy(&settings_path, &backup_path)
+        let backup_path = backup_path_for(&settings_path);
+        replace_backup(&settings_path, &backup_path)
             .with_context(|| format!("Failed to backup to {}", backup_path.display()))?;
         if verbose > 0 {
             eprintln!("Backup: {}", backup_path.display());
@@ -409,11 +412,9 @@ fn patch_settings_json_command(
     atomic_write(&settings_path, &serialized)?;
 
     println!("\n  {}: hook added", settings_path.display());
-    if settings_path.with_extension("json.bak").exists() {
-        println!(
-            "  Backup: {}",
-            settings_path.with_extension("json.bak").display()
-        );
+    let backup_path = backup_path_for(&settings_path);
+    if backup_path.exists() {
+        println!("  Backup: {}", backup_path.display());
     }
     if include_opencode {
         println!("  Restart Claude Code and OpenCode. Test with: git status");
@@ -865,8 +866,8 @@ fn remove_legacy_settings_entries(ctx: InitContext) -> Result<()> {
     }
 
     // Backup before modifying
-    let backup_path = settings_path.with_extension("json.bak");
-    fs::copy(&settings_path, &backup_path)
+    let backup_path = backup_path_for(&settings_path);
+    replace_backup(&settings_path, &backup_path)
         .with_context(|| format!("Failed to backup to {}", backup_path.display()))?;
 
     let serialized =
@@ -1032,6 +1033,21 @@ fn binary_hook_registered(claude_dir: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::core::test_isolation;
+
+    #[test]
+    fn test_patch_claude_md_keeps_an_import_in_a_list_item() {
+        // Claude Code imports `- @RTK.md`; a second reference line is not needed.
+        let temp = test_isolation::tempdir();
+        let claude_md = temp.path().join(CLAUDE_MD);
+        fs::write(&claude_md, "# Mine\n\n- @RTK.md\n").expect("write CLAUDE.md");
+
+        patch_claude_md(&claude_md, InitContext::default()).expect("patch CLAUDE.md");
+
+        assert_eq!(
+            fs::read_to_string(&claude_md).expect("read CLAUDE.md"),
+            "# Mine\n\n- @RTK.md\n"
+        );
+    }
 
     #[test]
     fn test_hook_already_present_exact_match() {
@@ -1779,6 +1795,40 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_settings_json_rewrites_replace_a_read_only_backup() {
+        let tmp = test_isolation::tempdir();
+        with_claude_dir_override(&tmp, |dir| {
+            let path = dir.join(SETTINGS_JSON);
+            let backup = path.with_extension("json.bak");
+            let legacy = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"/home/u/.claude/hooks/rtk-rewrite.sh"}]}]}}"#;
+            fs::write(&path, legacy).expect("seed settings.json");
+            if !seed_read_only(&backup, "older") {
+                return;
+            }
+
+            remove_legacy_settings_entries(InitContext::default())
+                .expect("remove the legacy entry");
+            assert_eq!(fs::read_to_string(&backup).expect("read backup"), legacy);
+
+            let cleaned = fs::read_to_string(&path).expect("read settings.json");
+            assert!(seed_read_only(&backup, "older"));
+            assert!(matches!(
+                patch_settings_json_command(
+                    CLAUDE_HOOK_COMMAND,
+                    PatchMode::Auto,
+                    false,
+                    InitContext::default(),
+                    HookInstallScope::UserGlobal,
+                )
+                .expect("add the hook"),
+                PatchResult::Patched
+            ));
+            assert_eq!(fs::read_to_string(&backup).expect("read backup"), cleaned);
+        });
+    }
+
     #[test]
     fn test_global_default_mode_creates_missing_claude_dir() {
         let tmp = test_isolation::tempdir();
@@ -2380,6 +2430,37 @@ mod tests {
         .expect("write settings");
 
         assert!(binary_hook_registered(tmp.path()));
+    }
+
+    /// `C:/tools/RTK.EXE hook claude` runs rtk: the status probe behind
+    /// `rtk gain` sees it, `rtk init -g` adds no second entry next to it, and
+    /// uninstall removes it (#4898).
+    #[test]
+    fn test_upper_case_rtk_exe_hook_is_rtks_own() {
+        let settings = serde_json::json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "Bash",
+                    "hooks": [{ "type": "command", "command": "C:/tools/RTK.EXE hook claude" }]
+                }]
+            }
+        });
+        let tmp = tempfile::tempdir().expect("tempdir");
+        fs::write(tmp.path().join(SETTINGS_JSON), settings.to_string()).expect("write settings");
+        assert!(binary_hook_registered(tmp.path()));
+
+        let mut root = settings;
+        assert!(hook_already_present(
+            &root,
+            PRE_TOOL_USE_KEY,
+            CLAUDE_HOOK_COMMAND
+        ));
+        assert!(remove_hook_from_json(&mut root));
+        assert!(!hook_already_present(
+            &root,
+            PRE_TOOL_USE_KEY,
+            CLAUDE_HOOK_COMMAND
+        ));
     }
 
     #[test]
