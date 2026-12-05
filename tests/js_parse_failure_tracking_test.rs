@@ -266,3 +266,23 @@ fn vitest_parsed_run_is_still_savings() {
     assert_eq!(run.out.status.code(), Some(1));
     assert_booked_as_savings(&run, "vitest run");
 }
+
+#[test]
+fn npx_vitest_run_uses_npx_and_filters_its_output() {
+    let bin = common::tempdir();
+    // A global Vitest must not take precedence over the caller's npx launcher.
+    fake_tool(bin.path(), "vitest", None, None, 37);
+    fake_tool(
+        bin.path(),
+        "npx",
+        Some("vitest_run_reporter_json_raw.json"),
+        None,
+        1,
+    );
+
+    let run = rtk_with(bin.path(), &["npx", "vitest", "run"]);
+
+    assert!(run.stdout().contains("fails"), "got:\n{}", run.stdout());
+    assert_eq!(run.out.status.code(), Some(1));
+    assert_booked_as_savings(&run, "vitest run");
+}
