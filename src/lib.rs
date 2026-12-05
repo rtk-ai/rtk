@@ -28,7 +28,7 @@ use cmds::rust::{cargo_cmd, runner};
 use cmds::scala::sbt_cmd;
 use cmds::system::{
     ast_grep_cmd, ctest_cmd, deps, env_cmd, find_cmd, format_cmd, json_cmd, local_llm, log_cmd, ls,
-    pipe_cmd, read, search, summary, tree, wc_cmd,
+    nix_cmd, pipe_cmd, read, search, summary, tree, wc_cmd,
 };
 
 use anyhow::{Context, Result};
@@ -669,6 +669,13 @@ enum Commands {
         args: Vec<String>,
     },
 
+    /// Nix search with compact output. Every other nix command passes through.
+    Nix {
+        /// Arguments passed to nix
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
     /// ESLint with grouped rule violations
     Lint {
         /// Linter arguments
@@ -1083,8 +1090,9 @@ enum Commands {
     ///
     /// 1 - nothing printed, no rewrite (no RTK equivalent, nothing left to
     /// rewrite, a command excluded in config, a construct RTK does not
-    /// rewrite such as `$(...)` or a file redirect, or a deny rule matched
-    /// inside a shell wrapper's script): run the command unchanged.
+    /// rewrite such as `$(...)` or a file redirect, a deny rule matched
+    /// inside a shell wrapper's script, or an ask seen only once a line
+    /// continuation is joined): run the command unchanged.
     ///
     /// 2 - a deny matched (checked before anything else). Nothing printed: a
     /// deny rule, defer to the agent's own deny. A message printed: an rtk
@@ -1097,7 +1105,7 @@ enum Commands {
     /// Compare the rewrite with the original: a command already in RTK form can
     /// come back as itself under 0 or 3.
     ///
-    /// Exit 3 is still a rewrite, so `REWRITTEN=$(rtk rewrite "$CMD") || exit 0` drops it.
+    /// Exit 3 is still a rewrite, so `REWRITTEN=$(rtk rewrite -- "$CMD") || exit 0` drops it.
     ///
     /// See hooks/claude/rtk-rewrite.sh in the RTK repository for reference handling.
     Rewrite {
@@ -2495,13 +2503,18 @@ fn require_single_script(subcommand: &str, shell: Option<&str>, command: &[Strin
 
 /// Whether this invocation runs the daily telemetry ping. A parsed
 /// `rtk hook …` command does not: the hook processors run before every
-/// command an agent runs. Anything clap rejects (help, version, a
-/// passthrough command) still runs it.
+/// command an agent runs. Neither does `rtk telemetry forget`: the send thread
+/// would outlive the command and could write the ping marker back after
+/// `forget` deleted it. Anything clap rejects (help, version, a passthrough
+/// command) still runs it.
 fn pings_telemetry(parsed: &Result<Cli, clap::Error>) -> bool {
     !matches!(
         parsed,
         Ok(Cli {
-            command: Commands::Hook { .. },
+            command: Commands::Hook { .. }
+                | Commands::Telemetry {
+                    command: core::telemetry_cmd::TelemetrySubcommand::Forget,
+                },
             ..
         })
     )
@@ -3142,9 +3155,13 @@ fn run_cli() -> Result<i32> {
             }
         }
 
+        Commands::Nix { args } => nix_cmd::run(&args, cli.verbose)?,
+
         Commands::Wc { args } => wc_cmd::run(&args, cli.verbose)?,
 
         Commands::Gain(gain_args) => {
+            #[cfg(windows)]
+            analytics::gain::configure_console_color();
             let GainArgs {
                 project,
                 graph,
@@ -4067,6 +4084,7 @@ fn is_operational_command(cmd: &Commands) -> bool {
             | Commands::Prisma { .. }
             | Commands::Tsc { .. }
             | Commands::Next { .. }
+            | Commands::Nix { .. }
             | Commands::Ng { .. }
             | Commands::Lint { .. }
             | Commands::Prettier { .. }
@@ -4712,6 +4730,7 @@ mod tests {
             "prisma",
             "tsc",
             "next",
+            "nix",
             "ng",
             "lint",
             "prettier",
@@ -4813,12 +4832,12 @@ mod tests {
 
     #[test]
     fn grep_dash_h_reaches_grep() {
-        let cli = try_parse_cli_from(["rtk", "grep", "-h", "TODO", "a.txt"]).unwrap();
-        match cli.command {
-            Commands::Grep { extra_args, .. } => {
-                assert_eq!(extra_args, vec!["-h", "TODO", "a.txt"]);
+        for args in [["-h", "TODO", "a.txt"], ["-hr", "TODO", "dir"]] {
+            let cli = try_parse_cli_from(["rtk", "grep"].into_iter().chain(args)).unwrap();
+            match cli.command {
+                Commands::Grep { extra_args, .. } => assert_eq!(extra_args, args),
+                other => panic!("Expected Grep command, got {other:?}"),
             }
-            other => panic!("Expected Grep command, got {other:?}"),
         }
     }
 
@@ -5279,10 +5298,19 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_forget_skips_the_telemetry_ping() {
+        assert!(
+            !pings_telemetry(&try_parse_cli_from(["rtk", "telemetry", "forget"])),
+            "a ping thread started by `forget` could recreate the marker it deletes"
+        );
+    }
+
+    #[test]
     fn other_invocations_still_run_the_ping() {
         for args in [
             &["rtk", "ls"][..],
             &["rtk", "gain"],
+            &["rtk", "telemetry", "status"],
             &["rtk", "--help"],
             &["rtk", "--version"],
             // Rejected by clap: an unknown command runs through the fallback,
