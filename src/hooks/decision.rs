@@ -160,17 +160,25 @@ impl ApprovalOwner {
 /// 1. **Deny wins outright.** Checked before anything else so a denied command
 ///    is never even considered for rewriting. A [`PermissionVerdict::Defer`]
 ///    yields `Defer` instead: no rewrite, no decision.
-/// 2. **A provably-fish script is wrapped, where no deny rule can be in play.**
+/// 2. **A pipeline is declined.** Its stages exchange output with a consumer
+///    RTK did not write, so rewriting a stage hands that consumer RTK's
+///    summary instead of the raw stream: `ls /etc | head -3` keeps three
+///    different entries and `ps aux | grep -c python` a different count, with
+///    no error to notice. The permission gate checks the stages individually,
+///    but what flows between them is not RTK's to reshape, so the whole
+///    command is left to the host. This runs before the wrap below because the
+///    wrap rewrites the script's own commands, a stage among them.
+/// 3. **A provably-fish script is wrapped, where no deny rule can be in play.**
 ///    A host that evaluates the command string with a POSIX layer fails to
 ///    parse it before RTK is consulted at all, so it is handed back as
 ///    `rtk run --shell fish -c '<script>'` — with its own commands rewritten
-///    first, so wrapping costs no savings. The wrap refuses everything gate 3
+///    first, so wrapping costs no savings. The wrap refuses everything gate 4
 ///    refuses, and is offered only when [`DenyRules`] says RTK reads this
 ///    host's deny rules and it has none: past this point the script is read by
 ///    a fish, where gate 1's segmenter no longer describes what runs.
 ///    Off unless `hooks.wrap_fish_scripts` turns it on; `src/hooks/README.md` records
-///    why it runs ahead of gate 3.
-/// 3. **Unattestable constructs are refused.** Command substitution and
+///    why it runs ahead of gate 4.
+/// 4. **Unattestable constructs are refused.** Command substitution and
 ///    file-target redirects can't be decomposed into segments the permission
 ///    gate can check individually, so a rewrite could smuggle an unchecked
 ///    command past an allow rule. `check_command_with_rules` already forces
@@ -179,7 +187,7 @@ impl ApprovalOwner {
 ///    this gate only because a `<<` operand reads as a file target; what
 ///    actually refuses them is `rewrite_command`'s own `has_heredoc`, which
 ///    catches the forms this gate lets past (see #3980).
-/// 4. **Otherwise rewrite if a rule matches**, and auto-allow only on an
+/// 5. **Otherwise rewrite if a rule matches**, and auto-allow only on an
 ///    explicit `Allow`. Every other verdict — including `Default`, where no
 ///    rule matched at all — yields `AskRewrite`. `Default` must never reach
 ///    `AllowRewrite`: that would auto-approve every rewritable command on a
@@ -255,6 +263,23 @@ fn decide_with_attestation(
     }
 
     if verdict == PermissionVerdict::Defer {
+        return HookDecision::Defer;
+    }
+
+    // A pipeline stage's output is read by a command RTK did not write, so a
+    // rewrite would hand that consumer RTK's summary instead of the raw stream
+    // (`ls /etc | head -3` keeps three different entries; `ps aux | grep -c
+    // python` counts a different number), and nothing errors to show it. The
+    // stages are gated individually, but the output they exchange is not RTK's
+    // to reshape. A `bash -c '<script>'` wrapper is checked as well, because
+    // its script is rewritten in place and a pipe inside it is the same
+    // rewrite. This runs before the fish wrap, whose inner rewrite would
+    // otherwise rewrite a stage of the wrapped script.
+    let piped = crate::discover::lexer::contains_pipe(cmd)
+        || crate::discover::shell_wrapper::parse_shell_wrapper(cmd)
+            .and_then(|wrapper| wrapper.script(cmd))
+            .is_some_and(crate::discover::lexer::contains_pipe);
+    if piped {
         return HookDecision::Defer;
     }
 
@@ -782,6 +807,58 @@ mod tests {
                     DenyRules::NoneConfigured
                 ),
                 HookDecision::Defer,
+                "cmd: {cmd}"
+            );
+        }
+    }
+
+    /// A stage feeding a pipeline is read by a consumer RTK did not write, so
+    /// a rewrite hands that consumer RTK's summary instead of the raw stream:
+    /// `ls /etc | head -3` keeps three different entries and nothing errors.
+    #[test]
+    fn piped_commands_defer() {
+        for cmd in [
+            "ls /etc | head -3",
+            "git log | head -5",
+            "ps aux | grep nginx",
+            "ls /etc | wc -l",
+            "cargo test |& tail -5",
+            "bash -c 'ls /etc | head -3'",
+            "sh -c 'git log | head -5'",
+        ] {
+            assert_eq!(
+                decide_with_params(
+                    cmd,
+                    PermissionVerdict::Default,
+                    &[],
+                    &[],
+                    DenyRules::NoneConfigured
+                ),
+                HookDecision::Defer,
+                "cmd: {cmd}"
+            );
+        }
+    }
+
+    /// A `|` inside quotes is text, not a pipe: the command still rewrites.
+    #[test]
+    fn quoted_pipe_still_rewrites() {
+        for cmd in [
+            r#"git log --grep="fix|feat""#,
+            // A wrapper whose script has no pipe is rewritten as before.
+            "bash -c 'git status'",
+        ] {
+            assert!(
+                matches!(
+                    decide_with_params(
+                        cmd,
+                        PermissionVerdict::Default,
+                        &[],
+                        &[],
+                        DenyRules::NoneConfigured
+                    ),
+                    HookDecision::AskRewrite(_, AskOwner::Host)
+                ),
                 "cmd: {cmd}"
             );
         }

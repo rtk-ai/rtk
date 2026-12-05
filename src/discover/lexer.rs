@@ -508,6 +508,16 @@ pub(crate) enum ShellDialect {
     Fish,
 }
 
+/// True when `cmd` contains an unquoted `|` or `|&` — a pipeline whose stages
+/// exchange output with each other rather than with the terminal.
+///
+/// A `|` inside quotes is argument text, not a pipe.
+pub(crate) fn contains_pipe(cmd: &str) -> bool {
+    tokenize(cmd)
+        .iter()
+        .any(|token| matches!(token.kind, TokenKind::Pipe(_)))
+}
+
 /// True for constructs the permission gate can't decompose, so they must never
 /// be auto-allowed: command/process substitution, quoting the lexer reads
 /// differently from bash, a heredoc or herestring whatever its delimiter, or a

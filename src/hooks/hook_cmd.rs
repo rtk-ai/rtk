@@ -2275,26 +2275,14 @@ mod tests {
         assert_eq!(cmd, "rtk git add . && rtk cargo test");
     }
 
+    /// A pipeline's consumer reads RTK's summary instead of the raw stream, so
+    /// no stage is rewritten — neither the producer nor a stage RTK has a rule
+    /// for. The command passes through untouched.
     #[test]
-    fn test_claude_pipeline_rewrites_only_safe_final_stage() {
-        let result = run_claude_inner(&claude_input("cargo test | grep FAILED")).unwrap();
-        let v: Value = serde_json::from_str(&result).unwrap();
-        let cmd = v
-            .pointer("/hookSpecificOutput/updatedInput/command")
-            .and_then(|c| c.as_str())
-            .unwrap();
-        assert_eq!(cmd, "cargo test | rtk grep FAILED");
-    }
-
-    #[test]
-    fn test_claude_pipeline_rewrites_producer_when_consumers_safe() {
-        let result = run_claude_inner(&claude_input("git log | tail -5")).unwrap();
-        let v: Value = serde_json::from_str(&result).unwrap();
-        let cmd = v
-            .pointer("/hookSpecificOutput/updatedInput/command")
-            .and_then(|c| c.as_str())
-            .unwrap();
-        assert_eq!(cmd, "rtk git log | tail -5");
+    fn test_claude_pipeline_passes_through() {
+        for cmd in ["cargo test | grep FAILED", "git log | tail -5"] {
+            assert!(run_claude_inner(&claude_input(cmd)).is_none(), "{cmd}");
+        }
     }
 
     #[test]
