@@ -266,7 +266,7 @@ fn classify_invocation(args: &[String]) -> Invocation {
 /// Finds the index in `args` of the first non-flag token, stopping (and returning `None`)
 /// entirely at `--` or at a non-flag token that isn't a recognized subcommand — mirroring
 /// golangci-lint's own arg parsing just enough to locate `run`, not fully replicate it.
-fn find_subcommand_index(args: &[String]) -> Option<usize> {
+pub(crate) fn find_subcommand_index(args: &[String]) -> Option<usize> {
     let tokens = arg_tokenizer::tokenize_grammar(args, &GLOBAL_GRAMMAR);
 
     for token in &tokens {
