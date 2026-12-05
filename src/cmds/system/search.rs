@@ -7,7 +7,7 @@ use crate::core::arg_tokenizer::{self, Dialect, Flag, Grammar, Token, TokenKind,
 use crate::core::guard::never_worse;
 use crate::core::shell::{display_args, with_args};
 use crate::core::stream::{
-    self, CaptureResult, FilterMode, StdinMode, StreamFilter, exec_capture_stdin,
+    self, CaptureBytes, FilterMode, StdinMode, StreamFilter, exec_capture_stdin_bytes,
     exec_capture_unguarded,
 };
 use crate::core::tracking;
@@ -16,7 +16,7 @@ use crate::core::{args_utils, config};
 use anyhow::{Context, Result};
 use regex::Regex;
 use std::collections::HashMap;
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal, Write};
 use std::process::Command;
 use std::sync::LazyLock;
 
@@ -574,9 +574,9 @@ fn engine_capture<T: AsRef<str>>(
     extra_args: &[T],
     patterns: &[String],
     paths: &[String],
-) -> Result<CaptureResult> {
+) -> Result<CaptureBytes> {
     let mut cmd = engine_command(engine, extra_args, patterns, paths, false);
-    exec_capture_stdin(&mut cmd).context("search failed")
+    exec_capture_stdin_bytes(&mut cmd).context("search failed")
 }
 
 fn engine_command<T: AsRef<str>>(
@@ -705,6 +705,13 @@ fn run_streaming_search(
     Ok(result.exit_code)
 }
 
+fn needs_raw_output(result: &CaptureBytes) -> bool {
+    // Windows decodes the platform code page for its text commands.
+    cfg!(unix)
+        && (std::str::from_utf8(&result.stdout).is_err()
+            || std::str::from_utf8(&result.stderr).is_err())
+}
+
 /// Runs the agent's command verbatim for forms RTK does not group: format/shape
 /// flags and pattern-less modes (`--files`, `--type-list`).
 ///
@@ -740,7 +747,14 @@ fn passthrough<T: AsRef<str>>(
         return Ok(exit_code);
     }
 
-    let result = exec_capture_stdin(&mut cmd).context("search failed")?;
+    let result = exec_capture_stdin_bytes(&mut cmd).context("search failed")?;
+    if needs_raw_output(&result) {
+        io::stdout().lock().write_all(&result.stdout)?;
+        io::stderr().lock().write_all(&result.stderr)?;
+        timer.track_passthrough(real_cmd, &tracking::passthrough_label(real_cmd));
+        return Ok(result.exit_code);
+    }
+    let result = result.into_text();
     let cleaned = strip_ansi(&result.stdout);
     let folded = if fold_file_list {
         fold_path_prefix(&cleaned).filter(|f| never_worse(&cleaned, f) == f)
@@ -920,6 +934,11 @@ pub fn run(
     }
 
     let result = engine_capture(engine, &extra_args, &patterns, &paths)?;
+    if needs_raw_output(&result) {
+        // Rerun without the grouping flags so the native output keeps its shape as well as its bytes.
+        return passthrough(&timer, engine, args, &real_cmd, false, false);
+    }
+    let result = result.into_text();
 
     let exit_code = result.exit_code;
     let raw_output = result.stdout.clone();
