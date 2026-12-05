@@ -718,28 +718,42 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
     let mut env_open = false;
     let mut unset_value = false;
     let mut unsets_path = false;
+    let mut uncertain_unset = false;
     for word in env_words(trimmed) {
         if unset_value {
             // env reads whatever word follows `-u`/`--unset` as the name to
-            // unset, even one that spells a command.
+            // unset, even one that spells a command. When the scan cannot tell
+            // where that word ends, the command behind it may sit inside an
+            // expansion; rewriting there would change what env executes.
             unset_value = false;
-            unsets_path = unsets_path || resolve_word_text(word.text) == "PATH";
+            if !word.known {
+                uncertain_unset = true;
+                break;
+            }
+            unsets_path = unsets_path || unset_defers_rewrite(word.text);
             pos = word.next;
             continue;
         }
         let consumed = if word.is_assignment() {
             if word.text == "env" {
                 env_open = true;
+            } else if env_open {
+                // env stops option parsing at its first NAME=VALUE operand: an
+                // option spelling after it is the command, not an env option.
+                env_open = false;
             }
             true
         } else if env_open {
-            if word.text == "-u" || word.text == "--unset" {
+            let resolved = resolve_word_text(word.text);
+            if !word.known && (is_unset_option_like(word.text) || is_unset_option_like(&resolved)) {
+                uncertain_unset = true;
+                false
+            } else if resolved == "-u" || resolved == "--unset" {
                 unset_value = true;
                 true
             } else {
-                let resolved = resolve_word_text(word.text);
                 let attached = is_attached_unset(&resolved);
-                if attached && attached_unset_name(&resolved) == "PATH" {
+                if attached && attached_unset_defers_rewrite(word.text, &resolved) {
                     unsets_path = true;
                 }
                 attached
@@ -754,7 +768,7 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
         // whoever puts the two back together need not know what separated them.
         pos = word.next;
     }
-    if pos == trimmed.len() || unsets_path {
+    if pos == trimmed.len() || unsets_path || uncertain_unset {
         return ("", trimmed);
     }
     (&trimmed[..pos], trimmed[pos..].trim())
@@ -765,6 +779,28 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
 /// word like `-unique` (`-u` `nique`), so any `-u` with trailing bytes counts.
 fn is_attached_unset(word: &str) -> bool {
     (word.starts_with("-u") && word.len() > 2) || word.starts_with("--unset=")
+}
+
+/// Whether a word in env's option position may be one of its unset options.
+/// Used only when the scan is unsure of the word end; uncertainty defers the
+/// rewrite rather than editing inside an expansion.
+fn is_unset_option_like(word: &str) -> bool {
+    word.starts_with("-u") || word.starts_with("--unset")
+}
+
+/// Whether unsetting this name means the rewrite must defer. ANSI-C and
+/// locale dollar quotes are opaque here: they can spell `PATH` after shell
+/// expansion, so any use of one in an unset name is left for env itself.
+fn unset_defers_rewrite(raw_name: &str) -> bool {
+    raw_name.contains("$'") || raw_name.contains("$\"") || resolve_word_text(raw_name) == "PATH"
+}
+
+/// The attached form of [`unset_defers_rewrite`], with `resolved_word` already
+/// quote-resolved for the ordinary `-uPATH` and `--unset=PATH` spellings.
+fn attached_unset_defers_rewrite(raw_word: &str, resolved_word: &str) -> bool {
+    raw_word.contains("$'")
+        || raw_word.contains("$\"")
+        || attached_unset_name(resolved_word) == "PATH"
 }
 
 /// The name an attached unset option carries: `PATH` in `-uPATH` or
@@ -786,11 +822,36 @@ fn attached_unset_name(word: &str) -> &str {
 fn split_env_word(cmd: &str) -> Option<&str> {
     let trimmed = cmd.trim();
     // The gate takes a guess at its word as the word end, so that the command behind it is read.
-    let first = env_words(trimmed).next()?;
+    let words: Vec<_> = env_words(trimmed).collect();
+    let first = words.first()?;
     if !is_env_word(first.text) {
         return None;
     }
-    Some(trimmed[first.next..].trim()).filter(|rest| !rest.is_empty())
+    let mut end = first.next;
+    if first.text == "env" {
+        // `-u` and `--unset` are env's own arguments, never commands of their
+        // own. Peel them together with `env` so the gate still reads the real
+        // command behind them. Unlike the rewrite, this reading may use a
+        // guessed word end: a wrong extra reading can only make deny/ask
+        // stricter, never allow more.
+        let mut index = 1;
+        while let Some(word) = words.get(index) {
+            let resolved = resolve_word_text(word.text);
+            if resolved == "-u" || resolved == "--unset" {
+                let Some(value) = words.get(index + 1) else {
+                    break;
+                };
+                end = value.next;
+                index += 2;
+            } else if is_attached_unset(&resolved) {
+                end = word.next;
+                index += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    Some(trimmed[end..].trim()).filter(|rest| !rest.is_empty())
 }
 
 /// Whether `word` is `env` or an assignment, by any name bash accepts. The gate passes a word
@@ -4227,6 +4288,8 @@ mod tests {
             rewrite_command_no_prefixes("env -u FOO cargo test", &[]),
             Some("env -u FOO rtk cargo test".into())
         );
+        // Without a bare `env`, the same words are not env options at all.
+        assert_eq!(rewrite_command_no_prefixes("-u FOO git status", &[]), None);
     }
 
     #[test]
@@ -4251,14 +4314,52 @@ mod tests {
             rewrite_command_no_prefixes("env -uFOO cargo test", &[]),
             Some("env -uFOO rtk cargo test".into())
         );
+        assert_eq!(
+            rewrite_command_no_prefixes("env -uX cargo test", &[]),
+            Some("env -uX rtk cargo test".into())
+        );
     }
 
+    /// Quotes around the option spelling do not change env's argv, so they do
+    /// not change which words are options either.
     #[test]
-    fn test_rewrite_env_unset_after_assignment() {
+    fn test_rewrite_env_unset_quoted_option() {
+        assert_eq!(
+            rewrite_command_no_prefixes("env \"-u\" FOO cargo test", &[]),
+            Some("env \"-u\" FOO rtk cargo test".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("env '--unset' FOO cargo test", &[]),
+            Some("env '--unset' FOO rtk cargo test".into())
+        );
+    }
+
+    /// env stops option parsing at its first NAME=VALUE operand. After that,
+    /// `-u` is the command env executes, not an unset option, so there is no
+    /// safe command prefix for the rewrite to look through.
+    #[test]
+    fn test_no_rewrite_env_unset_after_assignment() {
+        assert_eq!(
+            split_env_prefix("env X=1 -u FOO cargo test"),
+            ("env X=1 ", "-u FOO cargo test")
+        );
         assert_eq!(
             rewrite_command_no_prefixes("env X=1 -u FOO cargo test", &[]),
-            Some("env X=1 -u FOO rtk cargo test".into())
+            None
         );
+    }
+
+    /// A word whose end is only a guess may put the apparent command inside
+    /// an expansion. Rewriting there changes what bash executes, so uncertain
+    /// unset operands defer instead of editing the expansion's text.
+    #[test]
+    fn test_no_rewrite_env_unset_with_uncertain_word_end() {
+        for cmd in [
+            "env -u ${UNSET_VAR:- git status } sink hi",
+            "env --unset=${UNSET_VAR:- git status } sink hi",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
     }
 
     #[test]
@@ -4326,6 +4427,18 @@ mod tests {
             rewrite_command_no_prefixes("env -u FOO -u PATH cargo test", &[]),
             None
         );
+        assert_eq!(
+            rewrite_command_no_prefixes("env -u PATH -u FOO cargo test", &[]),
+            None
+        );
+        for cmd in [
+            "env -u $'PATH' cargo test",
+            "env -u $\"PATH\" cargo test",
+            "env -u$'PATH' cargo test",
+            "env --unset=$'PATH' cargo test",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
         assert_eq!(
             rewrite_command_no_prefixes("env -u PATHNAME cargo test", &[]),
             Some("env -u PATHNAME rtk cargo test".into())
