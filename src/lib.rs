@@ -3359,7 +3359,7 @@ fn run_cli() -> Result<i32> {
             0
         }
 
-        Commands::Vitest { ref args } => vitest_cmd::run_vitest(args, cli.verbose)?,
+        Commands::Vitest { ref args } => vitest_cmd::run_vitest(None, args, cli.verbose)?,
         Commands::Jest { ref args } => vitest_cmd::run_jest(args, cli.verbose)?,
 
         Commands::Ctest { args } => ctest_cmd::run(&args, cli.verbose)?,
@@ -3522,6 +3522,9 @@ fn run_cli() -> Result<i32> {
 
             // Intelligent routing: delegate to specialized filters
             match args[0].as_str() {
+                "vitest" if args.get(1).is_some_and(|arg| arg == "run") => {
+                    vitest_cmd::run_vitest(Some("npx"), &args[2..], cli.verbose)?
+                }
                 "tsc" | "typescript" => tsc_cmd::run(Some("npx"), &args[1..], cli.verbose)?,
                 "eslint" => lint_cmd::run(Some("npx"), &args, cli.verbose)?,
                 "prisma" => {
