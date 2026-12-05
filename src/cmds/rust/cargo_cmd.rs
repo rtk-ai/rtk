@@ -143,6 +143,7 @@ struct CargoBuildHandler {
     error_count: usize,
     finished_line: Option<String>,
     label: &'static str,
+    short_format_block: bool,
 }
 
 impl CargoBuildHandler {
@@ -153,7 +154,37 @@ impl CargoBuildHandler {
             error_count: 0,
             finished_line: None,
             label,
+            short_format_block: false,
         }
+    }
+}
+
+/// Match rustc `--message-format=short` single-line diagnostics:
+/// `<path>:<line>:<col>: warning: ...` or `<path>:<line>:<col>: error[E...]: ...`.
+/// Returns `Some(true)` for error, `Some(false)` for warning.
+fn classify_short_diagnostic(line: &str) -> Option<bool> {
+    let (prefix, is_error) = if let Some((p, _)) = line.split_once(": error[") {
+        (p, true)
+    } else if let Some((p, _)) = line.split_once(": error: ") {
+        (p, true)
+    } else if let Some((p, _)) = line.split_once(": warning[") {
+        (p, false)
+    } else if let Some((p, _)) = line.split_once(": warning: ") {
+        (p, false)
+    } else {
+        return None;
+    };
+    let (before_col, col) = prefix.rsplit_once(':')?;
+    let (path, line_num) = before_col.rsplit_once(':')?;
+    if !path.is_empty()
+        && !line_num.is_empty()
+        && line_num.bytes().all(|b| b.is_ascii_digit())
+        && !col.is_empty()
+        && col.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(is_error)
+    } else {
+        None
     }
 }
 
@@ -185,16 +216,30 @@ impl BlockHandler for CargoBuildHandler {
     fn is_block_start(&mut self, line: &str) -> bool {
         if line.starts_with("error[") || line.starts_with("error:") {
             self.error_count += 1;
+            self.short_format_block = false;
             return true;
         }
         if line.starts_with("warning:") || line.starts_with("warning[") {
             self.warnings += 1;
+            self.short_format_block = false;
+            return true;
+        }
+        if let Some(is_error) = classify_short_diagnostic(line) {
+            if is_error {
+                self.error_count += 1;
+            } else {
+                self.warnings += 1;
+            }
+            self.short_format_block = true;
             return true;
         }
         false
     }
 
     fn is_block_continuation(&mut self, line: &str, block: &[String]) -> bool {
+        if self.short_format_block {
+            return false;
+        }
         !(line.trim().is_empty() && block.len() > 3)
     }
 
@@ -3558,6 +3603,58 @@ error: could not compile `rtk` (test "repro_compile_fail") due to 1 previous err
         let result = run_block_filter(&mut f, input, 1);
         assert!(result.contains("cargo test:"), "got: {}", result);
         assert!(result.contains("1 errors"), "got: {}", result);
+    }
+
+    #[test]
+    fn test_cargo_build_short_message_format_keeps_warnings() {
+        let input = "\
+   Compiling ok v0.1.0 (/tmp/ok)
+src/main.rs:1:4: warning: function `unused_fn` is never used
+warning: `ok` (bin \"ok\") generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+";
+        let mut f = BlockStreamFilter::new(CargoBuildHandler::with_label("build"));
+        let streamed = run_block_filter(&mut f, input, 0);
+        assert!(
+            streamed.contains("src/main.rs:1:4: warning: function `unused_fn` is never used"),
+            "streamed output dropped short warning: {streamed}"
+        );
+        assert!(
+            streamed.contains("1 warning"),
+            "streamed summary missed warning count: {streamed}"
+        );
+
+        let check_filtered = filter_cargo_build_labeled(input, "check", 0);
+        assert!(
+            check_filtered.contains("src/main.rs:1:4: warning: function `unused_fn` is never used"),
+            "check filter dropped short warning: {check_filtered}"
+        );
+        assert!(
+            check_filtered.contains("1 warning"),
+            "check summary missed warning count: {check_filtered}"
+        );
+    }
+
+    #[test]
+    fn test_cargo_build_short_message_format_keeps_errors_and_windows_paths() {
+        let input = "\
+   Compiling ok v0.1.0 (C:\\proj\\ok)
+C:\\proj\\ok\\src\\main.rs:2:13: error[E0425]: cannot find value `missing` in this scope
+src/lib.rs:5:4: warning: unused variable: `x`
+error: could not compile `ok` (bin \"ok\") due to 1 previous error; 1 warning emitted
+";
+        let mut f = BlockStreamFilter::new(CargoBuildHandler::with_label("build"));
+        let streamed = run_block_filter(&mut f, input, 1);
+        assert!(
+            streamed.contains("C:\\proj\\ok\\src\\main.rs:2:13: error[E0425]"),
+            "got: {streamed}"
+        );
+        assert!(
+            streamed.contains("src/lib.rs:5:4: warning: unused variable: `x`"),
+            "got: {streamed}"
+        );
+        assert!(streamed.contains("1 error"), "got: {streamed}");
+        assert!(streamed.contains("1 warning"), "got: {streamed}");
     }
 
     #[test]
