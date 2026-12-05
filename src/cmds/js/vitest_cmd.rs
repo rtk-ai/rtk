@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use crate::core::stream::exec_capture;
 use crate::core::tracking;
-use crate::core::utils::{package_manager_exec, strip_ansi};
+use crate::core::utils::{MissingTool, package_manager_exec, strip_ansi, tool_exec};
 use crate::parser::{
     FormatMode, OutputParser, ParseResult, TestFailure, TestResult, TokenFormatter,
     emit_degradation_warning, emit_passthrough_warning, extract_json_object, truncate_output,
@@ -198,12 +198,16 @@ fn extract_failures_regex(output: &str) -> Vec<TestFailure> {
     failures
 }
 
-pub fn run_vitest(args: &[String], verbose: u8) -> Result<i32> {
-    run_framework_test(vitest_invocation(args), verbose)
+pub fn run_vitest(runner: Option<&str>, args: &[String], verbose: u8) -> Result<i32> {
+    let cmd = match runner {
+        Some(name) => tool_exec(Some(name), "vitest", MissingTool::Fetch),
+        None => package_manager_exec("vitest"),
+    };
+    run_framework_test(vitest_invocation(args), cmd, verbose)
 }
 
 pub fn run_jest(args: &[String], verbose: u8) -> Result<i32> {
-    run_framework_test(jest_invocation(args), verbose)
+    run_framework_test(jest_invocation(args), package_manager_exec("jest"), verbose)
 }
 
 /// What `rtk vitest` or `rtk jest` spawns: the tool, the arguments it gets,
@@ -266,10 +270,13 @@ fn should_skip_jest_arg(arg: &str) -> bool {
     arg.starts_with("--json") || arg.starts_with("--reporter") || arg.starts_with("--watch")
 }
 
-fn run_framework_test(invocation: TestInvocation, verbose: u8) -> Result<i32> {
+fn run_framework_test(
+    invocation: TestInvocation,
+    mut cmd: std::process::Command,
+    verbose: u8,
+) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
     let framework = invocation.framework;
-    let mut cmd = package_manager_exec(framework);
     cmd.args(&invocation.args);
 
     let result = exec_capture(&mut cmd).context(format!("Failed to run {}", framework))?;

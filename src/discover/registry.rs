@@ -2357,10 +2357,15 @@ fn rewrite_command_part(rule: &RtkRule, cmd_part: &str) -> Option<String> {
     // Try each rewrite prefix (longest first) with word-boundary check
     for &prefix in rule.rewrite_prefixes {
         if let Some(rest) = strip_word_prefix(strip_target, prefix) {
+            // Preserve npx's project-local tool lookup and the rewrite's one-shot run.
+            let target = match prefix {
+                "npx vitest" | "npx vitest run" => "rtk npx vitest run",
+                _ => rule.rtk_cmd,
+            };
             let rewritten = if rest.is_empty() {
-                rule.rtk_cmd.to_string()
+                target.to_string()
             } else {
-                format!("{} {}", rule.rtk_cmd, rest)
+                format!("{target} {rest}")
             };
             return Some(rewritten);
         }
@@ -7176,6 +7181,16 @@ mod tests {
 
     #[test]
     fn test_rewrite_vitest() {
+        for cmd in ["npx vitest", "npx vitest run"] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some("rtk npx vitest run".into())
+            );
+        }
+        assert_eq!(
+            rewrite_command_no_prefixes("npx vitest run --coverage", &[]),
+            Some("rtk npx vitest run --coverage".into())
+        );
         let commands = vec![
             "npm exec vitest run",
             "npm exec vitest",
@@ -7191,8 +7206,6 @@ mod tests {
             "npm vitest",
             "npm x vitest run",
             "npm x vitest",
-            "npx vitest run",
-            "npx vitest",
             "pnpm dlx vitest run",
             "pnpm dlx vitest",
             "pnpm exec vitest run",
