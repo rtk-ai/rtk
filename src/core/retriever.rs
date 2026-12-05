@@ -1,4 +1,4 @@
-//! Content-addressed recall store backing `rtk recall`.
+//! Recall store with immutable capture references and deduplicated payloads.
 
 use super::constants::RECALL_DB;
 use crate::core::config::Config;
@@ -19,9 +19,10 @@ const DEFAULT_MAX_ENTRY_BYTES: usize = 10 * 1024 * 1024;
 const DEFAULT_MAX_ENTRIES: usize = 200;
 const DEFAULT_RETENTION_DAYS: u32 = 30;
 pub const MIN_FAILURE_BYTES: usize = 500;
-const HASH_HEX_LEN: usize = 16;
 const DEFAULT_TEE_MAX_FILES: usize = 20;
 const DEFAULT_TEE_MAX_FILE_SIZE: usize = 1_048_576;
+// Capture metadata is independent of deduplicated payloads and always bounded.
+const MAX_CAPTURE_RECORDS: i64 = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -68,6 +69,9 @@ impl Default for RetrieverConfig {
 }
 
 pub struct StoredRef {
+    /// Exact immutable capture reference printed in recovery hints.
+    pub reference: String,
+    #[cfg(test)]
     pub hash: String,
     pub hidden_lines: usize,
 }
@@ -85,14 +89,15 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn content_hash(command: &str, content: &[u8]) -> String {
-    use base16ct::HexDisplay;
+/// Key retained bytes within a command, separately from legacy hashes.
+/// The same retained bytes reuse a payload regardless of compression settings.
+fn payload_hash(command: &str, payload: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(command.as_bytes());
     hasher.update([0u8]);
-    hasher.update(content);
-    format!("{:x}", HexDisplay(&hasher.finalize()[..HASH_HEX_LEN / 2]))
+    hasher.update(payload);
+    format!("p_{:x}", base16ct::HexDisplay(&hasher.finalize()))
 }
 
 fn count_lines(bytes: &[u8]) -> usize {
@@ -290,9 +295,19 @@ fn with_cached<T>(
     })
 }
 
-fn with_open<T>(cfg: &RetrieverConfig, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    with_cached(db_path(cfg)?, |path| open_path(path).map(Some), f)?
-        .ok_or_else(|| anyhow::anyhow!("the recall store did not open"))
+fn with_open<T>(cfg: &RetrieverConfig, f: impl Fn(&Connection) -> Result<T>) -> Result<T> {
+    let write = || {
+        with_cached(db_path(cfg)?, |path| open_path(path).map(Some), &f)?
+            .context("the recall store did not open")
+    };
+    match write() {
+        Err(err) if db::lacks_what_was_not_upgraded(&err) => {
+            // A write may have waited out the lock that blocked the migration.
+            CONN_CACHE.set(None);
+            write()
+        }
+        result => result,
+    }
 }
 
 /// `f` on the per-thread connection to the store, or `None` when there is no
@@ -348,6 +363,8 @@ enum RecallSchema {
     Initial = 1,
     /// `recall.recalled`, for databases created before the column existed.
     Recalled = 2,
+    /// Immutable snapshots for individual captures, leaving legacy hashes untouched.
+    ImmutableCaptures = 3,
     // New schema changes go directly above this line.
     Next,
 }
@@ -367,6 +384,7 @@ impl Version for RecallSchema {
 const MIGRATIONS: &[(RecallSchema, Migration)] = &[
     (RecallSchema::Initial, migrate_initial),
     (RecallSchema::Recalled, migrate_recalled),
+    (RecallSchema::ImmutableCaptures, migrate_immutable_captures),
 ];
 
 const _: () = {
@@ -424,6 +442,26 @@ fn migrate_initial(conn: &Connection) -> Result<()> {
 
 fn migrate_recalled(conn: &Connection) -> Result<()> {
     db::add_column_if_missing(conn, "recall", "recalled", "INTEGER NOT NULL DEFAULT 0")
+}
+
+fn migrate_immutable_captures(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS recall_captures (
+            capture_id TEXT PRIMARY KEY NOT NULL,
+            invocation_id TEXT,
+            hash TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            command TEXT NOT NULL,
+            cwd TEXT,
+            exit_code INTEGER,
+            total_lines INTEGER NOT NULL,
+            shown_upto INTEGER NOT NULL,
+            byte_size INTEGER NOT NULL,
+            truncated INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_recall_captures_hash ON recall_captures(hash);",
+    )
+    .context("Failed to create immutable recall captures")
 }
 
 fn stat_family(slug: &str) -> &str {
@@ -626,42 +664,44 @@ pub fn record_tee_recall(slug: &str, path: &str) {
     record_tee_recall_with(&cfg, slug, path);
 }
 
-fn evict(conn: &Connection, cfg: &RetrieverConfig, keep_hash: &str) {
+fn evict(conn: &Connection, cfg: &RetrieverConfig, keep_hash: &str) -> Result<()> {
     if cfg.retention_days > 0 {
         let cutoff = now_secs() - (cfg.retention_days as i64) * 86_400;
-        let _ = conn.execute(
+        conn.execute(
             "DELETE FROM recall WHERE created_at < ?1 AND hash != ?2",
             params![cutoff, keep_hash],
-        );
+        )?;
     }
     if cfg.max_entries > 0 {
-        let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM recall", [], |r| r.get(0))
-            .unwrap_or(0);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM recall", [], |r| r.get(0))?;
         let excess = count - cfg.max_entries as i64;
         if excess > 0 {
-            let _ = conn.execute(
+            conn.execute(
                 "DELETE FROM recall WHERE rowid IN (
                     SELECT rowid FROM recall WHERE hash != ?2
                     ORDER BY created_at ASC, rowid ASC LIMIT ?1
                 )",
                 params![excess, keep_hash],
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 #[cfg(feature = "engine")]
 pub fn trim_family(cfg: &RetrieverConfig, prefix: &str, keep: usize) {
     let _ = with_open(cfg, |conn| {
-        conn.execute(
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
             "DELETE FROM recall WHERE rowid IN (
                 SELECT rowid FROM recall WHERE command LIKE ?1 || '%'
                 ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?2
             )",
             params![prefix, keep as i64],
         )?;
-        Ok(())
+        prune_captures(&tx)?;
+        tx.commit().context("trim recall family")
     });
 }
 
@@ -715,7 +755,8 @@ fn store_inner(
     };
     let total_lines = count_lines(payload);
     let shown_upto = stored_shown_upto;
-    let hash = content_hash(command, content);
+    let hash = payload_hash(command, payload);
+    let capture_id = super::invocation::new_id().context("generate immutable recall capture ID")?;
     let (blob, codec): (Vec<u8>, &str) = if cfg.compression {
         match gzip(payload) {
             Ok(z) => (z, "gzip"),
@@ -729,44 +770,68 @@ fn store_inner(
         .map(|p| p.to_string_lossy().into_owned());
 
     with_open(cfg, |conn| {
-        conn.execute(
-        "INSERT INTO recall
-         (hash, command, cwd, exit_code, created_at, total_lines, shown_upto, byte_size, truncated, codec, blob)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-         ON CONFLICT(hash) DO UPDATE SET
-             command = excluded.command,
-             cwd = excluded.cwd,
-             exit_code = excluded.exit_code,
-             created_at = excluded.created_at,
-             total_lines = excluded.total_lines,
-             shown_upto = excluded.shown_upto,
-             byte_size = excluded.byte_size,
-             truncated = excluded.truncated,
-             codec = excluded.codec,
-             blob = excluded.blob",
-        params![
-            hash,
-            command,
-            cwd,
-            exit_code,
-            now_secs(),
-            total_lines as i64,
-            shown_upto as i64,
-            content.len() as i64,
-            truncated as i64,
-            codec,
-            blob
-        ],
-    )
-    .context("insert recall row")?;
-        bump_stat(conn, command, "sqlite", "elisions");
-        evict(conn, cfg, &hash);
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .context("begin recall capture")?;
+        // Maintenance may have evicted payloads since the last capture. Remove
+        // their references before an identical payload can be inserted again.
+        prune_captures(&tx)?;
+        let created_at = now_secs();
+        // Reusing a payload refreshes its retention timestamp.
+        tx.execute(
+            "INSERT INTO recall
+             (hash, command, cwd, exit_code, created_at, total_lines, shown_upto, byte_size, truncated, codec, blob)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(hash) DO UPDATE SET created_at = excluded.created_at",
+            params![hash, command, cwd, exit_code, created_at, total_lines as i64,
+                shown_upto as i64, content.len() as i64, truncated as i64, codec, blob],
+        ).context("insert recall payload")?;
+        tx.execute(
+            "INSERT INTO recall_captures
+             (capture_id, invocation_id, hash, created_at, command, cwd, exit_code,
+              total_lines, shown_upto, byte_size, truncated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                capture_id,
+                super::invocation::current(),
+                hash,
+                created_at,
+                command,
+                cwd,
+                exit_code,
+                total_lines as i64,
+                shown_upto as i64,
+                content.len() as i64,
+                truncated as i64
+            ],
+        )
+        .context("record immutable recall capture")?;
+        evict(&tx, cfg, &hash).context("evict recall payloads")?;
+        prune_captures(&tx)?;
+        bump_stat(&tx, command, "sqlite", "elisions");
+        tx.commit().context("commit recall capture")?;
 
         Ok(StoredRef {
+            reference: format!("c_{capture_id}"),
+            #[cfg(test)]
             hash: hash.clone(),
             hidden_lines: total_lines.saturating_sub(shown_upto.saturating_sub(1)),
         })
     })
+}
+
+fn prune_captures(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM recall_captures
+         WHERE NOT EXISTS (SELECT 1 FROM recall WHERE recall.hash = recall_captures.hash)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM recall_captures WHERE rowid NOT IN
+         (SELECT rowid FROM recall_captures ORDER BY rowid DESC LIMIT ?1)",
+        [MAX_CAPTURE_RECORDS],
+    )?;
+    Ok(())
 }
 
 /// Count bytes actually accepted by stdout, including a partial write before an
@@ -792,6 +857,8 @@ struct Row {
     blob: Vec<u8>,
     command: String,
     hash: String,
+    capture_id: Option<String>,
+    invocation_id: Option<String>,
 }
 
 fn map_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
@@ -802,18 +869,23 @@ fn map_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         blob: r.get(3)?,
         command: r.get(4)?,
         hash: r.get(5)?,
+        capture_id: None,
+        invocation_id: None,
     })
 }
 
 const SELECT_COLS: &str = "shown_upto, truncated, codec, blob, command, hash";
 
 fn load_by_hash(conn: &Connection, hash: &str) -> Result<Option<Row>> {
-    let exact = format!("SELECT {SELECT_COLS} FROM recall WHERE hash = ?1");
+    let exact =
+        format!("SELECT {SELECT_COLS} FROM recall WHERE hash = ?1 AND substr(hash, 1, 2) != 'p_'");
     if let Some(row) = conn.query_row(&exact, params![hash], map_row).optional()? {
         return Ok(Some(row));
     }
     let mut stmt = conn.prepare(
-        "SELECT hash FROM recall WHERE substr(hash, 1, length(?1)) = ?1 ORDER BY hash ASC",
+        "SELECT hash FROM recall
+         WHERE substr(hash, 1, length(?1)) = ?1 AND substr(hash, 1, 2) != 'p_'
+         ORDER BY hash ASC",
     )?;
     let candidates: Vec<String> = stmt
         .query_map(params![hash], |r| r.get(0))?
@@ -821,15 +893,42 @@ fn load_by_hash(conn: &Connection, hash: &str) -> Result<Option<Row>> {
         .collect();
     match candidates.as_slice() {
         [] => Ok(None),
-        [only] => {
-            let sql = format!("SELECT {SELECT_COLS} FROM recall WHERE hash = ?1");
-            Ok(conn.query_row(&sql, params![only], map_row).optional()?)
-        }
+        [only] => Ok(conn.query_row(&exact, params![only], map_row).optional()?),
         many => anyhow::bail!(
             "ambiguous hash prefix '{hash}': matches {}",
             many.join(", ")
         ),
     }
+}
+
+fn load_reference(conn: &Connection, reference: &str) -> Result<Option<Row>> {
+    let Some(capture_id) = reference.strip_prefix("c_") else {
+        // Legacy hashes remain unassigned, including after migration. Never
+        // guess which source invocation owns an ambiguous content identity.
+        return load_by_hash(conn, reference);
+    };
+    if capture_id.len() != 32
+        || !capture_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        anyhow::bail!("use the complete c_<capture-id> from the recovery hint");
+    }
+    conn.query_row(
+        "SELECT c.shown_upto, c.truncated, p.codec, p.blob, c.command, p.hash,
+                c.capture_id, c.invocation_id
+         FROM recall_captures c JOIN recall p ON p.hash = c.hash
+         WHERE c.capture_id = ?1",
+        [capture_id],
+        |r| {
+            let mut row = map_row(r)?;
+            row.capture_id = r.get(6)?;
+            row.invocation_id = r.get(7)?;
+            Ok(row)
+        },
+    )
+    .optional()
+    .context("load recall capture")
 }
 
 fn decode(row: &Row) -> Result<Vec<u8>> {
@@ -839,14 +938,14 @@ fn decode(row: &Row) -> Result<Vec<u8>> {
     }
 }
 
-/// What `rtk recall <hash>` would print, without the printing: a test that
+/// What `rtk recall <reference>` would print, without the printing: a test that
 /// follows a recovery hint sees what a caller following it sees, down to the
 /// entry's own `shown_upto`, which is where the command starts reading.
 #[cfg(test)]
-pub(crate) fn recalled_content(hash: &str) -> Option<String> {
+pub(crate) fn recalled_content(reference: &str) -> Option<String> {
     let cfg = Config::load().unwrap_or_default().retriever;
     with_existing(&cfg, |conn| {
-        let row = load_by_hash(conn, hash)?.context("no matching entry")?;
+        let row = load_reference(conn, reference)?.context("no matching entry")?;
         let full = decode(&row)?;
         Ok(String::from_utf8(
             slice_from_line(&full, row.shown_upto).to_vec(),
@@ -871,7 +970,7 @@ const UNAVAILABLE: &str = "store unavailable";
 
 pub fn run_recall(args: RecallArgs) -> Result<i32> {
     if args.hash.is_none() && !args.list {
-        eprintln!("rtk recall: provide a <hash> (from a recovery hint) or --list");
+        eprintln!("rtk recall: provide a <reference> (from a recovery hint) or --list");
         return Ok(2);
     }
     let cfg = Config::load().unwrap_or_default().retriever;
@@ -905,13 +1004,15 @@ fn recall_from(conn: &Connection, args: &RecallArgs, writer: &mut impl Write) ->
         return list_entries(conn);
     }
 
-    // `args.list` returned above and the usage guard rejected a missing hash,
-    // so a hash is present here.
-    let Some(hash) = args.hash.as_ref() else {
+    let Some(reference) = args.hash.as_ref() else {
         return Ok(2);
     };
-    let Some(row) = load_by_hash(conn, hash)? else {
-        eprintln!("rtk recall: no matching entry (try `rtk recall --list`)");
+    let Some(row) = load_reference(conn, reference)? else {
+        if reference.starts_with("c_") {
+            eprintln!("rtk recall: capture unavailable or expired (try `rtk recall --list`)");
+        } else {
+            eprintln!("rtk recall: no matching entry (try `rtk recall --list`)");
+        }
         return Ok(1);
     };
 
@@ -947,7 +1048,11 @@ fn recall_from(conn: &Connection, args: &RecallArgs, writer: &mut impl Write) ->
     if (result.is_ok() || emitted > 0)
         && let Ok(tracker) = super::tracking::Tracker::new()
     {
-        let _ = tracker.record_recall_event(emitted, None, None);
+        let _ = tracker.record_recall_event(
+            emitted,
+            row.invocation_id.as_deref(),
+            row.capture_id.as_deref(),
+        );
     }
     result.context("write recalled output")?;
     mark_recalled(conn, &row.hash, &row.command);
@@ -961,10 +1066,26 @@ fn recall_from(conn: &Connection, args: &RecallArgs, writer: &mut impl Write) ->
 }
 
 fn list_entries(conn: &Connection) -> Result<i32> {
-    let mut stmt = conn.prepare(
-        "SELECT hash, command, total_lines, shown_upto, exit_code, truncated, byte_size \
-         FROM recall ORDER BY created_at DESC LIMIT 50",
-    )?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let sql = if version < RecallSchema::ImmutableCaptures as i64 {
+        // Legacy rows are still readable if the capture migration could not run.
+        "SELECT hash, command, total_lines, shown_upto, exit_code, truncated, byte_size
+         FROM recall WHERE substr(hash, 1, 2) != 'p_'
+         ORDER BY created_at DESC, rowid DESC LIMIT 50"
+    } else {
+        "SELECT reference, command, total_lines, shown_upto, exit_code, truncated, byte_size
+         FROM (
+             SELECT 'c_' || c.capture_id AS reference, c.command, c.total_lines,
+                    c.shown_upto, c.exit_code, c.truncated, c.byte_size, c.created_at,
+                    1 AS is_capture, c.rowid AS sequence
+             FROM recall_captures c JOIN recall p ON p.hash = c.hash
+             UNION ALL
+             SELECT hash, command, total_lines, shown_upto, exit_code, truncated,
+                    byte_size, created_at, 0, rowid
+             FROM recall WHERE substr(hash, 1, 2) != 'p_'
+         ) ORDER BY created_at DESC, is_capture DESC, sequence DESC LIMIT 50"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -978,12 +1099,12 @@ fn list_entries(conn: &Connection) -> Result<i32> {
     })?;
 
     println!(
-        "{:<18} {:<26} {:>7} {:>7} {:>9} {:>5} TRUNC",
-        "HASH", "COMMAND", "LINES", "HIDDEN", "ORIG", "EXIT"
+        "{:<34} {:<26} {:>7} {:>7} {:>9} {:>5} TRUNC",
+        "REFERENCE", "COMMAND", "LINES", "HIDDEN", "ORIG", "EXIT"
     );
     let mut n = 0;
     for row in rows {
-        let (hash, command, total, shown, exit, truncated, byte_size) = row?;
+        let (reference, command, total, shown, exit, truncated, byte_size) = row?;
         let hidden = total.saturating_sub(shown.saturating_sub(1)).max(0);
         let cmd = if command.chars().count() > 26 {
             let head: String = command.chars().take(25).collect();
@@ -992,8 +1113,8 @@ fn list_entries(conn: &Connection) -> Result<i32> {
             command
         };
         println!(
-            "{:<18} {:<26} {:>7} {:>7} {:>9} {:>5} {}",
-            hash,
+            "{:<34} {:<26} {:>7} {:>7} {:>9} {:>5} {}",
+            reference,
             cmd,
             total,
             hidden,
@@ -1019,6 +1140,41 @@ mod tests {
         RetrieverConfig {
             database_path: Some(dir.join("recall_test.db")),
             ..RetrieverConfig::default()
+        }
+    }
+
+    #[test]
+    fn version_two_recall_adds_final_capture_schema_without_altering_legacy_rows() {
+        let conn = Connection::open_in_memory().expect("db");
+        migrate_initial(&conn).expect("initial");
+        migrate_recalled(&conn).expect("recalled");
+        conn.execute_batch(
+            "INSERT INTO recall (hash, command, created_at, total_lines, shown_upto, byte_size,
+             truncated, codec, blob, recalled)
+             VALUES ('legacy-hash','legacy command',0,1,1,3,0,'raw',X'616263',1);",
+        )
+        .expect("legacy row");
+        conn.pragma_update(None, "application_id", DbKind::Recall.application_id())
+            .expect("tag");
+        conn.pragma_update(None, "user_version", RecallSchema::Recalled.number())
+            .expect("stamp");
+        assert_eq!(list_entries(&conn).expect("list before the upgrade"), 0);
+        for _ in 0..2 {
+            db::apply_migrations(&conn, &SCHEMA, MigrationMode::GatedByVersion).expect("upgrade");
+            assert_eq!(user_version(&conn), SCHEMA_VERSION);
+            let row = load_reference(&conn, "legacy-hash")
+                .expect("legacy lookup")
+                .unwrap();
+            assert_eq!(decode(&row).unwrap(), b"abc");
+            assert!(row.capture_id.is_none());
+            assert!(row.invocation_id.is_none());
+            assert_eq!(row.shown_upto, 1);
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM recall_captures", [], |row| row
+                    .get::<_, i64>(0))
+                    .expect("capture table"),
+                0
+            );
         }
     }
 
@@ -1098,7 +1254,7 @@ mod tests {
             .expect("the entry should be stored");
         let conn = open(&cfg).expect("the store should open");
         let args = RecallArgs {
-            hash: Some(&stored.hash),
+            hash: Some(&stored.reference),
             full: true,
             from: None,
             lines: None,
@@ -1123,7 +1279,14 @@ mod tests {
             assert_eq!(events[0].emitted_bytes, 5);
             assert_eq!(events[0].output_tokens, 2);
             assert!(events[0].invoking_id.is_some());
-            assert!(events[0].source_capture_id.is_none());
+            assert_eq!(
+                events[0].source_capture_id.as_deref(),
+                stored.reference.strip_prefix("c_")
+            );
+            assert_eq!(
+                events[0].source_invocation_id.as_deref(),
+                super::super::invocation::current()
+            );
         });
         let recalled: i64 = conn
             .query_row(
@@ -1143,7 +1306,7 @@ mod tests {
             .expect("the entry should be stored");
         let conn = open(&cfg).expect("the store should open");
         let args = RecallArgs {
-            hash: Some(&stored.hash),
+            hash: Some(&stored.reference),
             full: true,
             from: None,
             lines: None,
@@ -1238,7 +1401,7 @@ mod tests {
         reset_stats_with(&cfg).unwrap();
         let conn = open(&cfg).unwrap();
         assert!(
-            load_by_hash(&conn, &stored.hash).unwrap().is_some(),
+            load_reference(&conn, &stored.reference).unwrap().is_some(),
             "reset clears counters, never the recoverable output"
         );
     }
@@ -1249,6 +1412,366 @@ mod tests {
         let cfg = temp_cfg(dir.path());
         reset_stats_with(&cfg).unwrap();
         assert!(!cfg.database_path.as_ref().unwrap().exists());
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn family_rotation_prunes_capture_metadata_without_resurrection() {
+        let dir = tempfile::tempdir().expect("directory");
+        let cfg = temp_cfg(dir.path());
+        store_inner(&cfg, b"first\noutput\n", "posthook:read", None, 1).expect("first");
+        let conn = open(&cfg).expect("db");
+        let first_capture: String = conn
+            .query_row("SELECT capture_id FROM recall_captures LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .expect("capture");
+        drop(conn);
+        store_inner(&cfg, b"second\noutput\n", "posthook:read", None, 1).expect("second");
+        store_inner(&cfg, b"failure\n", "cargo", Some(1), 1).expect("unrelated");
+        trim_family(&cfg, "posthook:", 1);
+        let conn = open(&cfg).expect("rotated db");
+        let captures: i64 = conn
+            .query_row("SELECT COUNT(*) FROM recall_captures", [], |r| r.get(0))
+            .expect("remaining captures");
+        assert_eq!(captures, 2, "rotation prunes only evicted captures");
+        let present = |conn: &Connection| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM recall_captures WHERE capture_id = ?1",
+                [&first_capture],
+                |r| r.get(0),
+            )
+            .expect("old capture count")
+        };
+        assert_eq!(present(&conn), 0);
+        drop(conn);
+        store_inner(&cfg, b"first\noutput\n", "posthook:read", None, 1).expect("recapture");
+        let conn = open(&cfg).expect("db after recapture");
+        assert_eq!(present(&conn), 0, "an expired capture must not return");
+    }
+
+    #[test]
+    fn equal_payloads_have_distinct_immutable_capture_ids() {
+        let dir = tempfile::tempdir().expect("directory");
+        let cfg = temp_cfg(dir.path());
+        let first = store_inner(&cfg, b"same\noutput\n", "cmd", None, 1).expect("store");
+        let second = store_inner(&cfg, b"same\noutput\n", "cmd", None, 2).expect("store");
+        assert_eq!(first.hash, second.hash);
+        let conn = open(&cfg).expect("db");
+        let distinct: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT capture_id) FROM recall_captures",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(distinct, 2);
+        let source: Option<String> = conn
+            .query_row(
+                "SELECT invocation_id FROM recall_captures LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("capture source");
+        assert_eq!(source.as_deref(), super::super::invocation::current());
+    }
+
+    #[test]
+    fn capture_metadata_is_bounded_and_prunes_payload_orphans() {
+        let conn = Connection::open_in_memory().expect("db");
+        db::apply_migrations(&conn, &SCHEMA, MigrationMode::Always).expect("schema");
+        conn.execute(
+            "INSERT INTO recall VALUES ('hash','cmd','',0,0,1,1,1,0,'raw',X'61',0)",
+            [],
+        )
+        .expect("payload");
+        for i in 0..MAX_CAPTURE_RECORDS + 5 {
+            conn.execute(
+                "INSERT INTO recall_captures (capture_id, hash, created_at, command, total_lines, shown_upto, byte_size, truncated)
+                 VALUES (?1,'hash',0,'cmd',1,1,1,0)",
+                [i.to_string()],
+            )
+            .expect("capture");
+        }
+        prune_captures(&conn).expect("prune");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM recall_captures", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(count, MAX_CAPTURE_RECORDS);
+        conn.execute("DELETE FROM recall", [])
+            .expect("delete payload");
+        prune_captures(&conn).expect("orphans");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM recall_captures", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn regression_same_output_keeps_original_offset() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cfg = temp_cfg(dir.path());
+        let data = b"first\nsecond\nthird\nfourth\n";
+        let original = store_inner(&cfg, data, "same", Some(1), 2).expect("first capture");
+        let _later = store_inner(&cfg, data, "same", Some(2), 4).expect("later capture");
+        let conn = open(&cfg).expect("open");
+        let row = load_reference(&conn, &original.reference)
+            .expect("lookup")
+            .expect("row");
+        assert_eq!(
+            slice_from_line(&decode(&row).expect("decode"), row.shown_upto),
+            b"second\nthird\nfourth\n"
+        );
+    }
+
+    #[test]
+    fn regression_same_output_keeps_original_capped_bytes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cfg = temp_cfg(dir.path());
+        cfg.max_entry_bytes = 13;
+        let data = b"first\nsecond\nthird\nfourth\n";
+        let original = store_inner(&cfg, data, "same", Some(1), 2).expect("first capture");
+        cfg.max_entry_bytes = 7;
+        let _later = store_inner(&cfg, data, "same", Some(2), 4).expect("later capture");
+        let conn = open(&cfg).expect("open");
+        let row = load_reference(&conn, &original.reference)
+            .expect("lookup")
+            .expect("row");
+        assert_eq!(decode(&row).expect("decode"), b"second\nthird\n");
+    }
+
+    #[test]
+    fn capture_snapshots_metadata_and_invocation_across_deduplicated_payloads() {
+        let dir = tempfile::tempdir().expect("directory");
+        let cfg = temp_cfg(dir.path());
+        let cwd_a = super::super::test_isolation::tempdir();
+        let cwd_b = super::super::test_isolation::tempdir();
+        let first = {
+            let _cwd = super::super::test_isolation::enter(cwd_a.path());
+            store_inner(&cfg, b"a\nb\nc\n", "same", Some(1), 2).expect("first")
+        };
+        let first_invocation = super::super::invocation::current();
+        let second = {
+            let _cwd = super::super::test_isolation::enter(cwd_b.path());
+            store_inner(&cfg, b"a\nb\nc\n", "same", Some(2), 3).expect("second")
+        };
+        assert_eq!(first.hash, second.hash);
+        assert_ne!(first.reference, second.reference);
+        let conn = open(&cfg).expect("db");
+        let row = load_reference(&conn, &first.reference)
+            .expect("lookup")
+            .expect("first");
+        assert_eq!(row.invocation_id.as_deref(), first_invocation);
+        assert_eq!(row.shown_upto, 2);
+        let metadata: (String, i32, i64, i64, bool) = conn
+            .query_row(
+                "SELECT cwd, exit_code, total_lines, byte_size, truncated FROM recall_captures
+             WHERE capture_id = ?1",
+                [&first.reference[2..]],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .expect("snapshot");
+        assert_eq!(
+            metadata,
+            (cwd_a.path().to_string_lossy().into_owned(), 1, 3, 6, false)
+        );
+    }
+
+    #[test]
+    fn capped_and_uncapped_captures_can_share_bytes_without_sharing_metadata() {
+        let dir = tempfile::tempdir().expect("directory");
+        let mut cfg = temp_cfg(dir.path());
+        cfg.max_entry_bytes = 4;
+        let first = store_inner(&cfg, b"x\na\nb\n", "same", None, 2).expect("capped");
+        cfg.compression = false;
+        let second = store_inner(&cfg, b"a\nb\n", "same", None, 2).expect("uncapped");
+        assert_eq!(
+            first.hash, second.hash,
+            "keys describe saved bytes, not the source"
+        );
+        let conn = open(&cfg).expect("db");
+        let a = load_reference(&conn, &first.reference)
+            .expect("lookup")
+            .expect("first");
+        let b = load_reference(&conn, &second.reference)
+            .expect("lookup")
+            .expect("second");
+        assert!(a.truncated);
+        assert!(!b.truncated);
+        assert_eq!((a.shown_upto, b.shown_upto), (1, 2));
+        assert_eq!(decode(&a).expect("decode"), b"a\nb\n");
+        assert_eq!(decode(&a).expect("decode"), decode(&b).expect("decode"));
+    }
+
+    #[test]
+    fn evicted_capture_never_revives_when_identical_bytes_return() {
+        let dir = tempfile::tempdir().expect("directory");
+        let cfg = RetrieverConfig {
+            max_entries: 1,
+            ..temp_cfg(dir.path())
+        };
+        let first = store_inner(&cfg, b"same\n", "cmd", None, 1).expect("first");
+        store_inner(&cfg, b"different\n", "cmd", None, 1).expect("evict first");
+        let conn = open(&cfg).expect("db");
+        assert!(
+            load_reference(&conn, &first.reference)
+                .expect("lookup")
+                .is_none()
+        );
+        let later = store_inner(&cfg, b"same\n", "cmd", None, 1).expect("recapture");
+        assert_eq!(first.hash, later.hash);
+        assert!(
+            load_reference(&conn, &first.reference)
+                .expect("lookup")
+                .is_none()
+        );
+        assert!(
+            load_reference(&conn, &later.reference)
+                .expect("lookup")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn maintenance_eviction_does_not_reattach_orphaned_captures() {
+        let dir = tempfile::tempdir().expect("directory");
+        let cfg = temp_cfg(dir.path());
+        let first = store_inner(&cfg, b"same\n", "cmd", None, 1).expect("first");
+        let conn = open(&cfg).expect("db");
+        conn.execute("DELETE FROM recall", [])
+            .expect("maintenance eviction");
+        assert!(
+            load_reference(&conn, &first.reference)
+                .expect("lookup")
+                .is_none()
+        );
+        store_inner(&cfg, b"same\n", "cmd", None, 1).expect("recapture");
+        assert!(
+            load_reference(&conn, &first.reference)
+                .expect("lookup")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn captures_require_exact_namespaced_ids() {
+        let dir = tempfile::tempdir().expect("directory");
+        let cfg = temp_cfg(dir.path());
+        let stored = store_inner(&cfg, b"x\n", "cmd", None, 1).expect("capture");
+        let conn = open(&cfg).expect("db");
+        assert!(load_reference(&conn, &stored.reference[..10]).is_err());
+        assert!(
+            load_reference(&conn, &stored.reference[2..])
+                .expect("lookup")
+                .is_none()
+        );
+        assert!(
+            load_reference(&conn, &stored.reference)
+                .expect("lookup")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn capture_failure_rolls_back_payload_and_stats() {
+        for (operation, table) in [("INSERT", "recall_captures"), ("DELETE", "recall")] {
+            let dir = tempfile::tempdir().expect("directory");
+            let cfg = RetrieverConfig {
+                max_entries: 1,
+                ..temp_cfg(dir.path())
+            };
+            let original = store_inner(&cfg, b"original\n", "cmd", None, 1).expect("first capture");
+            let conn = open(&cfg).expect("db");
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER reject_write BEFORE {operation} ON {table}
+                 BEGIN SELECT RAISE(FAIL, 'capture failure'); END;"
+            ))
+            .expect("trigger");
+            assert!(
+                matches!(store(&cfg, b"new\n", "cmd", None, 1), Stored::Unavailable),
+                "{operation} failure must suppress the hint"
+            );
+            for table in ["recall", "recall_captures"] {
+                let count: i64 = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                    .expect("count");
+                assert_eq!(count, 1, "{table} after {operation} failure");
+            }
+            assert!(
+                load_reference(&conn, &original.reference)
+                    .expect("lookup")
+                    .is_some()
+            );
+            let stats = stats_snapshot_with(&cfg).expect("stats");
+            assert_eq!(stats[0].elisions, 1);
+        }
+    }
+
+    #[test]
+    fn capture_retries_after_a_blocked_upgrade() {
+        let dir = tempfile::tempdir().expect("directory");
+        let cfg = temp_cfg(dir.path());
+        let path = db_path(&cfg).expect("path");
+        let conn = open(&cfg).expect("db");
+        conn.execute("DROP TABLE recall_captures", [])
+            .expect("before capture migration");
+        conn.pragma_update(None, "user_version", RecallSchema::Recalled.number())
+            .expect("previous stamp");
+        let file = file_id(&path).expect("file id");
+        let opened = Opened {
+            conn,
+            behind: Some("database is locked".into()),
+        };
+        CONN_CACHE.set(Some((path, file, opened)));
+
+        let capture = store_inner(&cfg, b"output\n", "cmd", None, 1).expect("retry capture");
+        let conn = open(&cfg).expect("open after retry");
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
+        assert!(
+            load_reference(&conn, &capture.reference)
+                .expect("lookup")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn migration_serializes_concurrent_capture_schema_openers() {
+        let dir = tempfile::tempdir().expect("directory");
+        let cfg = temp_cfg(dir.path());
+        let conn = open(&cfg).expect("db");
+        conn.execute("DROP TABLE recall_captures", [])
+            .expect("before capture migration");
+        conn.pragma_update(None, "user_version", RecallSchema::Recalled.number())
+            .expect("previous stamp");
+        drop(conn);
+        let path = cfg.database_path.expect("path");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(12));
+        let threads: Vec<_> = (0..12)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let conn = Connection::open(path).expect("open thread db");
+                    conn.busy_timeout(std::time::Duration::from_secs(5))
+                        .expect("busy timeout");
+                    barrier.wait();
+                    db::apply_migrations(&conn, &SCHEMA, MigrationMode::GatedByVersion)
+                        .expect("concurrent migration");
+                    assert_eq!(user_version(&conn), SCHEMA_VERSION);
+                    let captures: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM recall_captures WHERE shown_upto IS NOT NULL",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .expect("final table");
+                    assert_eq!(captures, 0);
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("simultaneous migration must succeed");
+        }
     }
 
     #[test]
@@ -1280,12 +1803,12 @@ mod tests {
     }
 
     #[test]
-    fn test_content_hash_deterministic() {
-        let a = content_hash("cmd", b"output");
-        assert_eq!(a, content_hash("cmd", b"output"));
-        assert_eq!(a.len(), HASH_HEX_LEN);
-        assert_ne!(a, content_hash("cmd2", b"output"));
-        assert_ne!(a, content_hash("cmd", b"output2"));
+    fn test_payload_hash_deterministic() {
+        let a = payload_hash("cmd", b"output");
+        assert_eq!(a, payload_hash("cmd", b"output"));
+        assert_eq!(a.len(), 2 + 64);
+        assert_ne!(a, payload_hash("cmd2", b"output"));
+        assert_ne!(a, payload_hash("cmd", b"output2"));
     }
 
     #[test]
@@ -1296,37 +1819,40 @@ mod tests {
         let cfg = temp_cfg(dir.path());
         let first = store_inner(&cfg, b"out-25833387", "cmd", Some(1), 1).unwrap();
         let second = store_inner(&cfg, b"out-36334097", "cmd", Some(1), 1).unwrap();
-        assert_eq!(first.hash, "4ce95baf880ee759");
-        assert_eq!(second.hash, "4ce95baf880e306f");
+        assert_eq!(&first.hash[..14], "p_4ce95baf880e");
+        assert_eq!(&second.hash[..14], "p_4ce95baf880e");
+        assert_ne!(first.hash, second.hash);
+        assert_ne!(first.reference, second.reference);
 
         let conn = open(&cfg).unwrap();
         for (stored, content) in [(&first, b"out-25833387"), (&second, b"out-36334097")] {
-            let row = load_by_hash(&conn, &stored.hash).unwrap().expect("row");
+            let row = load_reference(&conn, &stored.reference)
+                .unwrap()
+                .expect("row");
             assert_eq!(decode(&row).unwrap(), content);
         }
     }
 
     #[test]
     fn test_12_char_hint_resolves_after_the_same_output_is_stored_again() {
-        // A row stored before the key was widened keeps its 12-char key; the
-        // same output stored again gets the 16-char key that starts with it.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("directory");
         let cfg = temp_cfg(dir.path());
-        let stored = store_inner(&cfg, b"same output", "cmd", Some(1), 1).unwrap();
-        let conn = open(&cfg).unwrap();
-        let old = &stored.hash[..12];
+        let conn = open(&cfg).expect("store");
+        let legacy_hash = "995bf0c4409f"; // SHA-256(cmd\0same output), shortened as in old hints.
         conn.execute(
-            "UPDATE recall SET hash = ?1 WHERE hash = ?2",
-            params![old, stored.hash],
+            "INSERT INTO recall VALUES (?1, 'cmd', '', 0, ?2, 1, 1, 11, 0, 'raw', ?3, 0)",
+            params![legacy_hash, now_secs(), b"same output".as_slice()],
         )
-        .unwrap();
-        let again = store_inner(&cfg, b"same output", "cmd", Some(1), 1).unwrap();
-        assert_ne!(again.hash, old);
+        .expect("seed legacy row");
+        let capture = store_inner(&cfg, b"same output", "cmd", Some(1), 1).expect("recapture");
 
-        for hint in [old, again.hash.as_str()] {
-            let row = load_by_hash(&conn, hint).unwrap().expect("row");
-            assert_eq!(row.hash, hint);
-            assert_eq!(decode(&row).unwrap(), b"same output");
+        for hint in [legacy_hash, &legacy_hash[..8], capture.reference.as_str()] {
+            let row = load_reference(&conn, hint).expect("lookup").expect("row");
+            assert_eq!(decode(&row).expect("decode"), b"same output");
+            if hint != capture.reference {
+                assert_eq!(row.hash, legacy_hash);
+                assert!(row.capture_id.is_none());
+            }
         }
     }
 
@@ -1374,7 +1900,9 @@ mod tests {
 
         let stored = store_inner(&cfg, &nasty, "nasty-cmd", Some(0), 1).expect("store");
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().expect("row");
+        let row = load_reference(&conn, &stored.reference)
+            .unwrap()
+            .expect("row");
         assert_eq!(
             decode(&row).unwrap(),
             nasty,
@@ -1392,7 +1920,7 @@ mod tests {
         let data = vec![0u8, 1, 2, 255, b'\n', b'x'];
         let stored = store_inner(&cfg, &data, "c", Some(0), 1).unwrap();
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         assert_eq!(row.codec, "raw");
         assert_eq!(decode(&row).unwrap(), data);
     }
@@ -1405,7 +1933,7 @@ mod tests {
         let stored = store_inner(&cfg, content, "list", Some(0), 3).unwrap();
         assert_eq!(stored.hidden_lines, 3);
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         let full = decode(&row).unwrap();
         assert_eq!(slice_from_line(&full, row.shown_upto), b"i3\ni4\ni5\n");
     }
@@ -1420,7 +1948,7 @@ mod tests {
         let big = vec![b'a'; 100];
         let stored = store_inner(&cfg, &big, "big", Some(0), 1).unwrap();
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         assert!(row.truncated);
         assert_eq!(decode(&row).unwrap().len(), 10);
     }
@@ -1437,7 +1965,7 @@ mod tests {
             .collect();
         let stored = store_inner(&cfg, &content, "cmd", None, 5).unwrap();
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         let recallable = count_lines(slice_from_line(&decode(&row).unwrap(), row.shown_upto));
         assert_eq!(
             stored.hidden_lines, recallable,
@@ -1461,7 +1989,7 @@ mod tests {
             "a cap that cannot hold the shown prefix must still store the hidden tail"
         );
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         let delta = slice_from_line(&decode(&row).unwrap(), row.shown_upto).to_vec();
         assert_eq!(
             count_lines(&delta),
@@ -1517,7 +2045,7 @@ mod tests {
             "even a tiny cap keeps hidden content, so callers never see a None hint"
         );
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         let delta = slice_from_line(&decode(&row).unwrap(), row.shown_upto).to_vec();
         assert_eq!(count_lines(&delta), stored.hidden_lines);
     }
@@ -1531,7 +2059,7 @@ mod tests {
         };
         let stored = store_inner(&cfg, b"aaaa\nbbbb\ncccc\n", "cmd", Some(0), 1).unwrap();
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         assert!(row.truncated);
         assert_eq!(decode(&row).unwrap(), b"aaaa\nbbbb\n");
     }
@@ -1546,7 +2074,7 @@ mod tests {
         let big = vec![b'a'; 100];
         let stored = store_inner(&cfg, &big, "big", Some(0), 1).unwrap();
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         assert!(row.truncated);
         assert_eq!(decode(&row).unwrap().len(), 10);
     }
@@ -1565,7 +2093,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stored_hash_always_resolves_immediately() {
+    fn test_stored_reference_resolves_immediately() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = RetrieverConfig {
             max_entries: 10,
@@ -1579,8 +2107,8 @@ mod tests {
         let stored = store_inner(&cfg, b"o0\n", "cmd", Some(1), 1).expect("re-store");
         let conn = open(&cfg).unwrap();
         assert!(
-            load_by_hash(&conn, &stored.hash).unwrap().is_some(),
-            "a hash returned by store() must resolve immediately"
+            load_reference(&conn, &stored.reference).unwrap().is_some(),
+            "a reference returned by store() must resolve immediately"
         );
     }
 
@@ -1611,7 +2139,7 @@ mod tests {
         store_inner(&cfg, b"newest\n", "cmd", Some(1), 1).unwrap();
         let conn = open(&cfg).unwrap();
         assert!(
-            load_by_hash(&conn, &old.hash).unwrap().is_some(),
+            load_reference(&conn, &old.reference).unwrap().is_some(),
             "a refreshed (recent created_at) entry must not be evicted before stale ones"
         );
     }
@@ -1628,7 +2156,7 @@ mod tests {
         insert_row(&conn, "zzz999999999", "old1");
         insert_row(&conn, "yyy888888888", "old2");
         insert_row(&conn, "aaa111111111", "newest");
-        evict(&conn, &cfg, "aaa111111111");
+        evict(&conn, &cfg, "aaa111111111").expect("evict");
         let newest: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM recall WHERE hash = 'aaa111111111'",
@@ -1812,7 +2340,7 @@ mod tests {
         let cfg = temp_cfg(dir.path());
         let stored = store_inner(&cfg, b"a\nb\nc\n", "gh-prs", Some(0), 2).unwrap();
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         bump_stat(&conn, &row.command, "sqlite", "recalls");
         let stats = stats_snapshot_with(&cfg).unwrap();
         let s = stats
@@ -2781,12 +3309,13 @@ mod tests {
     }
 
     #[test]
-    fn test_load_by_hash_prefix() {
-        let dir = tempfile::tempdir().unwrap();
+    fn test_payload_keys_are_not_recall_references() {
+        let dir = tempfile::tempdir().expect("directory");
         let cfg = temp_cfg(dir.path());
-        let stored = store_inner(&cfg, b"hello world\n", "cmd", Some(0), 1).unwrap();
-        let conn = open(&cfg).unwrap();
-        let prefix = &stored.hash[..6];
-        assert!(load_by_hash(&conn, prefix).unwrap().is_some());
+        let stored = store_inner(&cfg, b"hello world\n", "cmd", Some(0), 1).expect("store");
+        let conn = open(&cfg).expect("open");
+        for reference in [stored.hash.as_str(), &stored.hash[..6], "p", ""] {
+            assert!(load_reference(&conn, reference).expect("lookup").is_none());
+        }
     }
 }

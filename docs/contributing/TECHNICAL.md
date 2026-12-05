@@ -298,9 +298,9 @@ Analytics commands (`rtk gain`, `rtk cc-economics`, `rtk session`) query this da
 
 On command failure (non-zero exit code) — or when a filter truncates a long list:
 
-1. Raw unfiltered output is stored in a content-addressed sqlite database (`~/.local/share/rtk/recall.db`, gzip, byte-faithful)
-2. A hint line is printed: `[full output: rtk recall 3f9c2a81d4e7b05a]` (failures) or `[+N hidden: rtk recall <hash>]` (truncated lists)
-3. LLM agents run `rtk recall <hash>` to get back exactly what was elided instead of re-running the command
+1. RTK stores output up to the configured cap in `~/.local/share/rtk/recall.db`.
+2. RTK prints a hint with an immutable capture reference, such as `[full output: rtk recall c_7d16363b493245f9857c323349f42ba0]` or `[+N hidden: rtk recall <reference>]`.
+3. LLM agents run `rtk recall <reference>` to retrieve the saved output.
 
 The mode is selectable via `rtk config recall <sqlite|tee|disabled>` — `tee` keeps the legacy per-file behavior (`~/.local/share/rtk/tee/{epoch}_{slug}.log`). Recovery never affects command output or exit code. `rtk gain --recalls` reports how often elided output is actually consulted, per filter.
 
