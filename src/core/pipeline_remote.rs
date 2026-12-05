@@ -64,12 +64,6 @@ pub struct PinnedFetch {
 
 pub fn fetch_github_pipeline(src: &GithubSource) -> Result<PinnedFetch> {
     let sha = resolve_sha(src);
-    if sha.is_none() {
-        eprintln!(
-            "rtk: could not resolve a commit for {} — installing UNPINNED from the default branch",
-            src.canonical()
-        );
-    }
     let reference = sha
         .clone()
         .or_else(|| src.reference.clone())
@@ -80,30 +74,95 @@ pub fn fetch_github_pipeline(src: &GithubSource) -> Result<PinnedFetch> {
     );
     // Private repos (and rate-limited public fetches) are not readable raw;
     // the user's own gh can read anything they have access to.
-    let toml = match http_get(&url) {
-        Ok(toml) => toml,
-        Err(raw_err) => gh(&gh_args(&[
-            "api",
-            "-H",
-            "Accept: application/vnd.github.raw",
-            &format!(
-                "repos/{}/{}/contents/pipeline.toml?ref={}",
-                src.owner, src.repo, reference
-            ),
-        ]))
-        .map_err(|_| {
-            raw_err.context(format!(
-                "no readable pipeline.toml at the root of {} — is this an rtk pipeline repo? \
-                 (a private repo needs `gh auth login` with access to it)",
-                src.canonical()
-            ))
-        })?,
-    };
+    let canonical = src.canonical();
+    let toml = fetch_github_raw(
+        &canonical,
+        || http_get(&url),
+        || {
+            gh(&gh_args(&[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw",
+                &format!(
+                    "repos/{}/{}/contents/pipeline.toml?ref={}",
+                    src.owner, src.repo, reference
+                ),
+            ]))
+        },
+    )?;
+    if sha.is_none() {
+        eprintln!(
+            "rtk: could not resolve a commit for {canonical} — installing UNPINNED from the default branch"
+        );
+    }
     Ok(PinnedFetch {
         toml,
         sha,
-        canonical: src.canonical(),
+        canonical,
     })
+}
+
+fn fetch_github_raw<H, G>(canonical: &str, http_fetch: H, gh_fetch: G) -> Result<String>
+where
+    H: FnOnce() -> Result<String>,
+    G: FnOnce() -> Result<String>,
+{
+    let mut raw_is_404 = false;
+    fetch_with_gh_fallback(
+        || {
+            http_fetch().inspect_err(|err| {
+                raw_is_404 = is_http_status(err, 404);
+            })
+        },
+        gh_fetch,
+    )
+    .with_context(|| github_raw_error_context(canonical, raw_is_404))
+}
+
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+fn is_http_status(err: &anyhow::Error, code: u16) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ureq::Error>(),
+            Some(ureq::Error::StatusCode(status)) if *status == code
+        )
+    })
+}
+
+/// Try direct HTTP first and fall back to `gh` only if HTTP fails. When both
+/// fail, preserve the primary HTTP error: drop a missing-`gh` (`NotFound`)
+/// spawn error, and append `gh`'s diagnostic after the HTTP error otherwise.
+fn fetch_with_gh_fallback<H, G>(http_fetch: H, gh_fetch: G) -> Result<String>
+where
+    H: FnOnce() -> Result<String>,
+    G: FnOnce() -> Result<String>,
+{
+    match http_fetch() {
+        Ok(body) => Ok(body),
+        Err(http_err) => match gh_fetch() {
+            Ok(body) => Ok(body),
+            Err(gh_err) if is_not_found(&gh_err) => Err(http_err),
+            Err(gh_err) => Err(anyhow::anyhow!("{http_err:#}; gh fallback: {gh_err:#}")),
+        },
+    }
+}
+
+fn github_raw_error_context(canonical: &str, raw_is_404: bool) -> String {
+    if raw_is_404 {
+        format!(
+            "no readable pipeline.toml at the root of {canonical} — is this an rtk pipeline repo? \
+             (a private repo needs `gh auth login` with access to it)"
+        )
+    } else {
+        format!("could not fetch pipeline.toml from {canonical}")
+    }
 }
 
 fn resolve_sha(src: &GithubSource) -> Option<String> {
@@ -948,11 +1007,13 @@ pub fn run_search(query: Option<&str>) -> Result<i32> {
         "search/repositories?q={}&sort=stars&order=desc&per_page=20",
         urlencode(&q)
     );
-    let body = http_get(&format!("https://api.github.com/{path}"))
-        .or_else(|_| gh(&gh_args(&["api", &path])))
-        .context(
-            "GitHub search is unreachable — browse https://github.com/topics/rtk-pipeline instead",
-        )?;
+    let body = fetch_with_gh_fallback(
+        || http_get(&format!("https://api.github.com/{path}")),
+        || gh(&gh_args(&["api", &path])),
+    )
+    .context(
+        "GitHub search is unreachable — browse https://github.com/topics/rtk-pipeline instead",
+    )?;
     let v: serde_json::Value = serde_json::from_str(&body).context("parse search results")?;
     let items = v.get("items").and_then(|i| i.as_array());
     let Some(items) = items.filter(|i| !i.is_empty()) else {
@@ -1176,6 +1237,209 @@ use  = ["dedup"]
         assert_eq!(
             urlencode("topic:rtk-pipeline fast & lean"),
             "topic:rtk-pipeline%20fast%20%26%20lean"
+        );
+    }
+
+    fn gh_io_err(kind: std::io::ErrorKind, msg: &str) -> anyhow::Error {
+        Err::<String, _>(std::io::Error::new(kind, msg))
+            .context("run gh")
+            .unwrap_err()
+    }
+
+    fn assert_http_before_gh(rendered: &str, http_needle: &str) {
+        assert!(
+            matches!(
+                (rendered.find(http_needle), rendered.find("gh fallback:")),
+                (Some(http_pos), Some(gh_pos)) if http_pos < gh_pos
+            ),
+            "expected `{http_needle}` before `gh fallback:` in: {rendered}"
+        );
+    }
+
+    #[test]
+    fn fetch_with_gh_fallback_routes_success_and_rescue() {
+        let direct = fetch_with_gh_fallback(
+            || Ok("direct-body".to_string()),
+            || unreachable!("gh fallback must not run when HTTP succeeds"),
+        )
+        .unwrap();
+        assert_eq!(direct, "direct-body");
+
+        let rescued = fetch_with_gh_fallback(
+            || Err(anyhow::anyhow!("tls handshake failed").context("GET https://api.github.com/x")),
+            || Ok("from-gh".to_string()),
+        )
+        .unwrap();
+        assert_eq!(rescued, "from-gh");
+    }
+
+    #[test]
+    fn fetch_with_gh_fallback_preserves_http_error_when_gh_is_missing() {
+        let gh_err = gh_io_err(std::io::ErrorKind::NotFound, "No such file or directory");
+        assert!(is_not_found(&gh_err));
+
+        let err = fetch_with_gh_fallback(
+            || {
+                Err(anyhow::anyhow!("tls handshake failed")
+                    .context("GET https://api.github.com/search/repositories"))
+            },
+            || Err(gh_err),
+        )
+        .unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("GET https://api.github.com/search/repositories"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("tls handshake failed"), "{rendered}");
+        assert!(
+            !rendered.contains("run gh")
+                && !rendered.contains("No such file or directory")
+                && !rendered.contains("gh fallback"),
+            "missing gh noise leaked into: {rendered}"
+        );
+    }
+
+    #[test]
+    fn fetch_with_gh_fallback_keeps_http_first_on_nonzero_and_non_not_found_gh_errors() {
+        let auth_err = anyhow::anyhow!(
+            "gh api failed: To get started with GitHub CLI, please run:  gh auth login"
+        );
+        assert!(!is_not_found(&auth_err));
+        let err = fetch_with_gh_fallback(
+            || {
+                Err(anyhow::anyhow!("tls handshake failed")
+                    .context("GET https://api.github.com/search/repositories"))
+            },
+            || Err(auth_err),
+        )
+        .unwrap_err();
+        let rendered = format!("{err:#}");
+        assert_http_before_gh(&rendered, "GET https://api.github.com/search/repositories");
+        assert!(
+            rendered.contains("tls handshake failed") && rendered.contains("gh auth login"),
+            "{rendered}"
+        );
+
+        let perm_err = gh_io_err(std::io::ErrorKind::PermissionDenied, "permission denied");
+        assert!(!is_not_found(&perm_err));
+        let err = fetch_with_gh_fallback(
+            || Err(anyhow::anyhow!("connection reset").context("GET https://api.github.com/x")),
+            || Err(perm_err),
+        )
+        .unwrap_err();
+        let rendered = format!("{err:#}");
+        assert_http_before_gh(&rendered, "GET https://api.github.com/x");
+        assert!(
+            rendered.contains("run gh") && rendered.contains("permission denied"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn is_http_status_and_fetch_github_raw_distinguish_404_from_500_and_transport_error() {
+        let fetch_status = |status: &'static str| {
+            let (port, server) = http::test_server::serve_once_with_status(status, "");
+            let err = http_get(&format!("http://127.0.0.1:{port}/pipeline.toml")).unwrap_err();
+            server.join().unwrap();
+            err
+        };
+
+        let err_404 = fetch_status("404 Not Found");
+        assert!(is_http_status(&err_404, 404) && !is_http_status(&err_404, 500));
+        assert!(
+            github_raw_error_context("github:alice/demo", true)
+                .contains("is this an rtk pipeline repo?")
+        );
+
+        let err_500 = fetch_status("500 Internal Server Error");
+        assert!(!is_http_status(&err_500, 404) && is_http_status(&err_500, 500));
+
+        let refused = http::test_server::refused_port();
+        let err_refused =
+            http_get(&format!("http://127.0.0.1:{refused}/pipeline.toml")).unwrap_err();
+        assert!(!is_http_status(&err_refused, 404));
+        assert_eq!(
+            github_raw_error_context("github:alice/demo", false),
+            "could not fetch pipeline.toml from github:alice/demo"
+        );
+
+        let (port_404, server_404) = http::test_server::serve_once_with_status("404 Not Found", "");
+        let err = fetch_github_raw(
+            "github:alice/demo",
+            || http_get(&format!("http://127.0.0.1:{port_404}/pipeline.toml")),
+            || {
+                Err(gh_io_err(
+                    std::io::ErrorKind::NotFound,
+                    "No such file or directory",
+                ))
+            },
+        )
+        .unwrap_err();
+        server_404.join().unwrap();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("is this an rtk pipeline repo?")
+                && !rendered.contains("run gh")
+                && !rendered.contains("gh fallback"),
+            "{rendered}"
+        );
+
+        let (port_404_gh, server_404_gh) =
+            http::test_server::serve_once_with_status("404 Not Found", "");
+        let err = fetch_github_raw(
+            "github:alice/demo",
+            || http_get(&format!("http://127.0.0.1:{port_404_gh}/pipeline.toml")),
+            || Err(anyhow::anyhow!("gh api failed: gh auth login")),
+        )
+        .unwrap_err();
+        server_404_gh.join().unwrap();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("is this an rtk pipeline repo?")
+                && rendered.contains("gh auth login"),
+            "{rendered}"
+        );
+        assert_http_before_gh(&rendered, "GET http://127.0.0.1:");
+
+        let (port_500, server_500) =
+            http::test_server::serve_once_with_status("500 Internal Server Error", "");
+        let err = fetch_github_raw(
+            "github:alice/demo",
+            || http_get(&format!("http://127.0.0.1:{port_500}/pipeline.toml")),
+            || {
+                Err(gh_io_err(
+                    std::io::ErrorKind::NotFound,
+                    "No such file or directory",
+                ))
+            },
+        )
+        .unwrap_err();
+        server_500.join().unwrap();
+        let rendered_500 = format!("{err:#}");
+        assert!(
+            rendered_500.contains("could not fetch pipeline.toml from github:alice/demo")
+                && !rendered_500.contains("is this an rtk pipeline repo?"),
+            "{rendered_500}"
+        );
+
+        let err = fetch_github_raw(
+            "github:alice/demo",
+            || http_get(&format!("http://127.0.0.1:{refused}/pipeline.toml")),
+            || {
+                Err(gh_io_err(
+                    std::io::ErrorKind::NotFound,
+                    "No such file or directory",
+                ))
+            },
+        )
+        .unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("could not fetch pipeline.toml from github:alice/demo")
+                && !rendered.contains("is this an rtk pipeline repo?")
+                && !rendered.contains("run gh"),
+            "{rendered}"
         );
     }
 }
