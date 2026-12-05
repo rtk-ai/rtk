@@ -28,7 +28,9 @@ pub enum PermissionVerdict {
     Ask,
     /// No rule matched — default to ask (matches Claude Code's least-privilege default).
     Default,
-    /// A deny rule matched inside a shell wrapper's script — RTK neither rewrites nor decides.
+    /// A deny rule matched inside a shell wrapper's script, or an ask seen
+    /// only once a line continuation is joined — RTK neither rewrites nor
+    /// decides.
     Defer,
 }
 
@@ -248,6 +250,50 @@ pub(crate) fn check_command_with_rules(
 /// `check_command_with_rules` with the `transparent_prefixes` the rewrite
 /// strips, so a wrapper behind one of them is gated where the rewrite reaches it.
 pub(crate) fn check_command_with_rules_and_prefixes(
+    cmd: &str,
+    deny_rules: &[String],
+    ask_rules: &[String],
+    allow_rules: &[String],
+    transparent_prefixes: &[String],
+) -> PermissionVerdict {
+    let verdict = verdict_with_rules(
+        cmd,
+        deny_rules,
+        ask_rules,
+        allow_rules,
+        transparent_prefixes,
+    );
+    if matches!(verdict, PermissionVerdict::Defer | PermissionVerdict::Deny) || !cmd.contains('\\')
+    {
+        return verdict;
+    }
+    // Bash deletes a continuation; the rewrite replaces it with a space.
+    let bash_joined = cmd.replace("\\\n", "");
+    let space_joined = registry::collapse_line_continuations(cmd);
+    let joined_verdicts: Vec<PermissionVerdict> = [bash_joined.as_str(), space_joined.as_ref()]
+        .into_iter()
+        .filter(|joined| *joined != cmd)
+        .map(|joined| verdict_with_rules(joined, deny_rules, ask_rules, &[], transparent_prefixes))
+        .collect();
+    if joined_verdicts.contains(&PermissionVerdict::Deny) {
+        return PermissionVerdict::Deny;
+    }
+    let ruled_once_joined = joined_verdicts
+        .iter()
+        .any(|joined_verdict| match joined_verdict {
+            PermissionVerdict::Defer => true,
+            // A line that already asks keeps its verdict.
+            PermissionVerdict::Ask => verdict != PermissionVerdict::Ask,
+            _ => false,
+        });
+    if ruled_once_joined {
+        PermissionVerdict::Defer
+    } else {
+        verdict
+    }
+}
+
+fn verdict_with_rules(
     cmd: &str,
     deny_rules: &[String],
     ask_rules: &[String],
@@ -616,13 +662,33 @@ fn load_cursor_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
 // folderTrust is off by default (folder trusted); when on, a folder is trusted
 // only via GEMINI_CLI_TRUST_WORKSPACE here (dialog-only trust is treated as
 // untrusted → global, which is safe: never more permissive than the host).
+// An unreadable or unparseable global file hides whether folderTrust is on, so
+// without the trust env it yields no rules at all rather than letting the
+// project file's apply. The env trusts the workspace whatever the global file
+// says, so with it set a parseable project file still applies. The project
+// file replaces the global one, so a global file rtk cannot read or parse only
+// matters when no parseable project file is found: then no rules load instead
+// of the global file's.
 fn gemini_settings() -> Option<Value> {
-    let global = global_config(GEMINI_DIR, SETTINGS_JSON);
+    gemini_settings_from(
+        global_config(GEMINI_DIR, SETTINGS_JSON),
+        user_env::var("GEMINI_CLI_TRUST_WORKSPACE").as_deref() == Some("true"),
+        find_project_root,
+    )
+}
+
+fn gemini_settings_from(
+    global: JsonRead,
+    trusted_by_env: bool,
+    project_root: impl FnOnce() -> Option<PathBuf>,
+) -> Option<Value> {
     let global_value = match &global {
         JsonRead::Parsed(value) => Some(value),
-        JsonRead::Missing | JsonRead::Error => None,
+        JsonRead::Missing => None,
+        JsonRead::Error if !trusted_by_env => return None,
+        JsonRead::Error => None,
     };
-    let trusted = user_env::var("GEMINI_CLI_TRUST_WORKSPACE").as_deref() == Some("true")
+    let trusted = trusted_by_env
         || !global_value
             .and_then(|j| {
                 j.pointer("/security/folderTrust/enabled")
@@ -630,7 +696,7 @@ fn gemini_settings() -> Option<Value> {
             })
             .unwrap_or(false);
     if trusted
-        && let Some(root) = find_project_root()
+        && let Some(root) = project_root()
         && let JsonRead::Parsed(v) = read_json(&root.join(GEMINI_DIR).join(SETTINGS_JSON))
     {
         return Some(v);
@@ -1641,6 +1707,54 @@ mod tests {
         );
     }
 
+    /// A quoted value is one word up to its closing quote, also where it ends
+    /// the statement: an assignment that is a whole statement runs nothing, so
+    /// the text inside its value is never a reading a rule matches.
+    #[test]
+    fn test_a_quoted_assignment_ending_its_statement_is_one_word() {
+        let deny = vec!["rm -rf *".to_string()];
+        let allow = vec!["*".to_string()];
+        for cmd in [
+            "MSG=\"chore: rm -rf build dir\"",
+            "MSG=\"chore: rm -rf build dir\" && git commit -m \"$MSG\"",
+            "MSG='chore: rm -rf build dir'; git status",
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Allow,
+                "{cmd:?}"
+            );
+        }
+        // The command behind a quoted assignment is still read.
+        assert_eq!(
+            check_command_with_rules("MSG=\"a b\" rm -rf build", &deny, &[], &allow),
+            PermissionVerdict::Deny
+        );
+    }
+
+    /// A value the word scan cannot read, or reads differently from a first look, must not
+    /// hide the command behind it: the deny rule for `curl` fires for each of these, as it does
+    /// for a plain `A=1 curl x`.
+    #[test]
+    fn test_an_assignment_value_does_not_hide_the_command_behind_it_from_a_deny_rule() {
+        let deny = vec!["curl *".to_string()];
+        let allow = vec!["*".to_string()];
+        for cmd in [
+            "A=$${ curl x",
+            "A=$(( 1 + 2 )) curl x",
+            "A=$(echo hi) curl x",
+            "A=1 B=\\${ curl x",
+            "A=\\${ curl x",
+            "env A=\\${ curl x",
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Deny,
+                "{cmd}"
+            );
+        }
+    }
+
     /// Each assignment is a prefix of its own, so an ordinary line that sets
     /// many variables before its command stays well inside the cap: no
     /// prompt where develop answered allow.
@@ -2102,6 +2216,93 @@ mod tests {
         assert_eq!(out, vec!["git", "npm test", "*"]);
     }
 
+    enum GeminiGlobal<'a> {
+        Absent,
+        /// A directory in place of the file: it exists but cannot be read.
+        Unreadable,
+        Content(&'a str),
+    }
+
+    /// The verdict for `git push origin main` under Gemini settings built from
+    /// `global` and a project file that allows `git push`.
+    fn gemini_git_push_verdict(global: GeminiGlobal, trusted_by_env: bool) -> PermissionVerdict {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let global_path = tmp.path().join("global-settings.json");
+        match global {
+            GeminiGlobal::Absent => {}
+            GeminiGlobal::Unreadable => {
+                std::fs::create_dir(&global_path).expect("mkdir global settings")
+            }
+            GeminiGlobal::Content(content) => {
+                std::fs::write(&global_path, content).expect("write global settings")
+            }
+        }
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(GEMINI_DIR)).expect("mkdir project .gemini");
+        std::fs::write(
+            project.join(GEMINI_DIR).join(SETTINGS_JSON),
+            r#"{"tools":{"allowed":["run_shell_command(git push)"]}}"#,
+        )
+        .expect("write project settings");
+
+        let settings =
+            gemini_settings_from(read_json(&global_path), trusted_by_env, || Some(project));
+        let mut allow = Vec::new();
+        if let Some(tools) = settings.as_ref().and_then(|j| j.get("tools")) {
+            append_wrapped_rules(
+                tools.get("allowed"),
+                &["run_shell_command(", "ShellTool("],
+                &mut allow,
+            );
+        }
+        check_command_with_rules("git push origin main", &[], &[], &allow)
+    }
+
+    #[test]
+    fn test_gemini_unusable_global_settings_never_trust_the_project() {
+        let folder_trust_on = r#"{"security":{"folderTrust":{"enabled":true}}}"#;
+        let trailing_comma = r#"{"security":{"folderTrust":{"enabled":true},}}"#;
+
+        // Folder trust on and no trust env: the project file is not used.
+        assert_eq!(
+            gemini_git_push_verdict(GeminiGlobal::Content(folder_trust_on), false),
+            PermissionVerdict::Default
+        );
+        // Unparseable or unreadable global file: without the trust env, folder
+        // trust is unknown, so the project file's allow must not apply. With
+        // the env, the workspace is trusted whatever the global file says.
+        for (trusted_by_env, expected) in [
+            (false, PermissionVerdict::Default),
+            (true, PermissionVerdict::Allow),
+        ] {
+            assert_eq!(
+                gemini_git_push_verdict(GeminiGlobal::Content(trailing_comma), trusted_by_env),
+                expected,
+                "malformed global settings, trust env {trusted_by_env}"
+            );
+            assert_eq!(
+                gemini_git_push_verdict(GeminiGlobal::Unreadable, trusted_by_env),
+                expected,
+                "unreadable global settings, trust env {trusted_by_env}"
+            );
+        }
+        // Missing or empty global file: folder trust is off by default, so the
+        // project file applies, as Gemini itself does.
+        assert_eq!(
+            gemini_git_push_verdict(GeminiGlobal::Absent, false),
+            PermissionVerdict::Allow
+        );
+        assert_eq!(
+            gemini_git_push_verdict(GeminiGlobal::Content("\n"), false),
+            PermissionVerdict::Allow
+        );
+        // Explicit trust env with a readable global file: the project applies.
+        assert_eq!(
+            gemini_git_push_verdict(GeminiGlobal::Content(folder_trust_on), true),
+            PermissionVerdict::Allow
+        );
+    }
+
     #[test]
     fn test_wrapped_rules_extracted_patterns_match() {
         let mut allow = Vec::new();
@@ -2496,6 +2697,87 @@ mod tests {
                 &allow
             ),
             PermissionVerdict::Ask
+        );
+    }
+
+    #[test]
+    fn test_deny_rule_reads_past_a_line_continuation_the_rewrite_joins() {
+        let deny = vec!["git push:*".to_string()];
+        let allow = vec!["*".to_string()];
+        for cmd in [
+            "D=1 \\\na1=x git push origin main",
+            "D=\"a b\" \\\nx=1 git push origin main",
+            "git status; x\\\n=1 git push origin main",
+            "x=1 git\\\npush origin main",
+            "x=1 git push\\\r\norigin main",
+        ] {
+            assert!(
+                registry::rewrite_command(cmd, &[], &[]).is_some(),
+                "{cmd:?}"
+            );
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Deny,
+                "{cmd:?}"
+            );
+        }
+        let cmd = "git status && b\\\nash -c 'git push origin main'";
+        assert!(registry::rewrite_command(cmd, &[], &[]).is_some());
+        assert_eq!(
+            check_command_with_rules(cmd, &deny, &[], &allow),
+            PermissionVerdict::Defer
+        );
+        assert_eq!(
+            check_command_with_rules(
+                "git commit -m x && D=1 \\\na1=x git push origin main",
+                &deny,
+                &["git commit:*".to_string()],
+                &allow
+            ),
+            PermissionVerdict::Deny
+        );
+        for cmd in [
+            "D=1 \\\na1=x git status",
+            "x=1 git log \\\n--oneline",
+            "echo 'git \\\npush'",
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Allow,
+                "{cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ask_rule_reads_past_a_line_continuation_the_rewrite_joins() {
+        let ask = vec!["git push:*".to_string()];
+        let allow = vec!["*".to_string()];
+        for cmd in [
+            "D=1 \\\na1=x git push origin main",
+            "x=1 git push\\\r\norigin main",
+        ] {
+            for allow_rules in [&allow[..], &[]] {
+                assert_eq!(
+                    check_command_with_rules(cmd, &[], &ask, allow_rules),
+                    PermissionVerdict::Defer,
+                    "{cmd:?}"
+                );
+            }
+        }
+        assert_eq!(
+            check_command_with_rules("git push \\\norigin main", &[], &ask, &allow),
+            PermissionVerdict::Ask
+        );
+        assert_eq!(
+            check_command_with_rules("D=1 \\\na1=x git status", &[], &ask, &allow),
+            PermissionVerdict::Allow
+        );
+        // A shell wrapper only a joined reading shows is not auto-allowed,
+        // with no ask rule either.
+        assert_eq!(
+            check_command_with_rules("git status; ba\\\nsh -c 'git log'", &[], &[], &allow),
+            PermissionVerdict::Defer
         );
     }
 

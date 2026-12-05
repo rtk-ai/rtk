@@ -87,7 +87,7 @@ When an LLM agent runs a command (e.g., `git status`):
 
 1. The agent fires a `PreToolUse` event (or equivalent) containing the command as JSON
 2. The hook script reads the JSON, extracts the command string
-3. The hook calls `rtk rewrite "git status"` as a subprocess
+3. The hook calls `rtk rewrite -- "git status"` as a subprocess
 4. `rtk rewrite` consults the command registry and returns `rtk git status`
 5. The hook sends a response telling the agent to use the rewritten command
 6. If anything fails (jq missing, rtk not found, no match), the hook exits silently -- the raw command runs unchanged
@@ -110,7 +110,7 @@ Traced step by step for `cargo fmt --all && cargo test 2>&1 | tail -20`:
 LLM Agent: "cargo fmt --all && cargo test 2>&1 | tail -20"
   |
   |  Hook shell (hooks/claude/rtk-rewrite.sh)
-  |  Reads JSON from agent, extracts command, calls `rtk rewrite "$CMD"`
+  |  Reads JSON from agent, extracts command, calls `rtk rewrite -- "$CMD"`
   |  On failure (jq missing, rtk missing, old version): exit 0 (passthrough)
   |
   v
@@ -187,9 +187,9 @@ rewrite_segment(seg, excluded)                     [src/discover/registry.rs]
   |
   |  Step 7 — Build rewritten command
   |  a. Find matching rule from rules.rs
-  |  b. Extract env prefix (ENV_PREFIX regex, second pass — first was in classify)
+  |  b. Extract env prefix (split_env_prefix, second pass — first was in classify)
   |     e.g. "GIT_SSH_COMMAND=\"ssh -o ...\" git push" → prefix="GIT_SSH_COMMAND=..."
-  |  c. Guard: RTK_DISABLED=1 in prefix → None
+  |  c. Guard: RTK_DISABLED=1 in the prefix of a command that has one behind it → None
   |  d. Guard: gh with --json/--jq/--template → None
   |  e. Apply rule's rewrite_prefixes: "cargo fmt" → "rtk cargo fmt"
   |  f. Reassemble: env_prefix + rtk_cmd + args + redirect_suffix
@@ -198,7 +198,7 @@ rewrite_segment(seg, excluded)                     [src/discover/registry.rs]
 classify_command(cmd)                              [src/discover/registry.rs]
   |  1. Check IGNORED_EXACT (cd, echo, fi, done, ...)
   |  2. Check IGNORED_PREFIXES (rtk, mkdir, mv, ...)
-  |  3. Strip env prefix with ENV_PREFIX regex (for pattern matching only)
+  |  3. Strip env prefix with split_env_prefix (for pattern matching only)
   |  4. Normalize absolute paths: /usr/bin/grep → grep
   |  5. Strip git global opts: git -C /tmp status → git status
   |  6. Guard: cat/head/tail with redirect (>, >>) → Unsupported (write, not read)
