@@ -59,8 +59,8 @@ Controls how `rtk init` modifies agent settings files:
 
 | Mode | Flag | Behavior |
 |------|------|----------|
-| Ask (default) | -- | Prompts before settings changes, protected Pi/OMP overwrites, and definitively shared uninstalls; defaults to No if stdin not terminal |
-| Auto | `--auto-patch` | Patches without prompting and approves protected Pi/OMP extension updates; for CI/scripted installs |
+| Ask (default) | -- | Prompts before settings changes, protected Pi/OMP overwrites, removing a Pi/OMP extension with local changes, and uninstalls of a Pi/OMP extension recorded for the other agent; defaults to No if stdin not terminal |
+| Auto | `--auto-patch` | Patches without prompting and approves those Pi/OMP overwrites and removals, discarding local changes without a backup; for CI/scripted installs |
 | Skip | `--no-patch` | Protected Pi/OMP actions leave files unchanged and exit nonzero; settings changes print manual instructions and succeed |
 
 ## Atomicity and Safety
