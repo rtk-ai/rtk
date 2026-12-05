@@ -29,17 +29,48 @@ pub struct ExtractedCommand {
     pub sequence_index: usize,
 }
 
+/// The project directories included in a session scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanScope {
+    AllProjects,
+    /// An explicit `-p` substring of the encoded project directory name.
+    ProjectFilter(String),
+    /// The complete encoded name of the current working directory.
+    CurrentProject(String),
+}
+
+impl ScanScope {
+    pub fn from_options(project: Option<&str>, all: bool) -> Result<Self> {
+        if all {
+            Ok(Self::AllProjects)
+        } else if let Some(query) = project {
+            Ok(Self::ProjectFilter(query.to_owned()))
+        } else {
+            let cwd = crate::core::user_dirs::current_dir()?;
+            Ok(Self::CurrentProject(ClaudeProvider::encode_project_path(
+                &cwd.to_string_lossy(),
+            )))
+        }
+    }
+
+    fn matches_directory(&self, name: &str) -> bool {
+        match self {
+            Self::AllProjects => true,
+            Self::ProjectFilter(query) => dir_matches_filter(name, query),
+            Self::CurrentProject(project) if cfg!(windows) => name.eq_ignore_ascii_case(project),
+            Self::CurrentProject(project) => name == project,
+        }
+    }
+}
+
 /// Trait for session providers (Claude Code, OpenCode, etc.).
 ///
 /// Note: Cursor Agent transcripts use a text-only format without structured
 /// tool_use/tool_result blocks, so command extraction is not possible.
 /// Use `rtk gain` to track savings for Cursor sessions instead.
 pub trait SessionProvider {
-    fn discover_sessions(
-        &self,
-        project_filter: Option<&str>,
-        since_days: Option<u64>,
-    ) -> Result<Vec<PathBuf>>;
+    fn discover_sessions(&self, scope: &ScanScope, since_days: Option<u64>)
+    -> Result<Vec<PathBuf>>;
     fn extract_commands(&self, path: &Path) -> Result<Vec<ExtractedCommand>>;
 }
 
@@ -77,7 +108,7 @@ impl ClaudeProvider {
 
     fn discover_sessions_in_projects_dir(
         projects_dir: &Path,
-        project_filter: Option<&str>,
+        scope: &ScanScope,
         since_days: Option<u64>,
     ) -> Result<Vec<PathBuf>> {
         if !projects_dir
@@ -114,12 +145,12 @@ impl ClaudeProvider {
                 continue;
             }
 
-            // Apply project filter: substring match on directory name
-            if let Some(filter) = project_filter {
-                let dir_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if !dir_matches_filter(dir_name, filter) {
-                    continue;
-                }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if !scope.matches_directory(name) {
+                continue;
             }
 
             // Walk the project directory recursively (catches subagents/)
@@ -180,11 +211,11 @@ impl ClaudeProvider {
 impl SessionProvider for ClaudeProvider {
     fn discover_sessions(
         &self,
-        project_filter: Option<&str>,
+        scope: &ScanScope,
         since_days: Option<u64>,
     ) -> Result<Vec<PathBuf>> {
         let projects_dir = Self::projects_dir()?;
-        Self::discover_sessions_in_projects_dir(&projects_dir, project_filter, since_days)
+        Self::discover_sessions_in_projects_dir(&projects_dir, scope, since_days)
     }
 
     fn extract_commands(&self, path: &Path) -> Result<Vec<ExtractedCommand>> {
@@ -500,7 +531,7 @@ mod tests {
 
         let sessions = ClaudeProvider::discover_sessions_in_projects_dir(
             &missing_projects_dir,
-            None,
+            &ScanScope::AllProjects,
             Some(30),
         )
         .unwrap();
@@ -520,7 +551,7 @@ mod tests {
 
         let sessions = ClaudeProvider::discover_sessions_in_projects_dir(
             projects_dir.path(),
-            Some("rtk"),
+            &ScanScope::ProjectFilter("rtk".to_string()),
             None,
         )
         .unwrap();
@@ -547,7 +578,7 @@ mod tests {
 
         let sessions = ClaudeProvider::discover_sessions_in_projects_dir(
             projects_dir.path(),
-            Some("e--project-app"),
+            &ScanScope::CurrentProject("e--project-app".to_string()),
             None,
         )
         .unwrap();
@@ -560,9 +591,12 @@ mod tests {
     fn test_discover_sessions_existing_non_directory_returns_error() {
         let projects_file = tempfile::NamedTempFile::new().unwrap();
 
-        let err =
-            ClaudeProvider::discover_sessions_in_projects_dir(projects_file.path(), None, None)
-                .unwrap_err();
+        let err = ClaudeProvider::discover_sessions_in_projects_dir(
+            projects_file.path(),
+            &ScanScope::AllProjects,
+            None,
+        )
+        .unwrap_err();
 
         assert!(err.to_string().contains("failed to read"));
     }
