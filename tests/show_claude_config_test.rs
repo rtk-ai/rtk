@@ -1,6 +1,5 @@
-//! `rtk init --show` reports the global CLAUDE.md as configured whenever it
-//! contains @RTK.md, which includes one inside a sentence: Claude Code imports
-//! that too.
+//! `rtk init --show` reports imports from global CLAUDE.md, including imports
+//! inside prose.
 use std::fs;
 use std::path::Path;
 
@@ -38,7 +37,7 @@ fn show_reports_an_import_inside_a_sentence() {
 #[test]
 fn show_reports_a_reference_on_its_own_line() {
     let temp = common::tempdir();
-    let status = show(temp.path(), "Notes\n\n@RTK.md\n");
+    let status = show(temp.path(), "\u{FEFF}  @RTK.md\r\n");
     assert!(
         status.contains("[ok] Global (~/.claude/CLAUDE.md): @RTK.md reference"),
         "a whole-line reference must still be reported: {status}"
@@ -53,4 +52,25 @@ fn show_reports_a_file_without_reference_as_not_configured() {
         status.contains("[--] Global (~/.claude/CLAUDE.md): exists but rtk not configured"),
         "{status}"
     );
+}
+
+#[test]
+fn show_ignores_mentions_that_claude_does_not_import() {
+    let temp = common::tempdir();
+    for example in [
+        "Read @RTK.md.",
+        "See @RTK.md, then go.",
+        "See (@RTK.md) here.",
+        "foo@RTK.md",
+        "See `@RTK.md` here.",
+        "See ``cat @RTK.md here``.",
+        "```markdown\n@RTK.md\n```",
+        "~~~~markdown\n~~~\n@RTK.md\n~~~~",
+    ] {
+        let status = show(temp.path(), example);
+        assert!(
+            status.contains("[--] Global (~/.claude/CLAUDE.md): exists but rtk not configured"),
+            "inert reference {example:?} was reported as an import: {status}"
+        );
+    }
 }

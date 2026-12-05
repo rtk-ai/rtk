@@ -57,8 +57,61 @@ fn run_claude_md_mode_with(global: bool, block: &str, ctx: InitContext) -> Resul
     Ok(())
 }
 
+/// Return where a managed import can be inserted, or None if one is already present.
+pub(super) fn claude_rtk_import_position(content: &str) -> Option<usize> {
+    let mut fence: Option<(char, usize, usize)> = None;
+    let mut inline_ticks = 0;
+    let mut offset = 0;
+    for raw in content.split_inclusive('\n') {
+        let line_position = offset;
+        offset += raw.len();
+        let line = raw.trim_start_matches('\u{FEFF}').trim();
+        if let Some((marker, width, _)) = fence {
+            if line.len() >= width && line.trim_start_matches(marker).is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(marker @ ('`' | '~')) = line.chars().next() {
+            let rest = line.trim_start_matches(marker);
+            let width = line.len() - rest.len();
+            if width >= 3 && (marker == '~' || !rest.contains('`')) {
+                fence = Some((marker, width, line_position));
+                inline_ticks = 0;
+                continue;
+            }
+        }
+        if line.is_empty() {
+            inline_ticks = 0;
+        }
+        for token in line.split_whitespace() {
+            if inline_ticks == 0 && token == RTK_MD_REF {
+                return None;
+            }
+            let mut rest = token;
+            while let Some(tick) = rest.find('`') {
+                let run = &rest[tick..];
+                rest = run.trim_start_matches('`');
+                let width = run.len() - rest.len();
+                if inline_ticks == 0 {
+                    inline_ticks = width;
+                } else if inline_ticks == width {
+                    inline_ticks = 0;
+                }
+            }
+        }
+    }
+    // A blank line at EOF cannot close an open fence. Insert before it.
+    Some(fence.map_or(content.len(), |(_, _, position)| position))
+}
+
+struct ClaudeMdPatch {
+    migrated: bool,
+    added: bool,
+}
+
 /// Patch CLAUDE.md: add @RTK.md, migrate if old block exists
-fn patch_claude_md(path: &Path, ctx: InitContext) -> Result<bool> {
+fn patch_claude_md(path: &Path, ctx: InitContext) -> Result<ClaudeMdPatch> {
     let InitContext {
         verbose, dry_run, ..
     } = ctx;
@@ -82,11 +135,7 @@ fn patch_claude_md(path: &Path, ctx: InitContext) -> Result<bool> {
         }
     }
 
-    // Check if @RTK.md already present. A substring, not the whole-line check
-    // AGENTS.md uses: Claude Code also imports an @RTK.md inside a sentence or
-    // a list item. The substring also accepts forms Claude skips, such as
-    // `Read @RTK.md.` or inline code.
-    if content.contains(RTK_MD_REF) {
+    let Some(position) = claude_rtk_import_position(&content) else {
         if verbose > 0 {
             eprintln!("@RTK.md reference already present in CLAUDE.md");
         }
@@ -100,11 +149,22 @@ fn patch_claude_md(path: &Path, ctx: InitContext) -> Result<bool> {
                 fs::write(path, content)?;
             }
         }
-        return Ok(migrated);
-    }
+        return Ok(ClaudeMdPatch {
+            migrated,
+            added: false,
+        });
+    };
 
     // Add @RTK.md
-    let new_content = if content.is_empty() {
+    let new_content = if position < content.len() {
+        let position = if position == 0 && content.starts_with('\u{FEFF}') {
+            '\u{FEFF}'.len_utf8()
+        } else {
+            position
+        };
+        content.insert_str(position, "@RTK.md\n\n");
+        content
+    } else if content.is_empty() {
         "@RTK.md\n".to_string()
     } else {
         format!("{}\n\n@RTK.md\n", content.trim())
@@ -126,7 +186,10 @@ fn patch_claude_md(path: &Path, ctx: InitContext) -> Result<bool> {
         }
     }
 
-    Ok(migrated)
+    Ok(ClaudeMdPatch {
+        migrated,
+        added: true,
+    })
 }
 
 pub(super) fn remove_hook_from_json(root: &mut serde_json::Value) -> bool {
@@ -668,7 +731,7 @@ pub(super) fn run_default_mode(
     }
 
     // 3. Patch CLAUDE.md (add @RTK.md, migrate if needed)
-    let migrated = patch_claude_md(&claude_md_path, ctx)?;
+    let ClaudeMdPatch { migrated, added } = patch_claude_md(&claude_md_path, ctx)?;
 
     // 4. Print success message (skip in dry-run)
     if !dry_run {
@@ -682,7 +745,8 @@ pub(super) fn run_default_mode(
         if let Some(path) = opencode_plugin {
             println!("  OpenCode:  {}", path.display());
         }
-        println!("  CLAUDE.md: @RTK.md reference added");
+        let status = if added { "added" } else { "already present" };
+        println!("  CLAUDE.md: @RTK.md reference {status}");
 
         if migrated {
             println!("\n  [ok] Migrated: removed 137-line RTK block from CLAUDE.md");
@@ -1041,11 +1105,47 @@ mod tests {
         let claude_md = temp.path().join(CLAUDE_MD);
         fs::write(&claude_md, "# Mine\n\n- @RTK.md\n").expect("write CLAUDE.md");
 
-        patch_claude_md(&claude_md, InitContext::default()).expect("patch CLAUDE.md");
+        let patch = patch_claude_md(&claude_md, InitContext::default()).expect("patch CLAUDE.md");
+        assert!(!patch.added);
 
         assert_eq!(
             fs::read_to_string(&claude_md).expect("read CLAUDE.md"),
             "# Mine\n\n- @RTK.md\n"
+        );
+    }
+
+    #[test]
+    fn test_patch_claude_md_adds_an_import_when_existing_mentions_are_examples() {
+        let temp = test_isolation::tempdir();
+        let claude_md = temp.path().join(CLAUDE_MD);
+        let examples = "Read @RTK.md.\n\nSee `cat @RTK.md here`.\n\n~~~md\n@RTK.md\n~~~\n";
+        fs::write(&claude_md, examples).expect("write CLAUDE.md");
+
+        for added in [true, false] {
+            let patch =
+                patch_claude_md(&claude_md, InitContext::default()).expect("patch CLAUDE.md");
+            assert_eq!(patch.added, added);
+        }
+        assert_eq!(
+            fs::read_to_string(&claude_md).expect("read CLAUDE.md"),
+            format!("{examples}\n@RTK.md\n")
+        );
+    }
+
+    #[test]
+    fn test_patch_claude_md_inserts_before_an_unclosed_fence() {
+        let temp = test_isolation::tempdir();
+        let claude_md = temp.path().join(CLAUDE_MD);
+        fs::write(&claude_md, "\u{FEFF}```text\n@RTK.md").expect("write CLAUDE.md");
+
+        for added in [true, false] {
+            let patch =
+                patch_claude_md(&claude_md, InitContext::default()).expect("patch CLAUDE.md");
+            assert_eq!(patch.added, added);
+        }
+        assert_eq!(
+            fs::read_to_string(&claude_md).expect("read CLAUDE.md"),
+            "\u{FEFF}@RTK.md\n\n```text\n@RTK.md"
         );
     }
 
