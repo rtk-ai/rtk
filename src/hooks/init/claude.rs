@@ -1270,6 +1270,12 @@ mod tests {
             "$HOME${IFS}/rtk hook claude",
             "/usr/local/bin/rtk hook claude$IFS",
             "/usr/local/bin/rtk hook cl$X",
+            "'/usr/local/bin/rtk' hook 'clau\\\nde'",
+            "rtk hook \\c\\l\\a\\u\\d\\e#;my-audit",
+            "/usr/local/bin/rtk hook \"claude\\",
+            "/usr/local/bin/rtk # note\nhook claude",
+            "/opt/\\'\"$(my-audit)\"/rtk hook claude",
+            "\"$1/rtk\" hook claude",
         ] {
             assert!(
                 !is_claude_hook_command(command),
@@ -1293,6 +1299,7 @@ mod tests {
             "/usr/local/bin/rtk hook claude # $'\\''",
             "\"/opt/bin with spaces/rtk\" hook claude # managed hook",
             "/usr/local/bin/rtk \\\nhook \\\nclaude # managed hook",
+            "\"/opt/bin #1/rtk\" hook claude",
         ] {
             assert!(
                 is_claude_hook_command(command),
