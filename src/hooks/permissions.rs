@@ -2825,17 +2825,33 @@ mod tests {
         let ten = format!("{}bash -c 'git push'", "exec ".repeat(10));
         let eleven = format!("{}bash -c 'git push'", "exec ".repeat(11));
         for cmd in [
-            "FOO=a>/dev/null bash -c 'git push'",
-            "FOO=a&>/dev/null timeout 5 bash -c 'git push'",
             "bash -c \\\n'git push'",
             "bash \\\n-c 'git push'",
             "timeout 5 \\\nbash -c 'git push'",
             "true &&\\\nbash -c 'git push'",
-            "ls && FOO=a>/dev/null bash -c 'git push'",
             ten.as_str(),
         ] {
             assert!(
                 registry::rewrite_command(cmd, &[], &[]).is_some(),
+                "{cmd:?}"
+            );
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Defer,
+                "{cmd:?}"
+            );
+        }
+        // A redirect byte in the assignment prefix defers the rewrite itself —
+        // bash tokenizes it away before env's argv exists, so the scan cannot
+        // tell which words the wrapper is — and the gate defers with it, the
+        // wrapper scan reading the denied command through the truncation.
+        for cmd in [
+            "FOO=a>/dev/null bash -c 'git push'",
+            "FOO=a&>/dev/null timeout 5 bash -c 'git push'",
+            "ls && FOO=a>/dev/null bash -c 'git push'",
+        ] {
+            assert!(
+                registry::rewrite_command(cmd, &[], &[]).is_none(),
                 "{cmd:?}"
             );
             assert_eq!(
