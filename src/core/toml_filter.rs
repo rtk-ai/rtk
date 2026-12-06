@@ -88,6 +88,10 @@ struct TomlFilterFile {
 struct TomlFilterDef {
     description: Option<String>,
     match_command: String,
+    /// Optional regex for invocations this filter must not match (passes through
+    /// unfiltered when matched). Useful because the `regex` crate has no lookahead.
+    #[serde(default)]
+    exclude_command: Option<String>,
     #[serde(default)]
     strip_ansi: bool,
     /// Regex substitutions, applied line-by-line before match_output (stage 2).
@@ -143,6 +147,7 @@ pub struct CompiledFilter {
     #[allow(dead_code)]
     pub description: Option<String>,
     match_regex: Regex,
+    exclude_regex: Option<Regex>,
     strip_ansi: bool,
     replace: Vec<CompiledReplaceRule>,
     match_output: Vec<CompiledMatchOutputRule>,
@@ -330,6 +335,12 @@ fn compile_filter(name: String, def: TomlFilterDef) -> Result<CompiledFilter, St
     let match_regex = Regex::new(&def.match_command)
         .map_err(|e| format!("invalid match_command regex: {}", e))?;
 
+    let exclude_regex = def
+        .exclude_command
+        .as_deref()
+        .map(|pat| Regex::new(pat).map_err(|e| format!("invalid exclude_command regex: {}", e)))
+        .transpose()?;
+
     // Shadow warning: if match_command matches a Rust-handled command, this filter
     // will never activate (Clap routes before run_fallback). Warn the author.
     for cmd in RUST_HANDLED_COMMANDS {
@@ -396,6 +407,7 @@ fn compile_filter(name: String, def: TomlFilterDef) -> Result<CompiledFilter, St
         name,
         description: def.description,
         match_regex,
+        exclude_regex,
         strip_ansi: def.strip_ansi,
         replace,
         match_output,
@@ -436,13 +448,13 @@ pub fn filter_parse_error(content: &str) -> Option<String> {
         .map(|e| e.to_string())
 }
 
-static MATCH_SET: LazyLock<RegexSet> = LazyLock::new(build_match_set);
+static MATCH_RULES: LazyLock<(RegexSet, Vec<Option<Regex>>)> = LazyLock::new(build_match_rules);
 
 #[cfg(feature = "engine")]
 static LEADING_WORDS: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
-    collect_match_patterns()
+    collect_match_rules()
         .iter()
-        .flat_map(|pattern| leading_words(pattern))
+        .flat_map(|(pattern, _)| leading_words(pattern))
         .collect()
 });
 
@@ -477,22 +489,40 @@ pub fn is_filtered_command_word(word: &str) -> bool {
 }
 
 pub fn command_matches_filter(command: &str) -> bool {
-    MATCH_SET.is_match(command)
-}
-
-fn build_match_set() -> RegexSet {
-    let patterns = collect_match_patterns();
-    RegexSet::new(&patterns).unwrap_or_else(|_| {
-        let valid: Vec<String> = patterns
-            .into_iter()
-            .filter(|p| Regex::new(p).is_ok())
-            .collect();
-        RegexSet::new(&valid).unwrap_or_else(|_| RegexSet::empty())
+    let (set, excludes) = &*MATCH_RULES;
+    set.matches(command).into_iter().any(|idx| {
+        !excludes[idx]
+            .as_ref()
+            .is_some_and(|re| re.is_match(command))
     })
 }
 
-fn collect_match_patterns() -> Vec<String> {
-    let mut patterns: Vec<String> = Vec::new();
+fn build_match_rules() -> (RegexSet, Vec<Option<Regex>>) {
+    let mut valid_patterns = Vec::new();
+    let mut valid_excludes = Vec::new();
+    for (pattern, exclude) in collect_match_rules() {
+        if Regex::new(&pattern).is_err() {
+            continue;
+        }
+        let compiled_exclude = match exclude {
+            Some(ref pat) => match Regex::new(pat) {
+                Ok(re) => Some(re),
+                Err(_) => continue,
+            },
+            None => None,
+        };
+        valid_patterns.push(pattern);
+        valid_excludes.push(compiled_exclude);
+    }
+    match RegexSet::new(&valid_patterns) {
+        Ok(set) => (set, valid_excludes),
+        Err(_) => (RegexSet::empty(), Vec::new()),
+    }
+}
+
+fn collect_match_rules() -> Vec<(String, Option<String>)> {
+    let mut rules: Vec<(String, Option<String>)> = Vec::new();
+    #[cfg(not(test))]
     for path in crate::hooks::trust::gated_filter_paths() {
         if !path.exists() {
             continue;
@@ -505,11 +535,11 @@ fn collect_match_patterns() -> Vec<String> {
                 | crate::hooks::trust::TrustStatus::EnvOverride
         ) && let Some(content) = content
         {
-            patterns.extend(match_patterns_in(&content));
+            rules.extend(match_rules_in(&content));
         }
     }
-    patterns.extend(match_patterns_in(BUILTIN_TOML));
-    patterns
+    rules.extend(match_rules_in(BUILTIN_TOML));
+    rules
 }
 
 /// Strip a leading inline-flag group such as `(?i)` so the anchor check sees the
@@ -569,21 +599,41 @@ fn is_fully_anchored(pattern: &str) -> bool {
         .all(|branch| strip_inline_flags(branch).starts_with('^'))
 }
 
-fn match_patterns_in(content: &str) -> Vec<String> {
+fn match_rules_in(content: &str) -> Vec<(String, Option<String>)> {
     match toml::from_str::<TomlFilterFile>(content) {
         Ok(file) if file.schema_version == 1 => file
             .filters
             .into_values()
-            .map(|def| def.match_command)
-            .filter(|pattern| is_fully_anchored(pattern))
+            .filter(|def| is_fully_anchored(&def.match_command))
+            .map(|def| (def.match_command, def.exclude_command))
             .collect(),
         _ => Vec::new(),
     }
 }
 
+#[cfg(test)]
+fn match_patterns_in(content: &str) -> Vec<String> {
+    match_rules_in(content)
+        .into_iter()
+        .map(|(pattern, _)| pattern)
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Public API — pure functions (testable without global state)
 // ---------------------------------------------------------------------------
+
+impl CompiledFilter {
+    /// Returns true when `command` matches `match_command` and does not match
+    /// `exclude_command`.
+    pub fn matches(&self, command: &str) -> bool {
+        self.match_regex.is_match(command)
+            && !self
+                .exclude_regex
+                .as_ref()
+                .is_some_and(|re| re.is_match(command))
+    }
+}
 
 /// Find the first matching filter in a slice. O(N) on the number of filters.
 /// Tests should call this directly with a local filter list.
@@ -591,7 +641,7 @@ pub fn find_filter_in<'a>(
     command: &str,
     filters: &'a [CompiledFilter],
 ) -> Option<&'a CompiledFilter> {
-    filters.iter().find(|f| f.match_regex.is_match(command))
+    filters.iter().find(|f| f.matches(command))
 }
 
 /// Apply a compiled filter pipeline to raw stdout. Pure String -> String.
@@ -1001,6 +1051,8 @@ mod tests {
             "jj log\t-n 5",
             "jj log -r @",
             "jj log a.py",
+            "jj log src/patch.rs",
+            "jj log my-stat-file.txt",
         ] {
             assert_eq!(
                 find_matching_filter(cmd).map(|f| f.name.as_str()),
@@ -1016,10 +1068,62 @@ mod tests {
             "jj log-file",
             "jj logs",
             "jj show",
+            "jj log -p",
+            "jj log -p -r 'all()'",
+            "jj log -r @ -p",
+            "jj log --patch",
+            "jj log -s",
+            "jj log -s -r 'all()'",
+            "jj log --stat -r 'all()'",
+            "jj log --summary -r 'all()'",
+            "jj log --git -r @",
+            "jj log --color-words",
+            "jj log --name-only",
+            "jj log --types",
+            "jj log --tool meld",
+            "jj log --tool=vimdiff",
         ] {
             assert!(find_matching_filter(cmd).is_none(), "{cmd:?}");
             assert!(!command_matches_filter(cmd), "{cmd:?}");
         }
+    }
+
+    #[test]
+    fn exclude_command_skips_matching_filter_and_allows_fallback() {
+        let toml = r#"
+schema_version = 1
+
+[filters.a_narrow]
+match_command = "^tool\\s+log(\\s.*)?$"
+exclude_command = "\\s(?:-p|--stat)(?:\\s|$)"
+max_lines = 5
+
+[filters.b_fallback]
+match_command = "^tool\\s+log\\s+--stat(?:\\s|$)"
+max_lines = 50
+"#;
+        let filters = make_filters(toml);
+        assert_eq!(
+            find_filter_in("tool log -n 10", &filters).map(|f| f.name.as_str()),
+            Some("a_narrow")
+        );
+        assert!(find_filter_in("tool log -p", &filters).is_none());
+        assert_eq!(
+            find_filter_in("tool log --stat", &filters).map(|f| f.name.as_str()),
+            Some("b_fallback")
+        );
+    }
+
+    #[test]
+    fn invalid_exclude_command_regex_is_rejected() {
+        let toml = r#"
+schema_version = 1
+
+[filters.bad]
+match_command = "^tool\\b"
+exclude_command = "[unclosed"
+"#;
+        assert!(make_filters(toml).is_empty());
     }
 
     #[test]
