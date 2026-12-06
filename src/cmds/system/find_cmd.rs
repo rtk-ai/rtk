@@ -539,7 +539,12 @@ fn native_walk(
         let entry = match result {
             Ok(entry) => entry,
             Err(err) => {
-                unread.extend(walk_error_line(&err));
+                // Only what the walk could not read is reported. An error with
+                // no walk depth comes from loading ignore rules above the root
+                // (a parent's `.git` file), which find never reads.
+                if err.depth().is_some() {
+                    unread.extend(walk_error_line(&err));
+                }
                 continue;
             }
         };
@@ -1708,6 +1713,24 @@ mod tests {
         );
     }
 
+    /// An unreadable start path is part of the tree (walk depth 0), so it is
+    /// still reported, unlike a failure above the root.
+    #[cfg(unix)]
+    #[test]
+    fn native_walk_reports_an_unreadable_root() {
+        let tmp = test_isolation::tempdir();
+        let Some(locked) = tree_with_unreadable_dir(tmp.path()) else {
+            return;
+        };
+        let root = locked.to_string_lossy().into_owned();
+
+        let (files, _, unread) = native_walk(&root, "*.txt", None, false, false, false);
+        unlock(&locked);
+
+        assert!(files.is_empty(), "{files:?}");
+        assert_eq!(unread, vec![format!("find: '{root}': Permission denied")]);
+    }
+
     /// The exit status is the one find itself gives for the same tree.
     #[cfg(unix)]
     #[test]
@@ -1731,6 +1754,45 @@ mod tests {
 
         assert_eq!(expected, 1, "find itself reports the unreadable directory");
         assert_eq!(code, expected);
+    }
+
+    /// A tree whose parent holds a `.git` file the ignore setup cannot read:
+    /// its first line is not UTF-8. find never opens it, so it is not an
+    /// unreadable part of the tree. Unlike a mode-000 file, it fails for root
+    /// too, so the tests below never skip themselves.
+    fn tree_under_a_broken_git_file(tmp: &Path) -> String {
+        std::fs::write(tmp.join(".git"), b"\xff\xfe gitdir: nowhere\n").unwrap();
+        let root = tmp.join("sub");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        root.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn native_walk_ignores_a_broken_git_file_above_the_root() {
+        let tmp = test_isolation::tempdir();
+        let root = tree_under_a_broken_git_file(tmp.path());
+
+        let (files, _, unread) = native_walk(&root, "*.txt", None, false, false, true);
+
+        assert_eq!(files, vec!["a.txt".to_string()]);
+        assert!(
+            unread.is_empty(),
+            "nothing in the tree was unread: {unread:?}"
+        );
+    }
+
+    #[test]
+    fn native_run_succeeds_under_a_broken_git_file_above_the_root() {
+        let tmp = test_isolation::tempdir();
+        let tee = test_isolation::tempdir();
+        let root = tree_under_a_broken_git_file(tmp.path());
+
+        let code = user_env::with_path("RTK_TEE_DIR", Some(tee.path()), || {
+            run("find", "*.txt", &root, 10, false, None, "f", false, 0).unwrap()
+        });
+
+        assert_eq!(code, 0);
     }
 
     fn io_error_at(path: &str, err: std::io::Error) -> ignore::Error {
