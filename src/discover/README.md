@@ -78,6 +78,7 @@ The classification logic is shared between discover and rewrite — same pattern
 - An escaped blank or a `$'…'` string: `FOO=a\ b`, `FOO=$'a b'`
 - Any name bash assigns (`foo=bar`, `foo+=x`), a newline ending a word as a blank does
 - Chained: `A="x y" B=1 env git status`
+- After a bare `env`, its unset options: `-u FOO`, `--unset FOO`, `-uFOO`, `--unset=FOO`, before any `NAME=VALUE` assignments. Options a rewrite cannot preserve (`-i`, `-0`, `-S`, `-C`, `--`) are not consumed, so they defer unchanged. Unsetting `PATH` or using dynamic shell expansions/brace/glob metacharacters in an unset operand defers for the same reason `-i` does: env could shift argv or exec `rtk` with no PATH, and a binary outside the fallback `/bin:/usr/bin` no longer resolves.
 
 An array, a substitution, a backtick or an expansion in a value (`a=(git diff)`, `x=$(date)`) holds blanks in ways reading is the lexer's job, so the word has no certain end. For the names the pattern this replaced knew (uppercase, `=`) it ends at its first blank, as before; for a name this change adds (`a=(git diff)`, `x=${y} git status`) the word is not an assignment and the line is left alone rather than edited inside the value.
 

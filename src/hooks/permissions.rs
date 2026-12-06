@@ -1578,6 +1578,43 @@ mod tests {
         }
     }
 
+    /// env's unset options are env arguments, not commands of their own. Deny
+    /// and ask rules still read the command behind them, including through a
+    /// process wrapper and in a compound line.
+    #[test]
+    fn test_deny_reads_past_env_unset_options() {
+        let deny = vec!["git push *".to_string()];
+        let ask = vec!["git push *".to_string()];
+        let allow = vec!["env *".to_string(), "timeout *".to_string()];
+        for cmd in [
+            "env -u FOO git push -f",
+            "env -u FOO -u BAR git push -f",
+            "env \"-u\" FOO git push -f",
+            "env --unset FOO git push -f",
+            "env --unset=FOO git push -f",
+            "env -uFOO git push -f",
+            "env -u PATH git push -f",
+            "timeout 30 env -u FOO git push -f",
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Deny,
+                "deny did not fire: {cmd}"
+            );
+            assert_eq!(
+                check_command_with_rules(cmd, &[], &ask, &allow),
+                PermissionVerdict::Ask,
+                "ask did not fire: {cmd}"
+            );
+        }
+
+        let deny_rm = vec!["rm *".to_string()];
+        assert_eq!(
+            check_command_with_rules("git status && env -u FOO rm -rf /", &deny_rm, &[], &allow,),
+            PermissionVerdict::Deny
+        );
+    }
+
     /// Where the peel stops. A shell prefix that only runs the next word is
     /// peeled; a program's own arguments are not, since reading past them
     /// means knowing every program's option grammar — `git -C . push` is the
@@ -2788,13 +2825,10 @@ mod tests {
         let ten = format!("{}bash -c 'git push'", "exec ".repeat(10));
         let eleven = format!("{}bash -c 'git push'", "exec ".repeat(11));
         for cmd in [
-            "FOO=a>/dev/null bash -c 'git push'",
-            "FOO=a&>/dev/null timeout 5 bash -c 'git push'",
             "bash -c \\\n'git push'",
             "bash \\\n-c 'git push'",
             "timeout 5 \\\nbash -c 'git push'",
             "true &&\\\nbash -c 'git push'",
-            "ls && FOO=a>/dev/null bash -c 'git push'",
             ten.as_str(),
         ] {
             assert!(
@@ -2807,6 +2841,12 @@ mod tests {
                 "{cmd:?}"
             );
         }
+        // A redirect byte in the assignment prefix (`FOO=a>/dev/null bash -c
+        // …`) defers the rewrite itself, so the rewrite never reaches such a
+        // wrapper and this test's premise does not apply to it; the defer is
+        // pinned in registry.rs::test_no_rewrite_env_assignment_with_redirect,
+        // and the hook defers end-to-end because a rewrite of `None` is never
+        // auto-allowed.
         assert!(registry::rewrite_command(&eleven, &[], &[]).is_none());
         assert_eq!(
             check_command_with_rules(&eleven, &deny, &[], &allow),
