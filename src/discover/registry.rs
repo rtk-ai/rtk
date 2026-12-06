@@ -894,6 +894,33 @@ fn split_env_word(cmd: &str) -> Option<&str> {
     Some(trimmed[end..].trim()).filter(|rest| !rest.is_empty())
 }
 
+/// Strip leading `env` and assignment words for the shell-wrapper permission
+/// scan, as `(prefix, command)`.
+///
+/// This is deliberately more permissive than [`split_env_prefix`]: the rewrite
+/// must defer when an unset or redirect byte makes env's real argv uncertain,
+/// but the permission scan gains nothing by stopping there. A guessed extra
+/// position can only make a deny or ask verdict stricter, never looser, so
+/// this reuses [`split_env_word`] — the same permissive peel
+/// [`matching_readings`] uses — until the prefix is gone.
+fn strip_env_prefix_for_wrapper_scan(cmd: &str) -> (&str, &str) {
+    let trimmed = cmd.trim();
+    let mut rest = trimmed;
+    let mut peeled = false;
+    while let Some(inner) = split_env_word(rest) {
+        peeled = true;
+        rest = inner;
+    }
+    // An assignment-only line is a shell statement, not a prefix on a command.
+    if !peeled || rest.is_empty() {
+        return ("", trimmed);
+    }
+    // Each `split_env_word` result is a suffix of the original trimmed line,
+    // so their length difference is the exact prefix length, whitespace included.
+    let prefix_len = trimmed.len() - rest.len();
+    (&trimmed[..prefix_len], rest)
+}
+
 /// Whether `word` is `env` or an assignment, by any name bash accepts. The gate passes a word
 /// whose end is a guess as well, to read the command behind it; [`EnvWord::is_assignment`]
 /// asks only for the names the replaced pattern knew in that case.
@@ -2170,12 +2197,15 @@ fn shell_wrapper_script_opts_out(cmd: &str, excluded: &[ExcludePattern], depth: 
     })
 }
 
-/// Every position in `seg` where [`rewrite_segment_inner`] would try a quoted
-/// shell wrapper: the segment itself and each tail reached by stripping one
-/// prefix the rewriter is transparent to, following the same branches and
-/// depth bound. The permission gate checks exactly these, so a wrapper a
-/// rewrite can reach is never auto-allowed on the outer rule, and a shell name
-/// that is merely an argument (`grep -rn bash -c src`) is never a wrapper.
+/// Every position in `seg` where a quoted shell wrapper may hide an inner
+/// command: the segment itself and each tail reached by stripping one leading
+/// prefix. Keyword, process-wrapper and configured prefixes follow the
+/// rewrite's branches and depth bound. The env peel is deliberately more
+/// permissive than the rewrite's: where the rewrite must defer because env's
+/// real argv is uncertain, the permission scan still looks behind the prefix
+/// because an extra reading can only make deny/ask stricter, never looser. A
+/// shell name that is merely an argument (`grep -rn bash -c src`) is never a
+/// wrapper.
 pub(crate) fn shell_wrapper_positions<'a>(
     seg: &'a str,
     normalized_transparent_prefixes: &[String],
@@ -2200,7 +2230,13 @@ fn collect_shell_wrapper_positions<'a>(
         return;
     }
 
-    let (env_prefix, rest_after_env) = strip_disabled_prefix(trimmed);
+    // The rewrite may decline an env prefix whose real argv is uncertain
+    // (`env -u PATH`, an unquoted redirect, an uncertain expansion). The
+    // permission scan still has to look behind that prefix: stopping there
+    // would hide a wrapped deny rule exactly when the rewrite's deferral is
+    // meant to be conservative. This peel is permissive because an extra
+    // reading can only make the verdict stricter, never looser.
+    let (env_prefix, rest_after_env) = strip_env_prefix_for_wrapper_scan(trimmed);
     if !env_prefix.is_empty() {
         if prefix_contains_rtk_disabled(env_prefix) {
             return;
@@ -2894,6 +2930,57 @@ mod tests {
                 .any(|position| parse_shell_wrapper(position).is_some());
             assert_eq!(rewritten, reached, "rewrite {cmd:?}");
             assert_eq!(seen, reached, "positions {cmd:?}");
+        }
+    }
+
+    /// The wrapper scan's env peel is not the rewrite's env peel. Redirects,
+    /// `PATH` unsets and uncertain words make the rewrite defer, but a wrapper
+    /// behind that prefix still has to be visible to a deny rule.
+    #[test]
+    fn test_strip_env_prefix_for_wrapper_scan_is_permissive() {
+        for (cmd, expected) in [
+            (
+                "FOO=a>/dev/null bash -c 'git push'",
+                ("FOO=a>/dev/null ", "bash -c 'git push'"),
+            ),
+            (
+                "env FOO=a>/dev/null bash -c 'git push'",
+                ("env FOO=a>/dev/null ", "bash -c 'git push'"),
+            ),
+            (
+                "env -u BAR FOO=1>/dev/null bash -c 'git push'",
+                ("env -u BAR FOO=1>/dev/null ", "bash -c 'git push'"),
+            ),
+            (
+                "env -u PATH bash -c 'git push'",
+                ("env -u PATH ", "bash -c 'git push'"),
+            ),
+        ] {
+            assert_eq!(strip_env_prefix_for_wrapper_scan(cmd), expected, "{cmd}");
+        }
+        assert_eq!(
+            strip_env_prefix_for_wrapper_scan("git status"),
+            ("", "git status")
+        );
+        // An assignment-only line is a shell statement, not a prefix on a command.
+        assert_eq!(strip_env_prefix_for_wrapper_scan("FOO=1"), ("", "FOO=1"));
+    }
+
+    #[test]
+    fn test_shell_wrapper_positions_look_past_rewrite_deferral_env_prefixes() {
+        for cmd in [
+            "FOO=a>/dev/null bash -c 'git status'",
+            "env FOO=a>/dev/null bash -c 'git status'",
+            "env -u BAR FOO=1>/dev/null bash -c 'git status'",
+            "env -u PATH bash -c 'git status'",
+        ] {
+            assert_eq!(rewrite_command(cmd, &[], &[]), None, "rewrite {cmd:?}");
+            assert!(
+                shell_wrapper_positions(cmd, &[])
+                    .into_iter()
+                    .any(|position| parse_shell_wrapper(position).is_some()),
+                "positions {cmd:?}"
+            );
         }
     }
 

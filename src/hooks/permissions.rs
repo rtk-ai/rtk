@@ -2676,6 +2676,9 @@ mod tests {
             "env FOO=1 timeout 5 bash -c 'git push'",
             "env zsh -c 'git status; git push'",
             "ls && env bash -c 'git push'",
+            "ls && FOO=a&>/dev/null timeout 5 bash -c 'git push'",
+            "git status && FOO=a>/dev/null bash -c 'git push'",
+            "ls && env FOO=a>/dev/null bash -c 'git push'",
         ] {
             assert_eq!(
                 check_command_with_rules(cmd, &deny, &[], &allow),
@@ -2841,17 +2844,57 @@ mod tests {
                 "{cmd:?}"
             );
         }
-        // A redirect byte in the assignment prefix (`FOO=a>/dev/null bash -c
-        // …`) defers the rewrite itself, so the rewrite never reaches such a
-        // wrapper and this test's premise does not apply to it; the defer is
-        // pinned in registry.rs::test_no_rewrite_env_assignment_with_redirect,
-        // and the hook defers end-to-end because a rewrite of `None` is never
-        // auto-allowed.
+        // A redirect byte in the assignment prefix defers the rewrite itself,
+        // but the permission scan still looks behind that prefix. Otherwise a
+        // rewrite anywhere else in a compound line could auto-allow a wrapped
+        // deny rule the redirect hid from the outer segment.
+        for cmd in [
+            "FOO=a>/dev/null bash -c 'git push'",
+            "FOO=a&>/dev/null timeout 5 bash -c 'git push'",
+        ] {
+            assert!(
+                registry::rewrite_command(cmd, &[], &[]).is_none(),
+                "{cmd:?}"
+            );
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Defer,
+                "{cmd:?}"
+            );
+        }
+        // The compound form is the dangerous one: `ls` rewrites, so missing
+        // the wrapper would auto-allow the whole line under a broad allow.
+        let compound = "ls && FOO=a>/dev/null bash -c 'git push'";
+        assert!(registry::rewrite_command(compound, &[], &[]).is_some());
+        assert_eq!(
+            check_command_with_rules(compound, &deny, &[], &allow),
+            PermissionVerdict::Defer
+        );
         assert!(registry::rewrite_command(&eleven, &[], &[]).is_none());
         assert_eq!(
             check_command_with_rules(&eleven, &deny, &[], &allow),
             PermissionVerdict::Allow
         );
+    }
+
+    /// An `env *` allow must not hide a denied command inside a shell wrapper
+    /// merely because a redirect in the assignment prefix truncates the outer
+    /// permission segment. These are compound forms: another segment matches
+    /// the allow rule, so missing the wrapper would auto-allow the whole line.
+    #[test]
+    fn test_env_allow_does_not_hide_wrapper_deny_behind_redirect_assignment() {
+        let deny = vec!["git push:*".to_string()];
+        let allow = vec!["env *".to_string()];
+        for cmd in [
+            "env git status && env FOO=a>/dev/null bash -c 'git push'",
+            "env -u BAR git status && env FOO=1>/dev/null bash -c 'git push'",
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Defer,
+                "{cmd:?}"
+            );
+        }
     }
 
     #[test]
