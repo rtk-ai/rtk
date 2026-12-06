@@ -237,13 +237,6 @@ fn vitest_invocation(args: &[String]) -> TestInvocation {
 }
 
 fn jest_invocation(args: &[String]) -> TestInvocation {
-    // jest has no `run` subcommand and would read a leading `run` as a path
-    // pattern; rtk drops it by the same convention as the `jest run` rewrite
-    // rule. A later `run` is forwarded: a flag value (`-t run`) or a pattern.
-    let args = match args.split_first() {
-        Some((first, rest)) if first == "run" => rest,
-        _ => args,
-    };
     let mut effective = vec![
         // Force non-watch mode
         "--no-watch".to_string(),
@@ -469,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn test_jest_invocation_drops_run_json_reporter_and_watch_args() {
+    fn test_jest_invocation_keeps_run_and_drops_json_reporter_and_watch_args() {
         let invocation = jest_invocation(&args(&[
             "run",
             "--json",
@@ -482,12 +475,12 @@ mod tests {
 
         assert_eq!(
             invocation.args,
-            args(&["--no-watch", "--json", "-t", "adds", "src/a.test.js"])
+            args(&["--no-watch", "--json", "run", "-t", "adds", "src/a.test.js"])
         );
     }
 
     #[test]
-    fn test_jest_invocation_keeps_run_after_first_arg() {
+    fn test_jest_invocation_keeps_positional_run_args() {
         let invocation = jest_invocation(&args(&["-t", "run", "src/ok.test.js"]));
 
         assert_eq!(
@@ -499,18 +492,19 @@ mod tests {
 
         assert_eq!(
             invocation.args,
-            args(&["--no-watch", "--json", "-t", "run"])
+            args(&["--no-watch", "--json", "run", "-t", "run"])
         );
 
-        // Only the raw first argument is checked, before skipped flags are removed.
         let invocation = jest_invocation(&args(&["--watch", "run"]));
 
         assert_eq!(invocation.args, args(&["--no-watch", "--json", "run"]));
 
-        // Only the first leading `run` is dropped, not every leading `run`.
         let invocation = jest_invocation(&args(&["run", "run"]));
 
-        assert_eq!(invocation.args, args(&["--no-watch", "--json", "run"]));
+        assert_eq!(
+            invocation.args,
+            args(&["--no-watch", "--json", "run", "run"])
+        );
     }
 
     #[test]
