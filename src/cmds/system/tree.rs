@@ -11,6 +11,13 @@ use crate::core::runner::{self, RunOptions};
 use crate::core::shell::display_args;
 use crate::core::utils::{ChildArgExt, resolved_command, tool_exists};
 use anyhow::Result;
+use regex::Regex;
+use std::sync::LazyLock;
+
+// tree's report line: "2 directories, 3 files", "2 directories" (-d), "256 used in ..." (--du)
+static SUMMARY_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:.+ used in )?\d+ director(?:y|ies)(?:, \d+ files?)?$").unwrap()
+});
 
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     if !tool_exists("tree") {
@@ -71,8 +78,7 @@ fn filter_tree_output(raw: &str) -> String {
     let mut filtered_lines = Vec::new();
 
     for line in lines {
-        // Skip the final summary line (e.g., "5 directories, 23 files")
-        if line.contains("director") && line.contains("file") {
+        if SUMMARY_LINE.is_match(line.trim()) {
             continue;
         }
 
@@ -152,6 +158,34 @@ mod tests {
                 "Should preserve file.txt in output"
             );
         }
+    }
+
+    #[test]
+    fn test_filter_keeps_entries_that_look_like_summary() {
+        let input = ".\n├── main.py\n├── profile_directory.py\n└── tests\n    └── test_files_in_directory.py\n\n2 directories, 3 files\n";
+        let output = filter_tree_output(input);
+        assert_eq!(
+            output,
+            ".\n├── main.py\n├── profile_directory.py\n└── tests\n    └── test_files_in_directory.py\n"
+        );
+    }
+
+    #[test]
+    fn test_filter_removes_dirs_only_and_du_summaries() {
+        let dirs_only = ".\n└── tests\n\n2 directories\n";
+        assert_eq!(filter_tree_output(dirs_only), ".\n└── tests\n");
+
+        let du = "[ 256]  .\n└── [  96]  tests\n\n  256 used in 2 directories, 3 files\n";
+        assert_eq!(filter_tree_output(du), "[ 256]  .\n└── [  96]  tests\n");
+    }
+
+    #[test]
+    fn test_filter_keeps_entries_containing_a_summary() {
+        let input = ".\n├── 2 directories, 3 files.txt\n└── copy of 1 directory\n";
+        assert_eq!(filter_tree_output(input), input);
+
+        let no_indent = ".\n2 directories, 3 files.txt\n";
+        assert_eq!(filter_tree_output(no_indent), no_indent);
     }
 
     #[test]
