@@ -1084,8 +1084,9 @@ enum Commands {
     ///
     /// 1 - nothing printed, no rewrite (no RTK equivalent, nothing left to
     /// rewrite, a command excluded in config, a construct RTK does not
-    /// rewrite such as `$(...)` or a file redirect, or a deny rule matched
-    /// inside a shell wrapper's script): run the command unchanged.
+    /// rewrite such as `$(...)` or a file redirect, a deny rule matched
+    /// inside a shell wrapper's script, or an ask seen only once a line
+    /// continuation is joined): run the command unchanged.
     ///
     /// 2 - a deny matched (checked before anything else). Nothing printed: a
     /// deny rule, defer to the agent's own deny. A message printed: an rtk
@@ -1098,7 +1099,7 @@ enum Commands {
     /// Compare the rewrite with the original: a command already in RTK form can
     /// come back as itself under 0 or 3.
     ///
-    /// Exit 3 is still a rewrite, so `REWRITTEN=$(rtk rewrite "$CMD") || exit 0` drops it.
+    /// Exit 3 is still a rewrite, so `REWRITTEN=$(rtk rewrite -- "$CMD") || exit 0` drops it.
     ///
     /// See hooks/claude/rtk-rewrite.sh in the RTK repository for reference handling.
     Rewrite {

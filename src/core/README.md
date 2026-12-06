@@ -11,7 +11,7 @@ tracking before calling `stream::die_by_relayed_signal`.
 
 Domain-agnostic building blocks with **no knowledge of any specific command, hook, or agent**. If a module references "git", "cargo", "claude", or any external tool by name, it does not belong here. Core is a leaf in the dependency graph — it is consumed by all other components but imports from none of them.
 
-Owns: configuration loading, token tracking persistence, the SQLite open and migrations shared by the tracking and recall databases, TOML filter engine, tee output recovery, display formatting, explicit shell/direct command construction, telemetry, per-request HTTP settings (`http.rs`: timeout, direct connection to this machine), and shared utilities.
+Owns: configuration loading, token tracking persistence, the SQLite open and migrations shared by the tracking and recall databases, TOML filter engine, tee output recovery, display formatting, explicit shell/direct command construction, telemetry, per-request HTTP settings (`http.rs`: timeout, direct connection to this machine), the access a replaced file keeps (`file_access`), and shared utilities.
 
 Does **not** own: command-specific filtering logic (that's `cmds/`), hook lifecycle management (that's `src/hooks/`), or analytics dashboards (that's `analytics/`).
 
@@ -81,9 +81,15 @@ CREATE TABLE parse_failures (
   timestamp TEXT,
   raw_command TEXT,
   error_message TEXT,
-  fallback_succeeded INTEGER   -- 1=yes, 0=no
+  fallback_succeeded INTEGER,  -- 1=yes, 0=no
+  project_path TEXT            -- cwd; '' for rows written before this column existed
 );
 ```
+
+Both tables are stamped with the cwd, so a failure can be attributed to the project
+it happened in rather than matched to other rows by bare timestamp — which is
+ambiguous on a machine running concurrent sessions. `rtk gain --failures --project`
+scopes the failure log the same way `rtk gain --project` scopes savings.
 
 Project-scoped queries use GLOB patterns (not LIKE) to avoid `_`/`%` wildcard issues in paths.
 
