@@ -278,6 +278,21 @@ test("2.0.22: execute.after replaces the completed tool result content", async (
     { type: "text", text: "a" },
     { type: "file", uri: "file:///a" },
   ])
+
+  // An all-text array is joined for filtering and rebuilt as one text block.
+  const allText = {
+    ...v2Event("make"),
+    status: "completed",
+    result: {
+      content: [
+        { type: "text", text: "raw build " },
+        { type: "text", text: "output" },
+      ],
+      metadata: { exit: 0 },
+    },
+  }
+  await hooks["execute.after"](allText)
+  assert.deepEqual(allText.result.content, [{ type: "text", text: "compressed:shell" }])
 })
 
 test("1.18.34: tool.execute.before mutates output.args.command and shell.env appends rtk dir to PATH", async () => {
@@ -715,17 +730,20 @@ test("a timed-out hook warns once, never per call", async () => {
   console.warn = (message) => warnings.push(String(message))
   const saved = process.env.RTK_OPENCODE_HOOK_TIMEOUT_MS
   try {
-    process.env.RTK_OPENCODE_HOOK_TIMEOUT_MS = "100"
+    // The variable is only the default; a caller passing its own budget must
+    // see the timeout that actually fired, not the environment's value.
+    process.env.RTK_OPENCODE_HOOK_TIMEOUT_MS = "15000"
     _resetCachedRtkPath()
 
     // Both transports, several times: the warning is about the configuration,
     // not about the particular call.
-    assert.equal(await runHookOpencode(mockBin(), "sleep"), null)
-    assert.equal(await runHookOpencode(mockBin(), "sleep"), null)
+    assert.equal(await runHookOpencode(mockBin(), "sleep", undefined, 100), null)
+    assert.equal(await runHookOpencode(mockBin(), "sleep", undefined, 100), null)
     assert.equal(
       await runHookOpencodeAfter(
         mockBin(),
-        JSON.stringify({ tool: "bash", args: {}, output: "sleep-after" })
+        JSON.stringify({ tool: "bash", args: {}, output: "sleep-after" }),
+        100
       ),
       null
     )

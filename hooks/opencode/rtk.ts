@@ -95,11 +95,11 @@ export function hookTimeoutMs(): number {
  * every tool call. The line names the variable that fixes it, which is the
  * only thing a user can act on.
  */
-function warnHookTimeoutOnce(): void {
+function warnHookTimeoutOnce(timeoutMs: number): void {
   if (warnedHookTimeout) return
   warnedHookTimeout = true
   console.warn(
-    `[rtk] a hook call timed out after ${hookTimeoutMs()} ms — raise RTK_OPENCODE_HOOK_TIMEOUT_MS for slow pipeline rules (this warning prints once)`
+    `[rtk] a hook call timed out after ${timeoutMs} ms — raise RTK_OPENCODE_HOOK_TIMEOUT_MS for slow pipeline rules (this warning prints once)`
   )
 }
 
@@ -390,7 +390,7 @@ export function runHookOpencode(
     // which sends one SIGTERM and gives up: the same escalation as the after
     // path keeps a wedged rtk from outliving the hook.
     const timer = setTimeout(() => {
-      warnHookTimeoutOnce()
+      warnHookTimeoutOnce(timeoutMs)
       if (child) killWithEscalation(child)
       finish(null)
     }, timeoutMs)
@@ -467,7 +467,7 @@ export function runHookOpencodeAfter(
     if (!child) return finish(null)
 
     timer = setTimeout(() => {
-      warnHookTimeoutOnce()
+      warnHookTimeoutOnce(timeoutMs)
       killWithEscalation(child)
       finish(null)
     }, timeoutMs)

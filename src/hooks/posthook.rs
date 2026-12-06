@@ -110,6 +110,12 @@ pub struct AgentToolResult {
     pub exit_code: Option<i64>,
     pub description: Option<String>,
     pub duration_ms: u64,
+    /// The raw host payload this result was parsed from.
+    ///
+    /// Filtering reads it for metadata the reduced fields do not carry (the
+    /// partial-read markers the decision log reports). `Null` for callers that
+    /// only have the reduced shape.
+    pub event: Value,
     /// The host asked for the versioned stdout envelope (`expect.envelope`).
     ///
     /// Opt-in from the request side, because the installed plugin is a snapshot
@@ -295,6 +301,7 @@ fn agent_text_with_config(
     // because the size gate below has to count its bytes.
     let append = (subject == Subject::Read).then_some(READ_CONVERSION_NOTE);
     let composed = filter_and_compose(
+        &result.event,
         config,
         pipeline,
         subject,
@@ -898,7 +905,6 @@ fn filter_and_compose(
         Some((hint, _)) => format!("{filtered}\n{hint}"),
         None => filtered,
     };
-
 
     if gate == Gate::Tokens && estimate_tokens(&composed) > estimate_tokens(raw) {
         queue_log(
@@ -1580,6 +1586,18 @@ mod tests {
     }
     use rtk_engine::pipeline::{Scope, SourceFile, parse, resolve};
 
+    #[test]
+    fn test_is_completed_only_accepts_a_finished_call() {
+        // `None` is OpenCode 1.x, which sends no status; anything other than a
+        // finished call (an error, a cancellation) must pass through.
+        for status in [None, Some(""), Some("completed")] {
+            assert!(is_completed(status), "{status:?} is completed");
+        }
+        for status in [Some("error"), Some("cancelled"), Some("running")] {
+            assert!(!is_completed(status), "{status:?} is not completed");
+        }
+    }
+
     fn test_config() -> Config {
         let mut config = Config::default();
         config.retriever.mode = crate::core::retriever::RecoveryMode::Disabled;
@@ -1881,6 +1899,37 @@ mod tests {
             row.output_tokens < row.input_tokens,
             "a saving must be recorded: {row:?}"
         );
+    }
+
+    #[test]
+    fn test_agent_text_does_not_track_write_or_edit_results_without_a_format() {
+        // Write/Edit carry no output RTK could rewrite, so a passthrough must
+        // not earn a zero-saving `rtk gain` row. Every other subject with the
+        // same unsupported shape still does, so the guard is subject-specific.
+        clear_tracked_rows();
+        let raw = repeated_output();
+        for tool in ["write", "patch"] {
+            let result = agent_result(tool, &serde_json::json!({"filePath": "/tmp/a.rs"}), &raw);
+            assert!(
+                agent_text_with_config("opencode", &result, &test_config(), &default_pipeline())
+                    .is_none(),
+                "{tool} has no text format"
+            );
+        }
+        assert!(
+            tracked_rows().is_empty(),
+            "Write/Edit must not be tracked: {:?}",
+            tracked_rows()
+        );
+
+        let glob = agent_result("glob", &serde_json::json!({"pattern": "**/*.rs"}), &raw);
+        assert!(
+            agent_text_with_config("opencode", &glob, &test_config(), &default_pipeline())
+                .is_none()
+        );
+        let rows = tracked_rows();
+        assert_eq!(rows.len(), 1, "a non-Write subject still tracks: {rows:?}");
+        assert_eq!(rows[0].rtk_cmd, "rtk posthook glob raw");
     }
 
     #[test]
@@ -3078,6 +3127,7 @@ mod tests {
             stdout,
             0,
             Some(false),
+            None,
         )
         .expect("term chain applies")
         .text;
@@ -3133,6 +3183,7 @@ mod tests {
             &result,
             0,
             None,
+            None,
         )
         .expect("web chain applies")
         .text;
@@ -3180,6 +3231,7 @@ mod tests {
             "",
             &result,
             0,
+            None,
             None,
         )
         .expect("web chain applies")

@@ -1371,6 +1371,11 @@ fn opencode_after_payload(input: &str) -> Option<crate::hooks::posthook::AgentTo
         .or_else(|| v.get("durationMs").and_then(Value::as_f64))
         .map(|ms| ms.max(0.0).trunc() as u64)
         .unwrap_or(0);
+    // Read before `v` moves into the result.
+    let expect_envelope = v
+        .pointer("/expect/envelope")
+        .and_then(Value::as_u64)
+        .is_some_and(|version| version == 1);
 
     Some(AgentToolResult {
         tool: tool.to_string(),
@@ -1380,12 +1385,12 @@ fn opencode_after_payload(input: &str) -> Option<crate::hooks::posthook::AgentTo
         exit_code,
         description,
         duration_ms,
+        // The raw payload: filtering reads it for metadata the reduced fields
+        // do not carry.
+        event: v,
         // The envelope is opt-in: a plugin written before it existed sends no
         // `expect` field and would show the raw JSON as tool output.
-        expect_envelope: v
-            .pointer("/expect/envelope")
-            .and_then(Value::as_u64)
-            .is_some_and(|version| version == 1),
+        expect_envelope,
     })
 }
 

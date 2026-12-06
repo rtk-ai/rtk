@@ -1719,6 +1719,33 @@ mod tests {
         assert_eq!(row.recalls, 0);
     }
 
+    #[cfg(feature = "engine")]
+    #[test]
+    fn test_discard_rolls_back_the_elision_it_counted() {
+        // The posthook's size gate takes back an entry it decided not to
+        // serve; the elision the store counted must come back out with it, or
+        // the stats claim a saving the model never saw.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = temp_cfg(dir.path());
+        let stored = store_inner(&cfg, b"out1\n", "cargo-test", Some(1), 1).unwrap();
+
+        let before = stats_snapshot_with(&cfg).unwrap();
+        let row = before
+            .iter()
+            .find(|s| s.slug == "cargo-test" && s.mode == "sqlite")
+            .expect("stat row");
+        assert_eq!(row.elisions, 1, "premise: storing counted the elision");
+
+        discard(&cfg, &stored.hash);
+
+        let after = stats_snapshot_with(&cfg).unwrap();
+        let row = after
+            .iter()
+            .find(|s| s.slug == "cargo-test" && s.mode == "sqlite")
+            .expect("stat row after discard");
+        assert_eq!(row.elisions, 0, "discard must decrement elisions");
+    }
+
     #[test]
     fn test_stats_modes_never_merge() {
         let dir = tempfile::tempdir().unwrap();

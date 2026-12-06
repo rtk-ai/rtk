@@ -5,6 +5,8 @@
 //! pipeline with no `hook.after_tool.*` rule would otherwise spawn a process on
 //! every tool call, read its payload and print nothing.
 
+#![cfg(feature = "engine")]
+
 use std::path::Path;
 use std::process::{Command, Stdio};
 
