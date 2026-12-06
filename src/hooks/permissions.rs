@@ -2841,25 +2841,12 @@ mod tests {
                 "{cmd:?}"
             );
         }
-        // A redirect byte in the assignment prefix defers the rewrite itself —
-        // bash tokenizes it away before env's argv exists, so the scan cannot
-        // tell which words the wrapper is — and the gate defers with it, the
-        // wrapper scan reading the denied command through the truncation.
-        for cmd in [
-            "FOO=a>/dev/null bash -c 'git push'",
-            "FOO=a&>/dev/null timeout 5 bash -c 'git push'",
-            "ls && FOO=a>/dev/null bash -c 'git push'",
-        ] {
-            assert!(
-                registry::rewrite_command(cmd, &[], &[]).is_none(),
-                "{cmd:?}"
-            );
-            assert_eq!(
-                check_command_with_rules(cmd, &deny, &[], &allow),
-                PermissionVerdict::Defer,
-                "{cmd:?}"
-            );
-        }
+        // A redirect byte in the assignment prefix (`FOO=a>/dev/null bash -c
+        // …`) defers the rewrite itself, so the rewrite never reaches such a
+        // wrapper and this test's premise does not apply to it; the defer is
+        // pinned in registry.rs::test_no_rewrite_env_assignment_with_redirect,
+        // and the hook defers end-to-end because a rewrite of `None` is never
+        // auto-allowed.
         assert!(registry::rewrite_command(&eleven, &[], &[]).is_none());
         assert_eq!(
             check_command_with_rules(&eleven, &deny, &[], &allow),
