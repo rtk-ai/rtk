@@ -5,7 +5,7 @@ pub(crate) use crate::core::retriever::MIN_FAILURE_BYTES as MIN_TEE_SIZE;
 use crate::core::retriever::{self, MIN_FAILURE_BYTES, RecoveryMode, RetrieverConfig, Stored};
 
 // Keep the notice outside the brackets so recovery commands and paths stay intact.
-pub(super) const RECOVERY_OUTPUT_NOTICE: &str = " (unfiltered; may contain sensitive data)";
+pub(super) const RECOVERY_OUTPUT_NOTICE: &str = " (unfiltered; potentially sensitive)";
 
 fn active() -> Option<(RecoveryMode, RetrieverConfig)> {
     if retriever::recovery_disabled_by_env() {
@@ -313,7 +313,7 @@ mod tests {
                 ];
                 for (index, hint) in hints.iter().enumerate() {
                     let (recovery, notice) = hint.split_once(']').expect("bracketed recovery");
-                    assert_eq!(notice, " (unfiltered; may contain sensitive data)");
+                    assert_eq!(notice, " (unfiltered; potentially sensitive)");
                     assert_eq!(hint.lines().count(), 1, "keep prefix-based hint filtering");
                     if mode == RecoveryMode::Sqlite {
                         let prefix = if index == 2 {

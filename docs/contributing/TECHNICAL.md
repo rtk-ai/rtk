@@ -299,7 +299,7 @@ Analytics commands (`rtk gain`, `rtk cc-economics`, `rtk session`) query this da
 On command failure (non-zero exit code) — or when a filter truncates a long list:
 
 1. Raw unfiltered output is stored in a content-addressed sqlite database (`~/.local/share/rtk/recall.db`, gzip, byte-faithful)
-2. A hint line is printed: `[full output: rtk recall 3f9c2a81d4e7b05a] (unfiltered; may contain sensitive data)` (failures) or `[+N hidden: rtk recall <hash>] (unfiltered; may contain sensitive data)` (truncated lists)
+2. A hint line is printed: `[full output: rtk recall 3f9c2a81d4e7b05a] (unfiltered; potentially sensitive)` (failures) or `[+N hidden: rtk recall <hash>] (unfiltered; potentially sensitive)` (truncated lists)
 3. LLM agents run `rtk recall <hash>` to get back exactly what was elided instead of re-running the command
 
 The notice also follows legacy tee hints, outside the brackets so the recovery command or shell-quoted path stays intact. Recovery storage does not redact sensitive values, including fields omitted from a summary; review recovered output before sharing it.
