@@ -718,8 +718,21 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
     let mut env_open = false;
     let mut unset_value = false;
     let mut unsets_path = false;
-    let mut uncertain_unset = false;
+    let mut uncertain_prefix = false;
     for word in env_words(trimmed) {
+        // A redirect byte anywhere the scan is still reading the prefix is
+        // shell syntax, not word content: bash splits `FOO=1>/dev/null` into
+        // the assignment and a redirect before env ever runs, so the words
+        // this scan reads are not the argv env receives — and the permission
+        // gate's segment truncates at the same byte, hiding the command
+        // behind it (`env FOO=1>/dev/null git push -f`). Unlike expansions,
+        // which in assignment position stay inside the word's value, a
+        // redirect splits the token itself, so no spelling of it can be
+        // rewritten: defer. Quoted or escaped bytes are word content instead.
+        if word_has_unquoted_redirect(word.text) {
+            uncertain_prefix = true;
+            break;
+        }
         if unset_value {
             // env reads whatever word follows `-u`/`--unset` as the name to
             // unset, even one that spells a command. When the scan cannot tell
@@ -727,7 +740,7 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
             // expansion; rewriting there would change what env executes.
             unset_value = false;
             if !word.known {
-                uncertain_unset = true;
+                uncertain_prefix = true;
                 break;
             }
             unsets_path = unsets_path || unset_defers_rewrite(word.text);
@@ -746,7 +759,7 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
         } else if env_open {
             let resolved = resolve_word_text(word.text);
             if !word.known && is_unset_option_like(&resolved) {
-                uncertain_unset = true;
+                uncertain_prefix = true;
                 false
             } else if resolved == "-u" || resolved == "--unset" {
                 unset_value = true;
@@ -768,7 +781,7 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
         // whoever puts the two back together need not know what separated them.
         pos = word.next;
     }
-    if pos == trimmed.len() || unsets_path || uncertain_unset {
+    if pos == trimmed.len() || unsets_path || uncertain_prefix {
         return ("", trimmed);
     }
     (&trimmed[..pos], trimmed[pos..].trim())
@@ -797,6 +810,23 @@ fn unset_has_expansion(raw: &str) -> bool {
             return true;
         }
         if !in_single && !in_double && matches!(b, b'{' | b'*' | b'?' | b'[' | b'<' | b'>' | b'~') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a raw word carries an unquoted `<` or `>`. Inside env's prefix
+/// region the byte is shell syntax rather than word content — bash splits
+/// `FOO=1>/dev/null` into the assignment and a redirect before env ever runs —
+/// so the scan's words are not env's argv and the rewrite must defer. Expansions
+/// are deliberately absent here, unlike in [`unset_has_expansion`]: in
+/// assignment position bash performs no word splitting or globbing on the
+/// value, so `$`/glob/brace bytes stay inside the one argv word, while a
+/// redirect is tokenization and splits the word whatever it is the value of.
+fn word_has_unquoted_redirect(raw: &str) -> bool {
+    for (_, b, in_single, in_double) in QuoteScan::new(raw) {
+        if !in_single && !in_double && matches!(b, b'<' | b'>') {
             return true;
         }
     }
@@ -4423,6 +4453,76 @@ mod tests {
                 "env -u 2\\>/dev/null rtk cargo test",
             ),
             ("env -u '~' cargo test", "env -u '~' rtk cargo test"),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(expected.into()),
+                "{cmd}"
+            );
+        }
+    }
+
+    /// The `ENV_ASSIGN` analogue of the unset redirect cases: a redirect byte
+    /// in the prefix region is shell tokenization, so bash's argv is not the
+    /// scan's words and the permission gate's segment truncates at the same
+    /// byte — `env FOO=1>/dev/null git push -f` reads as `env FOO=1` there,
+    /// hiding the command from every deny rule while an `env *` allow still
+    /// matches. No spelling of it can be rewritten, so all of them defer.
+    #[test]
+    fn test_no_rewrite_env_assignment_with_redirect() {
+        for cmd in [
+            // The byte attached to the assignment's value.
+            "env FOO=1>/dev/null git push -f",
+            "env FOO=1>/dev/null git status",
+            "env FOO=1</dev/null git status",
+            "env FOO=1&>/dev/null git status",
+            "env FOO=1>&2 git status",
+            "env X=1 Y=2>/dev/null git status",
+            // The byte in a word of its own, still inside the prefix region:
+            // bash strips it before env's argv is built, exactly as when it is
+            // attached, so a separate token is the same hole.
+            "env FOO=1 2>/dev/null git push -f",
+            "env FOO=1 2>&1 git status",
+            "env 2>/dev/null git status",
+            // A bare assignment prefix without `env` is the same construct.
+            "FOO=1>/dev/null git push -f",
+            "FOO=1</dev/null git status",
+            "FOO=1 2>/dev/null git push -f",
+            // Behind an unset option the region is still the prefix.
+            "env -u BAR FOO=1>/dev/null git push -f",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+        for (cmd, expected) in [
+            // Quoted or escaped, the byte is assignment content: no redirect
+            // happens, the word is one argv word, and the rewrite preserves it.
+            (
+                "env FOO='1>/dev/null' git status",
+                "env FOO='1>/dev/null' rtk git status",
+            ),
+            (
+                "env FOO=\"1>/dev/null\" git status",
+                "env FOO=\"1>/dev/null\" rtk git status",
+            ),
+            (
+                "env FOO=1\\>/dev/null git status",
+                "env FOO=1\\>/dev/null rtk git status",
+            ),
+            (
+                "FOO='1>/dev/null' git status",
+                "FOO='1>/dev/null' rtk git status",
+            ),
+            // Expansions stay inside the one argv word in assignment position,
+            // so they are no reason to defer.
+            ("env FOO=$BAR git status", "env FOO=$BAR rtk git status"),
+            ("env FOO=~/x git status", "env FOO=~/x rtk git status"),
+            ("env FOO=*.log git status", "env FOO=*.log rtk git status"),
+            // A redirect after the command word is outside the prefix region
+            // and keeps its ordinary treatment.
+            (
+                "env FOO=1 git status 2>/dev/null",
+                "env FOO=1 rtk git status 2>/dev/null",
+            ),
         ] {
             assert_eq!(
                 rewrite_command_no_prefixes(cmd, &[]),
