@@ -592,6 +592,35 @@ fn contains_fish_only_construct(tokens: &[ParsedToken]) -> bool {
     false
 }
 
+/// True when `cmd` defines a shell function (`name()`, `function name {`) or an
+/// alias (`alias name=…`). The definition takes the place of the program with
+/// that name for the rest of the command, so rewriting a later `name …` to
+/// `rtk name …` would run the program and skip the definition (#5433).
+pub(crate) fn defines_function_or_alias(cmd: &str) -> bool {
+    let tokens = tokenize_inner(cmd, NewlineMode::Conservative);
+    let is = |i: usize, kind: TokenKind, value: &str| {
+        tokens
+            .get(i)
+            .is_some_and(|t| t.kind == kind && t.value == value)
+    };
+    tokens.iter().enumerate().any(|(i, token)| {
+        token.kind == TokenKind::Arg
+            && match token.value.as_str() {
+                "alias" => tokens[i + 1..]
+                    .iter()
+                    .take_while(|t| t.kind == TokenKind::Arg)
+                    .any(|t| t.value.contains('=')),
+                "function" => is(i + 2, TokenKind::Shellism, "{"),
+                // `arr=()` assigns an empty array.
+                name => {
+                    !name.contains('=')
+                        && is(i + 1, TokenKind::Shellism, "(")
+                        && is(i + 2, TokenKind::Shellism, ")")
+                }
+            }
+    })
+}
+
 /// True for the pair `&` opens when the next token is glued to it: `&|` in
 /// fish and zsh, `&!` in zsh. Each is one operator to the shell that named
 /// itself and two tokens to this lexer, so a rewrite that re-emits them

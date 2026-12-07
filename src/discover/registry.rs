@@ -12,9 +12,9 @@ use std::sync::LazyLock;
 
 use super::lexer::{
     ParsedToken, PipeKind, QuoteScan, TokenKind, ansi_c_quote_defeats_lexer,
-    contains_unattestable_construct_in, is_crlf_at, is_word_boundary_whitespace,
-    redirect_has_file_target, resolve_word_text, shell_split, split_on_operators, tokenize,
-    tokenize_with_newlines, words_and_spans,
+    contains_unattestable_construct_in, defines_function_or_alias, is_crlf_at,
+    is_word_boundary_whitespace, redirect_has_file_target, resolve_word_text, shell_split,
+    split_on_operators, tokenize, tokenize_with_newlines, words_and_spans,
 };
 use super::rules::{IGNORED_EXACT, IGNORED_PREFIXES, RULES, RtkRule};
 use super::shell_wrapper::parse_shell_wrapper;
@@ -1022,7 +1022,7 @@ pub(crate) fn rewrite_command_precompiled(
         return None;
     }
 
-    if has_heredoc(trimmed) || trimmed.contains("$((") {
+    if has_heredoc(trimmed) || trimmed.contains("$((") || defines_function_or_alias(trimmed) {
         return None;
     }
 
@@ -1941,6 +1941,7 @@ fn rewrite_shell_wrapper(
         // shell's grammar: fish's `(cmd)` substitution and `and`/`or`/`end`
         // control flow defer here, where bash's subshells and keywords do not.
         || contains_unattestable_construct_in(script, wrapper.dialect())
+        || defines_function_or_alias(script)
     {
         return None;
     }
@@ -2990,6 +2991,44 @@ mod tests {
                 rewrite_command_no_prefixes("arr=(one\ngit status\ntwo)", &[]),
                 None
             );
+        }
+
+        /// A name the command defines as a function or an alias runs the definition, so
+        /// `rtk name` would skip it: the issue's credential wrapper posted under the
+        /// wrong account (#5433). Such a command is left as it is.
+        #[test]
+        fn test_a_command_defining_a_function_or_alias_passes_through() {
+            for cmd in [
+                "gh(){ credential-wrapper -- gh \"$@\"; }\ngh issue comment 1 -R owner/repo --body x",
+                "gh(){ credential-wrapper -- gh \"$@\"; }; gh pr list",
+                "gh () { credential-wrapper -- gh \"$@\"; }; gh pr list",
+                "function gh { credential-wrapper -- gh \"$@\"; }; gh pr list",
+                "alias gh='credential-wrapper -- gh'\ngh pr list",
+                "bash -c 'gh(){ credential-wrapper -- gh \"$@\"; }; gh pr list'",
+            ] {
+                assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd:?}");
+            }
+        }
+
+        /// The same words as data, an empty array, or an `alias` that defines nothing
+        /// leave the command rewritten.
+        #[test]
+        fn test_a_definition_shape_that_defines_nothing_is_still_rewritten() {
+            for (cmd, rewritten) in [
+                ("echo 'gh() {'; gh pr list", "echo 'gh() {'; rtk gh pr list"),
+                ("grep -rn function src", "rtk grep -rn function src"),
+                (
+                    "grep -rn alias src && git log --format=%H",
+                    "rtk grep -rn alias src && rtk git log --format=%H",
+                ),
+                ("arr=(); git status", "arr=(); rtk git status"),
+            ] {
+                assert_eq!(
+                    rewrite_command_no_prefixes(cmd, &[]).as_deref(),
+                    Some(rewritten),
+                    "{cmd:?}"
+                );
+            }
         }
 
         #[test]
