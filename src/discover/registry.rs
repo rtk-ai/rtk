@@ -1026,11 +1026,55 @@ pub(crate) fn rewrite_command_precompiled(
         return None;
     }
 
+    if shadows_rewritable_command(trimmed) {
+        return None;
+    }
+
     if trimmed.contains('\n') {
         return rewrite_multiline_block(trimmed, compiled, normalized_prefixes);
     }
 
     rewrite_single(trimmed, compiled, normalized_prefixes)
+}
+
+/// True if `cmd` defines a function or alias named like a command RTK rewrites.
+/// A later call by that name runs the definition, so rewriting it would run a
+/// different program (#5433).
+fn shadows_rewritable_command(cmd: &str) -> bool {
+    let rewritable = |name: &str| {
+        RULES
+            .iter()
+            .flat_map(|rule| rule.rewrite_prefixes)
+            .any(|prefix| prefix.split_whitespace().next() == Some(name))
+    };
+    let tokens = tokenize_with_newlines(cmd);
+    let mut command_position = true;
+    for (i, token) in tokens.iter().enumerate() {
+        if command_position && token.kind == TokenKind::Arg {
+            let rest = &tokens[i + 1..];
+            let shadows = match token.value.as_str() {
+                "function" => rest.first().is_some_and(|t| rewritable(&t.value)),
+                "alias" => rest
+                    .iter()
+                    .take_while(|t| !matches!(t.kind, TokenKind::Operator | TokenKind::Pipe(_)))
+                    .filter_map(|t| t.value.split_once('='))
+                    .any(|(name, _)| rewritable(name)),
+                name => {
+                    rewritable(name)
+                        && matches!(rest, [open, close, ..] if open.value == "(" && close.value == ")")
+                }
+            };
+            if shadows {
+                return true;
+            }
+        }
+        command_position = matches!(token.kind, TokenKind::Operator | TokenKind::Pipe(_))
+            || matches!(
+                token.value.as_str(),
+                "{" | "(" | ")" | "&" | "then" | "do" | "else"
+            );
+    }
+    false
 }
 
 /// Rewrite one logical command line (no unquoted newlines).
@@ -1937,6 +1981,7 @@ fn rewrite_shell_wrapper(
     if script.contains(['\n', '\r'])
         || has_heredoc(script)
         || script.contains("$((")
+        || shadows_rewritable_command(script)
         // The wrapper names the shell, so the script is checked under that
         // shell's grammar: fish's `(cmd)` substitution and `and`/`or`/`end`
         // control flow defer here, where bash's subshells and keywords do not.
@@ -2676,6 +2721,28 @@ mod tests {
 
     fn rewrite_command_no_prefixes(cmd: &str, excluded: &[String]) -> Option<String> {
         super::rewrite_command(cmd, excluded, &[])
+    }
+
+    #[test]
+    fn test_rewrite_skips_command_that_shadows_a_rewritable_name() {
+        for cmd in [
+            "gh(){ wrapper -- gh \"$@\"; }\ngh issue list",
+            "gh () { wrapper -- gh \"$@\"; }; gh issue list",
+            "function gh { wrapper -- gh \"$@\"; }; gh issue list",
+            "alias gh='wrapper -- gh'\ngh issue list",
+            "alias gh='wrapper -- gh'; gh issue list",
+            "bash -c 'alias gh=wrapper; gh issue list'",
+        ] {
+            assert_eq!(rewrite_command(cmd, &[], &[]), None, "{cmd}");
+        }
+        for cmd in [
+            "git commit -m \"add foo() helper\"",
+            "gh_bot(){ wrapper -- gh \"$@\"; }; git status",
+            "alias ll='ls -l'; git status",
+            "echo alias gh=x; git status",
+        ] {
+            assert!(rewrite_command(cmd, &[], &[]).is_some(), "{cmd}");
+        }
     }
 
     #[test]
