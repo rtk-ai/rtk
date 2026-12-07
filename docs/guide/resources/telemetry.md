@@ -46,7 +46,7 @@ Example values below are illustrative.
 |-------|---------|-------------|
 | `commands_24h` | `100` | Commands run in the last 24 hours |
 | `commands_total` | `10000` | Commands run since install |
-| `top_commands` | `["git", "cargo", "ls"]` | Most used tools (names only, max 5) |
+| `top_commands` | `["git", "cargo", "other"]` | Most used tools (names only, max 5). See [Tool names](#tool-names) |
 | `tokens_saved_24h` | `100000` | Estimated tokens saved in the last 24 hours |
 | `tokens_saved_total` | `10000000` | Estimated tokens saved since install |
 | `savings_pct` | `70.0` | Overall bash output reduction |
@@ -55,10 +55,16 @@ Example values below are illustrative.
 
 | Field | Example | Description |
 |-------|---------|-------------|
-| `passthrough_top` | `["git:10", "npm:5"]` | Top 5 commands with 0% bash output reduction |
+| `passthrough_top` | `["make:10", "other:5"]` | Top 5 programs with 0% bash output reduction, with their call counts. See [Tool names](#tool-names) |
 | `parse_failures_24h` | `0` | Filter parse failures in the last 24 hours |
-| `low_savings_commands` | `["rtk <cmd>:25%"]` | Commands with a weighted bash output reduction below 30% (net-negative ones included). The rate is `SUM(saved)/SUM(input)` over every call of the command, the same figure as the `rtk gain` By Command table. Exact 0% is reported in `passthrough_top` instead |
+| `low_savings_commands` | `["rtk <cmd>:25%"]` | Commands with a weighted bash output reduction below 30% (net-negative ones included). The rate is `SUM(saved)/SUM(input)` over every call of the command, the same figure as the `rtk gain` By Command table. Exact 0% is reported in `passthrough_top` instead. A command whose tool is not a public name is left out |
 | `avg_savings_per_command` | `70.0` | Unweighted average of per-command reduction rates across distinct command names; commands that never had any input are skipped |
+| `recall_mode` | `sqlite` | Which recovery mode is active (`sqlite`/`tee`/`disabled`) |
+| `recall_stats` | `[{"filter":"grep","mode":"sqlite","elisions":100,"recalls":5}]` | Per filter: how often output was shortened and how often the hidden part was read back. Counters only. See [Tool names](#tool-names) |
+
+### Tool names
+
+Every name RTK sends comes from a fixed list of public tools and subcommands built into the binary (`git`, `cargo`, `terraform`, `status`, `build`, ...). A program that is not on the list, such as one of your own scripts, an internal CLI or a git alias, is never sent by name: it is counted as `other`, or left out.
 
 ### Ecosystem distribution
 
@@ -84,8 +90,8 @@ Example values below are illustrative.
 
 | Field | Example | Description |
 |-------|---------|-------------|
-| `hook_type` | `claude` | Which AI agent hook is installed (claude/gemini/codex/cursor/none) |
-| `custom_toml_filters` | `1` | Number of user-created TOML filter files |
+| `hook_type` | `claude` | Which AI agent has an RTK hook installed (claude/gemini/codex/cursor/vibe/opencode/antigravity/droid/trae/hermes/pi/copilot/none). One value: the first agent found |
+| `custom_toml_filters` | `1` | Number of custom filter files in use (`.rtk/filters.toml` and your global `filters.toml`), 0 to 2 |
 
 ### Configuration
 
@@ -99,12 +105,13 @@ Example values below are illustrative.
 
 | Field | Example | Description |
 |-------|---------|-------------|
-| `meta_usage` | `{"gain": 5, "discover": 2}` | How often RTK's own commands are run |
+| `meta_usage` | `{"gain": 5, "discover": 2}` | How often `gain`, `discover`, `learn`, `verify`, `init` and `bypass` are run |
 
 ## What is NOT collected
 
 - Source code or file contents
 - Full command lines or arguments (only tool names like "git", "cargo")
+- Names of your own scripts, internal tools or aliases (see [Tool names](#tool-names))
 - File paths or directory structures
 - Secrets, API keys, or environment variable values
 - Repository names or URLs

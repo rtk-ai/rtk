@@ -51,7 +51,7 @@ This data directly drives our roadmap. For example, if telemetry shows that 40% 
 |-------|---------|---------|
 | `commands_24h` | `142` | Daily activity level |
 | `commands_total` | `32888` | Lifetime usage — segment light vs heavy users |
-| `top_commands` | `["git", "cargo", "ls"]` | Most popular tools (names only, max 5) |
+| `top_commands` | `["git", "cargo", "other"]` | Most popular tools (names only, max 5). Names come from the public list in `src/core/telemetry.rs`; any other program is reported as `other` |
 | `tokens_saved_24h` | `450000` | Daily value delivered |
 | `tokens_saved_total` | `96500000` | Lifetime value delivered |
 | `savings_pct` | `72.5` | Overall effectiveness |
@@ -60,12 +60,12 @@ This data directly drives our roadmap. For example, if telemetry shows that 40% 
 
 | Field | Example | Purpose |
 |-------|---------|---------|
-| `passthrough_top` | `["git:15", "npm:8"]` | Top 5 commands with 0% savings — these need filters |
+| `passthrough_top` | `["make:15", "other:8"]` | Top 5 programs with 0% savings — these need filters. Same public list; any other program is counted together as `other` |
 | `parse_failures_24h` | `3` | Filter fragility — high count means filters are breaking |
-| `low_savings_commands` | `["rtk docker ps:25%"]` | Commands with weighted savings rate <30%, net-negative ones included — filters to improve. Rate is `SUM(saved)/SUM(input)` over every call of the command, the same figure as the `rtk gain` By Command table, so high-volume calls are not diluted by passthrough calls. Exact 0% is left to `passthrough_top`. |
+| `low_savings_commands` | `["rtk docker ps:25%"]` | Commands with weighted savings rate <30%, net-negative ones included — filters to improve. Rate is `SUM(saved)/SUM(input)` over every call of the command, the same figure as the `rtk gain` By Command table, so high-volume calls are not diluted by passthrough calls. Exact 0% is left to `passthrough_top`. A command whose tool is not on the public list is left out, and a subcommand that is not on it is dropped. |
 | `avg_savings_per_command` | `68.5` | Unweighted average across distinct command names (each filter counts once regardless of invocation volume). Each command's individual rate is weighted by volume before the outer average; commands that never had any input are skipped. |
 | `recall_mode` | `sqlite` | Which recovery mode is active (`sqlite`/`tee`/`disabled`) |
-| `recall_stats` | `[{"filter":"grep","mode":"sqlite","elisions":142,"recalls":9}]` | Per-filter counters: how often elided output is retrieved — calibrates filter caps. Filter names come from a fixed allowlist of rtk filter families; anything else is folded into `other`. No hashes, no paths, no command arguments, no output content. |
+| `recall_stats` | `[{"filter":"grep","mode":"sqlite","elisions":142,"recalls":9}]` | Per-filter counters: how often elided output is retrieved — calibrates filter caps. A filter name is sent only when every part of it is on the public list; anything else is folded into `other`. No hashes, no paths, no command arguments, no output content. |
 
 ### Ecosystem distribution
 
@@ -91,8 +91,8 @@ This data directly drives our roadmap. For example, if telemetry shows that 40% 
 
 | Field | Example | Purpose |
 |-------|---------|---------|
-| `hook_type` | `claude` | Which AI agent hook is installed (claude/gemini/codex/cursor/none) |
-| `custom_toml_filters` | `3` | Number of user-created TOML filter files — DSL adoption |
+| `hook_type` | `claude` | Which AI agent has an RTK hook installed (claude/gemini/codex/cursor/vibe/opencode/antigravity/droid/trae/hermes/pi/copilot/none), from each agent's own install probe. One value: the first agent found |
+| `custom_toml_filters` | `1` | Number of custom filter files in use (`.rtk/filters.toml` and the global `filters.toml`), 0 to 2 — DSL adoption |
 
 ### Configuration (user maturity)
 
@@ -106,12 +106,13 @@ This data directly drives our roadmap. For example, if telemetry shows that 40% 
 
 | Field | Example | Purpose |
 |-------|---------|---------|
-| `meta_usage` | `{"gain": 5, "discover": 2}` | Which RTK features are actually used |
+| `meta_usage` | `{"gain": 5, "discover": 2}` | How often `gain`, `discover`, `learn`, `verify`, `init` and `bypass` are run |
 
 ## What is NOT collected
 
 - Source code or file contents
 - Full command lines or arguments (only tool names like "git", "cargo")
+- Names of your own scripts, internal tools or aliases (only names on the public list are sent)
 - File paths or directory structures
 - Secrets, API keys, or environment variable values
 - Repository names or URLs
@@ -188,4 +189,4 @@ When adding new fields:
 3. Populate it in `get_enriched_stats()`
 4. Add it to the JSON payload in `send_ping()`
 5. Update this document and the README.md privacy table
-6. Ensure the field contains only **aggregate counts or anonymized names** — no raw paths, arguments, or user data
+6. Ensure the field contains only **aggregate counts or names from the public list** — no raw paths, arguments, or user data. A string read from a local database is filtered through `public_tool` / `public_word` before it is sent, and the `the_payload_carries_no_private_name` test must cover the new field
