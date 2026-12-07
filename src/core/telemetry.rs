@@ -24,6 +24,7 @@ const RECALL_MODES: [&str; 2] = ["sqlite", "tee"];
 const RECALL_SLUG_MAX_LEN: usize = 32;
 const LEGACY_PROJECT_CLAUDE_HOOK: &str = ".claude/hooks/rtk-rewrite.sh";
 const PROJECT_COPILOT_HOOK: &str = ".github/hooks/rtk-rewrite.json";
+const PROJECT_FILTERS_TOML: &str = ".rtk/filters.toml";
 
 const PUBLIC_TOOL_NAMES: &str = "
     7z ab ack act adb ag aider ansible ansible-playbook ant apk apt apt-get argocd artisan asdf
@@ -577,29 +578,12 @@ fn detect_hook_type() -> String {
 
 /// Count user-defined TOML filter files (project-local + global).
 fn count_custom_toml_filters() -> usize {
-    let mut count = 0;
-
-    // Project-local: .rtk/filters/*.toml
-    if let Some(cwd) = user_dirs::working_dir()
-        && let Ok(entries) = std::fs::read_dir(cwd.join(".rtk/filters"))
-    {
-        count += entries
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().is_some_and(|ext| ext == "toml"))
-            .count();
-    }
-
-    // Global: ~/.config/rtk/filters/*.toml
-    if let Some(rtk_dir) = user_dirs::config()
-        && let Ok(entries) = std::fs::read_dir(rtk_dir.join("filters"))
-    {
-        count += entries
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().is_some_and(|ext| ext == "toml"))
-            .count();
-    }
-
-    count
+    let project = user_dirs::in_working_dir(PROJECT_FILTERS_TOML);
+    let global = user_dirs::config().map(|dir| dir.join(crate::core::constants::FILTERS_TOML));
+    std::iter::once(project)
+        .chain(global)
+        .filter(|path| path.exists())
+        .count()
 }
 
 fn detect_install_method() -> &'static str {
@@ -1050,6 +1034,21 @@ mod tests {
             let ws = home.parent().expect("the test dir").join("ws");
             write_under(&ws, ".github/hooks/rtk-rewrite.json", "{}");
             assert_eq!(detect_hook_type(), "copilot");
+        });
+    }
+
+    #[test]
+    fn custom_filter_files_are_counted_where_rtk_loads_them() {
+        in_isolated_home(|home| {
+            let ws = home.parent().expect("the test dir").join("ws");
+            assert_eq!(count_custom_toml_filters(), 0);
+            write_under(&ws, ".rtk/filters/extra.toml", "");
+            assert_eq!(count_custom_toml_filters(), 0);
+            write_under(&ws, ".rtk/filters.toml", "");
+            assert_eq!(count_custom_toml_filters(), 1);
+            let config = user_dirs::config().expect("a config dir");
+            write_under(&config, "filters.toml", "");
+            assert_eq!(count_custom_toml_filters(), 2);
         });
     }
 
