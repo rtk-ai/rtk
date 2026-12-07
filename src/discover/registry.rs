@@ -12,9 +12,9 @@ use std::sync::LazyLock;
 
 use super::lexer::{
     ParsedToken, PipeKind, QuoteScan, TokenKind, ansi_c_quote_defeats_lexer,
-    contains_unattestable_construct_in, defines_function_or_alias, is_crlf_at,
-    is_word_boundary_whitespace, redirect_has_file_target, resolve_word_text, shell_split,
-    split_on_operators, tokenize, tokenize_with_newlines, words_and_spans,
+    contains_unattestable_construct_in, defined_names, is_crlf_at, is_word_boundary_whitespace,
+    redirect_has_file_target, resolve_word_text, shell_split, split_on_operators, tokenize,
+    tokenize_with_newlines, words_and_spans,
 };
 use super::rules::{IGNORED_EXACT, IGNORED_PREFIXES, RULES, RtkRule};
 use super::shell_wrapper::parse_shell_wrapper;
@@ -1022,7 +1022,7 @@ pub(crate) fn rewrite_command_precompiled(
         return None;
     }
 
-    if has_heredoc(trimmed) || trimmed.contains("$((") || defines_function_or_alias(trimmed) {
+    if has_heredoc(trimmed) || trimmed.contains("$((") || redefines_a_rewritten_program(trimmed) {
         return None;
     }
 
@@ -1031,6 +1031,17 @@ pub(crate) fn rewrite_command_precompiled(
     }
 
     rewrite_single(trimmed, compiled, normalized_prefixes)
+}
+
+/// True when `cmd` defines a function or alias named like a program a rule
+/// rewrites: `rtk name …` would run that program and skip the definition (#5433).
+fn redefines_a_rewritten_program(cmd: &str) -> bool {
+    defined_names(cmd).iter().any(|name| {
+        RULES
+            .iter()
+            .flat_map(|rule| rule.rewrite_prefixes)
+            .any(|prefix| prefix.split(' ').next() == Some(name.as_str()))
+    })
 }
 
 /// Rewrite one logical command line (no unquoted newlines).
@@ -1941,7 +1952,7 @@ fn rewrite_shell_wrapper(
         // shell's grammar: fish's `(cmd)` substitution and `and`/`or`/`end`
         // control flow defer here, where bash's subshells and keywords do not.
         || contains_unattestable_construct_in(script, wrapper.dialect())
-        || defines_function_or_alias(script)
+        || redefines_a_rewritten_program(script)
     {
         return None;
     }
@@ -2995,7 +3006,8 @@ mod tests {
 
         /// A name the command defines as a function or an alias runs the definition, so
         /// `rtk name` would skip it: the issue's credential wrapper posted under the
-        /// wrong account (#5433). Such a command is left as it is.
+        /// wrong account (#5433). A command redefining a program rtk rewrites is left
+        /// as it is.
         #[test]
         fn test_a_command_defining_a_function_or_alias_passes_through() {
             for cmd in [
@@ -3005,13 +3017,15 @@ mod tests {
                 "function gh { credential-wrapper -- gh \"$@\"; }; gh pr list",
                 "alias gh='credential-wrapper -- gh'\ngh pr list",
                 "bash -c 'gh(){ credential-wrapper -- gh \"$@\"; }; gh pr list'",
+                // A rule names `python` only as the start of `python -m pytest`.
+                "python() { .venv/bin/python \"$@\"; }; python -m pytest",
             ] {
                 assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd:?}");
             }
         }
 
-        /// The same words as data, an empty array, or an `alias` that defines nothing
-        /// leave the command rewritten.
+        /// The same words as data, an empty array, an `alias` that defines nothing, or a
+        /// definition of a name rtk does not rewrite leave the command rewritten.
         #[test]
         fn test_a_definition_shape_that_defines_nothing_is_still_rewritten() {
             for (cmd, rewritten) in [
@@ -3022,6 +3036,13 @@ mod tests {
                     "rtk grep -rn alias src && rtk git log --format=%H",
                 ),
                 ("arr=(); git status", "arr=(); rtk git status"),
+                ("f() { :; }; f; git status", "f() { :; }; f; rtk git status"),
+                // fish's command substitution.
+                ("ls (pwd)", "rtk ls (pwd)"),
+                (
+                    "alias ll='ls -l'; git status",
+                    "alias ll='ls -l'; rtk git status",
+                ),
             ] {
                 assert_eq!(
                     rewrite_command_no_prefixes(cmd, &[]).as_deref(),

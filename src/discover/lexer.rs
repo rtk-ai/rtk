@@ -592,33 +592,28 @@ fn contains_fish_only_construct(tokens: &[ParsedToken]) -> bool {
     false
 }
 
-/// True when `cmd` defines a shell function (`name()`, `function name {`) or an
-/// alias (`alias name=…`). The definition takes the place of the program with
-/// that name for the rest of the command, so rewriting a later `name …` to
-/// `rtk name …` would run the program and skip the definition (#5433).
-pub(crate) fn defines_function_or_alias(cmd: &str) -> bool {
+/// The names `cmd` may define as a shell function (`name()`, `function name`) or
+/// an alias (`alias name=…`). Each takes the place of the program with that name
+/// for the rest of the command (#5433). It over-reads (`grep alias . && x=1`
+/// yields `x`), which only ever leaves a command as typed.
+pub(crate) fn defined_names(cmd: &str) -> Vec<String> {
     let tokens = tokenize_inner(cmd, NewlineMode::Conservative);
-    let is = |i: usize, kind: TokenKind, value: &str| {
-        tokens
-            .get(i)
-            .is_some_and(|t| t.kind == kind && t.value == value)
-    };
-    tokens.iter().enumerate().any(|(i, token)| {
-        token.kind == TokenKind::Arg
-            && match token.value.as_str() {
-                "alias" => tokens[i + 1..]
+    let is = |i: usize, value: &str| tokens.get(i).is_some_and(|t| t.value == value);
+    let mut names = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        match token.value.as_str() {
+            "alias" => names.extend(
+                tokens[i + 1..]
                     .iter()
-                    .take_while(|t| t.kind == TokenKind::Arg)
-                    .any(|t| t.value.contains('=')),
-                "function" => is(i + 2, TokenKind::Shellism, "{"),
-                // `arr=()` assigns an empty array.
-                name => {
-                    !name.contains('=')
-                        && is(i + 1, TokenKind::Shellism, "(")
-                        && is(i + 2, TokenKind::Shellism, ")")
-                }
-            }
-    })
+                    .filter_map(|t| Some(t.value.split_once('=')?.0.to_string())),
+            ),
+            "function" => names.extend(tokens.get(i + 1).map(|t| t.value.clone())),
+            // `)` too: fish's `ls (pwd)` substitutes, it does not define.
+            name if is(i + 1, "(") && is(i + 2, ")") => names.push(name.to_string()),
+            _ => {}
+        }
+    }
+    names
 }
 
 /// True for the pair `&` opens when the next token is glued to it: `&|` in
