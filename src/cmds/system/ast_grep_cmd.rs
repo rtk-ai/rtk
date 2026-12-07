@@ -118,12 +118,12 @@ const RUN_GRAMMAR: Grammar = Grammar::new(Dialect::Posix, &[GLOBAL_FLAGS, RUN_FL
 /// pass reads it: without that, `run -p scan src/` took its pattern for the `scan` subcommand
 /// and gave up the filter entirely.
 ///
-/// Short of that first positional being `run`, the line is not identified -- an option this
-/// module does not know may have claimed the real subcommand's place -- and any of the other
-/// names then disqualifies it, wherever it sits among the free positionals before `--`. That
-/// costs a pattern or a path spelled like a subcommand, which is compression; reading `lsp` as
-/// a `run` hands an editor a closed stdin, which is correctness, and RTK's priority order
-/// picks correctness.
+/// A line ast-grep itself runs as `run` (see [`ast_grep_inserts_run`]) is identified too.
+/// Short of either, the line is not identified -- an option this module does not know may have
+/// claimed the real subcommand's place -- and any of the other names then disqualifies it,
+/// wherever it sits among the free positionals before `--`. That costs a pattern or a path
+/// spelled like a subcommand, which is compression; reading `lsp` as a `run` hands an editor a
+/// closed stdin, which is correctness, and RTK's priority order picks correctness.
 fn filters_this_invocation(args: &[String]) -> bool {
     let global_tokens = arg_tokenizer::tokenize_grammar(args, &GLOBAL_GRAMMAR);
     let positionals: Vec<&str> = arg_tokenizer::before_dashdash(&global_tokens)
@@ -132,7 +132,7 @@ fn filters_this_invocation(args: &[String]) -> bool {
         .map(|t| t.text)
         .collect();
 
-    let identified_as_run = positionals.first() == Some(&"run");
+    let identified_as_run = positionals.first() == Some(&"run") || ast_grep_inserts_run(args);
     if !identified_as_run && positionals.iter().any(|n| OTHER_SUBCOMMANDS.contains(n)) {
         return false;
     }
@@ -146,6 +146,30 @@ fn filters_this_invocation(args: &[String]) -> bool {
     !arg_tokenizer::before_dashdash(&run_tokens)
         .iter()
         .any(|t| matches!(t.flag(), Some(&INTERACTIVE | &STDIN)))
+}
+
+/// Whether ast-grep puts `run` in front of the line before parsing it, so that nothing on it
+/// is a subcommand: its first argument is an option and some argument names `--pattern` or
+/// `--kind` (`insert_default_run` in ast-grep's `crates/cli/src/lib.rs`, the same rule in
+/// 0.45.3 and 0.51.3). This reads raw argv, not tokens, because ast-grep does: a token reading
+/// would disagree with the tool about the line it dispatches.
+fn ast_grep_inserts_run(args: &[String]) -> bool {
+    // ast-grep's `is_command`: a name before any `=`, `--` and the whole name or `-` and its
+    // first letter.
+    let names = |arg: &str, long: &str| {
+        let arg = arg.split('=').next().unwrap_or(arg);
+        if arg.starts_with("--") {
+            arg.trim_start_matches("--") == long
+        } else if arg.starts_with('-') {
+            arg.trim_start_matches('-') == &long[..1]
+        } else {
+            false
+        }
+    };
+    args.first().is_some_and(|first| first.starts_with('-'))
+        && args
+            .iter()
+            .any(|arg| names(arg, "pattern") || names(arg, "kind"))
 }
 
 /// Whether the user asked for JSON, which passes through as an explicit structured-output
@@ -588,6 +612,38 @@ b.rs:3:eight
     fn test_a_directory_named_like_no_subcommand_is_a_path() {
         assert!(filters_this_invocation(&args(&["-p", "$A", "docs"])));
         assert!(filters_this_invocation(&args(&["run", "-p", "$A", "docs"])));
+    }
+
+    /// A line that starts with an option and names a pattern or a kind is one ast-grep runs
+    /// as `run` (#4162), so a path spelled like a subcommand is a path there too.
+    #[test]
+    fn test_a_line_ast_grep_runs_as_run_keeps_its_subcommand_named_paths() {
+        assert!(filters_this_invocation(&args(&[
+            "-p",
+            "println!($$$)",
+            "src",
+            "test"
+        ])));
+        for sub in OTHER_SUBCOMMANDS {
+            assert!(
+                filters_this_invocation(&args(&["-p", "$A", sub])),
+                "-p {sub}"
+            );
+            assert!(
+                filters_this_invocation(&args(&["--pattern", "$A", sub])),
+                "--pattern {sub}"
+            );
+            assert!(
+                filters_this_invocation(&args(&["-k", "identifier", sub])),
+                "-k {sub}"
+            );
+            assert!(
+                filters_this_invocation(&args(&["--kind=identifier", sub])),
+                "--kind= {sub}"
+            );
+        }
+        // ast-grep inserts `run` only when the line starts with an option.
+        assert!(!filters_this_invocation(&args(&["lsp", "-p", "$A"])));
     }
 
     #[test]
