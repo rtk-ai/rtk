@@ -17,24 +17,41 @@ pub enum HookStatus {
     Missing,
 }
 
+type AgentProbe = (&'static str, fn() -> bool);
+
 /// All non-Claude agent probes for active RTK hook/plugin installation.
 /// Every agent owns its own probe inside `src/hooks/init/<agent>.rs`.
-const AGENT_PROBES: &[fn() -> bool] = &[
-    super::init::antigravity::is_configured,
-    super::init::cursor::is_configured,
-    super::init::gemini::is_configured,
-    super::init::opencode::is_configured,
-    super::init::codex::is_configured,
-    super::init::droid::is_configured,
-    super::init::trae::is_configured,
-    super::init::hermes::is_configured,
-    super::init::pi::is_configured,
-    super::init::vibe::is_configured,
+const AGENT_PROBES: &[AgentProbe] = &[
+    ("gemini", super::init::gemini::is_configured),
+    ("codex", super::init::codex::is_configured),
+    ("cursor", super::init::cursor::is_configured),
+    ("vibe", super::init::vibe::is_configured),
+    ("opencode", super::init::opencode::is_configured),
+    ("antigravity", super::init::antigravity::is_configured),
+    ("droid", super::init::droid::is_configured),
+    ("trae", super::init::trae::is_configured),
+    ("hermes", super::init::hermes::is_configured),
+    ("pi", super::init::pi::is_configured),
 ];
+
+const CLAUDE_AGENT: &str = "claude";
 
 /// Returns true if at least one supported non-Claude agent has an active hook/plugin configured.
 pub fn is_any_agent_configured() -> bool {
-    AGENT_PROBES.iter().any(|probe| probe())
+    AGENT_PROBES.iter().any(|(_, probe)| probe())
+}
+
+pub fn configured_agents() -> Vec<&'static str> {
+    super::init::claude::is_configured()
+        .then_some(CLAUDE_AGENT)
+        .into_iter()
+        .chain(
+            AGENT_PROBES
+                .iter()
+                .filter(|(_, probe)| probe())
+                .map(|(agent, _)| *agent),
+        )
+        .collect()
 }
 
 /// Returns the hook status for Claude Code without printing anything.
@@ -347,6 +364,62 @@ mod tests {
                 "a Vibe hook not named rtk-rewrite is not an rtk install"
             );
             assert!(!is_any_agent_configured(), "no agent is configured");
+        });
+    }
+
+    const CLAUDE_SETTINGS_WITH_RTK: &str = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook claude"}]}]}}"#;
+    const GEMINI_SETTINGS_WITH_RTK: &str = r#"{"hooks":{"BeforeTool":[{"matcher":"run_shell_command","hooks":[{"type":"command","command":"rtk hook gemini"}]}]}}"#;
+
+    fn in_isolated_home(f: impl FnOnce(&std::path::Path)) {
+        let tmp = test_isolation::tempdir();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&home).expect("create home");
+        std::fs::create_dir_all(&ws).expect("create ws");
+        test_isolation::with_root(&home, || {
+            let _entered = test_isolation::enter(&ws);
+            f(&home);
+        });
+    }
+
+    fn write_agent_file(home: &std::path::Path, relative: &str, content: &str) {
+        let path = home.join(relative);
+        std::fs::create_dir_all(path.parent().expect("a parent directory"))
+            .expect("create agent dir");
+        std::fs::write(path, content).expect("write agent file");
+    }
+
+    #[test]
+    fn test_configured_agents_is_empty_without_an_install() {
+        in_isolated_home(|home| {
+            write_agent_file(home, ".claude/settings.json", "{}");
+            write_agent_file(home, ".codex/AGENTS.md", "# my own notes\n");
+            assert!(configured_agents().is_empty());
+        });
+    }
+
+    #[test]
+    fn test_configured_agents_names_a_current_claude_install() {
+        in_isolated_home(|home| {
+            write_agent_file(home, ".claude/settings.json", CLAUDE_SETTINGS_WITH_RTK);
+            assert_eq!(configured_agents(), ["claude"]);
+        });
+    }
+
+    #[test]
+    fn test_configured_agents_names_a_legacy_claude_install() {
+        in_isolated_home(|home| {
+            write_agent_file(home, ".claude/hooks/rtk-rewrite.sh", "#!/bin/sh\n");
+            assert_eq!(configured_agents(), ["claude"]);
+        });
+    }
+
+    #[test]
+    fn test_configured_agents_lists_every_install() {
+        in_isolated_home(|home| {
+            write_agent_file(home, ".claude/settings.json", CLAUDE_SETTINGS_WITH_RTK);
+            write_agent_file(home, ".gemini/settings.json", GEMINI_SETTINGS_WITH_RTK);
+            assert_eq!(configured_agents(), ["claude", "gemini"]);
         });
     }
 
