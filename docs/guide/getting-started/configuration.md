@@ -54,6 +54,9 @@ tee_on_success = false      # tee mode: legacy `mode = "always"`, archive succes
 [telemetry]
 enabled = false             # opt-in anonymous daily ping (off by default) — see Telemetry & Privacy
 
+[updates]
+check = true                # daily check for a newer release, shown to you, never to the model
+
 [hooks]
 exclude_commands = []       # commands to never auto-rewrite
 suppress_hook_warning = false # suppress the missing-hook warning only
@@ -96,6 +99,7 @@ since the agent must type `rtk` itself. `rtk init` prints a note when it does th
 | `RTK_TEE=0` | Legacy alias of `RTK_RECALL=0` (still honored) |
 | `RTK_TEE_DIR` | Override the tee directory (tee mode) |
 | `RTK_TELEMETRY_DISABLED=1` | Disable telemetry |
+| `RTK_NO_UPDATE_CHECK=1` | Disable the new-release check and notice (also off when `CI` is set) |
 | `RTK_HOOK_AUDIT=1` | Enable hook audit logging |
 | `RTK_SUPPRESS_HOOK_WARNING=1` | Suppress the missing-hook warning only (not the outdated-hook upgrade prompt); `true`, `yes`, `on` also accepted |
 | `RTK_SUPPRESS_HOOK_WARNING=0` | Force the missing-hook warning back on, overriding `hooks.suppress_hook_warning`; `false`, `no`, `off` also accepted |
@@ -202,6 +206,17 @@ To opt out again:
 rtk telemetry disable              # withdraw consent
 export RTK_TELEMETRY_DISABLED=1    # block telemetry regardless of config
 ```
+
+## New-release notice
+
+Once a day at most, a command that finishes starts `rtk update-check` in the background: a detached process that asks GitHub which release is the latest (it reads the redirect of `github.com/rtk-ai/rtk/releases/latest`, and sends nothing but a `User-Agent`). No command waits on it.
+
+When a newer release is out, rtk tells you, never your agent's model:
+
+- in a terminal, after `rtk --version` and `rtk gain`, on stderr, only when stderr is a terminal;
+- in your agent's UI, once per release, through a channel the agent shows you and does not send to the model: Claude Code, Codex, Copilot CLI, Factory Droid and Gemini CLI on the command hook, OpenCode 2.x as a toast, Mistral Vibe and Antigravity when a session starts. Agents without such a channel (Cursor, Trae, VS Code Copilot Chat, rules-file integrations) get no notice.
+
+The notice names the upgrade command for the way rtk was installed (Homebrew, winget, cargo, the install script) when its path tells, and the releases page otherwise. Turn it off with `[updates] check = false` or `RTK_NO_UPDATE_CHECK=1`.
 
 ## Custom filters
 

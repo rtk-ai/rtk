@@ -286,6 +286,8 @@ rtk init -g --agent antigravity       # machine-scoped (~/.gemini/config/plugins
 
 Installs an Antigravity plugin bundle: `hooks.json` maps `PreToolUse` on `run_command` to the native `rtk hook antigravity` binary, and `rules/AGENTS.md` carries the awareness file selected by `awareness.level`. Before any command executes, RTK rewrites the tool call arguments in place using `overwrite.CommandLine`.
 
+A second named hook, `rtk-update`, runs `rtk hook notice --antigravity` when a session starts and tells you about a new rtk release once, as a `⚠` line. Antigravity shows that line to you and never sends it to the model, so the notice costs no tokens. Under `agy -p` there is no UI to show it in.
+
 Antigravity checks permissions after lifecycle hooks rewrite a command. If you enforce command allowlists, ensure permitted commands include `rtk` (e.g. `command(rtk git status)` or `command(rtk *)`).
 
 Uninstall:
@@ -304,11 +306,13 @@ rtk init -g --agent vibe --hook-only    # skip the ~/.vibe/prompts/rtk.md prompt
 
 Installs a `pre_tool` hook entry (`match = "bash"`, `command = "rtk hook vibe"`, `strict = false`) into `~/.vibe/hooks.toml`, following the contract at [docs.mistral.ai/vibe/code/cli/hooks](https://docs.mistral.ai/vibe/code/cli/hooks). Vibe invokes the native `rtk hook vibe` binary before every bash tool call; RTK reads Vibe's stdin JSON payload and emits `{"hook_specific_output": {"tool_input": {"command": "rtk ..."}}}` to rewrite the command in place. The Vibe UI surfaces `[rtk-rewrite] rtk: rewrote to \`…\`` via RTK's `system_message` field so the rewrite is visible.
 
+A second entry, `rtk-update` (`type = "session_start"`, `command = "rtk hook notice --vibe"`), tells you about a new rtk release once, as its own line when a session starts. Vibe shows a hook's `system_message` to you and never sends it to the model, so the notice costs no tokens. Re-run `rtk init -g --agent vibe` after upgrading to add it to an older install.
+
 Unlike Droid, Vibe does not expose a denylist / allowlist surface in `hooks.toml` for RTK to honor. RTK therefore rewrites every bash command it knows how to compress and defers to Vibe's own permission prompt on the rewritten command; commands RTK doesn't handle pass through unchanged. `strict = false` ensures a hook crash degrades to a warning rather than blocking the tool call.
 
 Alongside the hook, RTK drops a system prompt at `~/.vibe/prompts/rtk.md` describing the RTK conventions to Vibe as a fallback. Use `--hook-only` to skip it.
 
-Install is global-only (Vibe's hook registry is user-scoped). Re-running the installer is a no-op; the RTK entry is detected by its `name = "rtk-rewrite"` field and never duplicated.
+Install is global-only (Vibe's hook registry is user-scoped). Re-running the installer adds only the entries that are missing; each RTK entry is detected by its `name` field (`rtk-rewrite`, `rtk-update`) and never duplicated.
 
 Uninstall:
 

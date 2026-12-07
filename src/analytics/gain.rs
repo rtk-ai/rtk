@@ -1206,6 +1206,11 @@ pub fn run(
             print_pro_hint_if_due(&tracker);
         }
 
+        if let Some(notice) = crate::core::version_check::terminal_notice() {
+            eprintln!();
+            eprintln!("{}", notice.yellow());
+        }
+
         return Ok(());
     }
 
