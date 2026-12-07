@@ -8,15 +8,138 @@ use crate::hooks::constants::CLAUDE_DIR;
 use crate::hooks::init::resolve_claude_dir;
 use base16ct::HexDisplay;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write as IoWrite;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 static CACHED_SALT: OnceLock<String> = OnceLock::new();
 
 const TELEMETRY_URL: Option<&str> = option_env!("RTK_TELEMETRY_URL");
 const TELEMETRY_TOKEN: Option<&str> = option_env!("RTK_TELEMETRY_TOKEN");
 const PING_INTERVAL_SECS: u64 = 23 * 3600; // 23 hours
+const TOP_LIMIT: usize = 5;
+const LABEL_FETCH_LIMIT: usize = 1000;
+const OTHER: &str = "other";
+const LABEL_PREFIXES: [&str; 3] = ["rtk", "rtk:toml", "rtk:passthrough"];
+const RECALL_MODES: [&str; 2] = ["sqlite", "tee"];
+const RECALL_SLUG_MAX_LEN: usize = 32;
+
+const PUBLIC_TOOL_NAMES: &str = "
+    7z ab ack act adb ag aider ansible ansible-playbook ant apk apt apt-get argocd artisan asdf
+    ast-grep awk aws aws-vault az babel bandit basedpyright bash bat bazel biome black bq brew buck
+    buildah bun bundle bundler bunx bypass bzip2 cabal cargo cat cc-economics cd cdk changeset
+    checkov chmod choco chown clang clang++ claude clickhouse-client cmake cmd code codex composer
+    compose conda config consul convert corepack cosign coverage cp crontab crystal csvkit ctags
+    ctest curl cursor cut cypress dart date defaults deno deps df diff dig direnv discover dlv
+    dmesg dnf docker docker-buildx docker-compose doctl dotnet dpkg drush du duckdb echo ecs
+    eksctl elixir emulator entr env erl err esbuild eslint exa expo export eza fail2ban-client
+    fallback: fastlane fd ffmpeg find firebase fish flake8 flatpak flutter flux fly flyctl fnm
+    format free fzf g++ gain gcc gcloud gdb gem gemini gh ghc git git-lfs gitleaks glab go gofmt
+    golangci-lint goose gopls gpg gradle gradlew grep grpcurl gron grype gsutil gt gunzip gzip
+    hadolint hatch head helm heroku hey hg hook hook-audit host hostname htmlq htop http httpie
+    hub id ifconfig init iostat ip ipython iptables irb isort istioctl java javac jest jira jj
+    journalctl jq json julia jupyter just k6 k9s kill kind kotlin kotlinc kubectl kubectx kubens
+    kustomize laravel latexmk launchctl lazygit learn lerna lint liquibase lldb llm-proxy ln
+    locust log ls lsof lua luarocks magick make mamba man markdownlint meson methods minikube
+    mise mix mkdir mocha mongosh msbuild mv mvn mvnd mypy mysql mysqldump nc ncat nest netlify
+    netstat next ng nim ninja nix nix-build nix-env nix-shell node nohup nomad nox npm npx
+    nslookup nuget nvm nx oc ollama open opencode openssl osascript oxlint packer pacman pandoc
+    paratest parcel pbcopy pbpaste pdflatex pdm perl pest pg_dump pg_restore php phpstan phpt
+    phpunit ping pint pio pip pipe pipeline pipenv pipx playwright plugins pnpm pod podman poetry
+    port posthook powershell pre-commit prettier printf prisma proxy ps psql pulumi pwd pwsh
+    pylint pyright pytest python python3 quarto rails rake react-native read rebar3 recall
+    redis-cli rewrite rg ripgrep rm rollup rspec rsync rubocop ruby ruff run rustc rustfmt rustup
+    sam sbt scala scoop scp screen sd sed semgrep serverless service session sftp sh shellcheck
+    shopify skaffold skopeo sleep sls smart snap snyk sonar-scanner sops sort source sqlcmd
+    sqlfluff sqlite3 ss ssh ssh-keygen stack stat stern storybook stylelint sudo summary supabase
+    svn swc swift swiftc swiftformat swiftlint symfony syft systemctl tail tar task tasks tee
+    telemetry telnet terraform terragrunt test tflint tfsec tig tilt time timeout tmux tofu top
+    touch tox tr traceroute tree tree-sitter trivy trunk trust ts-node tsc tsx turbo ty type
+    uname uniq untrust unzip uptime uv vagrant valgrind vault vercel verify vite vitest vmstat
+    volta watch wc webpack wget which whoami winget wp wrangler wrk xargs xcodebuild xcrun
+    xdg-open xmllint xz yadm yamllint yarn yq yum zig zip zsh zstd zypper
+";
+
+const PUBLIC_WORD_NAMES: &str = "
+    a add analyse analyze api apply assemble audit bench blame block bootRun branch build check
+    checkout cherry-pick ci clean clippy clone cloudformation commit compile create data delete
+    deploy describe destroy dev doc dynamodb ec2 edit eks error errors exec failed failures fetch
+    files fmt freeze generate get hidden i iam images inspect install issue issues lambda list
+    lock login logs ls-tree merge mod mr mrs network nextest outdated output package patch
+    pipelines plan pm pr preview prod prs publish pull push rds rebase refresh release remote
+    render repo require reset restart restore revert rmi rollout rules run-script s3 s3api scale
+    search secretsmanager show skipped sns sqs ssm start stash status stop sts switch sync system
+    tag template testOnly theme tool traceback uninstall up update upgrade validate venv vet
+    volume worktree x xfail
+";
+
+static PUBLIC_TOOLS: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| PUBLIC_TOOL_NAMES.split_whitespace().collect());
+static PUBLIC_WORDS: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| PUBLIC_WORD_NAMES.split_whitespace().collect());
+
+fn public_tool(name: &str) -> Option<&'static str> {
+    PUBLIC_TOOLS.get(name).copied()
+}
+
+fn public_word(name: &str) -> Option<&'static str> {
+    PUBLIC_WORDS
+        .get(name)
+        .copied()
+        .or_else(|| public_tool(name))
+}
+
+fn public_tools(tools: Vec<String>, limit: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    tools
+        .iter()
+        .map(|tool| public_tool(tool).unwrap_or(OTHER))
+        .filter(|tool| seen.insert(*tool))
+        .take(limit)
+        .map(str::to_string)
+        .collect()
+}
+
+fn public_passthrough(rows: Vec<(String, i64)>, limit: usize) -> Vec<String> {
+    let mut counts: BTreeMap<&'static str, i64> = BTreeMap::new();
+    for (program, count) in rows {
+        *counts
+            .entry(public_tool(&program).unwrap_or(OTHER))
+            .or_default() += count;
+    }
+    let mut top: Vec<(&'static str, i64)> = counts.into_iter().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    top.into_iter()
+        .take(limit)
+        .map(|(program, count)| format!("{program}:{count}"))
+        .collect()
+}
+
+fn public_label(label: &str) -> Option<String> {
+    let mut words = label.split_whitespace();
+    let first = words.next()?;
+    let prefix = LABEL_PREFIXES.iter().find(|prefix| **prefix == first)?;
+    let tool = public_tool(words.next()?)?;
+    Some(match words.next().and_then(public_word) {
+        Some(subcommand) => format!("{prefix} {tool} {subcommand}"),
+        None => format!("{prefix} {tool}"),
+    })
+}
+
+fn public_low_savings(rows: Vec<(String, f64)>, limit: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    rows.into_iter()
+        .filter_map(|(label, pct)| Some((public_label(&label)?, pct)))
+        .filter(|(label, _)| seen.insert(label.clone()))
+        .take(limit)
+        .map(|(label, pct)| format!("{label}:{pct:.0}%"))
+        .collect()
+}
+
+fn public_recall_mode(mode: &str) -> Option<&'static str> {
+    RECALL_MODES.iter().copied().find(|known| *known == mode)
+}
 
 /// The telemetry endpoint compiled into this build, if any.
 ///
@@ -110,20 +233,27 @@ fn send_ping(marker: &Path) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn build_payload() -> serde_json::Value {
+    let tracker = tracking::Tracker::new().ok();
+    let recall = crate::core::retriever::stats_snapshot().unwrap_or_default();
+    payload_from(tracker.as_ref(), &recall)
+}
+
+fn payload_from(
+    tracker: Option<&tracking::Tracker>,
+    recall: &[crate::core::retriever::RecallStat],
+) -> serde_json::Value {
     let device_hash = generate_device_hash();
     let version = env!("CARGO_PKG_VERSION").to_string();
     let os = std::env::consts::OS.to_string();
     let arch = std::env::consts::ARCH.to_string();
     let install_method = detect_install_method();
 
-    // Get stats from tracking DB (single connection for both basic + enriched)
-    let tracker = tracking::Tracker::new().ok();
     let (commands_24h, top_commands, savings_pct, tokens_saved_24h, tokens_saved_total) =
-        match &tracker {
+        match tracker {
             Some(t) => get_stats(t),
             None => (0, vec![], None, 0, 0),
         };
-    let enriched = match &tracker {
+    let enriched = match tracker {
         Some(t) => get_enriched_stats(t),
         None => EnrichedStats {
             passthrough_top: vec![],
@@ -181,9 +311,7 @@ fn build_payload() -> serde_json::Value {
         "meta_usage": enriched.meta_usage,
         // Recall efficiency: which filter caps to tune (counters per filter family only)
         "recall_mode": recall_mode_label(),
-        "recall_stats": build_recall_stats(
-            &crate::core::retriever::stats_snapshot().unwrap_or_default()
-        ),
+        "recall_stats": build_recall_stats(recall),
     })
 }
 
@@ -243,7 +371,10 @@ fn get_stats(tracker: &tracking::Tracker) -> (i64, Vec<String>, Option<f64>, i64
     let since_24h = chrono::Utc::now() - chrono::Duration::hours(24);
 
     let commands_24h = tracker.count_commands_since(since_24h).unwrap_or(0);
-    let top_commands = tracker.top_commands(5).unwrap_or_default();
+    let top_commands = public_tools(
+        tracker.top_commands(LABEL_FETCH_LIMIT).unwrap_or_default(),
+        TOP_LIMIT,
+    );
     let savings_pct = tracker.overall_savings_pct().ok();
     let tokens_saved_24h = tracker.tokens_saved_24h(since_24h).unwrap_or(0);
     let tokens_saved_total = tracker.total_tokens_saved().unwrap_or(0);
@@ -286,21 +417,21 @@ struct EnrichedStats {
 fn get_enriched_stats(tracker: &tracking::Tracker) -> EnrichedStats {
     let since_24h = chrono::Utc::now() - chrono::Duration::hours(24);
 
-    let passthrough_top = tracker
-        .top_passthrough(5)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(cmd, count)| format!("{}:{}", cmd, count))
-        .collect();
+    let passthrough_top = public_passthrough(
+        tracker
+            .top_passthrough(LABEL_FETCH_LIMIT)
+            .unwrap_or_default(),
+        TOP_LIMIT,
+    );
 
     let parse_failures_24h = tracker.parse_failures_since(since_24h).unwrap_or(0);
 
-    let low_savings_commands = tracker
-        .low_savings_commands(5)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(cmd, pct)| format!("{}:{:.0}%", cmd, pct))
-        .collect();
+    let low_savings_commands = public_low_savings(
+        tracker
+            .low_savings_commands(LABEL_FETCH_LIMIT)
+            .unwrap_or_default(),
+        TOP_LIMIT,
+    );
 
     let avg_savings_per_command = tracker.avg_savings_per_command().unwrap_or(0.0);
 
@@ -360,79 +491,30 @@ fn recall_mode_label() -> &'static str {
     }
 }
 
-const RECALL_FAMILIES: &[&str] = &[
-    "artisan",
-    "aws",
-    "cargo",
-    "compose",
-    "curl",
-    "docker",
-    "dotnet",
-    "ecs",
-    "err",
-    "eslint",
-    "gh",
-    "git",
-    "glab",
-    "go",
-    "gradlew",
-    "grep",
-    "gt",
-    "jest",
-    "kubectl",
-    "lint",
-    "mvn",
-    "mypy",
-    "next",
-    "npm",
-    "npx",
-    "paratest",
-    "pest",
-    "php",
-    "phpstan",
-    "phpunit",
-    "pint",
-    "pip",
-    "playwright",
-    "pnpm",
-    "prettier",
-    "prisma",
-    "pylint",
-    "pytest",
-    "rake",
-    "rspec",
-    "rubocop",
-    "ruff",
-    "run",
-    "sbt",
-    "test",
-    "tsc",
-    "uv",
-    "vitest",
-    "wget",
-];
-
 fn recall_slug_is_public(slug: &str) -> bool {
-    slug.len() <= 32
-        && slug
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
-        && RECALL_FAMILIES.contains(&slug.split(['_', '-']).next().unwrap_or(""))
+    slug.len() <= RECALL_SLUG_MAX_LEN
+        && (public_tool(slug).is_some()
+            || slug
+                .split(['_', '-'])
+                .all(|segment| public_word(segment).is_some()))
 }
 
 fn build_recall_stats(stats: &[crate::core::retriever::RecallStat]) -> serde_json::Value {
     let mut rows: Vec<serde_json::Value> = Vec::new();
-    let mut other: std::collections::BTreeMap<&str, (i64, i64)> = std::collections::BTreeMap::new();
+    let mut other: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
     for s in stats {
+        let Some(mode) = public_recall_mode(&s.mode) else {
+            continue;
+        };
         if recall_slug_is_public(&s.slug) {
             rows.push(serde_json::json!({
                 "filter": s.slug,
-                "mode": s.mode,
+                "mode": mode,
                 "elisions": s.elisions,
                 "recalls": s.recalls,
             }));
         } else {
-            let e = other.entry(s.mode.as_str()).or_insert((0, 0));
+            let e = other.entry(mode).or_insert((0, 0));
             e.0 += s.elisions;
             e.1 += s.recalls;
         }
@@ -941,5 +1023,208 @@ mod tests {
         // Should not panic even if directories don't exist
         let count = count_custom_toml_filters();
         assert!(count < 10000); // sanity check
+    }
+
+    const PRIVATE_MARKERS: [&str; 4] = ["acme", "s3cr3t", "alice", "zzprivate"];
+
+    fn hostile_tracker() -> tracking::Tracker {
+        let tracker = tracking::Tracker::new_in_memory().expect("in-memory tracker");
+        for (original, rtk_cmd, input, output) in [
+            (
+                "./scripts/deploy-acme.sh --token s3cr3t",
+                "rtk:toml ./scripts/deploy-acme.sh --token s3cr3t",
+                0,
+                0,
+            ),
+            (
+                "acmectl sync /Users/alice/zzprivate",
+                "rtk fallback: acmectl sync /Users/alice/zzprivate",
+                0,
+                0,
+            ),
+            ("git acme-sync", "rtk git acme-sync", 100, 90),
+            (
+                "rake deploy:acme_prod",
+                "rtk rake deploy:acme_prod",
+                100,
+                95,
+            ),
+            ("zzprivate-lint src", "rtk:toml zzprivate-lint src", 100, 85),
+            ("git status", "rtk git status", 100, 80),
+        ] {
+            for _ in 0..3 {
+                tracker
+                    .record(original, rtk_cmd, input, output, 1)
+                    .expect("record");
+            }
+        }
+        tracker
+    }
+
+    fn payload_strings(payload: &serde_json::Value, key: &str) -> Vec<String> {
+        payload[key]
+            .as_array()
+            .unwrap_or_else(|| panic!("{key} is an array"))
+            .iter()
+            .map(|value| value.as_str().expect("a string").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_payload_carries_no_private_name() {
+        let recall = vec![
+            stat("uv_run_deploy_acme", "sqlite", 3, 1),
+            stat("zzprivate", "tee", 2, 0),
+            stat("grep", "zzprivate-mode", 1, 0),
+        ];
+        let payload = payload_from(Some(&hostile_tracker()), &recall)
+            .to_string()
+            .to_lowercase();
+        for marker in PRIVATE_MARKERS {
+            assert!(
+                !payload.contains(marker),
+                "{marker} reached the payload: {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_names_are_reported_as_other() {
+        let payload = payload_from(Some(&hostile_tracker()), &[]);
+        assert_eq!(
+            payload_strings(&payload, "top_commands"),
+            ["git", "other", "fallback:", "rake"]
+        );
+        assert_eq!(payload_strings(&payload, "passthrough_top"), ["other:6"]);
+        let mut low_savings = payload_strings(&payload, "low_savings_commands");
+        low_savings.sort();
+        assert_eq!(
+            low_savings,
+            ["rtk git status:20%", "rtk git:10%", "rtk rake:5%"]
+        );
+    }
+
+    #[test]
+    fn public_names_keep_their_counts() {
+        let rows = vec![
+            ("terraform".to_string(), 4),
+            ("acmectl".to_string(), 3),
+            ("make".to_string(), 9),
+            ("zzprivate.sh".to_string(), 2),
+        ];
+        assert_eq!(
+            public_passthrough(rows, 5),
+            ["make:9", "other:5", "terraform:4"]
+        );
+    }
+
+    #[test]
+    fn a_label_keeps_only_public_words() {
+        assert_eq!(public_label("rtk git log").as_deref(), Some("rtk git log"));
+        assert_eq!(
+            public_label("rtk git acme-sync").as_deref(),
+            Some("rtk git")
+        );
+        assert_eq!(
+            public_label("rtk:toml make").as_deref(),
+            Some("rtk:toml make")
+        );
+        assert_eq!(public_label("rtk:toml acmectl"), None);
+        assert_eq!(public_label("acme git log"), None);
+        assert_eq!(public_label("rtk"), None);
+        assert_eq!(public_label(""), None);
+    }
+
+    #[test]
+    fn every_tool_rtk_knows_is_public() {
+        use clap::CommandFactory;
+        for subcommand in crate::Cli::command().get_subcommands() {
+            assert!(
+                public_tool(subcommand.get_name()).is_some(),
+                "rtk {} is missing from PUBLIC_TOOL_NAMES",
+                subcommand.get_name()
+            );
+        }
+        for rule in crate::discover::rules::RULES {
+            let tool = rule
+                .rtk_cmd
+                .split_whitespace()
+                .nth(1)
+                .expect("a rule names its tool");
+            assert!(
+                public_tool(tool).is_some(),
+                "{tool} is missing from PUBLIC_TOOL_NAMES"
+            );
+            for (subcommand, _) in rule.subcmd_savings {
+                let word = subcommand
+                    .split_whitespace()
+                    .next()
+                    .expect("a subcommand has a word");
+                assert!(
+                    public_word(word).is_some(),
+                    "{tool} {word} is missing from PUBLIC_WORD_NAMES"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_slugs_rtk_writes_keep_their_name() {
+        for slug in [
+            "aws_s3_ls",
+            "bun-coverage",
+            "cargo-build-errors",
+            "cargo-check-issues",
+            "cargo-clippy-errors",
+            "cargo-clippy-rules",
+            "cargo-json-issues",
+            "cargo-test-failures",
+            "compose-ps",
+            "ctest-failed",
+            "curl",
+            "docker-images",
+            "docker-ps",
+            "docker-ps-a",
+            "dotnet-test-failures",
+            "eslint-files",
+            "find",
+            "find-hidden",
+            "gh-issues",
+            "gh-prs",
+            "git-log",
+            "git-stash-show",
+            "glab-issues",
+            "glab-mrs",
+            "glab-pipelines",
+            "go-build",
+            "go-vet",
+            "golangci-lint",
+            "grep_skipped",
+            "lint",
+            "lint-issues",
+            "ls-hidden",
+            "ng_build",
+            "nix-search",
+            "playwright",
+            "pnpm-dev",
+            "pnpm-prod",
+            "pylint-files",
+            "pytest-failures",
+            "pytest-xfail",
+            "read_data_json",
+            "rubocop-files",
+            "ruff-check",
+            "uv-error-block",
+            "uv-traceback",
+        ] {
+            assert!(recall_slug_is_public(slug), "{slug} is reported as other");
+        }
+    }
+
+    #[test]
+    fn a_slug_built_from_a_command_line_is_not_public() {
+        for slug in ["uv_run_deploy_acme", "err_acmectl", "cargo_zzprivate", ""] {
+            assert!(!recall_slug_is_public(slug), "{slug} is reported by name");
+        }
     }
 }
