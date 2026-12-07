@@ -11,7 +11,7 @@ use crate::core::stream::{
     exec_capture_unguarded,
 };
 use crate::core::tracking;
-use crate::core::utils::{ChildArgExt, resolved_command, strip_ansi};
+use crate::core::utils::{ChildArgExt, resolve_binary, resolved_command, strip_ansi};
 use crate::core::{args_utils, config};
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -487,10 +487,10 @@ fn grep_supports_flags(flags: &[&str]) -> bool {
     true
 }
 
-/// Run real grep so matches and the savings baseline match the agent's command;
-/// rg is the fallback when grep is absent, rejects a flag, or `--type` is used.
-/// The search engine the agent actually invoked. RTK runs this binary verbatim
-/// and never substitutes one for the other.
+/// The search engine the agent actually invoked. `rtk grep` runs grep and `rtk rg` runs rg,
+/// verbatim: neither substitutes the other, there is no fallback between them, and flags or
+/// patterns are never translated. A missing binary or an engine-specific flag the other
+/// engine rejects is reported, not worked around.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
     Grep,
@@ -696,6 +696,9 @@ fn run_streaming_search(
     )
     .context("search failed")?;
 
+    if let Some(hint) = rg_only_hint_for(engine, result.exit_code, &result.raw_stderr, extra_args) {
+        eprintln!("{hint}");
+    }
     timer.track(
         real_cmd,
         &format!("rtk {}", engine.label()),
@@ -732,12 +735,12 @@ fn passthrough<T: AsRef<str>>(
     }
 
     if stream_stdin {
-        let exit_code =
-            stream::run_streaming(&mut cmd, StdinMode::Inherit, FilterMode::Passthrough)
-                .context("search failed")?
-                .exit_code;
+        let result = stream::run_streaming(&mut cmd, StdinMode::Inherit, FilterMode::Passthrough)
+            .context("search failed")?;
+        // Passthrough hands stderr straight to the terminal and captures nothing (stream.rs),
+        // so the ripgrep-only pointer cannot be added to this form.
         timer.track_passthrough(real_cmd, &tracking::passthrough_label(real_cmd));
-        return Ok(exit_code);
+        return Ok(result.exit_code);
     }
 
     let result = exec_capture_stdin(&mut cmd).context("search failed")?;
@@ -753,6 +756,10 @@ fn passthrough<T: AsRef<str>>(
     }
     if !result.stderr.is_empty() {
         eprint!("{}", result.stderr);
+        // The hint follows grep's own stderr, which has just been printed.
+        if let Some(hint) = rg_only_hint_for(engine, result.exit_code, &result.stderr, args) {
+            eprintln!("{hint}");
+        }
     }
 
     match &folded {
@@ -835,7 +842,117 @@ fn fold_path_prefix(raw: &str) -> Option<String> {
     Some(out)
 }
 
+/// Exit status of a shell for "command not found".
+const EXIT_COMMAND_NOT_FOUND: i32 = 127;
+
+/// True when `err` is a failed spawn of the engine (our "search failed" context over an
+/// `io::ErrorKind::NotFound`), not some other failure.
+fn is_missing_binary(err: &anyhow::Error) -> bool {
+    err.to_string() == "search failed"
+        && err.chain().any(|c| {
+            c.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
+fn missing_binary_message(engine: Engine) -> String {
+    format!(
+        "rtk: {0}: command not found ('{0}' is not in PATH)",
+        engine.bin()
+    )
+}
+
+/// Flags that exist only in ripgrep, as (long name, short name).
+const RG_ONLY_FLAGS: &[(&str, Option<&str>)] = &[
+    ("glob", Some("g")),
+    ("iglob", None),
+    ("type", Some("t")),
+    ("type-not", None),
+    ("type-add", None),
+    ("type-clear", None),
+    ("hidden", None),
+    ("no-ignore-vcs", None),
+    ("smart-case", None),
+];
+
+/// The first ripgrep-only flag typed as a flag (not as another flag's value, nor after `--`),
+/// as the user wrote it. Tokenized with grep's grammar, so `-A -t` and `-e --glob` are values.
+fn rg_only_flags<'a>(tokens: &'a [Token<'a>]) -> impl Iterator<Item = String> + 'a {
+    tokens.iter().filter_map(|t| match t.kind {
+        TokenKind::Long => RG_ONLY_FLAGS
+            .iter()
+            .any(|(l, _)| *l == t.text)
+            .then(|| format!("--{}", t.text)),
+        TokenKind::Short => RG_ONLY_FLAGS
+            .iter()
+            .any(|(_, s)| *s == Some(t.text))
+            .then(|| format!("-{}", t.text)),
+        _ => None,
+    })
+}
+
+/// True when grep's stderr names `flag` as the rejected option: `--name` for a long flag;
+/// for a short one BSD writes `invalid option -- t` and GNU `invalid option -- 't'`.
+fn stderr_names_flag(stderr: &str, flag: &str) -> bool {
+    match flag.strip_prefix("--") {
+        Some(_) => stderr.contains(flag),
+        None => {
+            let c = flag.trim_start_matches('-');
+            stderr.contains(&format!("-- {c}")) || stderr.contains(&format!("-- '{c}'"))
+        }
+    }
+}
+
+/// The hint for a grep that rejected a ripgrep-only flag: only when grep exited 2 with an
+/// unsupported-option error that actually names one of the flags the user typed (so
+/// `--foo --hidden` does not blame `--hidden`). Shared by the captured and streaming paths;
+/// it is emitted after grep's own stderr has already been printed.
+fn rg_only_hint_for<T: AsRef<str>>(
+    engine: Engine,
+    exit_code: i32,
+    stderr: &str,
+    args: &[T],
+) -> Option<String> {
+    if engine != Engine::Grep || exit_code != 2 || !is_unsupported_parse_flag_stderr(stderr) {
+        return None;
+    }
+    let tokens = tokenize_search_args(args, engine);
+    rg_only_flags(&tokens)
+        .find(|f| stderr_names_flag(stderr, f))
+        .map(|f| rg_only_hint(&f))
+}
+
+fn rg_only_hint(flag: &str) -> String {
+    format!("rtk: {flag} is a ripgrep option and grep does not accept it; run it with rtk rg")
+}
+
 pub fn run(
+    engine: Engine,
+    max_line_len: usize,
+    max_results: usize,
+    context_only: bool,
+    args: &[String],
+    verbose: u8,
+) -> Result<i32> {
+    match run_engine(
+        engine,
+        max_line_len,
+        max_results,
+        context_only,
+        args,
+        verbose,
+    ) {
+        // NotFound on spawn can also be a wrapper whose shebang interpreter is missing, so only
+        // claim "not in PATH" when the binary really does not resolve on PATH.
+        Err(e) if is_missing_binary(&e) && resolve_binary(engine.bin()).is_err() => {
+            eprintln!("{}", missing_binary_message(engine));
+            Ok(EXIT_COMMAND_NOT_FOUND)
+        }
+        other => other,
+    }
+}
+
+fn run_engine(
     engine: Engine,
     max_line_len: usize,
     max_results: usize,
@@ -2343,6 +2460,112 @@ mod tests {
         }
         // ripgrep's `-d` is `--max-depth`.
         assert!(!detected_for(Engine::Rg, &["-d", "recurse"]).recursive);
+    }
+
+    fn rg_only(args: &[&str]) -> Option<String> {
+        rg_only_flags(&tokenize_search_args(args, Engine::Grep)).next()
+    }
+
+    #[test]
+    fn detects_ripgrep_only_flags_given_to_grep() {
+        assert_eq!(
+            rg_only(&["--glob", "*.txt", "-rn", "x", "."]).as_deref(),
+            Some("--glob")
+        );
+        assert_eq!(rg_only(&["--glob=*.txt", "x"]).as_deref(), Some("--glob"));
+        assert_eq!(
+            rg_only(&["-t", "java", "-rn", "x", "."]).as_deref(),
+            Some("-t")
+        );
+        assert_eq!(rg_only(&["--type", "java", "x"]).as_deref(), Some("--type"));
+        assert_eq!(
+            rg_only(&["--type-not", "java", "x"]).as_deref(),
+            Some("--type-not")
+        );
+        assert_eq!(rg_only(&["--hidden", "x"]).as_deref(), Some("--hidden"));
+        assert_eq!(
+            rg_only(&["--smart-case", "x"]).as_deref(),
+            Some("--smart-case")
+        );
+        assert_eq!(
+            rg_only(&["--no-ignore-vcs", "x"]).as_deref(),
+            Some("--no-ignore-vcs")
+        );
+    }
+
+    #[test]
+    fn ripgrep_only_names_used_as_values_do_not_count() {
+        // grep's -T is --initial-tab, a valid grep flag, not ripgrep's --type-not.
+        for args in [
+            &["-T", "x", "."][..],
+            &["-A", "-t", "x"][..],
+            &["-e", "-t", "."][..],
+            &["-e", "--glob", "."][..],
+            &["--regexp=--glob", "."][..],
+            &["-rn", "--", "--glob", "."][..],
+            &["-rn", "-i", "x", "."][..],
+        ] {
+            assert_eq!(rg_only(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn hint_only_when_stderr_names_the_ripgrep_flag() {
+        let hint = |args: &[&str], stderr: &str| rg_only_hint_for(Engine::Grep, 2, stderr, args);
+        assert_eq!(
+            hint(&["--hidden", "x"], "grep: unrecognized option '--hidden'\n"),
+            Some(rg_only_hint("--hidden"))
+        );
+        // The unknown option is --foo, not --hidden.
+        assert_eq!(
+            hint(
+                &["--foo", "--hidden", "x", "."],
+                "grep: unrecognized option '--foo'\n"
+            ),
+            None
+        );
+        // BSD and GNU spellings of a rejected short flag.
+        assert_eq!(
+            hint(&["-t", "java", "x"], "grep: invalid option -- t\n"),
+            Some(rg_only_hint("-t"))
+        );
+        assert_eq!(
+            hint(&["-t", "java", "x"], "grep: invalid option -- 't'\n"),
+            Some(rg_only_hint("-t"))
+        );
+        assert_eq!(hint(&["-t", "x"], "grep: invalid option -- z\n"), None);
+        // Not exit 2, or not grep: no hint.
+        assert_eq!(
+            rg_only_hint_for(Engine::Grep, 1, "invalid option -- t", &["-t", "x"]),
+            None
+        );
+        assert_eq!(
+            rg_only_hint_for(Engine::Rg, 2, "invalid option -- t", &["-t", "x"]),
+            None
+        );
+    }
+
+    #[test]
+    fn hint_names_the_flag_and_rtk_rg() {
+        assert_eq!(
+            rg_only_hint("--glob"),
+            "rtk: --glob is a ripgrep option and grep does not accept it; run it with rtk rg"
+        );
+    }
+
+    #[test]
+    fn missing_binary_is_detected_only_for_not_found_spawns() {
+        use anyhow::Context;
+        let nf: Result<()> = Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+        assert!(is_missing_binary(&nf.context("search failed").unwrap_err()));
+        let pd: Result<()> = Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+        assert!(!is_missing_binary(
+            &pd.context("search failed").unwrap_err()
+        ));
+        let other: Result<()> = Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+        assert!(!is_missing_binary(&other.context("other").unwrap_err()));
+        assert!(missing_binary_message(Engine::Grep).contains("grep"));
+        assert!(missing_binary_message(Engine::Rg).contains("not in PATH"));
     }
 
     #[test]

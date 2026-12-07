@@ -223,7 +223,7 @@ None of these options has a short form: `-l`, `-m` and `-c` are reserved for the
 
 Extra arguments are passed to the engine actually invoked -- `grep` for `rtk grep`, `rg` for `rtk rg`; RTK never substitutes one for the other. A ripgrep-specific flag (`--glob`, `-t`) is therefore only valid under `rtk rg`. Flags that change the output format (`-c`, `-l`, `-L`, `-o`, `-Z`) go straight to the engine without RTK filtering.
 
-There is no `--file-type` option: `rtk rg -t rust` filters by type, while `rtk grep -t rust` surfaces grep's error (`invalid option -- 't'`).
+There is no `--file-type` option: `rtk rg -t rust` filters by type, while `rtk grep -t rust` surfaces grep's error (`invalid option -- 't'`) and stderr also gets a line `rtk: -t is a ripgrep option and grep does not accept it; run it with rtk rg`. This line is not added when grep reads piped stdin with a format flag such as `-c`, because stderr goes straight to the terminal there. If the engine binary is not in PATH, RTK prints `rtk: grep: command not found ('grep' is not in PATH)` and exits 127.
 
 **Before / After:**
 ```
