@@ -1,9 +1,17 @@
 //! OpenCode plugin: install/uninstall helpers.
 use super::*;
-use crate::hooks::constants::{CONFIG_DIR, OPENCODE_PLUGIN_FILE, OPENCODE_SUBDIR, PLUGIN_SUBDIR};
+use crate::hooks::constants::{
+    CONFIG_DIR, OPENCODE_NOTICE_DIR, OPENCODE_NOTICE_FILE, OPENCODE_PLUGIN_FILE, OPENCODE_SUBDIR,
+    PLUGIN_SUBDIR,
+};
 
 // Embedded OpenCode plugin (auto-rewrite)
 const OPENCODE_PLUGIN: &str = include_str!("../../../hooks/opencode/rtk.ts");
+
+// Embedded OpenCode 2.x TUI part: shows the new-release notice as a toast.
+// It imports `resolveRtkPath` from `../rtk`, so it is always installed beside
+// `OPENCODE_PLUGIN`.
+const OPENCODE_NOTICE_PLUGIN: &str = include_str!("../../../hooks/opencode/rtk-notice/tui.ts");
 
 /// Oldest OpenCode `rtk init` installs `OPENCODE_PLUGIN` for.
 ///
@@ -85,6 +93,16 @@ pub(super) fn opencode_plugin_path(opencode_dir: &Path) -> PathBuf {
     opencode_dir.join(PLUGIN_SUBDIR).join(OPENCODE_PLUGIN_FILE)
 }
 
+/// The TUI part's path for a given `rtk.ts` path: `plugins/rtk-notice/tui.ts`.
+fn opencode_notice_path(plugin_path: &Path) -> Option<PathBuf> {
+    Some(
+        plugin_path
+            .parent()?
+            .join(OPENCODE_NOTICE_DIR)
+            .join(OPENCODE_NOTICE_FILE),
+    )
+}
+
 /// Prepare OpenCode plugin directory and return install path
 pub(super) fn prepare_opencode_plugin_path() -> Result<PathBuf> {
     let opencode_dir = resolve_opencode_dir()?;
@@ -146,6 +164,24 @@ fn ensure_opencode_plugin_installed_for(
         })?;
     }
     write_if_changed(path, OPENCODE_PLUGIN, "OpenCode plugin", ctx)?;
+    // 1.x loads only the files directly under `plugins/`, so the TUI part's
+    // directory is invisible to it; 2.x loads `tui.ts` as the toast.
+    if let Some(notice) = opencode_notice_path(path) {
+        if !dry_run && let Some(parent) = notice.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "Failed to create OpenCode notice plugin directory: {}",
+                    parent.display()
+                )
+            })?;
+        }
+        write_if_changed(
+            &notice,
+            OPENCODE_NOTICE_PLUGIN,
+            "OpenCode notice plugin",
+            ctx,
+        )?;
+    }
     Ok(true)
 }
 
@@ -169,7 +205,34 @@ pub(super) fn remove_opencode_plugin(ctx: InitContext) -> Result<Vec<PathBuf>> {
                 eprintln!("Removed OpenCode plugin: {}", path.display());
             }
         }
-        removed.push(path);
+        removed.push(path.clone());
+    }
+
+    if let Some(notice) = opencode_notice_path(&path)
+        && notice.exists()
+    {
+        if dry_run {
+            println!(
+                "[dry-run] would remove OpenCode notice plugin: {}",
+                notice.display()
+            );
+        } else {
+            // nosemgrep: filesystem-deletion -- expected in hooks/init uninstall-path cleanup and tests.
+            fs::remove_file(&notice).with_context(|| {
+                format!(
+                    "Failed to remove OpenCode notice plugin: {}",
+                    notice.display()
+                )
+            })?;
+            // Only the directory rtk created, and only once it is empty.
+            if let Some(dir) = notice.parent() {
+                let _ = fs::remove_dir(dir);
+            }
+            if verbose > 0 {
+                eprintln!("Removed OpenCode notice plugin: {}", notice.display());
+            }
+        }
+        removed.push(notice);
     }
 
     Ok(removed)
@@ -320,6 +383,46 @@ mod tests {
         assert!(installed_again);
         let content_updated = fs::read_to_string(&plugin_path).unwrap();
         assert_eq!(content_updated, OPENCODE_PLUGIN);
+    }
+
+    #[test]
+    fn the_notice_tui_part_is_installed_beside_the_plugin() {
+        let temp = TempDir::new().unwrap();
+        let plugin_path = opencode_plugin_path(&temp.path().join("opencode"));
+        let notice = opencode_notice_path(&plugin_path).unwrap();
+        assert_eq!(
+            notice,
+            temp.path().join("opencode/plugins/rtk-notice/tui.ts"),
+            "2.x loads a TUI part only from a plugin directory"
+        );
+
+        ensure_opencode_plugin_installed_for(&plugin_path, InitContext::default(), None).unwrap();
+        assert_eq!(fs::read_to_string(&notice).unwrap(), OPENCODE_NOTICE_PLUGIN);
+
+        fs::write(&notice, "// old").unwrap();
+        ensure_opencode_plugin_installed_for(&plugin_path, InitContext::default(), None).unwrap();
+        assert_eq!(fs::read_to_string(&notice).unwrap(), OPENCODE_NOTICE_PLUGIN);
+    }
+
+    #[test]
+    fn an_old_opencode_gets_no_notice_part_either() {
+        let temp = TempDir::new().unwrap();
+        let plugin_path = opencode_plugin_path(&temp.path().join("opencode"));
+        ensure_opencode_plugin_installed_for(&plugin_path, InitContext::default(), Some("1.1.4"))
+            .unwrap();
+        assert!(!opencode_notice_path(&plugin_path).unwrap().exists());
+    }
+
+    // The TUI part resolves rtk through the plugin's own lookup (`../rtk`), asks
+    // `rtk hook notice` for the line, and shows it only as a toast.
+    #[test]
+    fn notice_part_shows_rtk_hook_notice_as_a_toast() {
+        assert!(OPENCODE_PLUGIN.contains("export function resolveRtkPath()"));
+        assert!(OPENCODE_NOTICE_PLUGIN.contains("from \"../rtk\""));
+        assert!(OPENCODE_NOTICE_PLUGIN.contains("[\"hook\", \"notice\"]"));
+        assert!(OPENCODE_NOTICE_PLUGIN.contains("ui?.toast?.show?.("));
+        assert!(OPENCODE_NOTICE_PLUGIN.contains("id: \"rtk.notice\""));
+        assert!(OPENCODE_NOTICE_PLUGIN.contains("export default RtkNoticePlugin"));
     }
 
     #[test]

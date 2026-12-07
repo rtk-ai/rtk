@@ -15,11 +15,53 @@ use crate::core::tracking::HookOutcome;
 use crate::core::user_dirs;
 use crate::core::user_env;
 use crate::core::utils::strip_leading_bom;
+use crate::core::version_check;
 
 #[cfg(feature = "engine")]
 mod claude_pipeline;
 
 const STDIN_CAP: usize = 1_048_576; // 1 MiB
+
+/// Where a hook answer carries the "new rtk release" notice: a field the agent
+/// shows the user and keeps out of the model's context, so the notice costs no
+/// tokens and the model is never prompted to upgrade anything.
+///
+/// - Claude Code `systemMessage`: verified on 2.1.328, the user sees
+///   "PreToolUse:Bash says: …" and the text is absent from every API request.
+/// - Codex `systemMessage`: becomes a UI warning event, kept apart from
+///   `additional_contexts_for_model` (codex-rs/hooks, pre_tool_use.rs).
+/// - Factory Droid `systemMessage`: "never sent to the model" (hooks reference).
+/// - Gemini CLI `systemMessage`: shown in the terminal; the CLI source marks it
+///   "show to user … (not to agent)".
+/// - Mistral Vibe `system_message`: "shown in the UI only". On a `pre_tool`
+///   answer it lands folded under the tool row, so `rtk init` also installs a
+///   `session_start` hook (`rtk hook notice --vibe`), whose `system_message`
+///   Vibe shows as a line of its own; the `pre_tool` answer carries the notice
+///   only when that hook is missing (see `run_vibe`).
+/// - GitHub Copilot CLI: a `progress` line before the answer, on both the
+///   PascalCase and the camelCase schema (see `emit_copilot_cli_notice`).
+///   Verified on 1.0.121: shown as "● …", absent from the model's context,
+///   while `systemMessage` is neither shown nor sent.
+/// - OpenCode 2.x: no hook field at all; the plugin's TUI part shows
+///   `rtk hook notice` as a toast at startup (see `run_notice`).
+///
+/// - Antigravity: on 1.5.25 the PreToolUse `reason` is neither shown nor sent,
+///   so the plugin's `rtk-update` SessionStart hook (`rtk hook notice
+///   --antigravity`) injects an `errorMessage` step, shown as "⚠ …" and never
+///   sent to the model.
+///
+/// No notice for agents with no user-only channel: Cursor, Trae, VS Code
+/// Copilot Chat, and the rules-file integrations.
+struct NoticeField;
+
+impl NoticeField {
+    const SYSTEM_MESSAGE: &'static str = "systemMessage";
+    const VIBE: &'static str = "system_message";
+}
+
+fn notice(output: &mut Value, field: &str) {
+    version_check::attach_hook_notice(output, field);
+}
 
 fn read_stdin_limited() -> Result<String> {
     let mut input = String::new();
@@ -276,9 +318,32 @@ fn decide_claude_hook_action(cmd: &str, cwd: Option<&str>) -> HookDecision {
 
 fn handle_vscode(cmd: &str, input: &Value) -> Result<()> {
     if let Some(output) = vscode_response(cmd, input) {
+        if is_copilot_cli_pascal_case(input) {
+            emit_copilot_cli_notice();
+        }
         let _ = writeln!(io::stdout(), "{output}");
     }
     Ok(())
+}
+
+/// Copilot CLI remaps its shell tool to `tool_name: "Bash"` on the PascalCase
+/// schema; VS Code Copilot Chat sends `run_in_terminal` / `runTerminalCommand`,
+/// and may reject extra output lines, so it never gets the notice.
+fn is_copilot_cli_pascal_case(input: &Value) -> bool {
+    matches!(
+        input.get("tool_name").and_then(Value::as_str),
+        Some("Bash" | "bash")
+    )
+}
+
+/// Copilot CLI shows `progress` lines to the user ("display-only") and reads
+/// the last line as the answer, so the notice goes on its own line first.
+fn emit_copilot_cli_notice() {
+    if let Some((text, version)) = version_check::pending_hook_notice() {
+        let line = json!({ "type": "progress", "message": text });
+        let _ = writeln!(io::stdout(), "{line}");
+        version_check::mark_announced(&version);
+    }
 }
 
 fn vscode_response(cmd: &str, input: &Value) -> Option<Value> {
@@ -323,6 +388,7 @@ fn vscode_response_from_decision(
 
 fn handle_copilot_cli(cmd: &str, args: &Value) -> Result<()> {
     if let Some(response) = copilot_cli_response(cmd, args) {
+        emit_copilot_cli_notice();
         let _ = writeln!(io::stdout(), "{response}");
     }
     Ok(())
@@ -403,6 +469,7 @@ fn copilot_cli_response_from_decision(
 pub fn run_gemini() -> Result<()> {
     let input = read_stdin_limited()?;
     let output = run_gemini_inner(&input).context("Failed to parse hook input as JSON")?;
+    let output = version_check::attach_hook_notice_to_text(output, NoticeField::SYSTEM_MESSAGE);
     let _ = writeln!(io::stdout(), "{output}");
     Ok(())
 }
@@ -556,6 +623,15 @@ fn run_antigravity_inner(input: &str) -> Value {
 pub fn run_vibe() -> Result<()> {
     let input = read_stdin_limited()?;
     if let Some(output) = run_vibe_inner(&input) {
+        // The session_start hook shows the notice on its own line at the next
+        // start; folded under this tool row instead, nobody would see it.
+        let output = if version_check::pending_hook_notice().is_some()
+            && !crate::hooks::init::vibe::notice_hook_installed()
+        {
+            version_check::attach_hook_notice_to_text(output, NoticeField::VIBE)
+        } else {
+            output
+        };
         let _ = writeln!(io::stdout(), "{output}");
     }
     Ok(())
@@ -843,8 +919,9 @@ pub fn run_claude() -> Result<()> {
             cmd,
             rewritten,
             decision,
-            output,
+            mut output,
         } => {
+            notice(&mut output, NoticeField::SYSTEM_MESSAGE);
             // Write the response Claude Code is synchronously blocked on FIRST.
             // `log_hook_decision` is a best-effort side channel (see its own doc
             // comment: "a tracking failure must never affect the hook's real
@@ -1083,10 +1160,11 @@ pub fn run_codex() -> Result<()> {
         PayloadAction::Rewrite {
             cmd,
             rewritten,
-            output,
+            mut output,
             ..
         } => {
             audit_log("rewrite", &cmd, &rewritten);
+            notice(&mut output, NoticeField::SYSTEM_MESSAGE);
             let _ = writeln!(io::stdout(), "{output}");
         }
         PayloadAction::Skip { cmd, reason, .. } => audit_log(reason, &cmd, ""),
@@ -1264,6 +1342,55 @@ fn droid_response_from_decision(v: &Value, cmd: &str, decision: HookDecision) ->
     Some(pre_tool_use_rewrite_output(v, &rewritten, None))
 }
 
+/// Print the pending "new rtk release" notice once, and nothing otherwise.
+///
+/// For agents whose user-only channel lives outside the tool hook: OpenCode
+/// 2.x's server plugin API has no way to reach the user, so the plugin's TUI
+/// part (`hooks/opencode/rtk-notice/tui.ts`) runs this at startup and shows
+/// the line as a toast, which never enters the session. The session-start
+/// hooks of Vibe and Antigravity ask for their own JSON answer (see
+/// `NoticeFormat`). It shares the announced release with every hook, so a
+/// release is announced once in all.
+pub fn run_notice(format: NoticeFormat) -> Result<()> {
+    if let Some((text, version)) = version_check::pending_hook_notice() {
+        let line = match format {
+            NoticeFormat::Plain => text,
+            NoticeFormat::Vibe => vibe_notice_answer(&text),
+            NoticeFormat::Antigravity => antigravity_notice_answer(&text),
+        };
+        let _ = writeln!(io::stdout(), "{line}");
+        version_check::mark_announced(&version);
+    }
+    Ok(())
+}
+
+/// How `rtk hook notice` answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeFormat {
+    /// The bare line, for OpenCode's TUI plugin.
+    Plain,
+    /// Vibe `session_start`: `system_message` is shown as the hook's own line
+    /// and kept from the model (only `additional_context` reaches it).
+    Vibe,
+    /// Antigravity `SessionStart`: an `errorMessage` step, shown as "⚠ …" and
+    /// never sent to the model. Verified on 1.5.25; `-p` still exits 0.
+    Antigravity,
+}
+
+/// Antigravity shows an `errorMessage` step's `userMessage` to the user only.
+/// Its `systemMessage` steps reach the model, and `metadata.user_markdown`
+/// shows nothing on 1.5.25 (a plain string there panics the hook).
+fn antigravity_notice_answer(text: &str) -> String {
+    json!({ "injectSteps": [{ "errorMessage": { "userMessage": text } }] }).to_string()
+}
+
+/// Vibe prefixes a hook's line with the hook's name (`[rtk-update]`), so the
+/// notice drops its own `[rtk]` tag.
+fn vibe_notice_answer(text: &str) -> String {
+    let message = text.strip_prefix("[rtk] ").unwrap_or(text);
+    json!({ "system_message": message }).to_string()
+}
+
 /// Answer OpenCode's plugin: the rewrite as JSON, or `{}` to leave the
 /// command untouched.
 pub fn run_opencode(cmd: &str, agent: Option<&str>) -> Result<()> {
@@ -1339,7 +1466,8 @@ pub fn run_droid() -> Result<()> {
         }
     };
 
-    if let Some(output) = process_droid_payload(&v) {
+    if let Some(mut output) = process_droid_payload(&v) {
+        notice(&mut output, NoticeField::SYSTEM_MESSAGE);
         let _ = writeln!(io::stdout(), "{output}");
     }
     Ok(())
@@ -1400,6 +1528,47 @@ mod tests {
             "tool_name": tool,
             "tool_input": { "command": cmd }
         })
+    }
+
+    #[test]
+    fn test_antigravity_notice_answer_is_a_user_only_error_step() {
+        let answer = antigravity_notice_answer("[rtk] v99.0.0 available");
+        let value: Value = serde_json::from_str(&answer).expect("JSON answer");
+        assert_eq!(
+            value,
+            json!({ "injectSteps": [{ "errorMessage": { "userMessage": "[rtk] v99.0.0 available" } }] })
+        );
+    }
+
+    #[test]
+    fn test_vibe_notice_answer_is_a_system_message_without_its_own_tag() {
+        let answer = vibe_notice_answer("[rtk] v99.0.0 available. Run: cargo install rtk");
+        let value: Value = serde_json::from_str(&answer).expect("JSON answer");
+        assert_eq!(
+            value,
+            json!({ "system_message": "v99.0.0 available. Run: cargo install rtk" })
+        );
+    }
+
+    #[test]
+    fn test_release_notice_only_for_copilot_cli_on_pascal_case_schema() {
+        // Copilot CLI remaps its shell tool to "Bash"; VS Code sends its own names.
+        assert!(is_copilot_cli_pascal_case(&vscode_input(
+            "Bash",
+            "git status"
+        )));
+        assert!(is_copilot_cli_pascal_case(&vscode_input(
+            "bash",
+            "git status"
+        )));
+        assert!(!is_copilot_cli_pascal_case(&vscode_input(
+            "run_in_terminal",
+            "git status"
+        )));
+        assert!(!is_copilot_cli_pascal_case(&vscode_input(
+            "runTerminalCommand",
+            "git status"
+        )));
     }
 
     fn copilot_cli_input(tool: &str, cmd: &str) -> Value {
