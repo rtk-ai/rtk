@@ -535,7 +535,8 @@ fn build_meta_usage(tracker: &tracking::Tracker) -> serde_json::Value {
     let meta_cmds = ["gain", "discover", "bypass", "verify", "learn", "init"];
     let mut usage = serde_json::Map::new();
     for meta in &meta_cmds {
-        let count = tracker.count_meta_command(meta).unwrap_or(0);
+        let count = tracker.count_meta_command(meta).unwrap_or(0)
+            + tracker.meta_use_count(meta).unwrap_or(0);
         if count > 0 {
             usage.insert(meta.to_string(), serde_json::json!(count));
         }
@@ -1050,6 +1051,21 @@ mod tests {
             write_under(&config, "filters.toml", "");
             assert_eq!(count_custom_toml_filters(), 2);
         });
+    }
+
+    #[test]
+    fn meta_usage_counts_every_rtk_command() {
+        let tracker = tracking::Tracker::new_in_memory().expect("in-memory tracker");
+        for name in ["gain", "gain", "discover"] {
+            tracker.record_meta_use(name).expect("record meta use");
+        }
+        tracker
+            .record("echo hi", "rtk bypass echo hi", 5, 5, 1)
+            .expect("record");
+        assert_eq!(
+            build_meta_usage(&tracker),
+            serde_json::json!({"gain": 2, "discover": 1, "bypass": 1})
+        );
     }
 
     #[test]
