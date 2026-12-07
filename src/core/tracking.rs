@@ -750,6 +750,9 @@ fn should_sample_cleanup(key: &str, rate: u32) -> bool {
     hasher.finish().is_multiple_of(rate as u64)
 }
 
+const META_SITE: &str = "cli";
+const META_KIND: &str = "meta";
+
 /// Tools that route by a subcommand of their own, so the word after them is still RTK's
 /// routing rather than something the user typed.
 ///
@@ -1070,19 +1073,43 @@ impl Tracker {
         tokens_in: usize,
         tokens_out: usize,
     ) -> Result<()> {
+        self.upsert_attribution(site, kind, name, tokens_in, tokens_out)
+            .inspect_err(|e| warn_if_missing_table("record_attribution", e))
+    }
+
+    fn upsert_attribution(
+        &self,
+        site: &str,
+        kind: &str,
+        name: &str,
+        tokens_in: usize,
+        tokens_out: usize,
+    ) -> Result<()> {
         let day = Utc::now().format("%Y-%m-%d").to_string();
-        self.conn
-            .execute(
-                "INSERT INTO engine_attribution (day, site, kind, name, calls, tokens_in, tokens_out)
+        self.conn.execute(
+            "INSERT INTO engine_attribution (day, site, kind, name, calls, tokens_in, tokens_out)
                  VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)
                  ON CONFLICT(day, site, kind, name) DO UPDATE SET
                    calls = calls + 1,
                    tokens_in = tokens_in + excluded.tokens_in,
                    tokens_out = tokens_out + excluded.tokens_out",
-                params![day, site, kind, name, tokens_in as i64, tokens_out as i64],
-            )
-            .inspect_err(|e| warn_if_missing_table("record_attribution", e))?;
+            params![day, site, kind, name, tokens_in as i64, tokens_out as i64],
+        )?;
         Ok(())
+    }
+
+    pub fn record_meta_use(&self, name: &str) -> Result<()> {
+        self.upsert_attribution(META_SITE, META_KIND, name, 0, 0)
+    }
+
+    pub fn meta_use_count(&self, name: &str) -> Result<i64> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(calls), 0) FROM engine_attribution
+             WHERE site = ?1 AND kind = ?2 AND name = ?3",
+            params![META_SITE, META_KIND, name],
+            |row| row.get(0),
+        )?;
+        Ok(count)
     }
 
     pub fn attribution(&self, kind: &str, days: u32) -> Result<Vec<AttributionRow>> {
@@ -2412,6 +2439,15 @@ pub struct ParseFailureSummary {
     pub recent: Vec<ParseFailureRecord>,
 }
 
+pub fn record_meta_use_silent(name: &str) {
+    if !get_db_path().is_ok_and(|path| path.exists()) {
+        return;
+    }
+    if let Ok(tracker) = Tracker::new() {
+        let _ = tracker.record_meta_use(name);
+    }
+}
+
 /// Record a parse failure without ever crashing.
 /// Silently ignores all errors — used in the fallback path.
 pub fn record_parse_failure_silent(raw_command: &str, error_message: &str, succeeded: bool) {
@@ -3053,6 +3089,31 @@ mod tests {
                 ],
             )
             .expect("Failed to insert weekly command fixture");
+    }
+
+    #[test]
+    fn meta_use_is_counted_per_command() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create tracker");
+        assert_eq!(tracker.meta_use_count("gain").expect("count"), 0);
+        for name in ["gain", "gain", "init"] {
+            tracker.record_meta_use(name).expect("Failed to record");
+        }
+        assert_eq!(tracker.meta_use_count("gain").expect("count"), 2);
+        assert_eq!(tracker.meta_use_count("init").expect("count"), 1);
+        assert_eq!(tracker.meta_use_count("discover").expect("count"), 0);
+    }
+
+    #[test]
+    fn meta_use_stays_out_of_the_attribution_reports() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create tracker");
+        tracker.record_meta_use("gain").expect("Failed to record");
+        for kind in ["method", "rule", "pipeline", "pipeline-slice", "task"] {
+            assert!(
+                tracker.attribution(kind, 30).expect("query").is_empty(),
+                "{kind} report lists a meta command"
+            );
+        }
+        assert_eq!(tracker.commands_total().expect("count"), 0);
     }
 
     #[test]

@@ -2514,6 +2514,22 @@ fn pings_telemetry(parsed: &Result<Cli, clap::Error>) -> bool {
     )
 }
 
+fn meta_command_name(command: &Commands) -> Option<&'static str> {
+    match command {
+        Commands::Gain(..) => Some("gain"),
+        Commands::Discover { .. } => Some("discover"),
+        Commands::Learn { .. } => Some("learn"),
+        Commands::Verify { .. } => Some("verify"),
+        Commands::Init {
+            show: false,
+            uninstall: false,
+            dry_run: false,
+            ..
+        } => Some("init"),
+        _ => None,
+    }
+}
+
 fn run_cli() -> Result<i32> {
     let parsed = try_parse_cli_from(std::env::args_os());
 
@@ -2552,6 +2568,8 @@ fn run_cli() -> Result<i32> {
     if is_operational_command(&cli.command) {
         hooks::integrity::runtime_check()?;
     }
+
+    let meta_command = meta_command_name(&cli.command);
 
     let code = match cli.command {
         Commands::Ls { args } => ls::run(&args, cli.verbose)?,
@@ -4020,6 +4038,10 @@ fn run_cli() -> Result<i32> {
         }
     };
 
+    if let Some(name) = meta_command {
+        core::tracking::record_meta_use_silent(name);
+    }
+
     Ok(code)
 }
 
@@ -4611,6 +4633,25 @@ mod tests {
                 }
                 _ => panic!("Expected Git command"),
             }
+        }
+    }
+
+    #[test]
+    fn test_meta_command_name_covers_the_counted_commands() {
+        for (args, expected) in [
+            (vec!["rtk", "gain"], Some("gain")),
+            (vec!["rtk", "discover"], Some("discover")),
+            (vec!["rtk", "learn"], Some("learn")),
+            (vec!["rtk", "verify"], Some("verify")),
+            (vec!["rtk", "init", "-g"], Some("init")),
+            (vec!["rtk", "init", "--show"], None),
+            (vec!["rtk", "init", "-g", "--dry-run"], None),
+            (vec!["rtk", "init", "-g", "--uninstall"], None),
+            (vec!["rtk", "git", "status"], None),
+            (vec!["rtk", "bypass", "echo", "hi"], None),
+        ] {
+            let cli = try_parse_cli_from(args.clone()).expect("parses");
+            assert_eq!(meta_command_name(&cli.command), expected, "{args:?}");
         }
     }
 
