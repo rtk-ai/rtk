@@ -353,6 +353,8 @@ Hooks never block command execution. If RTK is missing, the hook exits cleanly a
 RTK_DISABLED=1 git status    # runs raw git status, no rewrite
 ```
 
+Use `export RTK_DISABLED=1` to skip rewriting for every command in that shell or process tree when the hook or plugin delegates to `rtk rewrite`.
+
 Or exclude commands permanently in `~/.config/rtk/config.toml`:
 
 ```toml

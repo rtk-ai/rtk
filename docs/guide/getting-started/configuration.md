@@ -90,7 +90,7 @@ since the agent must type `rtk` itself. `rtk init` prints a note when it does th
 
 | Variable | Description |
 |----------|-------------|
-| `RTK_DISABLED=1` | Disable RTK for a single command (`RTK_DISABLED=1 git status`) |
+| `RTK_DISABLED=1` | Skip rewriting one command (`RTK_DISABLED=1 git status`). Export the variable to skip all commands handled by `rtk rewrite` in that shell or process tree. |
 | `RTK_RECALL=0` | Disable the recall store for a single command |
 | `RTK_RECALL_DB` | Override the recall database path |
 | `RTK_TEE=0` | Legacy alias of `RTK_RECALL=0` (still honored) |
