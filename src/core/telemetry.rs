@@ -4,8 +4,6 @@ use crate::core::config;
 use crate::core::http;
 use crate::core::tracking;
 use crate::core::user_dirs;
-use crate::hooks::constants::CLAUDE_DIR;
-use crate::hooks::init::resolve_claude_dir;
 use base16ct::HexDisplay;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -24,6 +22,8 @@ const OTHER: &str = "other";
 const LABEL_PREFIXES: [&str; 3] = ["rtk", "rtk:toml", "rtk:passthrough"];
 const RECALL_MODES: [&str; 2] = ["sqlite", "tee"];
 const RECALL_SLUG_MAX_LEN: usize = 32;
+const LEGACY_PROJECT_CLAUDE_HOOK: &str = ".claude/hooks/rtk-rewrite.sh";
+const PROJECT_COPILOT_HOOK: &str = ".github/hooks/rtk-rewrite.json";
 
 const PUBLIC_TOOL_NAMES: &str = "
     7z ab ack act adb ag aider ansible ansible-playbook ant apk apt apt-get argocd artisan asdf
@@ -558,39 +558,20 @@ fn count_exclude_commands() -> usize {
 
 /// Detect which AI agent hook is installed.
 fn detect_hook_type() -> String {
-    let home = match user_dirs::home() {
-        Some(h) => h,
-        None => return "unknown".to_string(),
-    };
-
-    let claude_dir = resolve_claude_dir().unwrap_or_else(|_| home.join(CLAUDE_DIR));
-
-    // Check in order of popularity
-    let checks = [
-        (claude_dir.join("hooks/rtk-rewrite.sh"), "claude"),
-        (claude_dir.join("hooks/rtk-rewrite.json"), "claude"),
-        (home.join(".gemini/hooks/rtk-hook.sh"), "gemini"),
-        (home.join(".codex/AGENTS.md"), "codex"),
-        (home.join(".cursor/hooks/rtk-rewrite.json"), "cursor"),
-        (home.join(".vibe/hooks.toml"), "vibe"),
-    ];
-
-    for (path, name) in &checks {
-        if path.exists() {
-            return name.to_string();
-        }
+    if user_dirs::home().is_none() {
+        return "unknown".to_string();
     }
-
-    // Check project-level hooks (Claude script + project-scoped Copilot config)
+    if let Some(agent) = crate::hooks::hook_check::configured_agents().first() {
+        return agent.to_string();
+    }
     if let Some(cwd) = user_dirs::working_dir() {
-        if cwd.join(".claude/hooks/rtk-rewrite.sh").exists() {
+        if cwd.join(LEGACY_PROJECT_CLAUDE_HOOK).exists() {
             return "claude".to_string();
         }
-        if cwd.join(".github/hooks/rtk-rewrite.json").exists() {
+        if cwd.join(PROJECT_COPILOT_HOOK).exists() {
             return "copilot".to_string();
         }
     }
-
     "none".to_string()
 }
 
@@ -995,11 +976,7 @@ mod tests {
             stats.avg_savings_per_command
         );
         assert!(
-            [
-                "claude", "gemini", "codex", "cursor", "copilot", "vibe", "none", "unknown"
-            ]
-            .iter()
-            .any(|&h| stats.hook_type.starts_with(h)),
+            HOOK_TYPES.contains(&stats.hook_type.as_str()),
             "Unexpected hook type: {}",
             stats.hook_type
         );
@@ -1009,13 +986,71 @@ mod tests {
     fn test_detect_hook_type_returns_known() {
         let ht = detect_hook_type();
         assert!(
-            [
-                "claude", "gemini", "codex", "cursor", "copilot", "vibe", "none", "unknown"
-            ]
-            .contains(&ht.as_str()),
+            HOOK_TYPES.contains(&ht.as_str()),
             "Unexpected hook type: {}",
             ht
         );
+    }
+
+    fn in_isolated_home(f: impl FnOnce(&Path)) {
+        let tmp = crate::core::test_isolation::tempdir();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&home).expect("create home");
+        std::fs::create_dir_all(&ws).expect("create ws");
+        crate::core::test_isolation::with_root(&home, || {
+            let _entered = crate::core::test_isolation::enter(&ws);
+            f(&home);
+        });
+    }
+
+    fn write_under(root: &Path, relative: &str, content: &str) {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().expect("a parent directory")).expect("create dir");
+        std::fs::write(path, content).expect("write file");
+    }
+
+    #[test]
+    fn a_current_claude_install_is_reported_as_claude() {
+        in_isolated_home(|home| {
+            write_under(
+                home,
+                ".claude/settings.json",
+                r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook claude"}]}]}}"#,
+            );
+            assert_eq!(detect_hook_type(), "claude");
+        });
+    }
+
+    #[test]
+    fn a_current_gemini_install_is_reported_as_gemini() {
+        in_isolated_home(|home| {
+            write_under(
+                home,
+                ".gemini/settings.json",
+                r#"{"hooks":{"BeforeTool":[{"matcher":"run_shell_command","hooks":[{"type":"command","command":"rtk hook gemini"}]}]}}"#,
+            );
+            assert_eq!(detect_hook_type(), "gemini");
+        });
+    }
+
+    #[test]
+    fn agent_files_without_an_rtk_hook_are_not_an_install() {
+        in_isolated_home(|home| {
+            write_under(home, ".codex/AGENTS.md", "# my own notes\n");
+            write_under(home, ".vibe/hooks.toml", "[[hooks]]\nname = \"audit\"\n");
+            write_under(home, ".claude/settings.json", "{}");
+            assert_eq!(detect_hook_type(), "none");
+        });
+    }
+
+    #[test]
+    fn a_project_copilot_hook_is_still_reported() {
+        in_isolated_home(|home| {
+            let ws = home.parent().expect("the test dir").join("ws");
+            write_under(&ws, ".github/hooks/rtk-rewrite.json", "{}");
+            assert_eq!(detect_hook_type(), "copilot");
+        });
     }
 
     #[test]
@@ -1026,6 +1061,22 @@ mod tests {
     }
 
     const PRIVATE_MARKERS: [&str; 4] = ["acme", "s3cr3t", "alice", "zzprivate"];
+    const HOOK_TYPES: [&str; 14] = [
+        "claude",
+        "gemini",
+        "codex",
+        "cursor",
+        "vibe",
+        "opencode",
+        "antigravity",
+        "droid",
+        "trae",
+        "hermes",
+        "pi",
+        "copilot",
+        "none",
+        "unknown",
+    ];
 
     fn hostile_tracker() -> tracking::Tracker {
         let tracker = tracking::Tracker::new_in_memory().expect("in-memory tracker");

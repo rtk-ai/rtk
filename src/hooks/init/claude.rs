@@ -1002,6 +1002,17 @@ pub fn hook_status() -> crate::hooks::hook_check::HookStatus {
     }
 }
 
+pub fn is_configured() -> bool {
+    let Ok(claude_dir) = resolve_claude_dir() else {
+        return false;
+    };
+    binary_hook_registered(&claude_dir)
+        || claude_dir
+            .join(HOOKS_SUBDIR)
+            .join(REWRITE_HOOK_FILE)
+            .exists()
+}
+
 /// Check if the native binary command is registered in settings.json
 fn binary_hook_registered(claude_dir: &Path) -> bool {
     let settings_path = claude_dir.join(SETTINGS_JSON);
