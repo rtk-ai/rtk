@@ -97,6 +97,37 @@ fn repo_with_messages(commits: usize, message: impl Fn(usize) -> Vec<String>) ->
     repo_committing(commits, |_| vec!["f.txt".to_string()], message)
 }
 
+#[test]
+fn filtered_log_keeps_commit_trailers_after_a_long_body() {
+    let repo = repo_with_messages(1, |_| {
+        vec![
+        "fix: keep provenance".to_string(),
+        "first\nsecond\nthird\nfourth".to_string(),
+        "Signed-off-by: Author <author@example.invalid>\nReviewed-by: Reviewer <reviewer@example.invalid>\nCo-authored-by: Colleague <colleague@example.invalid>".to_string(),
+    ]
+    });
+    for args in [&[][..], &["-1"][..], &["--graph", "-1"][..]] {
+        let out = rtk_log(&repo.path, &repo.home, args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for trailer in [
+            "Signed-off-by: Author",
+            "Reviewed-by: Reviewer",
+            "Co-authored-by: Colleague",
+        ] {
+            assert!(stdout.contains(trailer), "missing {trailer}: {stdout}");
+        }
+        assert!(
+            stdout.contains("fourth") || stdout.contains("[+1 lines omitted]"),
+            "ordinary body was omitted without a notice: {stdout}"
+        );
+    }
+}
+
 /// A history whose commit `i` writes `content {i}` to the files `files(i)` and carries the
 /// message paragraphs `message(i)`, recorded as `git commit -m` records them, then checked
 /// out. One `git fast-import` writes every commit, since each process costs tens of
