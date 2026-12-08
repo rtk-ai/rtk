@@ -78,6 +78,7 @@ pub struct UsageRow {
     pub saved_ccr: i64,
     pub saved_normalize: i64,
     pub saved_engine_methods: i64,
+    pub pipeline_ms: i64,
     pub saved_rules: Option<String>,
 }
 
@@ -119,7 +120,8 @@ CREATE TABLE IF NOT EXISTS usage_records (
     routed_from TEXT,
     cost_without REAL NOT NULL DEFAULT 0,
     saved_engine_methods INTEGER NOT NULL DEFAULT 0,
-    saved_rules TEXT
+    saved_rules TEXT,
+    pipeline_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_usage_ts    ON usage_records(ts);
 CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_records(model);
@@ -177,6 +179,7 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE usage_records ADD COLUMN cost_without REAL NOT NULL DEFAULT 0",
     "ALTER TABLE usage_records ADD COLUMN saved_engine_methods INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE usage_records ADD COLUMN saved_rules TEXT",
+    "ALTER TABLE usage_records ADD COLUMN pipeline_ms INTEGER NOT NULL DEFAULT 0",
 ];
 
 impl Store {
@@ -246,8 +249,8 @@ impl Store {
                     path,
                     compression_level, ctx_total, ctx_tool_result, ctx_tool_use, ctx_duplicate, ctx_image,
                     saved_ingest_filter, saved_pixel_compress, saved_ccr, saved_normalize, project, session, pipeline,
-                    routed_from, cost_without, saved_engine_methods, saved_rules)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)",
+                    routed_from, cost_without, saved_engine_methods, saved_rules, pipeline_ms)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32)",
                 params![
                     row.ts, row.provider, row.model, row.tokens_in, row.tokens_out,
                     row.tokens_saved, row.cost_usd, row.status, row.client,
@@ -257,7 +260,8 @@ impl Store {
                     row.ctx_total, row.ctx_tool_result, row.ctx_tool_use, row.ctx_duplicate, row.ctx_image,
                     row.saved_ingest_filter, row.saved_pixel_compress, row.saved_ccr,
                     row.saved_normalize, row.project, row.session, row.pipeline,
-                    row.routed_from, row.cost_without, row.saved_engine_methods, row.saved_rules
+                    row.routed_from, row.cost_without, row.saved_engine_methods, row.saved_rules,
+                    row.pipeline_ms
                 ],
             )?;
             Ok(())
@@ -769,6 +773,68 @@ mod tests {
             .unwrap();
         assert_eq!(methods, 1720);
         assert_eq!(rules.as_deref(), Some(r#"{"web-pages":1720}"#));
+    }
+
+    #[tokio::test]
+    async fn the_time_spent_in_the_pipeline_is_stored_with_the_request() {
+        let s = Store::open(":memory:").unwrap();
+        for pipeline_ms in [7, 0] {
+            s.record(UsageRow {
+                ts: "2026-01-01T00:00:00Z".into(),
+                provider: "anthropic".into(),
+                model: "claude-haiku-4-5".into(),
+                status: 200,
+                pipeline_ms,
+                ..Default::default()
+            })
+            .await;
+        }
+        let stored: Vec<i64> = {
+            let conn = s.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT pipeline_ms FROM usage_records ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(stored, [7, 0]);
+    }
+
+    #[tokio::test]
+    async fn an_older_db_gains_the_pipeline_time_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE usage_records (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, \
+                 provider TEXT NOT NULL, model TEXT NOT NULL, tokens_in INTEGER NOT NULL DEFAULT 0, \
+                 tokens_out INTEGER NOT NULL DEFAULT 0, tokens_saved INTEGER NOT NULL DEFAULT 0, \
+                 cost_usd REAL NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 0, client TEXT); \
+                 INSERT INTO usage_records (ts, provider, model) VALUES ('2025-12-31T00:00:00Z', 'anthropic', 'old');",
+            )
+            .unwrap();
+        let s = Store::open(path.to_str().unwrap()).unwrap();
+        s.record(UsageRow {
+            ts: "2026-01-01T00:00:00Z".into(),
+            provider: "anthropic".into(),
+            model: "claude-haiku-4-5".into(),
+            status: 200,
+            pipeline_ms: 12,
+            ..Default::default()
+        })
+        .await;
+        let total: i64 = s
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT SUM(pipeline_ms) FROM usage_records", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(total, 12);
     }
 
     #[tokio::test]
