@@ -302,6 +302,25 @@ impl AttributionRow {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributionEntry {
+    pub site: String,
+    pub kind: String,
+    pub name: String,
+    pub calls: i64,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolUsage {
+    pub tool: String,
+    pub calls: i64,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub exec_ms: i64,
+}
+
 /// Separator for the composite `kind = "pipeline-slice"` attribution name:
 /// U+001F cannot appear in a pipeline name typed in a TOML file, so joining
 /// pipeline and subject with it stays unambiguous.
@@ -1064,7 +1083,7 @@ impl Tracker {
         Ok(())
     }
 
-    #[cfg(feature = "engine")]
+    #[cfg(any(feature = "engine", test))]
     pub fn record_attribution(
         &self,
         site: &str,
@@ -1110,6 +1129,32 @@ impl Tracker {
             |row| row.get(0),
         )?;
         Ok(count)
+    }
+
+    pub fn attribution_entries(&self, days: u32) -> Result<Vec<AttributionEntry>> {
+        let cutoff = (Utc::now() - chrono::Duration::days(days as i64))
+            .format("%Y-%m-%d")
+            .to_string();
+        let mut stmt = self.conn.prepare(
+            "SELECT site, kind, name, SUM(calls), SUM(tokens_in), SUM(tokens_out)
+             FROM engine_attribution
+             WHERE day >= ?1
+             GROUP BY site, kind, name
+             ORDER BY site, kind, name",
+        )?;
+        let rows = stmt
+            .query_map(params![cutoff], |row| {
+                Ok(AttributionEntry {
+                    site: row.get(0)?,
+                    kind: row.get(1)?,
+                    name: row.get(2)?,
+                    calls: row.get(3)?,
+                    tokens_in: row.get(4)?,
+                    tokens_out: row.get(5)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn attribution(&self, kind: &str, days: u32) -> Result<Vec<AttributionRow>> {
@@ -1478,6 +1523,27 @@ impl Tracker {
             }
         }
         Ok(out)
+    }
+
+    pub fn hook_decision_counts(&self, since: DateTime<Utc>) -> Result<Vec<(&'static str, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT decision, COUNT(*) FROM hook_decisions
+             WHERE timestamp >= ?1
+             GROUP BY decision
+             ORDER BY decision",
+        )?;
+        let rows = stmt
+            .query_map(params![since.to_rfc3339()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(decision, count)| {
+                let outcome = decision.parse::<HookOutcome>().ok()?;
+                Some((outcome.as_str(), count))
+            })
+            .collect())
     }
 
     /// Earliest timestamp among *currently-retained* hook decision rows, if any
@@ -2309,6 +2375,48 @@ impl Tracker {
         Ok(saved)
     }
 
+    pub fn tool_usage_since(&self, since: DateTime<Utc>) -> Result<Vec<ToolUsage>> {
+        let ts = since.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let mut stmt = self.conn.prepare(&format!(
+            "WITH split AS (
+                 SELECT LTRIM(SUBSTR(rtk_cmd, INSTR(rtk_cmd || ' ', ' '))) AS rest,
+                        input_tokens, output_tokens, COALESCE(exec_time_ms, 0) AS exec_ms
+                 FROM commands WHERE timestamp >= ?1
+             )
+             SELECT {} AS tool, COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(exec_ms)
+             FROM split GROUP BY tool",
+            first_word_key_sql("rest")
+        ))?;
+        let rows = stmt.query_map(params![ts], |row| {
+            Ok(ToolUsage {
+                tool: row.get(0)?,
+                calls: row.get(1)?,
+                tokens_in: row.get(2)?,
+                tokens_out: row.get(3)?,
+                exec_ms: row.get(4)?,
+            })
+        })?;
+        let mut usage: HashMap<String, ToolUsage> = HashMap::new();
+        for row in rows.filter_map(|r| r.ok()) {
+            let word = key_word(row.tool);
+            let tool = tool_name(&word);
+            if tool.is_empty() {
+                continue;
+            }
+            let entry = usage.entry(tool.to_string()).or_default();
+            entry.calls += row.calls;
+            entry.tokens_in += row.tokens_in;
+            entry.tokens_out += row.tokens_out;
+            entry.exec_ms += row.exec_ms;
+        }
+        let mut tools: Vec<ToolUsage> = usage
+            .into_iter()
+            .map(|(tool, usage)| ToolUsage { tool, ..usage })
+            .collect();
+        tools.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.tool.cmp(&b.tool)));
+        Ok(tools)
+    }
+
     /// Number of distinct project paths.
     pub fn projects_count(&self) -> Result<i64> {
         let count: i64 = self.conn.query_row(
@@ -3114,6 +3222,125 @@ mod tests {
             );
         }
         assert_eq!(tracker.commands_total().expect("count"), 0);
+    }
+
+    #[test]
+    fn attribution_entries_list_every_site_and_kind() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create tracker");
+        for _ in 0..2 {
+            tracker
+                .record_attribution("hook", "method", "cap", 1000, 300)
+                .expect("record");
+        }
+        tracker
+            .record_attribution("shadow", "rule", "my rule", 50, 40)
+            .expect("record");
+        let entries = tracker.attribution_entries(30).expect("query");
+        assert_eq!(
+            entries,
+            vec![
+                AttributionEntry {
+                    site: "hook".into(),
+                    kind: "method".into(),
+                    name: "cap".into(),
+                    calls: 2,
+                    tokens_in: 2000,
+                    tokens_out: 600,
+                },
+                AttributionEntry {
+                    site: "shadow".into(),
+                    kind: "rule".into(),
+                    name: "my rule".into(),
+                    calls: 1,
+                    tokens_in: 50,
+                    tokens_out: 40,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn attribution_entries_leave_out_days_before_the_window() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create tracker");
+        tracker
+            .conn
+            .execute(
+                "INSERT INTO engine_attribution (day, site, kind, name, calls, tokens_in, tokens_out)
+                 VALUES ('2001-01-01', 'hook', 'method', 'cap', 9, 9, 9)",
+                [],
+            )
+            .expect("seed an old row");
+        assert!(tracker.attribution_entries(30).expect("query").is_empty());
+    }
+
+    #[test]
+    fn hook_decisions_are_counted_per_outcome() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create tracker");
+        for (id, outcome) in [
+            ("toolu_1", HookOutcome::Allow),
+            ("toolu_2", HookOutcome::Allow),
+            ("toolu_3", HookOutcome::Defer),
+        ] {
+            tracker
+                .record_hook_decision("s", id, "", "ls", outcome, None, "0")
+                .expect("record");
+        }
+        tracker
+            .conn
+            .execute(
+                "INSERT INTO hook_decisions (timestamp, session_id, tool_use_id, raw_cmd, decision, rtk_version)
+                 VALUES (?1, 's', 'toolu_4', 'ls', 'from-a-later-version', '0')",
+                params![Utc::now().to_rfc3339()],
+            )
+            .expect("seed an unknown outcome");
+        let since = Utc::now() - chrono::Duration::days(1);
+        assert_eq!(
+            tracker.hook_decision_counts(since).expect("query"),
+            vec![("allow", 2), ("defer", 1)]
+        );
+        let later = Utc::now() + chrono::Duration::days(1);
+        assert!(
+            tracker
+                .hook_decision_counts(later)
+                .expect("query")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn tool_usage_adds_up_every_call_of_a_tool() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create tracker");
+        tracker
+            .record("git status", "rtk git status", 100, 20, 5)
+            .expect("record");
+        tracker
+            .record("git log -5", "rtk git log -5", 300, 100, 7)
+            .expect("record");
+        tracker
+            .record("/opt/bin/make all", "rtk:toml /opt/bin/make all", 50, 40, 1)
+            .expect("record");
+        let since = Utc::now() - chrono::Duration::days(1);
+        assert_eq!(
+            tracker.tool_usage_since(since).expect("query"),
+            vec![
+                ToolUsage {
+                    tool: "git".into(),
+                    calls: 2,
+                    tokens_in: 400,
+                    tokens_out: 120,
+                    exec_ms: 12,
+                },
+                ToolUsage {
+                    tool: "make".into(),
+                    calls: 1,
+                    tokens_in: 50,
+                    tokens_out: 40,
+                    exec_ms: 1,
+                },
+            ]
+        );
+        let later = Utc::now() + chrono::Duration::days(1);
+        assert!(tracker.tool_usage_since(later).expect("query").is_empty());
     }
 
     #[test]

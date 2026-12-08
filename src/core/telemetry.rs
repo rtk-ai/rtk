@@ -26,6 +26,78 @@ const LEGACY_PROJECT_CLAUDE_HOOK: &str = ".claude/hooks/rtk-rewrite.sh";
 const PROJECT_COPILOT_HOOK: &str = ".github/hooks/rtk-rewrite.json";
 const PROJECT_FILTERS_TOML: &str = ".rtk/filters.toml";
 
+const WINDOW_DAYS: u32 = 30;
+const COMMAND_STATS_LIMIT: usize = 20;
+const CUSTOM: &str = "custom";
+const ALL: &str = "all";
+const DIAGNOSTIC_CODE_LEN: usize = 4;
+const ENGINE_SITES: [&str; 3] = ["hook", "shadow", "task"];
+const ENGINE_METHODS: [&str; 30] = [
+    "ansi",
+    "toon",
+    "minify-json",
+    "web-md",
+    "truncate",
+    "grep-group",
+    "base64-elide",
+    "lockfile",
+    "md-slim",
+    "progress",
+    "dedup",
+    "cap",
+    "strip-line-numbers",
+    "ccr",
+    "cache-align",
+    "shape",
+    "rle",
+    "retire-pointer",
+    "rtk-awareness",
+    "terse-output",
+    "route-tasks",
+    "unicode",
+    "ipynb-strip",
+    "tree-sitter",
+    "pixel",
+    "classify",
+    "route",
+    "terse-prose",
+    "compact-tools",
+    "redact",
+];
+const ENGINE_SUBJECTS: [&str; 17] = [
+    "read",
+    "write",
+    "edit",
+    "shell",
+    "search",
+    "web",
+    "subagent",
+    "mcp",
+    "tool_result",
+    "tool_use",
+    "assistant",
+    "user",
+    "system",
+    "tools",
+    "model",
+    "cache",
+    "any",
+];
+const BUILTIN_PIPELINES: [&str; 6] = [
+    "rtk:default",
+    "rtk:posthook",
+    "rtk:proxy",
+    "rtk:delegate-reads",
+    "rtk:verbatim-diffs",
+    "rtk:terse",
+];
+const RECOVERY_SOURCES: [&str; 2] = ["recall", "unknown"];
+const HOOK_DECISIONS: [&str; 4] = ["allow", "ask", "deny", "defer"];
+const PROXY_PROVIDERS: [&str; 3] = ["anthropic", "openai", "google"];
+const MODEL_FAMILIES: [&str; 7] = [
+    "opus", "sonnet", "haiku", "fable", "mythos", "gpt", "gemini",
+];
+
 const PUBLIC_TOOL_NAMES: &str = "
     7z ab ack act adb ag aider ansible ansible-playbook ant apk apt apt-get argocd artisan asdf
     ast-grep awk aws aws-vault az babel bandit basedpyright bash bat bazel biome black bq brew buck
@@ -138,6 +210,245 @@ fn public_low_savings(rows: Vec<(String, f64)>, limit: usize) -> Vec<String> {
         .collect()
 }
 
+fn fixed_name(names: &[&'static str], name: &str) -> Option<&'static str> {
+    names.iter().copied().find(|known| *known == name)
+}
+
+fn public_pipeline(name: &str) -> &'static str {
+    fixed_name(&BUILTIN_PIPELINES, name).unwrap_or(CUSTOM)
+}
+
+fn public_engine_name(kind: &str, name: &str) -> Option<(&'static str, String)> {
+    let named = |known: Option<&'static str>| known.unwrap_or(OTHER).to_string();
+    match kind {
+        "method" => Some(("method", named(fixed_name(&ENGINE_METHODS, name)))),
+        "pipeline" => Some(("pipeline", public_pipeline(name).to_string())),
+        "pipeline-slice" => {
+            let (pipeline, subject) = tracking::split_pipeline_slice(name)?;
+            let subject = fixed_name(&ENGINE_SUBJECTS, subject).unwrap_or(OTHER);
+            Some((
+                "pipeline-slice",
+                format!("{} {subject}", public_pipeline(pipeline)),
+            ))
+        }
+        "recovery" => Some((
+            "recovery",
+            named(fixed_name(&RECOVERY_SOURCES, name).or_else(|| public_word(name))),
+        )),
+        "rule" => Some(("rule", ALL.to_string())),
+        "llm-spend" => Some(("llm-spend", ALL.to_string())),
+        "task" => Some(("task", ALL.to_string())),
+        _ => None,
+    }
+}
+
+fn build_engine_stats(entries: Vec<tracking::AttributionEntry>) -> serde_json::Value {
+    let mut rows: BTreeMap<(&str, &str, String), [i64; 4]> = BTreeMap::new();
+    for entry in entries {
+        let Some(site) = fixed_name(&ENGINE_SITES, &entry.site) else {
+            continue;
+        };
+        let Some((kind, name)) = public_engine_name(&entry.kind, &entry.name) else {
+            continue;
+        };
+        let row = rows.entry((site, kind, name)).or_default();
+        row[0] += 1;
+        row[1] += entry.calls;
+        row[2] += entry.tokens_in;
+        row[3] += entry.tokens_out;
+    }
+    rows.into_iter()
+        .map(
+            |((site, kind, name), [names, calls, tokens_in, tokens_out])| {
+                serde_json::json!({
+                    "site": site,
+                    "kind": kind,
+                    "name": name,
+                    "names": names,
+                    "calls": calls,
+                    "tokens_in": tokens_in,
+                    "tokens_out": tokens_out,
+                })
+            },
+        )
+        .collect()
+}
+
+fn is_diagnostic_code(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    bytes.len() == DIAGNOSTIC_CODE_LEN
+        && matches!(bytes[0], b'E' | b'W')
+        && bytes[1..].iter().all(u8::is_ascii_digit)
+}
+
+fn build_pipeline_status(status: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(status) = status else {
+        return serde_json::Value::Null;
+    };
+    let mut codes: BTreeMap<&str, i64> = BTreeMap::new();
+    let diagnostics = status["diagnostics"].as_array();
+    for code in diagnostics
+        .into_iter()
+        .flatten()
+        .filter_map(|diagnostic| diagnostic["code"].as_str())
+        .filter(|code| is_diagnostic_code(code))
+    {
+        *codes.entry(code).or_default() += 1;
+    }
+    serde_json::json!({
+        "fell_back": status["fell_back"].as_bool().unwrap_or(false),
+        "pipeline": status["pipeline"].as_str().map(public_pipeline),
+        "codes": codes,
+    })
+}
+
+fn build_hook_decisions(counts: Vec<(&'static str, i64)>) -> serde_json::Value {
+    let mut decisions: BTreeMap<&str, i64> = HOOK_DECISIONS.iter().map(|name| (*name, 0)).collect();
+    for (decision, count) in counts {
+        if let Some(total) = decisions.get_mut(decision) {
+            *total += count;
+        }
+    }
+    serde_json::json!(decisions)
+}
+
+type ToolCounts = [i64; 4];
+
+fn add_counts(
+    tools: &mut BTreeMap<&'static str, ToolCounts>,
+    name: &'static str,
+    counts: ToolCounts,
+) {
+    let total = tools.entry(name).or_default();
+    for (sum, count) in total.iter_mut().zip(counts) {
+        *sum += count;
+    }
+}
+
+fn ranked_by_calls(tools: BTreeMap<&'static str, ToolCounts>) -> Vec<(&'static str, ToolCounts)> {
+    let mut ranked: Vec<(&str, ToolCounts)> = tools.into_iter().collect();
+    ranked.sort_by(|a, b| b.1[0].cmp(&a.1[0]).then_with(|| a.0.cmp(b.0)));
+    ranked
+}
+
+fn public_command_stats(rows: Vec<tracking::ToolUsage>, limit: usize) -> serde_json::Value {
+    let mut tools = BTreeMap::new();
+    for row in rows {
+        let name = public_tool(&row.tool).unwrap_or(OTHER);
+        let counts = [row.calls, row.tokens_in, row.tokens_out, row.exec_ms];
+        add_counts(&mut tools, name, counts);
+    }
+    let mut kept = BTreeMap::new();
+    for (index, (name, counts)) in ranked_by_calls(tools).into_iter().enumerate() {
+        add_counts(&mut kept, if index < limit { name } else { OTHER }, counts);
+    }
+    ranked_by_calls(kept)
+        .into_iter()
+        .map(|(tool, [calls, tokens_in, tokens_out, exec_ms])| {
+            serde_json::json!({
+                "tool": tool,
+                "calls": calls,
+                "tokens_in": tokens_in,
+                "tokens_out": tokens_out,
+                "exec_ms": exec_ms,
+            })
+        })
+        .collect()
+}
+
+fn model_family(model: &str) -> &'static str {
+    let model = model.to_ascii_lowercase();
+    MODEL_FAMILIES
+        .iter()
+        .copied()
+        .find(|family| model.contains(family))
+        .unwrap_or(OTHER)
+}
+
+fn round_to_cents(amount: f64) -> f64 {
+    (amount * 100.0).round() / 100.0
+}
+
+fn build_proxy_stats(usage: &[crate::llm_proxy::ModelUsage]) -> serde_json::Value {
+    let counters = crate::llm_proxy::USAGE_COUNTERS;
+    let mut rows: BTreeMap<(&str, &str), (Vec<i64>, f64, f64)> = BTreeMap::new();
+    for model in usage {
+        let provider = fixed_name(&PROXY_PROVIDERS, &model.provider).unwrap_or(OTHER);
+        let row = rows
+            .entry((provider, model_family(&model.model)))
+            .or_insert_with(|| (vec![0; counters.len()], 0.0, 0.0));
+        for (sum, count) in row.0.iter_mut().zip(&model.counters) {
+            *sum += count;
+        }
+        row.1 += model.cost_usd;
+        row.2 += model.cost_without_usd;
+    }
+    rows.into_iter()
+        .map(|((provider, family), (sums, cost, cost_without))| {
+            let mut row = serde_json::Map::new();
+            row.insert("provider".into(), serde_json::json!(provider));
+            row.insert("family".into(), serde_json::json!(family));
+            for ((name, _), sum) in counters.iter().zip(sums) {
+                row.insert((*name).into(), serde_json::json!(sum));
+            }
+            row.insert("cost_usd".into(), serde_json::json!(round_to_cents(cost)));
+            row.insert(
+                "cost_without_usd".into(),
+                serde_json::json!(round_to_cents(cost_without)),
+            );
+            serde_json::Value::Object(row)
+        })
+        .collect()
+}
+
+fn detect_agents() -> Vec<&'static str> {
+    if user_dirs::home().is_none() {
+        return Vec::new();
+    }
+    crate::hooks::hook_check::configured_agents()
+}
+
+fn is_ci() -> bool {
+    crate::core::user_env::var_os("CI").is_some()
+}
+
+fn window_start() -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() - chrono::Duration::days(WINDOW_DAYS as i64)
+}
+
+fn usage_fields(sources: &Sources) -> serde_json::Map<String, serde_json::Value> {
+    let since = window_start();
+    let tracker = sources.tracker;
+    let command_stats = tracker
+        .and_then(|t| t.tool_usage_since(since).ok())
+        .unwrap_or_default();
+    let hook_decisions = tracker
+        .and_then(|t| t.hook_decision_counts(since).ok())
+        .unwrap_or_default();
+    let engine = tracker
+        .and_then(|t| t.attribution_entries(WINDOW_DAYS).ok())
+        .unwrap_or_default();
+    let fields = [
+        ("agents", serde_json::json!(detect_agents())),
+        ("is_ci", serde_json::json!(is_ci())),
+        (
+            "command_stats_30d",
+            public_command_stats(command_stats, COMMAND_STATS_LIMIT),
+        ),
+        ("hook_decisions_30d", build_hook_decisions(hook_decisions)),
+        ("engine_30d", build_engine_stats(engine)),
+        (
+            "pipeline_status",
+            build_pipeline_status(sources.pipeline_status.as_ref()),
+        ),
+        ("proxy_30d", build_proxy_stats(&sources.proxy)),
+    ];
+    fields
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect()
+}
+
 fn public_recall_mode(mode: &str) -> Option<&'static str> {
     RECALL_MODES.iter().copied().find(|known| *known == mode)
 }
@@ -233,16 +544,27 @@ fn send_ping(marker: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+struct Sources<'a> {
+    tracker: Option<&'a tracking::Tracker>,
+    recall: &'a [crate::core::retriever::RecallStat],
+    pipeline_status: Option<serde_json::Value>,
+    proxy: Vec<crate::llm_proxy::ModelUsage>,
+}
+
 fn build_payload() -> serde_json::Value {
     let tracker = tracking::Tracker::new().ok();
     let recall = crate::core::retriever::stats_snapshot().unwrap_or_default();
-    payload_from(tracker.as_ref(), &recall)
+    payload_from(&Sources {
+        tracker: tracker.as_ref(),
+        recall: &recall,
+        pipeline_status: crate::core::pipeline_config::read_status(),
+        proxy: crate::llm_proxy::usage_by_model_since(window_start()).unwrap_or_default(),
+    })
 }
 
-fn payload_from(
-    tracker: Option<&tracking::Tracker>,
-    recall: &[crate::core::retriever::RecallStat],
-) -> serde_json::Value {
+fn payload_from(sources: &Sources) -> serde_json::Value {
+    let tracker = sources.tracker;
+    let recall = sources.recall;
     let device_hash = generate_device_hash();
     let version = env!("CARGO_PKG_VERSION").to_string();
     let os = std::env::consts::OS.to_string();
@@ -276,7 +598,7 @@ fn payload_from(
         },
     };
 
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "device_hash": device_hash,
         "version": version,
         "os": os,
@@ -313,7 +635,11 @@ fn payload_from(
         // Recall efficiency: which filter caps to tune (counters per filter family only)
         "recall_mode": recall_mode_label(),
         "recall_stats": build_recall_stats(recall),
-    })
+    });
+    if let Some(fields) = payload.as_object_mut() {
+        fields.extend(usage_fields(sources));
+    }
+    payload
 }
 
 pub fn generate_device_hash() -> String {
@@ -1136,6 +1462,79 @@ mod tests {
             .collect()
     }
 
+    fn sources<'a>(
+        tracker: Option<&'a tracking::Tracker>,
+        recall: &'a [crate::core::retriever::RecallStat],
+    ) -> Sources<'a> {
+        Sources {
+            tracker,
+            recall,
+            pipeline_status: None,
+            proxy: Vec::new(),
+        }
+    }
+
+    fn slice(pipeline: &str, subject: &str) -> String {
+        format!("{pipeline}{}{subject}", tracking::PIPELINE_SLICE_SEP)
+    }
+
+    fn seed_hostile_engine_rows(tracker: &tracking::Tracker) {
+        for (site, kind, name) in [
+            ("hook", "method", "acme-method".to_string()),
+            ("hook", "rule", "acme rule for /Users/alice".to_string()),
+            ("hook", "pipeline", "acme-pipeline".to_string()),
+            ("hook", "pipeline-slice", slice("acme-pipe", "zzprivate")),
+            (
+                "hook",
+                "pipeline-slice",
+                "zzprivate-no-separator".to_string(),
+            ),
+            ("hook", "recovery", "alice".to_string()),
+            ("hook", "llm-spend", "acme-upstream".to_string()),
+            ("task", "task", "s3cr3t-task".to_string()),
+            ("acme-site", "method", "cap".to_string()),
+            ("hook", "acme-kind", "cap".to_string()),
+        ] {
+            tracker
+                .record_attribution(site, kind, &name, 100, 40)
+                .expect("record attribution");
+        }
+        tracker
+            .record_hook_decision(
+                "alice-session",
+                "toolu_acme",
+                "/Users/alice/zzprivate",
+                "acmectl --token s3cr3t",
+                tracking::HookOutcome::Allow,
+                Some("rtk acmectl --token s3cr3t"),
+                "0",
+            )
+            .expect("record hook decision");
+    }
+
+    fn hostile_status() -> serde_json::Value {
+        serde_json::json!({
+            "fell_back": true,
+            "pipeline": "acme-pipeline",
+            "diagnostics": [
+                {"code": "E003", "severity": "error", "message": "/Users/alice/zzprivate.toml: bad"},
+                {"code": "acme", "severity": "s3cr3t", "message": "zzprivate"},
+                {"code": {"alice": 1}},
+            ],
+            "alice": "zzprivate",
+        })
+    }
+
+    fn model_usage(provider: &str, model: &str, each: i64) -> crate::llm_proxy::ModelUsage {
+        crate::llm_proxy::ModelUsage {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            counters: vec![each; crate::llm_proxy::USAGE_COUNTERS.len()],
+            cost_usd: 0.256,
+            cost_without_usd: 0.5,
+        }
+    }
+
     #[test]
     fn the_payload_carries_no_private_name() {
         let recall = vec![
@@ -1143,9 +1542,19 @@ mod tests {
             stat("zzprivate", "tee", 2, 0),
             stat("grep", "zzprivate-mode", 1, 0),
         ];
-        let payload = payload_from(Some(&hostile_tracker()), &recall)
-            .to_string()
-            .to_lowercase();
+        let tracker = hostile_tracker();
+        seed_hostile_engine_rows(&tracker);
+        let payload = payload_from(&Sources {
+            tracker: Some(&tracker),
+            recall: &recall,
+            pipeline_status: Some(hostile_status()),
+            proxy: vec![
+                model_usage("acme-gateway", "zzprivate-sonnet-ft", 3),
+                model_usage("anthropic", "alice/s3cr3t-deployment", 2),
+            ],
+        })
+        .to_string()
+        .to_lowercase();
         for marker in PRIVATE_MARKERS {
             assert!(
                 !payload.contains(marker),
@@ -1156,7 +1565,7 @@ mod tests {
 
     #[test]
     fn private_names_are_reported_as_other() {
-        let payload = payload_from(Some(&hostile_tracker()), &[]);
+        let payload = payload_from(&sources(Some(&hostile_tracker()), &[]));
         assert_eq!(
             payload_strings(&payload, "top_commands"),
             ["git", "other", "fallback:", "rake"]
@@ -1168,6 +1577,295 @@ mod tests {
             low_savings,
             ["rtk git status:20%", "rtk git:10%", "rtk rake:5%"]
         );
+    }
+
+    #[test]
+    fn engine_savings_keep_fixed_names_and_fold_the_rest() {
+        let tracker = tracking::Tracker::new_in_memory().expect("in-memory tracker");
+        seed_hostile_engine_rows(&tracker);
+        for (site, kind, name) in [
+            ("hook", "method", "cap".to_string()),
+            ("hook", "method", "cap".to_string()),
+            ("shadow", "pipeline", "rtk:default".to_string()),
+            ("hook", "pipeline-slice", slice("rtk:default", "shell")),
+            ("hook", "rule", "another private rule".to_string()),
+            ("hook", "recovery", "recall".to_string()),
+        ] {
+            tracker
+                .record_attribution(site, kind, &name, 1000, 300)
+                .expect("record attribution");
+        }
+        let stats = build_engine_stats(tracker.attribution_entries(30).expect("query"));
+        let rows: Vec<String> = stats
+            .as_array()
+            .expect("an array")
+            .iter()
+            .map(|row| {
+                format!(
+                    "{} {} [{}] names={} calls={} in={} out={}",
+                    row["site"].as_str().expect("site"),
+                    row["kind"].as_str().expect("kind"),
+                    row["name"].as_str().expect("name"),
+                    row["names"],
+                    row["calls"],
+                    row["tokens_in"],
+                    row["tokens_out"],
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "hook llm-spend [all] names=1 calls=1 in=100 out=40",
+                "hook method [cap] names=1 calls=2 in=2000 out=600",
+                "hook method [other] names=1 calls=1 in=100 out=40",
+                "hook pipeline [custom] names=1 calls=1 in=100 out=40",
+                "hook pipeline-slice [custom other] names=1 calls=1 in=100 out=40",
+                "hook pipeline-slice [rtk:default shell] names=1 calls=1 in=1000 out=300",
+                "hook recovery [other] names=1 calls=1 in=100 out=40",
+                "hook recovery [recall] names=1 calls=1 in=1000 out=300",
+                "hook rule [all] names=2 calls=2 in=1100 out=340",
+                "shadow pipeline [rtk:default] names=1 calls=1 in=1000 out=300",
+                "task task [all] names=1 calls=1 in=100 out=40",
+            ]
+        );
+    }
+
+    #[test]
+    fn meta_command_counters_stay_out_of_the_engine_stats() {
+        let tracker = tracking::Tracker::new_in_memory().expect("in-memory tracker");
+        tracker.record_meta_use("gain").expect("record meta use");
+        let stats = build_engine_stats(tracker.attribution_entries(30).expect("query"));
+        assert_eq!(stats, serde_json::json!([]));
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn every_name_the_engine_writes_is_public() {
+        use rtk_engine::block::{HOOK_SUBJECTS, PROXY_PARTS};
+        use rtk_engine::registry::{METHODS, names};
+        let methods = METHODS
+            .iter()
+            .map(|method| method.name())
+            .chain(names::RESERVED.iter().copied())
+            .chain([
+                names::CCR,
+                names::CACHE_ALIGN,
+                names::RETIRE_POINTER,
+                names::RTK_AWARENESS,
+                names::TERSE_OUTPUT,
+                names::ROUTE_TASKS,
+            ]);
+        for method in methods {
+            assert!(
+                fixed_name(&ENGINE_METHODS, method).is_some(),
+                "{method} is missing from ENGINE_METHODS"
+            );
+        }
+        for subject in HOOK_SUBJECTS.iter().chain(PROXY_PARTS) {
+            assert!(
+                fixed_name(&ENGINE_SUBJECTS, subject.as_str()).is_some(),
+                "{} is missing from ENGINE_SUBJECTS",
+                subject.as_str()
+            );
+        }
+        assert_eq!(rtk_engine::pipeline::BUILTIN_NAMES, BUILTIN_PIPELINES);
+        for code in [
+            rtk_engine::pipeline::Code::Load,
+            rtk_engine::pipeline::Code::E001,
+            rtk_engine::pipeline::Code::W025,
+        ] {
+            assert!(is_diagnostic_code(code.as_str()), "{}", code.as_str());
+        }
+    }
+
+    #[test]
+    fn pipeline_load_problems_are_reported_by_code() {
+        assert_eq!(build_pipeline_status(None), serde_json::Value::Null);
+        let status = serde_json::json!({
+            "fell_back": false,
+            "pipeline": "rtk:default",
+            "diagnostics": [
+                {"code": "W004", "message": "m"},
+                {"code": "W004", "message": "m"},
+                {"code": "E000", "message": "m"},
+            ],
+        });
+        assert_eq!(
+            build_pipeline_status(Some(&status)),
+            serde_json::json!({
+                "fell_back": false,
+                "pipeline": "rtk:default",
+                "codes": {"E000": 1, "W004": 2},
+            })
+        );
+        assert_eq!(
+            build_pipeline_status(Some(&hostile_status())),
+            serde_json::json!({
+                "fell_back": true,
+                "pipeline": "custom",
+                "codes": {"E003": 1},
+            })
+        );
+        assert_eq!(
+            build_pipeline_status(Some(&serde_json::json!("not an object"))),
+            serde_json::json!({"fell_back": false, "pipeline": null, "codes": {}})
+        );
+    }
+
+    #[test]
+    fn a_diagnostic_code_is_a_letter_and_three_digits() {
+        for code in ["E000", "E020", "W025"] {
+            assert!(is_diagnostic_code(code), "{code}");
+        }
+        for code in ["", "E00", "E0000", "X001", "e001", "E0a1", "Wé1"] {
+            assert!(!is_diagnostic_code(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn hook_decisions_always_carry_the_four_outcomes() {
+        assert_eq!(
+            build_hook_decisions(Vec::new()),
+            serde_json::json!({"allow": 0, "ask": 0, "deny": 0, "defer": 0})
+        );
+        assert_eq!(
+            build_hook_decisions(vec![("allow", 3), ("defer", 1), ("zzprivate", 9)]),
+            serde_json::json!({"allow": 3, "ask": 0, "deny": 0, "defer": 1})
+        );
+        for outcome in [
+            tracking::HookOutcome::Allow,
+            tracking::HookOutcome::Ask,
+            tracking::HookOutcome::Deny,
+            tracking::HookOutcome::Defer,
+        ] {
+            assert!(HOOK_DECISIONS.contains(&outcome.to_string().as_str()));
+        }
+    }
+
+    fn tool_usage(tool: &str, calls: i64) -> tracking::ToolUsage {
+        tracking::ToolUsage {
+            tool: tool.to_string(),
+            calls,
+            tokens_in: calls * 100,
+            tokens_out: calls * 10,
+            exec_ms: calls,
+        }
+    }
+
+    #[test]
+    fn command_stats_fold_private_and_extra_tools_into_other() {
+        let rows = vec![
+            tool_usage("git", 5),
+            tool_usage("acmectl", 4),
+            tool_usage("cargo", 3),
+            tool_usage("zzprivate.sh", 2),
+            tool_usage("make", 1),
+        ];
+        assert_eq!(
+            public_command_stats(rows, 3),
+            serde_json::json!([
+                {"tool": "other", "calls": 7, "tokens_in": 700, "tokens_out": 70, "exec_ms": 7},
+                {"tool": "git", "calls": 5, "tokens_in": 500, "tokens_out": 50, "exec_ms": 5},
+                {"tool": "cargo", "calls": 3, "tokens_in": 300, "tokens_out": 30, "exec_ms": 3},
+            ])
+        );
+        assert_eq!(public_command_stats(Vec::new(), 3), serde_json::json!([]));
+    }
+
+    #[test]
+    fn proxy_usage_is_grouped_by_provider_and_model_family() {
+        let usage = vec![
+            model_usage("anthropic", "claude-sonnet-4-5", 2),
+            model_usage("anthropic", "claude-SONNET-5-5", 3),
+            model_usage("acme-gateway", "zzprivate-model", 1),
+        ];
+        let stats = build_proxy_stats(&usage);
+        let rows = stats.as_array().expect("an array");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (&rows[0]["provider"], &rows[0]["family"]),
+            (
+                &serde_json::json!("anthropic"),
+                &serde_json::json!("sonnet")
+            )
+        );
+        assert_eq!(
+            (&rows[1]["provider"], &rows[1]["family"]),
+            (&serde_json::json!("other"), &serde_json::json!("other"))
+        );
+        for (name, _) in crate::llm_proxy::USAGE_COUNTERS {
+            assert_eq!(rows[0][name], serde_json::json!(5), "{name}");
+            assert_eq!(rows[1][name], serde_json::json!(1), "{name}");
+        }
+        assert_eq!(rows[0]["cost_usd"], serde_json::json!(0.51));
+        assert_eq!(rows[0]["cost_without_usd"], serde_json::json!(1.0));
+        assert_eq!(
+            rows[0].as_object().expect("an object").len(),
+            crate::llm_proxy::USAGE_COUNTERS.len() + 4
+        );
+        assert_eq!(build_proxy_stats(&[]), serde_json::json!([]));
+    }
+
+    #[test]
+    fn a_payload_without_any_data_keeps_its_shape() {
+        let payload = payload_from(&sources(None, &[]));
+        assert!(payload["agents"].is_array());
+        assert!(payload["is_ci"].is_boolean());
+        assert_eq!(payload["command_stats_30d"], serde_json::json!([]));
+        assert_eq!(
+            payload["hook_decisions_30d"],
+            serde_json::json!({"allow": 0, "ask": 0, "deny": 0, "defer": 0})
+        );
+        assert_eq!(payload["engine_30d"], serde_json::json!([]));
+        assert_eq!(payload["pipeline_status"], serde_json::Value::Null);
+        assert_eq!(payload["proxy_30d"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn the_payload_reports_what_the_tracker_holds() {
+        let tracker = hostile_tracker();
+        seed_hostile_engine_rows(&tracker);
+        let payload = payload_from(&sources(Some(&tracker), &[]));
+        assert_eq!(payload["hook_decisions_30d"]["allow"], serde_json::json!(1));
+        let tools: Vec<&str> = payload["command_stats_30d"]
+            .as_array()
+            .expect("an array")
+            .iter()
+            .map(|row| row["tool"].as_str().expect("a tool"))
+            .collect();
+        assert_eq!(tools, ["git", "other", "fallback:", "rake"]);
+        assert!(
+            !payload["engine_30d"]
+                .as_array()
+                .expect("an array")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_ci_run_is_flagged() {
+        use crate::core::user_env::with_vars;
+        assert!(with_vars(&[("CI", Some("true"))], is_ci));
+        assert!(!with_vars(&[("CI", None)], is_ci));
+    }
+
+    #[test]
+    fn every_installed_agent_is_listed() {
+        in_isolated_home(|home| {
+            assert_eq!(detect_agents(), Vec::<&str>::new());
+            write_under(
+                home,
+                ".claude/settings.json",
+                r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook claude"}]}]}}"#,
+            );
+            write_under(
+                home,
+                ".gemini/settings.json",
+                r#"{"hooks":{"BeforeTool":[{"matcher":"run_shell_command","hooks":[{"type":"command","command":"rtk hook gemini"}]}]}}"#,
+            );
+            assert_eq!(detect_agents(), ["claude", "gemini"]);
+        });
     }
 
     #[test]
