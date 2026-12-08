@@ -4121,11 +4121,85 @@ const BRANCH_LIST_MODES: &[Flag] = &[
 /// `git branch --show-current`, which prints one name rather than a list.
 const SHOW_CURRENT: Flag = Flag::long("show-current");
 
-/// `git branch`'s grammar: its value-taking flags, which are all actions or list modes, and the
-/// booleans RTK checks for.
+/// `git branch -f/--force`: a boolean that overrides a creation or move check.
+const BRANCH_FORCE: Flag = Flag::pair("f", "force");
+
+/// The rest of `git branch`'s options: output shape, tracking and sorting. The grammar declares
+/// every long spelling, `--no-` forms included, because [`Abbreviation::UniquePrefix`] resolves
+/// a prefix against the whole set; a spelling left out here would make a prefix look
+/// unambiguous where git finds two candidates.
+///
+/// `--set-upstream` and `--no-set-upstream` are the one deliberate omission: git keeps those
+/// spellings only to report that they are no longer supported, so they never run and no prefix
+/// can select them.
+///
+/// [`Abbreviation::UniquePrefix`]: arg_tokenizer::Abbreviation::UniquePrefix
+const BRANCH_OPTIONS: &[Flag] = &[
+    Flag::pair("v", "verbose"),
+    Flag::pair("q", "quiet"),
+    // `--track[=(direct|inherit)]`: the value is optional and attached, so a following branch
+    // name stays a positional start point.
+    Flag::pair("t", "track").takes(ValueSpec::attached_only()),
+    Flag::long("color").takes(ValueSpec::attached_only()),
+    Flag::long("abbrev").takes(ValueSpec::attached_only()),
+    Flag::long("column").takes(ValueSpec::attached_only()),
+    Flag::pair("i", "ignore-case"),
+    Flag::long("omit-empty"),
+    Flag::long("create-reflog"),
+    Flag::long("recurse-submodules"),
+    SHOW_CURRENT,
+    BRANCH_FORCE,
+];
+
+/// git's `--no-` spelling of the options above, plus the negations of the action, list and
+/// format flags. git's parser gives every long option a `--no-` form unless it opts out;
+/// `--all` and `--remotes` are the two that do. All of these take no value, and they are kept
+/// out of [`BRANCH_ACTIONS`]/[`BRANCH_LIST_MODES`] so a negation is not mistaken for the action
+/// itself. `--no-contains`/`--no-merged` are separate value-taking options in the list table.
+const BRANCH_NEGATIONS: &[Flag] = &[
+    Flag::long("no-verbose"),
+    Flag::long("no-quiet"),
+    Flag::long("no-track"),
+    Flag::long("no-set-upstream-to"),
+    Flag::long("no-unset-upstream"),
+    Flag::long("no-color"),
+    Flag::long("no-abbrev"),
+    Flag::long("no-column"),
+    Flag::long("no-ignore-case"),
+    Flag::long("no-omit-empty"),
+    Flag::long("no-create-reflog"),
+    Flag::long("no-recurse-submodules"),
+    Flag::long("no-show-current"),
+    Flag::long("no-force"),
+    Flag::long("no-delete"),
+    Flag::long("no-move"),
+    Flag::long("no-copy"),
+    Flag::long("no-list"),
+    Flag::long("no-edit-description"),
+    Flag::long("no-sort"),
+    Flag::long("no-points-at"),
+    Flag::long("no-format"),
+];
+
+/// `git branch` reads options with `getopt_long`, so a long option may be abbreviated to any
+/// prefix that names exactly one (`--form` is `--format`; `--for` is ambiguous with `--force`).
+/// Only `branch` opts into abbreviation here: every other git grammar needs the same complete
+/// long-option pass before it can.
+const BRANCH_DIALECT: Dialect = Dialect {
+    abbreviation: arg_tokenizer::Abbreviation::UniquePrefix,
+    ..Dialect::Posix
+};
+
+/// `git branch`'s grammar: its value-taking flags, which are actions or list modes, the
+/// booleans RTK checks for, and the rest of git's long-option surface.
 const BRANCH_GRAMMAR: Grammar = Grammar::new(
-    Dialect::Posix,
-    &[BRANCH_ACTIONS, BRANCH_LIST_MODES, &[SHOW_CURRENT]],
+    BRANCH_DIALECT,
+    &[
+        BRANCH_ACTIONS,
+        BRANCH_LIST_MODES,
+        BRANCH_OPTIONS,
+        BRANCH_NEGATIONS,
+    ],
 );
 
 fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i32> {
@@ -5130,6 +5204,41 @@ mod tests {
             tokens[1].linked.is_some(),
             "origin/main must be linked as -u's value, not a free-standing positional"
         );
+    }
+
+    #[test]
+    fn test_branch_abbreviated_long_options_resolve_like_git() {
+        let has_format = |args: &[&str]| {
+            let args = owned(args);
+            let tokens = arg_tokenizer::tokenize_grammar(&args, &BRANCH_GRAMMAR);
+            tokens.iter().any(|t| t.is(&BRANCH_FORMAT))
+        };
+        // `--form` and `--forma` name only --format, so git (and RTK) must read them as it.
+        for args in [
+            &["--form=%(refname:short)"][..],
+            &["--forma", "%(refname:short)"],
+        ] {
+            assert!(has_format(args), "{args:?} must be read as --format");
+        }
+        // `--for` is ambiguous with --force, so git rejects it; it must not become --format.
+        assert!(!has_format(&["--for=%(refname:short)"]));
+    }
+
+    #[test]
+    fn test_branch_long_prefixes_are_ambiguous_only_where_git_says_so() {
+        let resolved = |args: &[&str]| {
+            let args = owned(args);
+            let tokens = arg_tokenizer::tokenize_grammar(&args, &BRANCH_GRAMMAR);
+            tokens.iter().filter(|t| t.flag().is_some()).count()
+        };
+        // Three `--no-s...` flags: set-upstream-to, show-current and sort.
+        assert_eq!(resolved(&["--no-s"]), 0, "--no-s is ambiguous to git");
+        // Two `--col...` flags: color and column.
+        assert_eq!(resolved(&["--col=always"]), 0, "--col is ambiguous to git");
+        // Each of these names exactly one declared flag.
+        for args in [&["--verb"][..], &["--no-sho"], &["--abbrev=7"]] {
+            assert_eq!(resolved(args), 1, "{args:?} names one flag");
+        }
     }
 
     #[test]
@@ -9867,25 +9976,62 @@ To https://github.com/foo/bar.git
                     ],
                     Some(ValueSpec::value()),
                 ),
+                (
+                    TokenKind::Long,
+                    &["abbrev", "color", "column", "track"],
+                    Some(ValueSpec::attached_only()),
+                ),
                 (TokenKind::Short, &["u"], Some(ValueSpec::value())),
+                (TokenKind::Short, &["t"], Some(ValueSpec::attached_only())),
                 (
                     TokenKind::Long,
                     &[
                         "all",
                         "copy",
+                        "create-reflog",
                         "delete",
                         "edit-description",
+                        "force",
+                        "ignore-case",
                         "list",
                         "move",
+                        "no-abbrev",
+                        "no-color",
+                        "no-column",
+                        "no-copy",
+                        "no-create-reflog",
+                        "no-delete",
+                        "no-edit-description",
+                        "no-force",
+                        "no-format",
+                        "no-ignore-case",
+                        "no-list",
+                        "no-move",
+                        "no-omit-empty",
+                        "no-points-at",
+                        "no-quiet",
+                        "no-recurse-submodules",
+                        "no-set-upstream-to",
+                        "no-show-current",
+                        "no-sort",
+                        "no-track",
+                        "no-unset-upstream",
+                        "no-verbose",
+                        "omit-empty",
+                        "quiet",
+                        "recurse-submodules",
                         "remotes",
                         "show-current",
                         "unset-upstream",
+                        "verbose",
                     ],
                     None,
                 ),
                 (
                     TokenKind::Short,
-                    &["a", "C", "c", "D", "d", "l", "M", "m", "r"],
+                    &[
+                        "a", "C", "c", "D", "d", "f", "i", "l", "M", "m", "q", "r", "v",
+                    ],
                     None,
                 ),
             ],
