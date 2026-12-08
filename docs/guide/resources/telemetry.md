@@ -69,6 +69,8 @@ Every name RTK sends comes from a fixed list of public tools and subcommands bui
 
 The same rule covers every other name in the payload: compression methods, pipelines, providers and model families are sent only when they match a name built into RTK.
 
+A field whose data RTK could not read that day is sent as `null`, never as zero.
+
 ### Ecosystem distribution
 
 | Field | Example | Description |
@@ -121,9 +123,9 @@ The same rule covers every other name in the payload: compression methods, pipel
 | Field | Example | Description |
 |-------|---------|-------------|
 | `agents` | `["claude", "gemini"]` | Every AI agent with an RTK hook installed (same names as `hook_type`) |
-| `is_ci` | `false` | Whether the `CI` environment variable is set |
+| `is_ci` | `false` | Whether the `CI` environment variable is set (empty, `0` and `false` count as not set) |
 | `hook_decisions_30d` | `{"allow":100,"ask":2,"deny":0,"defer":5}` | Last 30 days: how often the Claude Code hook rewrote a command (`allow`, `ask`) or left it alone (`deny`, `defer`). Counts only, no command |
-| `hook_defers_30d` | `{"no_rewrite":4,"unattestable":1,"already_rtk":0}` | Why the hook left a command alone: RTK has no rewrite for it, it uses a shell construct RTK does not rewrite, or it already runs through RTK. Counts only |
+| `hook_defers_30d` | `{"no_rewrite":4,"unattestable":1,"already_rtk":0}` | Why the hook left a command alone: RTK has no rewrite for it, it uses a shell construct RTK does not rewrite, or it already runs through RTK. Counted over the 5,000 most recent of these commands. Counts only |
 | `hook_unrewritten_top` | `["htop:3", "other:1"]` | The programs RTK had no rewrite for, with their counts (max 10). See [Tool names](#tool-names) |
 
 ### Engine and pipelines
@@ -131,7 +133,7 @@ The same rule covers every other name in the payload: compression methods, pipel
 | Field | Example | Description |
 |-------|---------|-------------|
 | `engine_30d` | `[{"site":"hook","kind":"method","name":"cap","names":1,"calls":50,"tokens_in":90000,"tokens_out":30000}]` | Last 30 days: calls and estimated tokens before and after, per built-in compression method, per built-in pipeline and per kind of tool output (`shell`, `read`, ...). A pipeline you wrote is reported as `custom`. Rules and tasks are summed under `all`; `names` says how many distinct ones were folded into the row. `worker-spend` rows hold the tokens used by the models RTK delegated a task to |
-| `pipeline_status` | `{"fell_back":false,"pipeline":"rtk:default","codes":{"W004":1}}` | Only when the last pipeline load reported a problem: the diagnostic codes and how often each occurred. The messages, which can name a file, are not sent |
+| `pipeline_status` | `{"fell_back":false,"pipeline":"rtk:default","codes":{"W004":1}}` | Only when a pipeline load in the last 30 days reported a problem: the diagnostic codes and how often each occurred. The messages, which can name a file, are not sent |
 
 ### LLM proxy
 
@@ -139,7 +141,7 @@ Sent only if you run `rtk llm-proxy`.
 
 | Field | Example | Description |
 |-------|---------|-------------|
-| `proxy_30d` | `[{"provider":"anthropic","family":"sonnet","requests":200,"tokens_in":900000,"tokens_saved":40000,"cost_usd":3.2,"cost_without_usd":3.4}]` | Last 30 days, per provider and model family: requests (total, failed, trimmed, routed), tokens in, out and saved, cache tokens, tokens saved per mechanism, recall calls, total latency, the time RTK's own processing added (`pipeline_ms`), and the estimated cost with and without RTK. The model name is reduced to a family from a fixed list (`opus`, `sonnet`, `haiku`, `fable`, `mythos`, `gpt`, `gemini`, `other`) |
+| `proxy_30d` | `[{"provider":"anthropic","family":"sonnet","requests":200,"tokens_in":900000,"tokens_saved":40000,"cost_usd":3.2,"cost_without_usd":3.4}]` | Last 30 days, per provider and model family: requests (total, failed, trimmed, routed), tokens in, out and saved, cache tokens, tokens saved per mechanism, recall calls, total latency, the time RTK's own processing added (`pipeline_us`, in microseconds, over the `pipeline_timed_requests` requests that were timed), and the estimated cost with and without RTK. The model name is reduced to a family from a fixed list (`opus`, `sonnet`, `haiku`, `fable`, `mythos`, `gpt`, `gemini`, `other`) |
 
 RTK reads these numbers from the proxy's local database, read-only. The proxy itself sends nothing.
 
