@@ -260,10 +260,10 @@ fn build_engine_stats(entries: Vec<tracking::AttributionEntry>) -> serde_json::V
             continue;
         };
         let row = rows.entry((site, kind, name)).or_default();
-        row[0] += 1;
-        row[1] += entry.calls;
-        row[2] += entry.tokens_in;
-        row[3] += entry.tokens_out;
+        let counts = [1, entry.calls, entry.tokens_in, entry.tokens_out];
+        for (sum, count) in row.iter_mut().zip(counts) {
+            *sum = sum.saturating_add(count);
+        }
     }
     rows.into_iter()
         .map(
@@ -314,7 +314,7 @@ fn build_hook_decisions(counts: Vec<(&'static str, i64)>) -> serde_json::Value {
     let mut decisions: BTreeMap<&str, i64> = HOOK_DECISIONS.iter().map(|name| (*name, 0)).collect();
     for (decision, count) in counts {
         if let Some(total) = decisions.get_mut(decision) {
-            *total += count;
+            *total = total.saturating_add(count);
         }
     }
     serde_json::json!(decisions)
@@ -359,13 +359,17 @@ fn unrewritten_programs(commands: &[String]) -> Vec<(String, i64)> {
         .collect()
 }
 
+fn saturating_sum(counts: impl Iterator<Item = i64>) -> i64 {
+    counts.fold(0, i64::saturating_add)
+}
+
 fn build_parse_failures(rows: Vec<(String, bool, i64)>) -> serde_json::Value {
-    let total: i64 = rows.iter().map(|(_, _, count)| count).sum();
-    let recovered: i64 = rows
-        .iter()
-        .filter(|(_, succeeded, _)| *succeeded)
-        .map(|(_, _, count)| count)
-        .sum();
+    let total = saturating_sum(rows.iter().map(|(_, _, count)| *count));
+    let recovered = saturating_sum(
+        rows.iter()
+            .filter(|(_, succeeded, _)| *succeeded)
+            .map(|(_, _, count)| *count),
+    );
     let programs = rows
         .iter()
         .filter_map(|(cmd, _, count)| {
@@ -390,7 +394,7 @@ fn add_counts(
 ) {
     let total = tools.entry(name).or_default();
     for (sum, count) in total.iter_mut().zip(counts) {
-        *sum += count;
+        *sum = sum.saturating_add(count);
     }
 }
 
@@ -447,7 +451,7 @@ fn build_proxy_stats(usage: &[crate::llm_proxy::ModelUsage]) -> serde_json::Valu
             .entry((provider, model_family(&model.model)))
             .or_insert_with(|| (vec![0; counters.len()], 0.0, 0.0));
         for (sum, count) in row.0.iter_mut().zip(&model.counters) {
-            *sum += count;
+            *sum = sum.saturating_add(*count);
         }
         row.1 += model.cost_usd;
         row.2 += model.cost_without_usd;
@@ -478,54 +482,90 @@ fn detect_agents() -> Vec<&'static str> {
 }
 
 fn is_ci() -> bool {
-    crate::core::user_env::var_os("CI").is_some()
+    crate::core::user_env::var("CI").is_some_and(|value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false"
+        )
+    })
 }
 
 fn window_start() -> chrono::DateTime<chrono::Utc> {
     chrono::Utc::now() - chrono::Duration::days(WINDOW_DAYS as i64)
 }
 
+fn or_null(value: Option<serde_json::Value>) -> serde_json::Value {
+    value.unwrap_or(serde_json::Value::Null)
+}
+
+fn read_or_null<T>(
+    tracker: Option<&tracking::Tracker>,
+    read: impl FnOnce(&tracking::Tracker) -> anyhow::Result<T>,
+    build: impl FnOnce(T) -> serde_json::Value,
+) -> serde_json::Value {
+    or_null(tracker.and_then(|t| read(t).ok()).map(build))
+}
+
 fn usage_fields(sources: &Sources) -> serde_json::Map<String, serde_json::Value> {
     let since = window_start();
     let tracker = sources.tracker;
-    let command_stats = tracker
-        .and_then(|t| t.tool_usage_since(since).ok())
-        .unwrap_or_default();
-    let hook_decisions = tracker
-        .and_then(|t| t.hook_decision_counts(since).ok())
-        .unwrap_or_default();
-    let engine = tracker
-        .and_then(|t| t.attribution_entries(WINDOW_DAYS).ok())
-        .unwrap_or_default();
-    let deferred = tracker
-        .and_then(|t| t.deferred_hook_commands(since, DEFER_SCAN_LIMIT).ok())
-        .unwrap_or_default();
-    let parse_failures = tracker
-        .and_then(|t| t.parse_failure_commands(since).ok())
-        .unwrap_or_default();
+    let deferred = tracker.and_then(|t| t.deferred_hook_commands(since, DEFER_SCAN_LIMIT).ok());
     let fields = [
-        ("hook_defers_30d", build_hook_defers(&deferred)),
+        (
+            "hook_defers_30d",
+            or_null(deferred.as_deref().map(build_hook_defers)),
+        ),
         (
             "hook_unrewritten_top",
-            serde_json::json!(public_passthrough(
-                unrewritten_programs(&deferred),
-                UNREWRITTEN_LIMIT
-            )),
+            or_null(deferred.as_deref().map(|commands| {
+                serde_json::json!(public_passthrough(
+                    unrewritten_programs(commands),
+                    UNREWRITTEN_LIMIT
+                ))
+            })),
         ),
-        ("parse_failures_30d", build_parse_failures(parse_failures)),
+        (
+            "parse_failures_30d",
+            read_or_null(
+                tracker,
+                |t| t.parse_failure_commands(since),
+                build_parse_failures,
+            ),
+        ),
         ("agents", serde_json::json!(detect_agents())),
         ("is_ci", serde_json::json!(is_ci())),
         (
             "command_stats_30d",
-            public_command_stats(command_stats, COMMAND_STATS_LIMIT),
+            read_or_null(
+                tracker,
+                |t| t.tool_usage_since(since),
+                |rows| public_command_stats(rows, COMMAND_STATS_LIMIT),
+            ),
         ),
-        ("hook_decisions_30d", build_hook_decisions(hook_decisions)),
-        ("engine_30d", build_engine_stats(engine)),
+        (
+            "hook_decisions_30d",
+            read_or_null(
+                tracker,
+                |t| t.hook_decision_counts(since),
+                build_hook_decisions,
+            ),
+        ),
+        (
+            "engine_30d",
+            read_or_null(
+                tracker,
+                |t| t.attribution_entries(WINDOW_DAYS),
+                build_engine_stats,
+            ),
+        ),
         (
             "pipeline_status",
             build_pipeline_status(sources.pipeline_status.as_ref()),
         ),
-        ("proxy_30d", build_proxy_stats(&sources.proxy)),
+        (
+            "proxy_30d",
+            or_null(sources.proxy.as_deref().map(build_proxy_stats)),
+        ),
     ];
     fields
         .into_iter()
@@ -632,7 +672,7 @@ struct Sources<'a> {
     tracker: Option<&'a tracking::Tracker>,
     recall: &'a [crate::core::retriever::RecallStat],
     pipeline_status: Option<serde_json::Value>,
-    proxy: Vec<crate::llm_proxy::ModelUsage>,
+    proxy: Option<Vec<crate::llm_proxy::ModelUsage>>,
 }
 
 fn build_payload() -> serde_json::Value {
@@ -641,8 +681,10 @@ fn build_payload() -> serde_json::Value {
     payload_from(&Sources {
         tracker: tracker.as_ref(),
         recall: &recall,
-        pipeline_status: crate::core::pipeline_config::read_status(),
-        proxy: crate::llm_proxy::usage_by_model_since(window_start()).unwrap_or_default(),
+        pipeline_status: crate::core::pipeline_config::read_status_written_since(
+            window_start().into(),
+        ),
+        proxy: crate::llm_proxy::usage_by_model_since(window_start()),
     })
 }
 
@@ -1554,7 +1596,7 @@ mod tests {
             tracker,
             recall,
             pipeline_status: None,
-            proxy: Vec::new(),
+            proxy: None,
         }
     }
 
@@ -1656,10 +1698,10 @@ mod tests {
             tracker: Some(&tracker),
             recall: &recall,
             pipeline_status: Some(hostile_status()),
-            proxy: vec![
+            proxy: Some(vec![
                 model_usage("acme-gateway", "zzprivate-sonnet-ft", 3),
                 model_usage("anthropic", "alice/s3cr3t-deployment", 2),
-            ],
+            ]),
         })
         .to_string()
         .to_lowercase();
@@ -1917,10 +1959,33 @@ mod tests {
     }
 
     #[test]
-    fn a_payload_without_any_data_keeps_its_shape() {
+    fn a_source_that_cannot_be_read_is_reported_as_null() {
         let payload = payload_from(&sources(None, &[]));
         assert!(payload["agents"].is_array());
         assert!(payload["is_ci"].is_boolean());
+        for field in [
+            "command_stats_30d",
+            "hook_decisions_30d",
+            "engine_30d",
+            "pipeline_status",
+            "proxy_30d",
+            "hook_defers_30d",
+            "hook_unrewritten_top",
+            "parse_failures_30d",
+        ] {
+            assert_eq!(payload[field], serde_json::Value::Null, "{field}");
+        }
+    }
+
+    #[test]
+    fn a_source_that_holds_nothing_is_reported_as_zero() {
+        let tracker = tracking::Tracker::new_in_memory().expect("in-memory tracker");
+        let payload = payload_from(&Sources {
+            tracker: Some(&tracker),
+            recall: &[],
+            pipeline_status: None,
+            proxy: Some(Vec::new()),
+        });
         assert_eq!(payload["command_stats_30d"], serde_json::json!([]));
         assert_eq!(
             payload["hook_decisions_30d"],
@@ -2036,8 +2101,12 @@ mod tests {
     #[test]
     fn a_ci_run_is_flagged() {
         use crate::core::user_env::with_vars;
-        assert!(with_vars(&[("CI", Some("true"))], is_ci));
-        assert!(!with_vars(&[("CI", None)], is_ci));
+        for set in ["true", "1", "woodpecker"] {
+            assert!(with_vars(&[("CI", Some(set))], is_ci), "{set}");
+        }
+        for unset in [None, Some(""), Some("false"), Some("False"), Some("0")] {
+            assert!(!with_vars(&[("CI", unset)], is_ci), "{unset:?}");
+        }
     }
 
     #[test]

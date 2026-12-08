@@ -885,6 +885,21 @@ pub fn read_status() -> Option<serde_json::Value> {
     serde_json::from_str(&text).ok()
 }
 
+pub fn read_status_written_since(since: std::time::SystemTime) -> Option<serde_json::Value> {
+    status_written_since_at(&status_path()?, since)
+}
+
+fn status_written_since_at(
+    path: &std::path::Path,
+    since: std::time::SystemTime,
+) -> Option<serde_json::Value> {
+    let written = std::fs::metadata(path).ok()?.modified().ok()?;
+    if written < since {
+        return None;
+    }
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
 /// Summary printed by `rtk trust` before asking to trust a project pipeline
 /// file: rules, control actions, and every directive's text verbatim.
 pub fn trust_summary(content: &str) -> Result<Vec<String>, String> {
@@ -979,6 +994,24 @@ pub fn trust_summary(content: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_status_written_before_the_window_is_not_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pipeline-status.json");
+        std::fs::write(&path, r#"{"fell_back":true}"#).expect("write");
+        let hour = std::time::Duration::from_secs(3600);
+        let now = std::time::SystemTime::now();
+        assert_eq!(
+            status_written_since_at(&path, now - hour),
+            Some(serde_json::json!({"fell_back": true}))
+        );
+        assert_eq!(status_written_since_at(&path, now + hour), None);
+        assert_eq!(
+            status_written_since_at(&dir.path().join("absent.json"), now - hour),
+            None
+        );
+    }
 
     fn user_files(files: &[(&str, &str)]) -> (tempfile::TempDir, Vec<(Scope, PathBuf)>) {
         let dir = tempfile::tempdir().expect("tempdir");

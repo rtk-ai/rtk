@@ -390,9 +390,10 @@ fn read_gain_summary_at(db: &std::path::Path) -> Option<ProxyGainSummary> {
     Some(s)
 }
 
-const PIPELINE_MS: &str = "pipeline_ms";
+const PIPELINE_US: &str = "pipeline_us";
+const PIPELINE_TIMED_REQUESTS: &str = "pipeline_timed_requests";
 
-pub const USAGE_COUNTERS: [(&str, &str); 17] = [
+pub const USAGE_COUNTERS: [(&str, &str); 18] = [
     ("requests", "COUNT(*)"),
     (
         "failed_requests",
@@ -418,14 +419,15 @@ pub const USAGE_COUNTERS: [(&str, &str); 17] = [
     ("saved_normalize", "SUM(saved_normalize)"),
     ("saved_engine_methods", "SUM(saved_engine_methods)"),
     ("latency_ms", "SUM(latency_ms)"),
-    (PIPELINE_MS, "SUM(pipeline_ms)"),
+    (PIPELINE_US, "SUM(pipeline_us)"),
+    (PIPELINE_TIMED_REQUESTS, "COUNT(pipeline_us)"),
 ];
 
-fn usage_by_model_sql(with_pipeline_ms: bool) -> String {
+fn usage_by_model_sql(with_pipeline_time: bool) -> String {
     let counters = USAGE_COUNTERS
         .iter()
         .map(|(name, sql)| match *name {
-            PIPELINE_MS if !with_pipeline_ms => "0".to_string(),
+            PIPELINE_US | PIPELINE_TIMED_REQUESTS if !with_pipeline_time => "0".to_string(),
             _ => format!("COALESCE({sql}, 0)"),
         })
         .collect::<Vec<_>>()
@@ -1332,7 +1334,7 @@ mod tests {
         routed_from TEXT,
         cost_without REAL NOT NULL DEFAULT 0,
         saved_engine_methods INTEGER NOT NULL DEFAULT 0,
-        pipeline_ms INTEGER NOT NULL DEFAULT 0
+        pipeline_us INTEGER
     );";
 
     fn counter(usage: &ModelUsage, name: &str) -> i64 {
@@ -1352,11 +1354,11 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO usage_records
                 (ts, provider, model, tokens_in, tokens_out, tokens_saved, cost_usd, cost_without,
-                 status, latency_ms, saved_ccr, routed_from, pipeline_ms)
+                 status, latency_ms, saved_ccr, routed_from, pipeline_us)
              VALUES
-                ('2026-06-01T10:00:00Z', 'anthropic', 'claude-sonnet-4-5', 100, 50, 30, 0.5, 0.75, 200, 40, 30, NULL, 3),
-                ('2026-06-02T10:00:00Z', 'anthropic', 'claude-sonnet-4-5', 200, 80, 0, 0.25, 0.25, 429, 60, 0, 'claude-opus-4-5', 4),
-                ('2026-06-02T11:00:00Z', 'anthropic', 'claude-haiku-4-5', 10, 5, 2, 0.01, 0.02, 200, 5, 2, NULL, 1),
+                ('2026-06-01T10:00:00Z', 'anthropic', 'claude-sonnet-4-5', 100, 50, 30, 0.5, 0.75, 200, 40, 30, NULL, NULL),
+                ('2026-06-02T10:00:00Z', 'anthropic', 'claude-sonnet-4-5', 200, 80, 0, 0.25, 0.25, 429, 60, 0, 'claude-opus-4-5', 4200),
+                ('2026-06-02T11:00:00Z', 'anthropic', 'claude-haiku-4-5', 10, 5, 2, 0.01, 0.02, 200, 5, 2, NULL, 0),
                 ('2025-01-01T00:00:00Z', 'anthropic', 'claude-haiku-4-5', 900, 900, 900, 9.0, 9.0, 200, 9, 9, NULL, 9);",
         )
         .expect("seed db");
@@ -1383,12 +1385,21 @@ mod tests {
             ("tokens_saved", 30),
             ("saved_ccr", 30),
             ("latency_ms", 100),
-            ("pipeline_ms", 7),
+            ("pipeline_us", 4200),
+            ("pipeline_timed_requests", 1),
         ] {
             assert_eq!(counter(sonnet, name), expected, "{name}");
         }
         assert_eq!((sonnet.cost_usd, sonnet.cost_without_usd), (0.75, 1.0));
-        assert_eq!(counter(&usage[0], "tokens_in"), 10);
+        let haiku = &usage[0];
+        assert_eq!(counter(haiku, "tokens_in"), 10);
+        assert_eq!(
+            (
+                counter(haiku, "pipeline_us"),
+                counter(haiku, "pipeline_timed_requests")
+            ),
+            (0, 1)
+        );
     }
 
     #[test]
@@ -1412,7 +1423,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("rtk-proxy.db");
         let conn = rusqlite::Connection::open(&db_path).expect("open db");
-        let older = USAGE_SCHEMA.replace(",\n        pipeline_ms INTEGER NOT NULL DEFAULT 0", "");
+        let older = USAGE_SCHEMA.replace(",\n        pipeline_us INTEGER", "");
         assert_ne!(older, USAGE_SCHEMA);
         conn.execute_batch(&older).expect("create the older schema");
         conn.execute_batch(
@@ -1427,7 +1438,8 @@ mod tests {
             .with_timezone(&chrono::Utc);
         let usage = usage_by_model_since_at(&db_path, since).expect("usage");
         assert_eq!(counter(&usage[0], "tokens_in"), 100);
-        assert_eq!(counter(&usage[0], "pipeline_ms"), 0);
+        assert_eq!(counter(&usage[0], "pipeline_us"), 0);
+        assert_eq!(counter(&usage[0], "pipeline_timed_requests"), 0);
     }
 
     #[test]
