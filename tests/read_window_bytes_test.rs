@@ -204,6 +204,43 @@ fn read_line_numbers_align_multi_digit_widths_with_a_tab() {
     );
 }
 
+#[test]
+fn python_without_a_py_extension_takes_the_python_rules() {
+    // Under the generic rules the `/*` in the string opens a block comment and
+    // the `# c` comment is kept.
+    let script =
+        "#!/usr/bin/env python3\nimport glob\nfiles = glob.glob(\"src/**/*.py\")\n# c\nx = 1\n";
+    let stub = "\"\"\"doc\"\"\"\n# c\nx = 1\n";
+    let dir = tempfile::tempdir().expect("create test directory");
+    let read_file = |name: &str, content: &str| {
+        let file = dir.path().join(name);
+        fs::write(&file, content).expect("write source file");
+        let output = common::rtk_command()
+            .arg("read")
+            .arg(&file)
+            .args(["--level", "minimal"])
+            .output()
+            .expect("run rtk read");
+        assert!(output.status.success(), "{name}: {:?}", output.stderr);
+        String::from_utf8(output.stdout).expect("UTF-8 output")
+    };
+
+    let as_py = read_file("script.py", script);
+    assert!(as_py.contains("files = glob.glob"), "{as_py}");
+    assert!(!as_py.contains("# c"), "{as_py}");
+    let from_stdin = read_stdin(script.as_bytes(), &["--level", "minimal"]);
+    assert!(from_stdin.status.success(), "{:?}", from_stdin.stderr);
+    assert_eq!(String::from_utf8_lossy(&from_stdin.stdout), as_py, "stdin");
+    assert_eq!(read_file("script", script), as_py, "extensionless script");
+
+    assert_eq!(
+        read_file("stub.pyi", stub),
+        read_file("stub.py", stub),
+        "stub"
+    );
+    assert!(!read_file("stub.pyi", stub).contains("# c"));
+}
+
 #[cfg(unix)]
 #[test]
 fn rewritten_head_spellings_match_native_on_non_utf8_files() {
