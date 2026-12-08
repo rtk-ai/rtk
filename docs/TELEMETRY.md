@@ -62,6 +62,7 @@ This data directly drives our roadmap. For example, if telemetry shows that 40% 
 |-------|---------|---------|
 | `passthrough_top` | `["make:15", "other:8"]` | Top 5 programs with 0% savings — these need filters. Same public list; any other program is counted together as `other` |
 | `parse_failures_24h` | `3` | Filter fragility — high count means filters are breaking |
+| `parse_failures_30d` | `{"total":3,"recovered":3,"top":["pnpm:3"]}` | 30-day rows of `parse_failures`: how many, how many still ran through the fallback, and for which tools (max 5, public list) — which parser breaks most |
 | `low_savings_commands` | `["rtk docker ps:25%"]` | Commands with weighted savings rate <30%, net-negative ones included — filters to improve. Rate is `SUM(saved)/SUM(input)` over every call of the command, the same figure as the `rtk gain` By Command table, so high-volume calls are not diluted by passthrough calls. Exact 0% is left to `passthrough_top`. A command whose tool is not on the public list is left out, and a subcommand that is not on it is dropped. |
 | `avg_savings_per_command` | `68.5` | Unweighted average across distinct command names (each filter counts once regardless of invocation volume). Each command's individual rate is weighted by volume before the outer average; commands that never had any input are skipped. |
 | `recall_mode` | `sqlite` | Which recovery mode is active (`sqlite`/`tee`/`disabled`) |
@@ -121,19 +122,21 @@ This data directly drives our roadmap. For example, if telemetry shows that 40% 
 | `agents` | `["claude", "gemini"]` | Every agent with an RTK hook installed — multi-agent setups, which `hook_type` cannot show |
 | `is_ci` | `false` | Whether `CI` is set — separates automated runs from people |
 | `hook_decisions_30d` | `{"allow":100,"ask":2,"deny":0,"defer":5}` | 30-day count per `HookOutcome` — how often the Claude Code hook rewrites and how often it has to leave a command alone |
+| `hook_defers_30d` | `{"no_rewrite":4,"unattestable":1,"already_rtk":0}` | Why a command was deferred — missing filters versus shell constructs the lexer cannot attest. Worked out at ping time from the newest 5000 deferred rows of `hook_decisions`; nothing is written on the hook path |
+| `hook_unrewritten_top` | `["htop:3", "other:1"]` | The programs behind `no_rewrite`, max 10 — which filters to write next. Public list only; the rest is `other` |
 
 ### Engine and pipelines
 
 | Field | Example | Purpose |
 |-------|---------|---------|
-| `engine_30d` | `[{"site":"hook","kind":"method","name":"cap","names":1,"calls":50,"tokens_in":90000,"tokens_out":30000}]` | 30-day rows of `engine_attribution` per site (`hook`/`shadow`/`task`) and kind — which method, built-in pipeline and tool-output slice saves what. Names are kept only from `ENGINE_METHODS`, `BUILTIN_PIPELINES` and `ENGINE_SUBJECTS`; a user pipeline is `custom`, and `rule`, `task` and `llm-spend` rows are summed under `all` with `names` as the distinct count |
+| `engine_30d` | `[{"site":"hook","kind":"method","name":"cap","names":1,"calls":50,"tokens_in":90000,"tokens_out":30000}]` | 30-day rows of `engine_attribution` per site (`hook`/`shadow`/`task`) and kind — which method, built-in pipeline and tool-output slice saves what. Names are kept only from `ENGINE_METHODS`, `BUILTIN_PIPELINES` and `ENGINE_SUBJECTS`; a user pipeline is `custom`, and `rule`, `task`, `llm-spend` and `worker-spend` rows are summed under `all` with `names` as the distinct count. `worker-spend` is what a delegated task's worker model reported as input and output tokens, stored apart from the `task` row so `rtk gain` is unchanged |
 | `pipeline_status` | `{"fell_back":false,"pipeline":"rtk:default","codes":{"W004":1}}` | Diagnostic codes of the last failed or noisy pipeline load (`pipeline-status.json`) — which mistakes people make in pipeline files. `null` on a clean load. The message text is never read into the payload |
 
 ### LLM proxy
 
 | Field | Example | Purpose |
 |-------|---------|---------|
-| `proxy_30d` | `[{"provider":"anthropic","family":"sonnet","requests":200,"tokens_in":900000,"tokens_saved":40000,"cost_usd":3.2,"cost_without_usd":3.4}]` | 30-day sums of `usage_records` per provider and model family, one counter per entry of `USAGE_COUNTERS` in `src/llm_proxy.rs`, plus the estimated cost with and without RTK — what the daemon saves, per mechanism and per model tier. The CLI reads the proxy database read-only; the daemon still makes no call of its own. `model` is reduced to a `MODEL_FAMILIES` entry; `client`, `project`, `session`, `pipeline`, `routed_from` and `saved_rules` are never selected |
+| `proxy_30d` | `[{"provider":"anthropic","family":"sonnet","requests":200,"tokens_in":900000,"tokens_saved":40000,"cost_usd":3.2,"cost_without_usd":3.4}]` | 30-day sums of `usage_records` per provider and model family, one counter per entry of `USAGE_COUNTERS` in `src/llm_proxy.rs`, plus the estimated cost with and without RTK — what the daemon saves, per mechanism and per model tier. `pipeline_ms` is the time the daemon spent in its own transforms before sending upstream, measured per request and stored in `usage_records` (0 for rows written by an older daemon). The CLI reads the proxy database read-only; the daemon still makes no call of its own. `model` is reduced to a `MODEL_FAMILIES` entry; `client`, `project`, `session`, `pipeline`, `routed_from` and `saved_rules` are never selected |
 
 ## What is NOT collected
 
