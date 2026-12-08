@@ -54,6 +54,13 @@ static NONZERO_WARNINGS: LazyLock<Regex> =
 static NONZERO_PROBLEMS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[^0-9])[1-9]\d* problems").unwrap());
 
+/// "3 violations" / "sqlfluff: 12 violations in 2 files" — but NOT "No
+/// violations found" (green) or "0 violations". The digit boundary prevents a
+/// standalone "0" match inside "10 violations"/"20 violations", whose counts
+/// merely end in a zero.
+static NONZERO_VIOLATIONS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|[^0-9])[1-9]\d* violations?").unwrap());
+
 /// Bare "FAIL"/"FAIL" — nextest `FAIL [...]`, pytest `[FAIL]`, vitest
 /// `FAIL (2)`. Suppressed when the whole text only carries "FAIL (0)", the
 /// green formatter verdict, via `FAIL_ZERO`.
@@ -178,6 +185,7 @@ fn looks_failed(text: &str) -> bool {
         || NONZERO_ISSUES.is_match(&t)
         || NONZERO_WARNINGS.is_match(&t)
         || NONZERO_PROBLEMS.is_match(&t)
+        || NONZERO_VIOLATIONS.is_match(&t)
         || (FAILED_WORD.is_match(&t) && !FAIL_ZERO.is_match(&t))
         || (FAILURES_WORD.is_match(&t) && !FAILURES_ZERO.is_match(&t))
         || BARE_ERROR.is_match(&t)
@@ -415,6 +423,14 @@ mod tests {
         assert!(looks_failed(
             "Ruff: 3 issues in 2 files\nViolations:\n  1:8 E501 too long"
         ));
+        assert!(looks_failed(
+            "SQLFluff: 3 violations in 2 files\nTop rules:"
+        ));
+        assert!(looks_failed("sqlfluff: 1 violation in 1 file"));
+        assert!(looks_failed("12 violations"));
+        // "No violations found" is the green verdict: no count, no match.
+        assert!(!looks_failed("✓ SQLFluff: No violations found"));
+        assert!(!looks_failed("0 violations"));
         assert!(looks_failed(
             "ESLint: 2 errors, 1 warnings in 2 files\nTop rules:"
         ));
