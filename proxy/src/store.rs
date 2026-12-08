@@ -78,7 +78,7 @@ pub struct UsageRow {
     pub saved_ccr: i64,
     pub saved_normalize: i64,
     pub saved_engine_methods: i64,
-    pub pipeline_ms: i64,
+    pub pipeline_us: i64,
     pub saved_rules: Option<String>,
 }
 
@@ -121,7 +121,7 @@ CREATE TABLE IF NOT EXISTS usage_records (
     cost_without REAL NOT NULL DEFAULT 0,
     saved_engine_methods INTEGER NOT NULL DEFAULT 0,
     saved_rules TEXT,
-    pipeline_ms INTEGER NOT NULL DEFAULT 0
+    pipeline_us INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_usage_ts    ON usage_records(ts);
 CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_records(model);
@@ -179,7 +179,7 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE usage_records ADD COLUMN cost_without REAL NOT NULL DEFAULT 0",
     "ALTER TABLE usage_records ADD COLUMN saved_engine_methods INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE usage_records ADD COLUMN saved_rules TEXT",
-    "ALTER TABLE usage_records ADD COLUMN pipeline_ms INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE usage_records ADD COLUMN pipeline_us INTEGER",
 ];
 
 impl Store {
@@ -249,7 +249,7 @@ impl Store {
                     path,
                     compression_level, ctx_total, ctx_tool_result, ctx_tool_use, ctx_duplicate, ctx_image,
                     saved_ingest_filter, saved_pixel_compress, saved_ccr, saved_normalize, project, session, pipeline,
-                    routed_from, cost_without, saved_engine_methods, saved_rules, pipeline_ms)
+                    routed_from, cost_without, saved_engine_methods, saved_rules, pipeline_us)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32)",
                 params![
                     row.ts, row.provider, row.model, row.tokens_in, row.tokens_out,
@@ -261,7 +261,7 @@ impl Store {
                     row.saved_ingest_filter, row.saved_pixel_compress, row.saved_ccr,
                     row.saved_normalize, row.project, row.session, row.pipeline,
                     row.routed_from, row.cost_without, row.saved_engine_methods, row.saved_rules,
-                    row.pipeline_ms
+                    row.pipeline_us
                 ],
             )?;
             Ok(())
@@ -778,13 +778,13 @@ mod tests {
     #[tokio::test]
     async fn the_time_spent_in_the_pipeline_is_stored_with_the_request() {
         let s = Store::open(":memory:").unwrap();
-        for pipeline_ms in [7, 0] {
+        for pipeline_us in [7_250, 0] {
             s.record(UsageRow {
                 ts: "2026-01-01T00:00:00Z".into(),
                 provider: "anthropic".into(),
                 model: "claude-haiku-4-5".into(),
                 status: 200,
-                pipeline_ms,
+                pipeline_us,
                 ..Default::default()
             })
             .await;
@@ -792,18 +792,18 @@ mod tests {
         let stored: Vec<i64> = {
             let conn = s.conn.lock().unwrap();
             let mut stmt = conn
-                .prepare("SELECT pipeline_ms FROM usage_records ORDER BY id")
+                .prepare("SELECT pipeline_us FROM usage_records ORDER BY id")
                 .unwrap();
             stmt.query_map([], |r| r.get(0))
                 .unwrap()
                 .collect::<rusqlite::Result<_>>()
                 .unwrap()
         };
-        assert_eq!(stored, [7, 0]);
+        assert_eq!(stored, [7_250, 0]);
     }
 
     #[tokio::test]
-    async fn an_older_db_gains_the_pipeline_time_column() {
+    async fn rows_from_before_the_pipeline_time_stay_untimed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old.db");
         Connection::open(&path)
@@ -822,19 +822,21 @@ mod tests {
             provider: "anthropic".into(),
             model: "claude-haiku-4-5".into(),
             status: 200,
-            pipeline_ms: 12,
+            pipeline_us: 12_000,
             ..Default::default()
         })
         .await;
-        let total: i64 = s
+        let (timed, total): (i64, i64) = s
             .conn
             .lock()
             .unwrap()
-            .query_row("SELECT SUM(pipeline_ms) FROM usage_records", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT COUNT(pipeline_us), SUM(pipeline_us) FROM usage_records",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
-        assert_eq!(total, 12);
+        assert_eq!((timed, total), (1, 12_000));
     }
 
     #[tokio::test]
