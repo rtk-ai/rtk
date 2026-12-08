@@ -1546,6 +1546,50 @@ impl Tracker {
             .collect())
     }
 
+    pub fn deferred_hook_commands(
+        &self,
+        since: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT raw_cmd FROM hook_decisions
+             WHERE decision = ?1 AND timestamp >= ?2
+             ORDER BY timestamp DESC, id DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    HookOutcome::Defer.as_str(),
+                    since.to_rfc3339(),
+                    limit as i64
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn parse_failure_commands(&self, since: DateTime<Utc>) -> Result<Vec<(String, bool, i64)>> {
+        let ts = since.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let mut stmt = self.conn.prepare(
+            "SELECT raw_command, fallback_succeeded, COUNT(*) FROM parse_failures
+             WHERE timestamp >= ?1
+             GROUP BY raw_command, fallback_succeeded
+             ORDER BY raw_command, fallback_succeeded",
+        )?;
+        let rows = stmt
+            .query_map(params![ts], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Earliest timestamp among *currently-retained* hook decision rows, if any
     /// exist. NOT the date logging first began: `hook_decisions` is pruned by the
     /// same `tracking.history_days` window as the rest of the tracking DB (see
@@ -3302,6 +3346,68 @@ mod tests {
         assert!(
             tracker
                 .hook_decision_counts(later)
+                .expect("query")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn deferred_hook_commands_are_the_newest_deferred_rows() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create tracker");
+        for (id, cmd, outcome) in [
+            ("toolu_1", "htop", HookOutcome::Defer),
+            ("toolu_2", "git status", HookOutcome::Allow),
+            ("toolu_3", "echo $(date)", HookOutcome::Defer),
+            ("toolu_4", "rm -rf x", HookOutcome::Deny),
+        ] {
+            tracker
+                .record_hook_decision("s", id, "", cmd, outcome, None, "0")
+                .expect("record");
+        }
+        let since = Utc::now() - chrono::Duration::days(1);
+        assert_eq!(
+            tracker.deferred_hook_commands(since, 10).expect("query"),
+            ["echo $(date)", "htop"]
+        );
+        assert_eq!(
+            tracker.deferred_hook_commands(since, 1).expect("query"),
+            ["echo $(date)"]
+        );
+        let later = Utc::now() + chrono::Duration::days(1);
+        assert!(
+            tracker
+                .deferred_hook_commands(later, 10)
+                .expect("query")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn parse_failure_commands_are_counted_per_command_and_result() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create tracker");
+        for (cmd, succeeded) in [
+            ("pnpm list", true),
+            ("pnpm list", true),
+            ("pnpm list", false),
+            ("awk x", true),
+        ] {
+            tracker
+                .record_parse_failure(cmd, "bad output", succeeded)
+                .expect("record");
+        }
+        let since = Utc::now() - chrono::Duration::days(1);
+        assert_eq!(
+            tracker.parse_failure_commands(since).expect("query"),
+            vec![
+                ("awk x".to_string(), true, 1),
+                ("pnpm list".to_string(), false, 1),
+                ("pnpm list".to_string(), true, 2),
+            ]
+        );
+        let later = Utc::now() + chrono::Duration::days(1);
+        assert!(
+            tracker
+                .parse_failure_commands(later)
                 .expect("query")
                 .is_empty()
         );

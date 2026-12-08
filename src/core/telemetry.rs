@@ -91,6 +91,13 @@ const BUILTIN_PIPELINES: [&str; 6] = [
     "rtk:verbatim-diffs",
     "rtk:terse",
 ];
+const DEFER_SCAN_LIMIT: usize = 5000;
+const UNREWRITTEN_LIMIT: usize = 10;
+const RTK: &str = "rtk";
+const UNATTESTABLE: &str = "unattestable";
+const ALREADY_RTK: &str = "already_rtk";
+const NO_REWRITE: &str = "no_rewrite";
+const DEFER_REASONS: [&str; 3] = [UNATTESTABLE, ALREADY_RTK, NO_REWRITE];
 const RECOVERY_SOURCES: [&str; 2] = ["recall", "unknown"];
 const HOOK_DECISIONS: [&str; 4] = ["allow", "ask", "deny", "defer"];
 const PROXY_PROVIDERS: [&str; 3] = ["anthropic", "openai", "google"];
@@ -237,6 +244,7 @@ fn public_engine_name(kind: &str, name: &str) -> Option<(&'static str, String)> 
         )),
         "rule" => Some(("rule", ALL.to_string())),
         "llm-spend" => Some(("llm-spend", ALL.to_string())),
+        "worker-spend" => Some(("worker-spend", ALL.to_string())),
         "task" => Some(("task", ALL.to_string())),
         _ => None,
     }
@@ -310,6 +318,67 @@ fn build_hook_decisions(counts: Vec<(&'static str, i64)>) -> serde_json::Value {
         }
     }
     serde_json::json!(decisions)
+}
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+    })
+}
+
+fn command_program(cmd: &str) -> Option<&str> {
+    cmd.split_whitespace()
+        .find(|word| !is_assignment(word))
+        .map(|word| word.rsplit(['/', '\\']).next().unwrap_or(word))
+}
+
+fn defer_reason(cmd: &str) -> &'static str {
+    if crate::discover::lexer::contains_unattestable_construct(cmd) {
+        UNATTESTABLE
+    } else if command_program(cmd) == Some(RTK) {
+        ALREADY_RTK
+    } else {
+        NO_REWRITE
+    }
+}
+
+fn build_hook_defers(commands: &[String]) -> serde_json::Value {
+    let mut reasons: BTreeMap<&str, i64> = DEFER_REASONS.iter().map(|name| (*name, 0)).collect();
+    for cmd in commands {
+        *reasons.entry(defer_reason(cmd)).or_default() += 1;
+    }
+    serde_json::json!(reasons)
+}
+
+fn unrewritten_programs(commands: &[String]) -> Vec<(String, i64)> {
+    commands
+        .iter()
+        .filter(|cmd| defer_reason(cmd) == NO_REWRITE)
+        .filter_map(|cmd| command_program(cmd))
+        .map(|program| (program.to_string(), 1))
+        .collect()
+}
+
+fn build_parse_failures(rows: Vec<(String, bool, i64)>) -> serde_json::Value {
+    let total: i64 = rows.iter().map(|(_, _, count)| count).sum();
+    let recovered: i64 = rows
+        .iter()
+        .filter(|(_, succeeded, _)| *succeeded)
+        .map(|(_, _, count)| count)
+        .sum();
+    let programs = rows
+        .iter()
+        .filter_map(|(cmd, _, count)| {
+            let cmd = cmd.trim_start();
+            let cmd = cmd.strip_prefix(RTK).map_or(cmd, str::trim_start);
+            Some((command_program(cmd)?.to_string(), *count))
+        })
+        .collect();
+    serde_json::json!({
+        "total": total,
+        "recovered": recovered,
+        "top": public_passthrough(programs, TOP_LIMIT),
+    })
 }
 
 type ToolCounts = [i64; 4];
@@ -428,7 +497,22 @@ fn usage_fields(sources: &Sources) -> serde_json::Map<String, serde_json::Value>
     let engine = tracker
         .and_then(|t| t.attribution_entries(WINDOW_DAYS).ok())
         .unwrap_or_default();
+    let deferred = tracker
+        .and_then(|t| t.deferred_hook_commands(since, DEFER_SCAN_LIMIT).ok())
+        .unwrap_or_default();
+    let parse_failures = tracker
+        .and_then(|t| t.parse_failure_commands(since).ok())
+        .unwrap_or_default();
     let fields = [
+        ("hook_defers_30d", build_hook_defers(&deferred)),
+        (
+            "hook_unrewritten_top",
+            serde_json::json!(public_passthrough(
+                unrewritten_programs(&deferred),
+                UNREWRITTEN_LIMIT
+            )),
+        ),
+        ("parse_failures_30d", build_parse_failures(parse_failures)),
         ("agents", serde_json::json!(detect_agents())),
         ("is_ci", serde_json::json!(is_ci())),
         (
@@ -1492,6 +1576,7 @@ mod tests {
             ("hook", "recovery", "alice".to_string()),
             ("hook", "llm-spend", "acme-upstream".to_string()),
             ("task", "task", "s3cr3t-task".to_string()),
+            ("task", "worker-spend", "s3cr3t-task".to_string()),
             ("acme-site", "method", "cap".to_string()),
             ("hook", "acme-kind", "cap".to_string()),
         ] {
@@ -1510,6 +1595,29 @@ mod tests {
                 "0",
             )
             .expect("record hook decision");
+        for (id, cmd) in [
+            (
+                "toolu_acme_2",
+                "ACME_TOKEN=s3cr3t /Users/alice/bin/acmectl sync",
+            ),
+            ("toolu_acme_3", "echo $(cat /Users/alice/zzprivate)"),
+            ("toolu_acme_4", "rtk acmectl --token s3cr3t"),
+        ] {
+            tracker
+                .record_hook_decision(
+                    "alice-session",
+                    id,
+                    "/Users/alice/zzprivate",
+                    cmd,
+                    tracking::HookOutcome::Defer,
+                    None,
+                    "0",
+                )
+                .expect("record hook decision");
+        }
+        tracker
+            .record_parse_failure("zzprivate-tool /Users/alice", "s3cr3t in acme output", true)
+            .expect("record parse failure");
     }
 
     fn hostile_status() -> serde_json::Value {
@@ -1627,6 +1735,7 @@ mod tests {
                 "hook rule [all] names=2 calls=2 in=1100 out=340",
                 "shadow pipeline [rtk:default] names=1 calls=1 in=1000 out=300",
                 "task task [all] names=1 calls=1 in=100 out=40",
+                "task worker-spend [all] names=1 calls=1 in=100 out=40",
             ]
         );
     }
@@ -1820,6 +1929,15 @@ mod tests {
         assert_eq!(payload["engine_30d"], serde_json::json!([]));
         assert_eq!(payload["pipeline_status"], serde_json::Value::Null);
         assert_eq!(payload["proxy_30d"], serde_json::json!([]));
+        assert_eq!(
+            payload["hook_defers_30d"],
+            serde_json::json!({"already_rtk": 0, "no_rewrite": 0, "unattestable": 0})
+        );
+        assert_eq!(payload["hook_unrewritten_top"], serde_json::json!([]));
+        assert_eq!(
+            payload["parse_failures_30d"],
+            serde_json::json!({"total": 0, "recovered": 0, "top": []})
+        );
     }
 
     #[test]
@@ -1828,6 +1946,18 @@ mod tests {
         seed_hostile_engine_rows(&tracker);
         let payload = payload_from(&sources(Some(&tracker), &[]));
         assert_eq!(payload["hook_decisions_30d"]["allow"], serde_json::json!(1));
+        assert_eq!(
+            payload["hook_defers_30d"],
+            serde_json::json!({"already_rtk": 1, "no_rewrite": 1, "unattestable": 1})
+        );
+        assert_eq!(
+            payload["hook_unrewritten_top"],
+            serde_json::json!(["other:1"])
+        );
+        assert_eq!(
+            payload["parse_failures_30d"],
+            serde_json::json!({"total": 1, "recovered": 1, "top": ["other:1"]})
+        );
         let tools: Vec<&str> = payload["command_stats_30d"]
             .as_array()
             .expect("an array")
@@ -1840,6 +1970,66 @@ mod tests {
                 .as_array()
                 .expect("an array")
                 .is_empty()
+        );
+    }
+
+    fn commands(list: &[&str]) -> Vec<String> {
+        list.iter().map(|cmd| cmd.to_string()).collect()
+    }
+
+    #[test]
+    fn a_deferred_command_gets_one_of_three_reasons() {
+        for (cmd, reason) in [
+            ("htop", NO_REWRITE),
+            ("FOO=1 /usr/local/bin/htop -d 5", NO_REWRITE),
+            ("rtk git status", ALREADY_RTK),
+            ("RTK_TEE=0 rtk git status", ALREADY_RTK),
+            ("echo $(date)", UNATTESTABLE),
+            ("rtk git log > out.txt", UNATTESTABLE),
+            ("", NO_REWRITE),
+        ] {
+            assert_eq!(defer_reason(cmd), reason, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn deferred_commands_are_counted_by_reason_and_public_program() {
+        let deferred = commands(&[
+            "htop",
+            "htop -d 5",
+            "acmectl sync",
+            "rtk git status",
+            "echo $(date)",
+        ]);
+        assert_eq!(
+            build_hook_defers(&deferred),
+            serde_json::json!({"already_rtk": 1, "no_rewrite": 3, "unattestable": 1})
+        );
+        assert_eq!(
+            public_passthrough(unrewritten_programs(&deferred), 10),
+            ["htop:2", "other:1"]
+        );
+        assert_eq!(
+            build_hook_defers(&[]),
+            serde_json::json!({"already_rtk": 0, "no_rewrite": 0, "unattestable": 0})
+        );
+    }
+
+    #[test]
+    fn parse_failures_report_counts_and_public_programs() {
+        let rows = vec![
+            ("pnpm list".to_string(), true, 2),
+            ("rtk pnpm list --depth 0".to_string(), false, 1),
+            ("zzprivate-tool run".to_string(), true, 4),
+            ("  ".to_string(), false, 1),
+        ];
+        assert_eq!(
+            build_parse_failures(rows),
+            serde_json::json!({"total": 8, "recovered": 6, "top": ["other:4", "pnpm:3"]})
+        );
+        assert_eq!(
+            build_parse_failures(Vec::new()),
+            serde_json::json!({"total": 0, "recovered": 0, "top": []})
         );
     }
 

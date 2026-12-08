@@ -278,9 +278,13 @@ pub fn run_task(name: &str, args: &[String]) -> Result<i32> {
     // expensive context tokens would be a category error.
     let corpus_tokens: usize = corpus.iter().map(|f| estimate_tokens(&f.content)).sum();
     let summary_tokens = estimate_tokens(&output);
-    let _ = (worker_in, worker_out);
     if let Ok(tracker) = Tracker::new() {
-        let _ = tracker.record_attribution("task", "task", name, corpus_tokens, summary_tokens);
+        record_delegation(
+            &tracker,
+            name,
+            (corpus_tokens, summary_tokens),
+            (worker_in, worker_out),
+        );
     }
 
     match kind.handle(&output) {
@@ -658,6 +662,26 @@ fn call_google(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delegation_records_the_worker_spend_apart_from_the_context_it_kept_out() {
+        let tracker = Tracker::new_in_memory().expect("in-memory tracker");
+        record_delegation(&tracker, "summarize", (9000, 300), (9500, 280));
+        record_delegation(&tracker, "summarize", (1000, 100), (1200, 90));
+        let rows = |kind: &str| {
+            tracker
+                .attribution_site(TASK_SITE, kind, 30)
+                .expect("query")
+                .into_iter()
+                .map(|row| (row.name, row.calls, row.tokens_in, row.tokens_out))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(TASK_KIND), [("summarize".to_string(), 2, 10_000, 400)]);
+        assert_eq!(
+            rows(WORKER_SPEND_KIND),
+            [("summarize".to_string(), 2, 10_700, 370)]
+        );
+    }
     use crate::core::arg_tokenizer::assert_takes_value_table;
 
     #[test]
@@ -975,17 +999,29 @@ fn answer_with(
         return None;
     }
     let corpus_tokens: usize = corpus.iter().map(|f| estimate_tokens(&f.content)).sum();
-    let _ = (worker_in, worker_out);
     if let Ok(tracker) = Tracker::new() {
-        let _ = tracker.record_attribution(
-            "task",
-            "task",
+        record_delegation(
+            &tracker,
             task_name,
-            corpus_tokens,
-            estimate_tokens(&text),
+            (corpus_tokens, estimate_tokens(&text)),
+            (worker_in, worker_out),
         );
     }
     Some(text)
+}
+
+const TASK_SITE: &str = "task";
+const TASK_KIND: &str = "task";
+const WORKER_SPEND_KIND: &str = "worker-spend";
+
+fn record_delegation(
+    tracker: &Tracker,
+    task: &str,
+    (corpus_tokens, summary_tokens): (usize, usize),
+    (worker_in, worker_out): (usize, usize),
+) {
+    let _ = tracker.record_attribution(TASK_SITE, TASK_KIND, task, corpus_tokens, summary_tokens);
+    let _ = tracker.record_attribution(TASK_SITE, WORKER_SPEND_KIND, task, worker_in, worker_out);
 }
 
 /// `mode = "answer"` on a `route` rule: run the task inside the hook and hand
