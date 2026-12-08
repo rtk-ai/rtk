@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::ffi::OsString;
 use std::process::Command;
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy)]
 pub enum ContainerCmd {
@@ -639,8 +640,25 @@ pub fn format_compose_build(raw: &str) -> String {
     }
 
     if result.is_empty() {
-        // No FINISHED line found — might still be building or errored
-        if let Some(line) = raw.lines().find(|l| l.contains("Building")) {
+        // compose v1's legacy builder has no "[+] Building ... FINISHED" summary. It
+        // announces each service with a bare "Building <name>" and reports the outcome
+        // with "Successfully built/tagged". Keep those three shapes, so a successful v1
+        // build does not collapse to just "Building web".
+        let legacy: Vec<&str> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|line| {
+                line.starts_with("Building ")
+                    || line.starts_with("Successfully built")
+                    || line.starts_with("Successfully tagged")
+            })
+            .collect();
+        if !legacy.is_empty() {
+            for line in legacy {
+                result.push_str(&format!("[compose] {line}\n"));
+            }
+        } else if let Some(line) = raw.lines().find(|l| l.contains("Building")) {
+            // No FINISHED line found — might still be building or errored
             result.push_str(&format!("[compose] {}\n", line.trim()));
         } else {
             result.push_str("[compose] Build:\n");
@@ -701,44 +719,52 @@ pub fn run_docker_passthrough(args: &[OsString], verbose: u8) -> Result<i32> {
     crate::core::runner::run_passthrough("docker", args, verbose)
 }
 
-/// Run `docker compose ps` (or `docker compose ps -a`) with compact output
+/// Whether `docker compose` (the v2 plugin) answers on this host. Resolved once per process:
+/// a compose call may be the first thing rtk runs, and the probe must not repeat per span.
+static COMPOSE_PLUGIN: OnceLock<bool> = OnceLock::new();
+
+fn compose_plugin_available() -> bool {
+    *COMPOSE_PLUGIN.get_or_init(|| {
+        resolved_command("docker")
+            .args(["compose", "version"])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    })
+}
+
+/// The program and leading words that run a compose subcommand: the v2 plugin (`docker
+/// compose`) when present, otherwise the standalone `docker-compose` binary.
+///
+/// RTK's compose filters are written against the v2 command, but a host that only has the
+/// standalone binary is exactly the case the `docker-compose` rewrite serves; falling back
+/// keeps that command working instead of failing on `docker: 'compose' is not a docker
+/// command`.
+///
+/// When both are installed the plugin wins. That is the command `docker compose` runs, and
+/// it is the one RTK's filters target, so a host with an old standalone v1 next to a v2
+/// plugin still gets v2 semantics.
+fn compose_invocation_for(plugin_available: bool) -> (&'static str, &'static [&'static str]) {
+    if plugin_available {
+        ("docker", &["compose"])
+    } else {
+        ("docker-compose", &[])
+    }
+}
+
+fn compose_invocation() -> (&'static str, &'static [&'static str]) {
+    compose_invocation_for(compose_plugin_available())
+}
+
+/// Run `docker compose ps` (or `docker compose ps -a`) with compact output.
+///
+/// The compact listing is built from `ps --format`, which compose v2 supports and the
+/// standalone v1 `docker-compose` does not: v1's `ps` only knows `-q`, `--services`,
+/// `--filter` and `-a`. When that second call fails, the raw `ps` output already captured is
+/// printed unchanged. The command the user asked for ran fine, so a listing filter RTK alone
+/// wanted must not turn it into a failure.
 pub fn run_compose_ps(all: bool, verbose: u8) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
-
-    let mut raw_args: Vec<&str> = vec!["compose", "ps"];
-    if all {
-        raw_args.push("-a");
-    }
-    let raw_result = exec_capture(resolved_command("docker").args(&raw_args))
-        .context("Failed to run docker compose ps")?;
-
-    if !raw_result.success() {
-        eprintln!("{}", raw_result.stderr);
-        return Ok(raw_result.exit_code);
-    }
-    let raw = raw_result.stdout;
-
-    let mut format_args: Vec<&str> = vec!["compose", "ps"];
-    if all {
-        format_args.push("-a");
-    }
-    format_args.extend(["--format", "{{.Name}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"]);
-    let result = exec_capture(resolved_command("docker").args(&format_args))
-        .context("Failed to run docker compose ps --format")?;
-
-    if !result.success() {
-        eprintln!("{}", result.stderr);
-        return Ok(result.exit_code);
-    }
-    let structured = result.stdout;
-
-    if verbose > 0 {
-        eprintln!("raw docker compose ps:\n{}", raw);
-    }
-
-    let rtk = format_compose_ps(&structured);
-    let shown = never_worse(&raw, &rtk);
-    println!("{}", shown);
+    let (program, lead) = compose_invocation();
     let label = if all {
         "docker compose ps -a"
     } else {
@@ -749,17 +775,69 @@ pub fn run_compose_ps(all: bool, verbose: u8) -> Result<i32> {
     } else {
         "rtk docker compose ps"
     };
+
+    let raw_args: Vec<&str> = lead
+        .iter()
+        .copied()
+        .chain(["ps"])
+        .chain(all.then_some("-a"))
+        .collect();
+    let raw_result = exec_capture(resolved_command(program).args(&raw_args))
+        .context("Failed to run docker compose ps")?;
+
+    if !raw_result.success() {
+        eprintln!("{}", raw_result.stderr);
+        return Ok(raw_result.exit_code);
+    }
+    let raw = raw_result.stdout;
+
+    let format_args: Vec<&str> = lead
+        .iter()
+        .copied()
+        .chain(["ps"])
+        .chain(all.then_some("-a"))
+        .chain(["--format", "{{.Name}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"])
+        .collect();
+    let result = exec_capture(resolved_command(program).args(&format_args))
+        .context("Failed to run docker compose ps --format")?;
+
+    if !result.success() {
+        if verbose > 0 {
+            eprintln!(
+                "docker compose ps --format failed, showing the raw output:\n{}",
+                result.stderr
+            );
+        }
+        let shown = raw.trim_end();
+        if !shown.is_empty() {
+            println!("{shown}");
+        }
+        timer.track(label, rtk_label, &raw, &raw);
+        return Ok(0);
+    }
+    let structured = result.stdout;
+
+    if verbose > 0 {
+        eprintln!("raw docker compose ps:\n{}", raw);
+    }
+
+    let rtk = format_compose_ps(&structured);
+    let shown = never_worse(&raw, &rtk);
+    println!("{}", shown);
     timer.track(label, rtk_label, &raw, shown);
     Ok(0)
 }
 
 pub fn run_compose_logs(service: Option<&str>, tail: u32, verbose: u8) -> Result<i32> {
     let tail_str = tail.to_string();
-    let argv: Vec<&str> = ["compose", "logs", "--tail", &tail_str]
-        .into_iter()
+    let (program, lead) = compose_invocation();
+    let argv: Vec<&str> = lead
+        .iter()
+        .copied()
+        .chain(["logs", "--tail", &tail_str])
         .chain(service)
         .collect();
-    let mut cmd = resolved_command("docker");
+    let mut cmd = resolved_command(program);
     cmd.args(&argv);
 
     runner::run_filtered(
@@ -777,8 +855,14 @@ pub fn run_compose_logs(service: Option<&str>, tail: u32, verbose: u8) -> Result
 }
 
 pub fn run_compose_build(service: Option<&str>, verbose: u8) -> Result<i32> {
-    let argv: Vec<&str> = ["compose", "build"].into_iter().chain(service).collect();
-    let mut cmd = resolved_command("docker");
+    let (program, lead) = compose_invocation();
+    let argv: Vec<&str> = lead
+        .iter()
+        .copied()
+        .chain(["build"])
+        .chain(service)
+        .collect();
+    let mut cmd = resolved_command(program);
     cmd.args(&argv);
 
     runner::run_filtered(
@@ -796,9 +880,10 @@ pub fn run_compose_build(service: Option<&str>, verbose: u8) -> Result<i32> {
 }
 
 pub fn run_compose_passthrough(args: &[OsString], verbose: u8) -> Result<i32> {
-    let mut combined = vec![OsString::from("compose")];
+    let (program, lead) = compose_invocation();
+    let mut combined: Vec<OsString> = lead.iter().map(OsString::from).collect();
     combined.extend_from_slice(args);
-    crate::core::runner::run_passthrough("docker", &combined, verbose)
+    crate::core::runner::run_passthrough(program, &combined, verbose)
 }
 
 pub fn run_kubectl_get(args: &[String], verbose: u8) -> Result<i32> {
@@ -857,6 +942,16 @@ pub fn run_oc_passthrough(args: &[OsString], verbose: u8) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compose_uses_the_plugin_when_it_is_there_and_the_standalone_binary_otherwise() {
+        assert_eq!(compose_invocation_for(true), ("docker", &["compose"][..]));
+        assert_eq!(
+            compose_invocation_for(false),
+            ("docker-compose", &[][..]),
+            "a host with only the standalone binary must still run compose"
+        );
+    }
 
     // ── format_compose_ps ──────────────────────────────────
 
@@ -960,6 +1055,32 @@ api-1  | Connected to database";
         let out = format_compose_build(raw);
         assert!(out.contains("12.3s"), "should show total build time");
         assert!(out.contains("web"), "should show service name");
+        assert!(out.len() < raw.len(), "should be shorter than raw");
+    }
+
+    #[test]
+    fn test_format_compose_build_v1_legacy_builder_keeps_the_outcome() {
+        // compose v1 (legacy builder) output: no "[+] Building ... FINISHED".
+        let raw = "\
+Building web
+Step 1/3 : FROM nginx:1.25
+ ---> abc123
+Step 2/3 : COPY . /usr/share/nginx/html
+ ---> def456
+Step 3/3 : RUN echo ok
+ ---> ghi789
+Successfully built ghi789
+Successfully tagged myapp_web:latest";
+        let out = format_compose_build(raw);
+        assert!(out.contains("Building web"), "should show the service");
+        assert!(
+            out.contains("Successfully built ghi789"),
+            "should show the built image: {out}"
+        );
+        assert!(
+            out.contains("Successfully tagged myapp_web:latest"),
+            "should show the tag: {out}"
+        );
         assert!(out.len() < raw.len(), "should be shorter than raw");
     }
 

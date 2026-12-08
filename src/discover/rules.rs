@@ -458,6 +458,18 @@ pub const RULES: &[RtkRule] = &[
         savings_pct: 85.0,
         ..RtkRule::DEFAULT
     },
+    // The standalone `docker-compose` binary is the same tool under another name. Only the
+    // shapes `rtk docker compose` implements are routed; a flag RTK's compose subcommands do
+    // not parse (`logs -f`, `ps -q`, `build --no-cache`, ...) must stay native rather than be
+    // rewritten into a clap error (#3652).
+    RtkRule {
+        pattern: r"^docker-compose\s+(?:ps(?:\s+(?:-a|--all))?|logs(?:(?:\s+--tail\s+\d+)(?:\s+[^-\s]\S*)?|(?:\s+[^-\s]\S*)(?:\s+--tail\s+\d+)?)?|build(?:\s+[^-\s]\S*)?)\s*(?:$|[;|&()<>])",
+        rtk_cmd: "rtk docker compose",
+        rewrite_prefixes: &["docker-compose"],
+        category: "Infra",
+        savings_pct: 85.0,
+        ..RtkRule::DEFAULT
+    },
     RtkRule {
         pattern: r"^kubectl\s+(get|logs|describe|apply)(?:\s|$|[;|&()<>])",
         rtk_cmd: "rtk kubectl",
