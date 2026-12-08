@@ -2600,6 +2600,16 @@ pub fn record_meta_use_silent(name: &str) {
     }
 }
 
+pub struct MetaUse(pub Option<&'static str>);
+
+impl Drop for MetaUse {
+    fn drop(&mut self) {
+        if let Some(name) = self.0 {
+            record_meta_use_silent(name);
+        }
+    }
+}
+
 /// Record a parse failure without ever crashing.
 /// Silently ignores all errors — used in the fallback path.
 pub fn record_parse_failure_silent(raw_command: &str, error_message: &str, succeeded: bool) {
@@ -3253,6 +3263,26 @@ mod tests {
         assert_eq!(tracker.meta_use_count("gain").expect("count"), 2);
         assert_eq!(tracker.meta_use_count("init").expect("count"), 1);
         assert_eq!(tracker.meta_use_count("discover").expect("count"), 0);
+    }
+
+    fn failing_meta_command() -> Result<()> {
+        let _counted = MetaUse(Some("verify"));
+        anyhow::bail!("the command failed")
+    }
+
+    #[test]
+    fn a_meta_command_that_fails_is_still_counted() {
+        let dir = test_isolation::tempdir();
+        let db_path = dir.path().join("history.db");
+        user_env::with_path("RTK_DB_PATH", Some(&db_path), || {
+            drop(MetaUse(Some("verify")));
+            assert!(!db_path.exists());
+            let tracker = Tracker::new().expect("create the database");
+            assert!(failing_meta_command().is_err());
+            drop(MetaUse(None));
+            assert_eq!(tracker.meta_use_count("verify").expect("count"), 1);
+            assert_eq!(tracker.meta_use_count("gain").expect("count"), 0);
+        });
     }
 
     #[test]

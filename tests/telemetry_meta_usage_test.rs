@@ -42,11 +42,11 @@ fn test_rtk_commands_are_counted_once_per_run() {
         let out = run_rtk(&["gain"], &home, &db);
         assert!(out.status.success(), "rtk gain failed: {out:?}");
     }
-    run_rtk(&["verify"], &home, &db);
+    let verify = run_rtk(&["verify"], &home, &db);
     run_rtk(&["init", "--show"], &home, &db);
 
     assert_eq!(meta_calls(&db, "gain"), 2);
-    assert_eq!(meta_calls(&db, "verify"), 1);
+    assert_eq!(meta_calls(&db, "verify"), 1, "rtk verify: {verify:?}");
     assert_eq!(meta_calls(&db, "init"), 0);
 }
 

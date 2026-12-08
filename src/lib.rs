@@ -2569,7 +2569,7 @@ fn run_cli() -> Result<i32> {
         hooks::integrity::runtime_check()?;
     }
 
-    let meta_command = meta_command_name(&cli.command);
+    let _meta_use = core::tracking::MetaUse(meta_command_name(&cli.command));
 
     let code = match cli.command {
         Commands::Ls { args } => ls::run(&args, cli.verbose)?,
@@ -4037,10 +4037,6 @@ fn run_cli() -> Result<i32> {
             0
         }
     };
-
-    if let Some(name) = meta_command {
-        core::tracking::record_meta_use_silent(name);
-    }
 
     Ok(code)
 }
