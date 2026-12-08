@@ -28,6 +28,8 @@ const PROJECT_FILTERS_TOML: &str = ".rtk/filters.toml";
 
 const WINDOW_DAYS: u32 = 30;
 const COMMAND_STATS_LIMIT: usize = 20;
+const ENGINE_STATS_LIMIT: usize = 40;
+const PROXY_STATS_LIMIT: usize = 8;
 const CUSTOM: &str = "custom";
 const ALL: &str = "all";
 const DIAGNOSTIC_CODE_LEN: usize = 4;
@@ -250,8 +252,10 @@ fn public_engine_name(kind: &str, name: &str) -> Option<(&'static str, String)> 
     }
 }
 
-fn build_engine_stats(entries: Vec<tracking::AttributionEntry>) -> serde_json::Value {
-    let mut rows: BTreeMap<(&str, &str, String), [i64; 4]> = BTreeMap::new();
+type EngineKey = (&'static str, &'static str, String);
+
+fn build_engine_stats(entries: Vec<tracking::AttributionEntry>, limit: usize) -> serde_json::Value {
+    let mut rows: BTreeMap<EngineKey, Counts> = BTreeMap::new();
     for entry in entries {
         let Some(site) = fixed_name(&ENGINE_SITES, &entry.site) else {
             continue;
@@ -259,15 +263,21 @@ fn build_engine_stats(entries: Vec<tracking::AttributionEntry>) -> serde_json::V
         let Some((kind, name)) = public_engine_name(&entry.kind, &entry.name) else {
             continue;
         };
-        let row = rows.entry((site, kind, name)).or_default();
-        let counts = [1, entry.calls, entry.tokens_in, entry.tokens_out];
-        for (sum, count) in row.iter_mut().zip(counts) {
-            *sum = sum.saturating_add(count);
-        }
+        let counts = [entry.calls, entry.tokens_in, entry.tokens_out, 1];
+        add_counts(&mut rows, (site, kind, name), counts);
     }
-    rows.into_iter()
+    let mut kept = BTreeMap::new();
+    for (index, ((site, kind, name), counts)) in ranked_by_calls(rows).into_iter().enumerate() {
+        let name = if index < limit || name == ALL {
+            name
+        } else {
+            OTHER.to_string()
+        };
+        add_counts(&mut kept, (site, kind, name), counts);
+    }
+    kept.into_iter()
         .map(
-            |((site, kind, name), [names, calls, tokens_in, tokens_out])| {
+            |((site, kind, name), [calls, tokens_in, tokens_out, names])| {
                 serde_json::json!({
                     "site": site,
                     "kind": kind,
@@ -385,22 +395,18 @@ fn build_parse_failures(rows: Vec<(String, bool, i64)>) -> serde_json::Value {
     })
 }
 
-type ToolCounts = [i64; 4];
+type Counts = [i64; 4];
 
-fn add_counts(
-    tools: &mut BTreeMap<&'static str, ToolCounts>,
-    name: &'static str,
-    counts: ToolCounts,
-) {
-    let total = tools.entry(name).or_default();
+fn add_counts<K: Ord>(sums: &mut BTreeMap<K, Counts>, key: K, counts: Counts) {
+    let total = sums.entry(key).or_default();
     for (sum, count) in total.iter_mut().zip(counts) {
         *sum = sum.saturating_add(count);
     }
 }
 
-fn ranked_by_calls(tools: BTreeMap<&'static str, ToolCounts>) -> Vec<(&'static str, ToolCounts)> {
-    let mut ranked: Vec<(&str, ToolCounts)> = tools.into_iter().collect();
-    ranked.sort_by(|a, b| b.1[0].cmp(&a.1[0]).then_with(|| a.0.cmp(b.0)));
+fn ranked_by_calls<K: Ord>(sums: BTreeMap<K, Counts>) -> Vec<(K, Counts)> {
+    let mut ranked: Vec<(K, Counts)> = sums.into_iter().collect();
+    ranked.sort_by(|a, b| b.1[0].cmp(&a.1[0]).then_with(|| a.0.cmp(&b.0)));
     ranked
 }
 
@@ -442,26 +448,52 @@ fn round_to_cents(amount: f64) -> f64 {
     (amount * 100.0).round() / 100.0
 }
 
-fn build_proxy_stats(usage: &[crate::llm_proxy::ModelUsage]) -> serde_json::Value {
-    let counters = crate::llm_proxy::USAGE_COUNTERS;
-    let mut rows: BTreeMap<(&str, &str), (Vec<i64>, f64, f64)> = BTreeMap::new();
+type ProxyKey = (&'static str, &'static str);
+type ProxySums = (Vec<i64>, f64, f64);
+
+fn add_proxy_sums(
+    rows: &mut BTreeMap<ProxyKey, ProxySums>,
+    key: ProxyKey,
+    (counters, cost, cost_without): (&[i64], f64, f64),
+) {
+    let row = rows
+        .entry(key)
+        .or_insert_with(|| (vec![0; crate::llm_proxy::USAGE_COUNTERS.len()], 0.0, 0.0));
+    for (sum, count) in row.0.iter_mut().zip(counters) {
+        *sum = sum.saturating_add(*count);
+    }
+    row.1 += cost;
+    row.2 += cost_without;
+}
+
+fn build_proxy_stats(usage: &[crate::llm_proxy::ModelUsage], limit: usize) -> serde_json::Value {
+    let mut rows = BTreeMap::new();
     for model in usage {
         let provider = fixed_name(&PROXY_PROVIDERS, &model.provider).unwrap_or(OTHER);
-        let row = rows
-            .entry((provider, model_family(&model.model)))
-            .or_insert_with(|| (vec![0; counters.len()], 0.0, 0.0));
-        for (sum, count) in row.0.iter_mut().zip(&model.counters) {
-            *sum = sum.saturating_add(*count);
-        }
-        row.1 += model.cost_usd;
-        row.2 += model.cost_without_usd;
+        add_proxy_sums(
+            &mut rows,
+            (provider, model_family(&model.model)),
+            (&model.counters, model.cost_usd, model.cost_without_usd),
+        );
     }
-    rows.into_iter()
+    let mut ranked: Vec<(ProxyKey, ProxySums)> = rows.into_iter().collect();
+    ranked.sort_by(|a, b| {
+        b.1.0
+            .first()
+            .cmp(&a.1.0.first())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut kept = BTreeMap::new();
+    for (index, (key, (sums, cost, cost_without))) in ranked.into_iter().enumerate() {
+        let key = if index < limit { key } else { (OTHER, OTHER) };
+        add_proxy_sums(&mut kept, key, (&sums, cost, cost_without));
+    }
+    kept.into_iter()
         .map(|((provider, family), (sums, cost, cost_without))| {
             let mut row = serde_json::Map::new();
             row.insert("provider".into(), serde_json::json!(provider));
             row.insert("family".into(), serde_json::json!(family));
-            for ((name, _), sum) in counters.iter().zip(sums) {
+            for ((name, _), sum) in crate::llm_proxy::USAGE_COUNTERS.iter().zip(sums) {
                 row.insert((*name).into(), serde_json::json!(sum));
             }
             row.insert("cost_usd".into(), serde_json::json!(round_to_cents(cost)));
@@ -555,7 +587,7 @@ fn usage_fields(sources: &Sources) -> serde_json::Map<String, serde_json::Value>
             read_or_null(
                 tracker,
                 |t| t.attribution_entries(WINDOW_DAYS),
-                build_engine_stats,
+                |entries| build_engine_stats(entries, ENGINE_STATS_LIMIT),
             ),
         ),
         (
@@ -564,7 +596,12 @@ fn usage_fields(sources: &Sources) -> serde_json::Map<String, serde_json::Value>
         ),
         (
             "proxy_30d",
-            or_null(sources.proxy.as_deref().map(build_proxy_stats)),
+            or_null(
+                sources
+                    .proxy
+                    .as_deref()
+                    .map(|usage| build_proxy_stats(usage, PROXY_STATS_LIMIT)),
+            ),
         ),
     ];
     fields
@@ -1745,7 +1782,10 @@ mod tests {
                 .record_attribution(site, kind, &name, 1000, 300)
                 .expect("record attribution");
         }
-        let stats = build_engine_stats(tracker.attribution_entries(30).expect("query"));
+        let stats = build_engine_stats(
+            tracker.attribution_entries(30).expect("query"),
+            ENGINE_STATS_LIMIT,
+        );
         let rows: Vec<String> = stats
             .as_array()
             .expect("an array")
@@ -1782,11 +1822,146 @@ mod tests {
         );
     }
 
+    fn engine_entry(site: &str, kind: &str, name: &str, calls: i64) -> tracking::AttributionEntry {
+        tracking::AttributionEntry {
+            site: site.to_string(),
+            kind: kind.to_string(),
+            name: name.to_string(),
+            calls,
+            tokens_in: calls.saturating_mul(10),
+            tokens_out: calls,
+        }
+    }
+
+    #[test]
+    fn engine_rows_past_the_limit_are_folded_per_site_and_kind() {
+        let mut entries = vec![
+            engine_entry("task", "task", "private task", 1),
+            engine_entry("shadow", "pipeline", "rtk:default", 2),
+        ];
+        for (index, method) in ENGINE_METHODS.iter().enumerate() {
+            entries.push(engine_entry("hook", "method", method, 1000 - index as i64));
+            entries.push(engine_entry("shadow", "method", method, 100 - index as i64));
+        }
+        let stats = build_engine_stats(entries, ENGINE_METHODS.len() + 2);
+        let rows = stats.as_array().expect("an array");
+        assert_eq!(rows.len(), ENGINE_METHODS.len() + 5);
+        let row = |site: &str, kind: &str, name: &str| {
+            rows.iter()
+                .find(|row| row["site"] == site && row["kind"] == kind && row["name"] == name)
+                .cloned()
+        };
+        assert!(row("hook", "method", "redact").is_some());
+        assert!(row("hook", "method", OTHER).is_none());
+        assert!(row("shadow", "method", ENGINE_METHODS[1]).is_some());
+        assert!(row("shadow", "method", ENGINE_METHODS[2]).is_none());
+        let folded = row("shadow", "method", OTHER).expect("the folded methods");
+        let methods = ENGINE_METHODS.len() as i64;
+        let calls: i64 = (2..methods).map(|index| 100 - index).sum();
+        assert_eq!(folded["names"], serde_json::json!(methods - 2));
+        assert_eq!(folded["calls"], serde_json::json!(calls));
+        assert_eq!(folded["tokens_in"], serde_json::json!(calls * 10));
+        assert_eq!(
+            row("shadow", "pipeline", OTHER).expect("the folded pipeline")["calls"],
+            serde_json::json!(2)
+        );
+        assert_eq!(
+            row("task", "task", ALL).expect("the tasks")["calls"],
+            serde_json::json!(1)
+        );
+    }
+
+    #[test]
+    fn proxy_rows_past_the_limit_are_folded_into_other() {
+        let usage = vec![
+            model_usage("anthropic", "claude-sonnet-5-5", 9),
+            model_usage("anthropic", "claude-opus-5-5", 7),
+            model_usage("openai", "gpt-5", 3),
+            model_usage("google", "gemini-3", 2),
+        ];
+        let stats = build_proxy_stats(&usage, 2);
+        let rows: Vec<(&str, &str, i64)> = stats
+            .as_array()
+            .expect("an array")
+            .iter()
+            .map(|row| {
+                (
+                    row["provider"].as_str().expect("a provider"),
+                    row["family"].as_str().expect("a family"),
+                    row["requests"].as_i64().expect("a count"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("anthropic", "opus", 7),
+                ("anthropic", "sonnet", 9),
+                (OTHER, OTHER, 5)
+            ]
+        );
+        assert_eq!(stats[2]["cost_usd"], serde_json::json!(0.51));
+    }
+
+    #[test]
+    fn the_largest_usage_tables_fit_in_a_ping() {
+        let largest = i64::MAX;
+        let mut entries = Vec::new();
+        for site in ENGINE_SITES {
+            for kind in ["rule", "llm-spend", "worker-spend", "task"] {
+                entries.push(engine_entry(site, kind, "any", largest));
+            }
+            for method in ENGINE_METHODS {
+                entries.push(engine_entry(site, "method", method, largest));
+            }
+            for pipeline in BUILTIN_PIPELINES {
+                entries.push(engine_entry(site, "pipeline", pipeline, largest));
+                for subject in ENGINE_SUBJECTS {
+                    let name = slice(pipeline, subject);
+                    entries.push(engine_entry(site, "pipeline-slice", &name, largest));
+                }
+            }
+            for tool in PUBLIC_WORD_NAMES.split_whitespace() {
+                entries.push(engine_entry(site, "recovery", tool, largest));
+            }
+        }
+        let engine = build_engine_stats(entries, ENGINE_STATS_LIMIT);
+        let mut usage = Vec::new();
+        for provider in PROXY_PROVIDERS.iter().chain(&["acme"]) {
+            for family in MODEL_FAMILIES.iter().chain(&["private"]) {
+                let mut model = model_usage(provider, family, largest);
+                model.cost_usd = 1e15;
+                model.cost_without_usd = 1e15;
+                usage.push(model);
+            }
+        }
+        let proxy = build_proxy_stats(&usage, PROXY_STATS_LIMIT);
+        let tools = PUBLIC_TOOL_NAMES
+            .split_whitespace()
+            .map(|tool| tracking::ToolUsage {
+                tool: tool.to_string(),
+                calls: largest,
+                tokens_in: largest,
+                tokens_out: largest,
+                exec_ms: largest,
+            })
+            .collect();
+        let commands = public_command_stats(tools, COMMAND_STATS_LIMIT);
+        let bytes = [engine, proxy, commands]
+            .iter()
+            .map(|table| table.to_string().len())
+            .sum::<usize>();
+        assert!(bytes < 24_000, "{bytes} bytes");
+    }
+
     #[test]
     fn meta_command_counters_stay_out_of_the_engine_stats() {
         let tracker = tracking::Tracker::new_in_memory().expect("in-memory tracker");
         tracker.record_meta_use("gain").expect("record meta use");
-        let stats = build_engine_stats(tracker.attribution_entries(30).expect("query"));
+        let stats = build_engine_stats(
+            tracker.attribution_entries(30).expect("query"),
+            ENGINE_STATS_LIMIT,
+        );
         assert_eq!(stats, serde_json::json!([]));
     }
 
@@ -1931,7 +2106,7 @@ mod tests {
             model_usage("anthropic", "claude-SONNET-5-5", 3),
             model_usage("acme-gateway", "zzprivate-model", 1),
         ];
-        let stats = build_proxy_stats(&usage);
+        let stats = build_proxy_stats(&usage, PROXY_STATS_LIMIT);
         let rows = stats.as_array().expect("an array");
         assert_eq!(rows.len(), 2);
         assert_eq!(
@@ -1955,7 +2130,10 @@ mod tests {
             rows[0].as_object().expect("an object").len(),
             crate::llm_proxy::USAGE_COUNTERS.len() + 4
         );
-        assert_eq!(build_proxy_stats(&[]), serde_json::json!([]));
+        assert_eq!(
+            build_proxy_stats(&[], PROXY_STATS_LIMIT),
+            serde_json::json!([])
+        );
     }
 
     #[test]
