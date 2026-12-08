@@ -1,7 +1,6 @@
 //! Claude Code: the default `rtk init` flow -- settings.json hook registration, RTK.md and
 //! CLAUDE.md patching, legacy-hook migration -- plus the `--claude-md` injection mode.
 
-use super::opencode::{ensure_opencode_plugin_installed, prepare_opencode_plugin_path};
 use super::*;
 use crate::core::user_dirs;
 use crate::hooks::constants::{
@@ -10,20 +9,11 @@ use crate::hooks::constants::{
 };
 
 /// Legacy mode (--claude-md): inject the full RTK_INSTRUCTIONS block into CLAUDE.md.
-pub(super) fn run_claude_md_mode(
-    global: bool,
-    install_opencode: bool,
-    ctx: InitContext,
-) -> Result<()> {
-    run_claude_md_mode_with(global, install_opencode, RTK_INSTRUCTIONS, ctx)
+pub(super) fn run_claude_md_mode(global: bool, ctx: InitContext) -> Result<()> {
+    run_claude_md_mode_with(global, RTK_INSTRUCTIONS, ctx)
 }
 
-fn run_claude_md_mode_with(
-    global: bool,
-    install_opencode: bool,
-    block: &str,
-    ctx: InitContext,
-) -> Result<()> {
+fn run_claude_md_mode_with(global: bool, block: &str, ctx: InitContext) -> Result<()> {
     let InitContext {
         verbose, dry_run, ..
     } = ctx;
@@ -51,18 +41,6 @@ fn run_claude_md_mode_with(
     };
 
     let action = write_rtk_block(&path, block, "rtk instructions", recovery_cmd, ctx)?;
-
-    // Runs before the Unchanged return so that re-running restores a deleted plugin.
-    if global && install_opencode {
-        let opencode_plugin_path = prepare_opencode_plugin_path()?;
-        let installed = ensure_opencode_plugin_installed(&opencode_plugin_path, ctx)?;
-        if !dry_run && installed {
-            println!(
-                "[ok] OpenCode plugin installed: {}",
-                opencode_plugin_path.display()
-            );
-        }
-    }
 
     if matches!(action, RtkBlockUpsert::Unchanged) {
         return Ok(());
@@ -104,7 +82,10 @@ fn patch_claude_md(path: &Path, ctx: InitContext) -> Result<bool> {
         }
     }
 
-    // Check if @RTK.md already present
+    // Check if @RTK.md already present. A substring, not the whole-line check
+    // AGENTS.md uses: Claude Code also imports an @RTK.md inside a sentence or
+    // a list item. The substring also accepts forms Claude skips, such as
+    // `Read @RTK.md.` or inline code.
     if content.contains(RTK_MD_REF) {
         if verbose > 0 {
             eprintln!("@RTK.md reference already present in CLAUDE.md");
@@ -153,7 +134,7 @@ pub(super) fn remove_hook_from_json(root: &mut serde_json::Value) -> bool {
     for event_key in [PRE_TOOL_USE_KEY, POST_TOOL_USE_KEY, SESSION_START_KEY] {
         if !remove_hook_entries(root, event_key, HookEntries::Grouped, |hook| {
             is_command_hook(hook, |cmd| {
-                is_claude_hook_command(cmd) || cmd.contains(REWRITE_HOOK_FILE)
+                is_claude_hook_command(cmd) || is_legacy_rewrite_hook(cmd)
             })
         }) {
             continue;
@@ -182,9 +163,38 @@ pub(super) fn remove_hook_from_json(root: &mut serde_json::Value) -> bool {
     modified
 }
 
-/// Remove RTK hook from settings.json file
-/// Backs up before modification, returns true if hook was found and removed
-pub(super) fn remove_hook_from_settings(ctx: InitContext) -> Result<bool> {
+/// Remove the `env.ANTHROPIC_BASE_URL` that the proxy on-ramp of `rtk init -g`
+/// writes, when it still points at the RTK daemon. Left behind, it sends every
+/// Claude Code request to a daemon that uninstall no longer starts (#4604). A
+/// base URL aimed anywhere else belongs to the user and is kept.
+pub(super) fn remove_proxy_env_from_json(root: &mut serde_json::Value) -> bool {
+    let rtk_url = format!("http://{}", crate::llm_proxy::DEFAULT_BIND);
+    let Some(env) = root.get_mut("env").and_then(|e| e.as_object_mut()) else {
+        return false;
+    };
+    if env.get("ANTHROPIC_BASE_URL").and_then(|v| v.as_str()) != Some(rtk_url.as_str()) {
+        return false;
+    }
+    env.remove("ANTHROPIC_BASE_URL");
+    if env.is_empty()
+        && let Some(obj) = root.as_object_mut()
+    {
+        obj.remove("env");
+    }
+    true
+}
+
+/// What `remove_settings_entries` took out of settings.json.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SettingsRemoval {
+    pub hook: bool,
+    pub proxy_base_url: bool,
+}
+
+/// Remove the RTK hook and the RTK proxy's `env.ANTHROPIC_BASE_URL` from
+/// settings.json, reporting each separately so uninstall can say which.
+/// Backs up before modification.
+pub(super) fn remove_settings_entries(ctx: InitContext) -> Result<SettingsRemoval> {
     let InitContext { verbose, .. } = ctx;
     let claude_dir = resolve_claude_dir()?;
     let settings_path = claude_dir.join(SETTINGS_JSON);
@@ -193,10 +203,12 @@ pub(super) fn remove_hook_from_settings(ctx: InitContext) -> Result<bool> {
         if verbose > 0 {
             eprintln!("settings.json not found, nothing to remove");
         }
-        return Ok(false);
+        return Ok(SettingsRemoval::default());
     };
 
-    let removed = remove_hook_from_json(&mut root);
+    let removed_hook = remove_hook_from_json(&mut root);
+    let removed_env = remove_proxy_env_from_json(&mut root);
+    let removed = removed_hook || removed_env;
     if removed {
         update_json_file(
             &settings_path,
@@ -212,7 +224,10 @@ pub(super) fn remove_hook_from_settings(ctx: InitContext) -> Result<bool> {
         )?;
     }
 
-    Ok(removed)
+    Ok(SettingsRemoval {
+        hook: removed_hook,
+        proxy_base_url: removed_env,
+    })
 }
 
 /// Orchestrator: patch settings.json with RTK hook (binary command variant)
@@ -385,8 +400,8 @@ fn patch_settings_json_command(
     super::ensure_parent_dir(&settings_path)?;
     // Backup original
     if settings_path.exists() {
-        let backup_path = settings_path.with_extension("json.bak");
-        fs::copy(&settings_path, &backup_path)
+        let backup_path = backup_path_for(&settings_path);
+        replace_backup(&settings_path, &backup_path)
             .with_context(|| format!("Failed to backup to {}", backup_path.display()))?;
         if verbose > 0 {
             eprintln!("Backup: {}", backup_path.display());
@@ -397,11 +412,9 @@ fn patch_settings_json_command(
     atomic_write(&settings_path, &serialized)?;
 
     println!("\n  {}: hook added", settings_path.display());
-    if settings_path.with_extension("json.bak").exists() {
-        println!(
-            "  Backup: {}",
-            settings_path.with_extension("json.bak").display()
-        );
+    let backup_path = backup_path_for(&settings_path);
+    if backup_path.exists() {
+        println!("  Backup: {}", backup_path.display());
     }
     if include_opencode {
         println!("  Restart Claude Code and OpenCode. Test with: git status");
@@ -580,7 +593,7 @@ fn rtk_hook_matchers(root: &serde_json::Value, event_key: &str) -> Vec<String> {
                         .any(|cmd| {
                             cmd == CLAUDE_HOOK_COMMAND
                                 || is_claude_hook_command(cmd)
-                                || cmd.contains(REWRITE_HOOK_FILE)
+                                || is_legacy_rewrite_hook(cmd)
                         })
                 })
                 .map(|entry| {
@@ -616,9 +629,7 @@ pub(super) fn hook_already_present(
         .flatten()
         .any(|hook| {
             is_command_hook(hook, |cmd| {
-                cmd == hook_command
-                    || is_claude_hook_command(cmd)
-                    || cmd.contains(REWRITE_HOOK_FILE)
+                cmd == hook_command || is_claude_hook_command(cmd) || is_legacy_rewrite_hook(cmd)
             })
         })
 }
@@ -627,7 +638,7 @@ pub(super) fn hook_already_present(
 pub(super) fn run_default_mode(
     global: bool,
     patch_mode: PatchMode,
-    install_opencode: bool,
+    opencode_plugin: Option<&Path>,
     ctx: InitContext,
 ) -> Result<()> {
     let InitContext { dry_run, .. } = ctx;
@@ -635,12 +646,7 @@ pub(super) fn run_default_mode(
         // Local init: inject the awareness block into CLAUDE.md + generate
         // project-local filters template. The legacy full-instruction block
         // stays behind the explicit --claude-md opt-in.
-        run_claude_md_mode_with(
-            false,
-            install_opencode,
-            &rtk_block(&instructions_body(ctx.awareness)),
-            ctx,
-        )?;
+        run_claude_md_mode_with(false, &rtk_block(&instructions_body(ctx.awareness)), ctx)?;
         generate_project_filters_template(ctx)?;
         if !dry_run {
             print_project_scope_footer();
@@ -661,13 +667,6 @@ pub(super) fn run_default_mode(
         println!("[dry-run] awareness level: {}", ctx.awareness);
     }
 
-    let opencode_plugin_path = if install_opencode {
-        let path = prepare_opencode_plugin_path()?;
-        ensure_opencode_plugin_installed(&path, ctx)?.then_some(path)
-    } else {
-        None
-    };
-
     // 3. Patch CLAUDE.md (add @RTK.md, migrate if needed)
     let migrated = patch_claude_md(&claude_md_path, ctx)?;
 
@@ -680,7 +679,7 @@ pub(super) fn run_default_mode(
             rtk_md_path.display(),
             ctx.awareness
         );
-        if let Some(path) = &opencode_plugin_path {
+        if let Some(path) = opencode_plugin {
             println!("  OpenCode:  {}", path.display());
         }
         println!("  CLAUDE.md: @RTK.md reference added");
@@ -700,7 +699,7 @@ pub(super) fn run_default_mode(
     let patch_result = patch_settings_json_command(
         CLAUDE_HOOK_COMMAND,
         patch_mode,
-        opencode_plugin_path.is_some(),
+        opencode_plugin.is_some(),
         ctx,
         HookInstallScope::UserGlobal,
     )?;
@@ -722,7 +721,7 @@ pub(super) fn run_default_mode(
             }
             PatchResult::AlreadyPresent => {
                 println!("\n  settings.json: hook already present");
-                if opencode_plugin_path.is_some() {
+                if opencode_plugin.is_some() {
                     println!("  Restart Claude Code and OpenCode. Test with: git status");
                 } else {
                     println!("  Restart Claude Code. Test with: git status");
@@ -867,8 +866,8 @@ fn remove_legacy_settings_entries(ctx: InitContext) -> Result<()> {
     }
 
     // Backup before modifying
-    let backup_path = settings_path.with_extension("json.bak");
-    fs::copy(&settings_path, &backup_path)
+    let backup_path = backup_path_for(&settings_path);
+    replace_backup(&settings_path, &backup_path)
         .with_context(|| format!("Failed to backup to {}", backup_path.display()))?;
 
     let serialized =
@@ -886,7 +885,7 @@ fn remove_legacy_settings_entries(ctx: InitContext) -> Result<()> {
 /// Does NOT remove `rtk hook claude` entries — those are the new format.
 pub(super) fn remove_legacy_hook_entries_from_json(root: &mut serde_json::Value) -> bool {
     remove_hook_entries(root, PRE_TOOL_USE_KEY, HookEntries::Grouped, |hook| {
-        is_command_hook(hook, |cmd| cmd.contains(REWRITE_HOOK_FILE))
+        is_command_hook(hook, is_legacy_rewrite_hook)
     })
 }
 
@@ -894,7 +893,7 @@ pub(super) fn remove_legacy_hook_entries_from_json(root: &mut serde_json::Value)
 pub(super) fn run_hook_only_mode(
     global: bool,
     patch_mode: PatchMode,
-    install_opencode: bool,
+    opencode_plugin: Option<&Path>,
     ctx: InitContext,
 ) -> Result<()> {
     let InitContext { dry_run, .. } = ctx;
@@ -907,17 +906,10 @@ pub(super) fn run_hook_only_mode(
     // Migrate old hook script if present
     migrate_old_hook_script(ctx);
 
-    let opencode_plugin_path = if install_opencode {
-        let path = prepare_opencode_plugin_path()?;
-        ensure_opencode_plugin_installed(&path, ctx)?.then_some(path)
-    } else {
-        None
-    };
-
     if !dry_run {
         println!("\nRTK hook registered (hook-only mode).\n");
         println!("  Command: {}", CLAUDE_HOOK_COMMAND);
-        if let Some(path) = &opencode_plugin_path {
+        if let Some(path) = opencode_plugin {
             println!("  OpenCode: {}", path.display());
         }
         println!(
@@ -929,7 +921,7 @@ pub(super) fn run_hook_only_mode(
     let patch_result = patch_settings_json_command(
         CLAUDE_HOOK_COMMAND,
         patch_mode,
-        opencode_plugin_path.is_some(),
+        opencode_plugin.is_some(),
         ctx,
         HookInstallScope::UserGlobal,
     )?;
@@ -951,7 +943,7 @@ pub(super) fn run_hook_only_mode(
             }
             PatchResult::AlreadyPresent => {
                 println!("\n  settings.json: hook already present");
-                if opencode_plugin_path.is_some() {
+                if opencode_plugin.is_some() {
                     println!("  Restart Claude Code and OpenCode. Test with: git status");
                 } else {
                     println!("  Restart Claude Code. Test with: git status");
@@ -973,10 +965,89 @@ pub(super) fn run_hook_only_mode(
     Ok(())
 }
 
+/// Detailed hook status for Claude Code (used by `rtk discover` and warning coordinator).
+pub fn hook_status() -> crate::hooks::hook_check::HookStatus {
+    let Ok(claude_dir) = resolve_claude_dir() else {
+        return crate::hooks::hook_check::HookStatus::Ok;
+    };
+    if !claude_dir.exists() {
+        return crate::hooks::hook_check::HookStatus::Ok;
+    }
+
+    // Check for new binary command in settings.json first
+    if binary_hook_registered(&claude_dir) {
+        // If old script file still exists alongside new command, report Outdated
+        // (migration not complete — user should run `rtk init -g` to clean up)
+        let old_hook = claude_dir.join(HOOKS_SUBDIR).join(REWRITE_HOOK_FILE);
+        if old_hook.exists() {
+            return crate::hooks::hook_check::HookStatus::Outdated;
+        }
+        return crate::hooks::hook_check::HookStatus::Ok;
+    }
+
+    // Fall back to legacy script file check
+    let hook_path = claude_dir.join(HOOKS_SUBDIR).join(REWRITE_HOOK_FILE);
+    if !hook_path.exists() {
+        return crate::hooks::hook_check::HookStatus::Missing;
+    }
+    let Ok(content) = fs::read_to_string(&hook_path) else {
+        return crate::hooks::hook_check::HookStatus::Outdated; // exists but unreadable — treat as needs-update
+    };
+    if crate::hooks::hook_check::parse_hook_version(&content)
+        >= crate::hooks::hook_check::CURRENT_HOOK_VERSION
+    {
+        crate::hooks::hook_check::HookStatus::Ok
+    } else {
+        crate::hooks::hook_check::HookStatus::Outdated
+    }
+}
+
+/// Check if the native binary command is registered in settings.json
+fn binary_hook_registered(claude_dir: &Path) -> bool {
+    let settings_path = claude_dir.join(SETTINGS_JSON);
+    let content = match fs::read_to_string(&settings_path) {
+        Ok(c) if !c.trim().is_empty() => c,
+        _ => return false,
+    };
+    let root: serde_json::Value = match from_json_str(&content) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let pre_tool_use = match root
+        .get("hooks")
+        .and_then(|h| h.get(PRE_TOOL_USE_KEY))
+        .and_then(|p| p.as_array())
+    {
+        Some(arr) => arr,
+        None => return false,
+    };
+    pre_tool_use
+        .iter()
+        .filter_map(|entry| entry.get("hooks")?.as_array())
+        .flatten()
+        .filter_map(|hook| hook.get("command")?.as_str())
+        .any(crate::hooks::is_claude_hook_command)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::test_isolation;
+
+    #[test]
+    fn test_patch_claude_md_keeps_an_import_in_a_list_item() {
+        // Claude Code imports `- @RTK.md`; a second reference line is not needed.
+        let temp = test_isolation::tempdir();
+        let claude_md = temp.path().join(CLAUDE_MD);
+        fs::write(&claude_md, "# Mine\n\n- @RTK.md\n").expect("write CLAUDE.md");
+
+        patch_claude_md(&claude_md, InitContext::default()).expect("patch CLAUDE.md");
+
+        assert_eq!(
+            fs::read_to_string(&claude_md).expect("read CLAUDE.md"),
+            "# Mine\n\n- @RTK.md\n"
+        );
+    }
 
     #[test]
     fn test_hook_already_present_exact_match() {
@@ -1002,24 +1073,46 @@ mod tests {
 
     #[test]
     fn test_hook_already_present_different_path() {
-        let json_content = serde_json::json!({
+        for valid_path in [
+            "/home/user/.claude/hooks/rtk-rewrite.sh",
+            "~/.claude/hooks/rtk-rewrite.sh",
+        ] {
+            let json_content = serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [{
+                            "type": "command",
+                            "command": valid_path
+                        }]
+                    }]
+                }
+            });
+
+            let hook_command = "~/.claude/hooks/rtk-rewrite.sh";
+            // Should match on rtk-rewrite.sh executable filename
+            assert!(
+                hook_already_present(&json_content, PRE_TOOL_USE_KEY, hook_command),
+                "must match on valid path '{valid_path}'"
+            );
+        }
+
+        // Non-invocations mentioning rtk-rewrite.sh must not match
+        let non_invocation = serde_json::json!({
             "hooks": {
                 "PreToolUse": [{
                     "matcher": "Bash",
                     "hooks": [{
                         "type": "command",
-                        "command": "/home/user/.claude/hooks/rtk-rewrite.sh"
+                        "command": "echo rtk-rewrite.sh"
                     }]
                 }]
             }
         });
-
-        let hook_command = "~/.claude/hooks/rtk-rewrite.sh";
-        // Should match on rtk-rewrite.sh substring
-        assert!(hook_already_present(
-            &json_content,
+        assert!(!hook_already_present(
+            &non_invocation,
             PRE_TOOL_USE_KEY,
-            hook_command
+            "~/.claude/hooks/rtk-rewrite.sh"
         ));
     }
 
@@ -1097,6 +1190,195 @@ mod tests {
             PRE_TOOL_USE_KEY,
             hook_command
         ));
+    }
+
+    #[test]
+    fn compound_shell_commands_are_not_rtk_hooks() {
+        for command in [
+            "my-audit;/usr/local/bin/rtk hook claude",
+            "my-audit&&/usr/local/bin/rtk hook claude",
+            "my-audit||/usr/local/bin/rtk hook claude",
+            "my-audit|/usr/local/bin/rtk hook claude",
+            "my-audit&/usr/local/bin/rtk hook claude",
+            "my-audit>/usr/local/bin/rtk hook claude",
+            "/usr/local/bin/rtk hook claude > /tmp/audit.log",
+            "/usr/local/bin/rtk\nhook claude",
+            "/usr/local/bin/rtk hook claude\nmy-audit",
+            "/usr/local/bin/rtk hook claude\r\n",
+            "/usr/local/bin/rtk hook claude\r",
+            "/usr/local/bin/rtk hook claude\\ ",
+            "/usr/local/bin/rtk hook \"claude\n",
+            "/usr/local/bin/rtk hook 'claude\n",
+            " \t/usr/local/bin/rtk hook claude\r\n\t ",
+            " \t/usr/local/bin/rtk hook claude\r\t ",
+        ] {
+            assert!(
+                !is_claude_hook_command(command),
+                "user command was claimed as RTK-owned: {command:?}"
+            );
+        }
+
+        for command in [
+            "/usr/local/bin/rtk hook claude\n",
+            "\n/usr/local/bin/rtk hook claude",
+            " \n/usr/local/bin/rtk hook claude\n ",
+            "\t\n/usr/local/bin/rtk hook claude\n\t",
+            "${HOME}/.local/bin/rtk hook claude",
+        ] {
+            assert!(
+                is_claude_hook_command(command),
+                "RTK hook command was not recognised: {command:?}"
+            );
+        }
+
+        for command in [
+            "\"/usr/local/my;bin/rtk\" hook claude",
+            "/usr/local/my\\;bin/rtk hook claude",
+            "\"/usr/local/my&&bin/rtk\" hook claude",
+        ] {
+            assert!(
+                is_claude_hook_command(command),
+                "literal operator character changed RTK path: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn install_and_uninstall_preserve_compound_user_hook() {
+        let tmp = test_isolation::tempdir();
+        with_claude_dir_override(&tmp, |dir| {
+            let path = dir.join(SETTINGS_JSON);
+            let compound = serde_json::json!({
+                "type": "command",
+                "command": "my-audit;/usr/local/bin/rtk hook claude",
+                "timeout": 9,
+                "metadata": { "owner": "user", "labels": ["keep"] }
+            });
+            fs::write(
+                &path,
+                serde_json::json!({
+                    "hooks": {
+                        (PRE_TOOL_USE_KEY): [{
+                            "matcher": "Bash|Read",
+                            "hooks": [compound.clone()]
+                        }]
+                    },
+                    "permissions": { "allow": ["Bash(ls)"] }
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            assert_eq!(
+                patch_settings_json_command(
+                    CLAUDE_HOOK_COMMAND,
+                    PatchMode::Auto,
+                    false,
+                    InitContext::default(),
+                    HookInstallScope::UserGlobal,
+                )
+                .unwrap(),
+                PatchResult::Patched
+            );
+            let installed = read_json_file(&path).unwrap().unwrap();
+            let entries = installed["hooks"][PRE_TOOL_USE_KEY].as_array().unwrap();
+            assert_eq!(entries.len(), 2);
+            assert!(entries.iter().any(|entry| {
+                entry["hooks"]
+                    .as_array()
+                    .is_some_and(|hooks| hooks.iter().any(|hook| hook == &compound))
+            }));
+            assert!(entries.iter().any(|entry| {
+                entry["hooks"].as_array().is_some_and(|hooks| {
+                    hooks
+                        .iter()
+                        .any(|hook| hook["command"].as_str() == Some(CLAUDE_HOOK_COMMAND))
+                })
+            }));
+
+            assert_eq!(
+                remove_settings_entries(InitContext::default()).unwrap(),
+                SettingsRemoval {
+                    hook: true,
+                    proxy_base_url: false
+                }
+            );
+            let after = read_json_file(&path).unwrap().unwrap();
+            assert_eq!(
+                after["hooks"][PRE_TOOL_USE_KEY][0]["hooks"][0], compound,
+                "uninstall must preserve the complete compound user hook"
+            );
+            assert_eq!(after["permissions"]["allow"][0], "Bash(ls)");
+        });
+    }
+
+    #[test]
+    fn boundary_newline_hook_is_idempotent_and_uninstall_is_selective() {
+        let tmp = test_isolation::tempdir();
+        with_claude_dir_override(&tmp, |dir| {
+            let path = dir.join(SETTINGS_JSON);
+            let boundary_hook = format!("{CLAUDE_HOOK_COMMAND}\n");
+            let user_hook = serde_json::json!({
+                "type": "command",
+                "command": "my-audit;/usr/local/bin/rtk hook claude",
+                "timeout": 9,
+                "metadata": { "owner": "user", "labels": ["keep"] }
+            });
+            let rtk_hook = serde_json::json!({
+                "type": "command",
+                "command": boundary_hook,
+                "timeout": 5
+            });
+            fs::write(
+                &path,
+                serde_json::json!({
+                    "hooks": {
+                        (PRE_TOOL_USE_KEY): [{
+                            "matcher": "Bash",
+                            "hooks": [user_hook.clone(), rtk_hook]
+                        }]
+                    },
+                    "permissions": { "allow": ["Bash(ls)"] }
+                })
+                .to_string(),
+            )
+            .expect("write settings fixture");
+            let before = fs::read_to_string(&path).expect("read settings fixture");
+
+            assert_eq!(
+                patch_settings_json_command(
+                    CLAUDE_HOOK_COMMAND,
+                    PatchMode::Auto,
+                    false,
+                    InitContext::default(),
+                    HookInstallScope::UserGlobal,
+                )
+                .expect("boundary newline hook install"),
+                PatchResult::AlreadyPresent
+            );
+            assert_eq!(
+                fs::read_to_string(&path).expect("read unchanged settings"),
+                before,
+                "recognising a boundary-newline hook must not add a duplicate"
+            );
+
+            assert_eq!(
+                remove_settings_entries(InitContext::default())
+                    .expect("selective boundary-newline uninstall"),
+                SettingsRemoval {
+                    hook: true,
+                    proxy_base_url: false
+                }
+            );
+            let after = read_json_file(&path)
+                .expect("read uninstalled settings")
+                .expect("settings remain after uninstall");
+            let remaining = &after["hooks"][PRE_TOOL_USE_KEY][0]["hooks"];
+            assert_eq!(
+                remaining.as_array().expect("remaining hooks").as_slice(),
+                &[user_hook]
+            );
+        });
     }
 
     #[test]
@@ -1318,11 +1600,91 @@ mod tests {
         assert_eq!(cmd, "some-other-tool --hook");
     }
 
+    // #4604: the proxy on-ramp writes env.ANTHROPIC_BASE_URL; uninstall must
+    // take it back, or Claude Code keeps calling a daemon nothing starts.
+    #[test]
+    fn test_uninstall_removes_rtk_proxy_base_url() {
+        let tmp = test_isolation::tempdir();
+        with_claude_dir_override(&tmp, |claude_dir| {
+            let settings = claude_dir.join(SETTINGS_JSON);
+            let rtk_url = format!("http://{}", crate::llm_proxy::DEFAULT_BIND);
+            fs::write(
+                &settings,
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "env": { "ANTHROPIC_BASE_URL": rtk_url, "OTHER": "kept" },
+                    "hooks": { (SESSION_START_KEY): [{
+                        "hooks": [{ "type": "command", "command": CLAUDE_HOOK_COMMAND }]
+                    }]}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            assert_eq!(
+                remove_settings_entries(InitContext::default()).unwrap(),
+                SettingsRemoval {
+                    hook: true,
+                    proxy_base_url: true
+                }
+            );
+
+            let root: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+            assert_eq!(root.pointer("/env/ANTHROPIC_BASE_URL"), None, "{root}");
+            assert_eq!(
+                root.pointer("/env/OTHER").and_then(|v| v.as_str()),
+                Some("kept")
+            );
+            assert_eq!(root.get("hooks"), None, "{root}");
+        });
+    }
+
+    #[test]
+    fn test_uninstall_removes_rtk_proxy_base_url_without_hook() {
+        // Choice 2 of the on-ramp (background service) writes the URL but no
+        // SessionStart hook; the URL alone must still be taken back.
+        let tmp = test_isolation::tempdir();
+        with_claude_dir_override(&tmp, |claude_dir| {
+            let settings = claude_dir.join(SETTINGS_JSON);
+            let rtk_url = format!("http://{}", crate::llm_proxy::DEFAULT_BIND);
+            fs::write(
+                &settings,
+                serde_json::json!({ "env": { "ANTHROPIC_BASE_URL": rtk_url } }).to_string(),
+            )
+            .unwrap();
+
+            assert_eq!(
+                remove_settings_entries(InitContext::default()).unwrap(),
+                SettingsRemoval {
+                    hook: false,
+                    proxy_base_url: true
+                }
+            );
+
+            let root: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+            assert_eq!(root, serde_json::json!({}), "an emptied env is dropped");
+        });
+    }
+
+    #[test]
+    fn test_uninstall_keeps_a_foreign_base_url() {
+        let mut root = serde_json::json!({
+            "env": { "ANTHROPIC_BASE_URL": "https://gateway.example.com" }
+        });
+        assert!(!remove_proxy_env_from_json(&mut root));
+        assert_eq!(
+            root.pointer("/env/ANTHROPIC_BASE_URL")
+                .and_then(|v| v.as_str()),
+            Some("https://gateway.example.com")
+        );
+    }
+
     #[test]
     fn test_global_default_mode_creates_artifacts() {
         let tmp = test_isolation::tempdir();
         with_claude_dir_override(&tmp, |claude_dir| {
-            run_default_mode(true, PatchMode::Auto, false, InitContext::default()).unwrap();
+            run_default_mode(true, PatchMode::Auto, None, InitContext::default()).unwrap();
 
             assert!(claude_dir.join(RTK_MD).exists(), "RTK.md must be created");
             assert!(
@@ -1433,11 +1795,45 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_settings_json_rewrites_replace_a_read_only_backup() {
+        let tmp = test_isolation::tempdir();
+        with_claude_dir_override(&tmp, |dir| {
+            let path = dir.join(SETTINGS_JSON);
+            let backup = path.with_extension("json.bak");
+            let legacy = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"/home/u/.claude/hooks/rtk-rewrite.sh"}]}]}}"#;
+            fs::write(&path, legacy).expect("seed settings.json");
+            if !seed_read_only(&backup, "older") {
+                return;
+            }
+
+            remove_legacy_settings_entries(InitContext::default())
+                .expect("remove the legacy entry");
+            assert_eq!(fs::read_to_string(&backup).expect("read backup"), legacy);
+
+            let cleaned = fs::read_to_string(&path).expect("read settings.json");
+            assert!(seed_read_only(&backup, "older"));
+            assert!(matches!(
+                patch_settings_json_command(
+                    CLAUDE_HOOK_COMMAND,
+                    PatchMode::Auto,
+                    false,
+                    InitContext::default(),
+                    HookInstallScope::UserGlobal,
+                )
+                .expect("add the hook"),
+                PatchResult::Patched
+            ));
+            assert_eq!(fs::read_to_string(&backup).expect("read backup"), cleaned);
+        });
+    }
+
     #[test]
     fn test_global_default_mode_creates_missing_claude_dir() {
         let tmp = test_isolation::tempdir();
         with_missing_claude_dir_override(&tmp, |claude_dir| {
-            run_default_mode(true, PatchMode::Auto, false, InitContext::default()).unwrap();
+            run_default_mode(true, PatchMode::Auto, None, InitContext::default()).unwrap();
 
             assert!(
                 claude_dir.exists(),
@@ -1451,33 +1847,6 @@ mod tests {
             assert!(
                 claude_dir.join(SETTINGS_JSON).exists(),
                 "settings.json must be created"
-            );
-        });
-    }
-
-    /// `--opencode` is installed after RTK.md. A missing Claude dir must not
-    /// abort before that install.
-    #[test]
-    fn test_global_opencode_installs_when_claude_dir_missing() {
-        use crate::hooks::constants::{OPENCODE_PLUGIN_FILE, PLUGIN_SUBDIR};
-
-        let tmp = test_isolation::tempdir();
-        with_missing_claude_dir_override(&tmp, |claude_dir| {
-            run_default_mode(true, PatchMode::Auto, true, InitContext::default()).unwrap();
-
-            assert!(claude_dir.join(RTK_MD).exists(), "RTK.md must be created");
-            let plugin = super::super::opencode::resolve_opencode_dir()
-                .expect("opencode dir resolves in a test build")
-                .join(PLUGIN_SUBDIR)
-                .join(OPENCODE_PLUGIN_FILE);
-            assert!(
-                plugin.starts_with(tmp.path()),
-                "the plugin must land in this test's own directory, not {}",
-                plugin.display()
-            );
-            assert!(
-                plugin.exists(),
-                "OpenCode plugin must be installed when ~/.claude was missing"
             );
         });
     }
@@ -1695,7 +2064,7 @@ mod tests {
     fn test_global_uninstall_removes_artifacts() {
         let tmp = test_isolation::tempdir();
         with_claude_dir_override(&tmp, |claude_dir| {
-            run_default_mode(true, PatchMode::Auto, false, InitContext::default()).unwrap();
+            run_default_mode(true, PatchMode::Auto, None, InitContext::default()).unwrap();
             uninstall(
                 true,
                 false,
@@ -1729,8 +2098,8 @@ mod tests {
             Some(tmp.path().join("rtk-config")),
             || {
                 with_claude_dir_override(&tmp, |claude_dir| {
-                    run_default_mode(true, PatchMode::Auto, false, InitContext::default()).unwrap();
-                    run_default_mode(true, PatchMode::Auto, false, InitContext::default()).unwrap();
+                    run_default_mode(true, PatchMode::Auto, None, InitContext::default()).unwrap();
+                    run_default_mode(true, PatchMode::Auto, None, InitContext::default()).unwrap();
 
                     let settings = fs::read_to_string(claude_dir.join(SETTINGS_JSON)).unwrap();
                     let count = settings.matches(CLAUDE_HOOK_COMMAND).count();
@@ -1748,7 +2117,7 @@ mod tests {
         let tmp = test_isolation::tempdir();
         let _entered = test_isolation::enter(tmp.path());
 
-        let result = run_default_mode(false, PatchMode::Auto, false, InitContext::default());
+        let result = run_default_mode(false, PatchMode::Auto, None, InitContext::default());
 
         result.unwrap();
         assert!(
@@ -1765,7 +2134,7 @@ mod tests {
     fn test_global_hook_only_mode_creates_settings() {
         let tmp = test_isolation::tempdir();
         with_claude_dir_override(&tmp, |claude_dir| {
-            run_hook_only_mode(true, PatchMode::Auto, false, InitContext::default()).unwrap();
+            run_hook_only_mode(true, PatchMode::Auto, None, InitContext::default()).unwrap();
 
             assert!(
                 !claude_dir.join(RTK_MD).exists(),
@@ -1783,7 +2152,7 @@ mod tests {
     fn test_global_hook_only_mode_creates_missing_claude_dir() {
         let tmp = test_isolation::tempdir();
         with_missing_claude_dir_override(&tmp, |claude_dir| {
-            run_hook_only_mode(true, PatchMode::Auto, false, InitContext::default()).unwrap();
+            run_hook_only_mode(true, PatchMode::Auto, None, InitContext::default()).unwrap();
 
             assert!(
                 claude_dir.exists(),
@@ -1809,7 +2178,7 @@ mod tests {
                 dry_run: true,
                 ..Default::default()
             };
-            run_default_mode(true, PatchMode::Auto, false, dry).unwrap();
+            run_default_mode(true, PatchMode::Auto, None, dry).unwrap();
 
             assert!(
                 !claude_dir.join(RTK_MD).exists(),
@@ -1834,7 +2203,7 @@ mod tests {
                 dry_run: true,
                 ..Default::default()
             };
-            run_default_mode(true, PatchMode::Auto, false, dry).unwrap();
+            run_default_mode(true, PatchMode::Auto, None, dry).unwrap();
 
             assert!(
                 !claude_dir.exists(),
@@ -1848,7 +2217,7 @@ mod tests {
         let tmp = test_isolation::tempdir();
         with_claude_dir_override(&tmp, |claude_dir| {
             // Stage a real install first
-            run_default_mode(true, PatchMode::Auto, false, InitContext::default()).unwrap();
+            run_default_mode(true, PatchMode::Auto, None, InitContext::default()).unwrap();
             assert!(claude_dir.join(RTK_MD).exists());
             assert!(claude_dir.join(SETTINGS_JSON).exists());
 
@@ -1985,14 +2354,14 @@ mod tests {
     fn test_upgrade_from_claude_md_to_hook_mode() {
         let tmp = test_isolation::tempdir();
         with_claude_dir_override(&tmp, |claude_dir| {
-            run_claude_md_mode(true, false, InitContext::default()).unwrap();
+            run_claude_md_mode(true, InitContext::default()).unwrap();
             let claude_md_content = fs::read_to_string(claude_dir.join(CLAUDE_MD)).unwrap();
             assert!(
                 claude_md_content.contains(RTK_BLOCK_START),
                 "pre-condition: old block must exist"
             );
 
-            run_default_mode(true, PatchMode::Auto, false, InitContext::default()).unwrap();
+            run_default_mode(true, PatchMode::Auto, None, InitContext::default()).unwrap();
 
             assert!(claude_dir.join(RTK_MD).exists(), "RTK.md must be created");
             let settings = fs::read_to_string(claude_dir.join(SETTINGS_JSON)).unwrap();
@@ -2028,7 +2397,7 @@ mod tests {
             );
             fs::write(&claude_md, &malformed).unwrap();
 
-            let result = run_claude_md_mode(true, false, InitContext::default());
+            let result = run_claude_md_mode(true, InitContext::default());
 
             assert!(
                 result.is_err(),
@@ -2037,6 +2406,388 @@ mod tests {
 
             let after = fs::read_to_string(&claude_md).unwrap();
             assert_eq!(after, malformed, "File must not be modified when malformed");
+        });
+    }
+
+    #[test]
+    fn test_binary_hook_registered_accepts_absolute_rtk_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            tmp.path().join(SETTINGS_JSON),
+            r#"{
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [{
+                            "type": "command",
+                            "command": "/opt/homebrew/bin/rtk hook claude",
+                            "timeout": 5
+                        }]
+                    }]
+                }
+            }"#,
+        )
+        .expect("write settings");
+
+        assert!(binary_hook_registered(tmp.path()));
+    }
+
+    /// `C:/tools/RTK.EXE hook claude` runs rtk: the status probe behind
+    /// `rtk gain` sees it, `rtk init -g` adds no second entry next to it, and
+    /// uninstall removes it (#4898).
+    #[test]
+    fn test_upper_case_rtk_exe_hook_is_rtks_own() {
+        let settings = serde_json::json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "Bash",
+                    "hooks": [{ "type": "command", "command": "C:/tools/RTK.EXE hook claude" }]
+                }]
+            }
+        });
+        let tmp = tempfile::tempdir().expect("tempdir");
+        fs::write(tmp.path().join(SETTINGS_JSON), settings.to_string()).expect("write settings");
+        assert!(binary_hook_registered(tmp.path()));
+
+        let mut root = settings;
+        assert!(hook_already_present(
+            &root,
+            PRE_TOOL_USE_KEY,
+            CLAUDE_HOOK_COMMAND
+        ));
+        assert!(remove_hook_from_json(&mut root));
+        assert!(!hook_already_present(
+            &root,
+            PRE_TOOL_USE_KEY,
+            CLAUDE_HOOK_COMMAND
+        ));
+    }
+
+    #[test]
+    fn test_hook_status_dangling_script_in_settings_is_missing() {
+        let tmp = test_isolation::tempdir();
+        with_claude_dir_override(&tmp, |claude_dir| {
+            fs::write(
+                claude_dir.join(SETTINGS_JSON),
+                r#"{
+                    "hooks": {
+                        "PreToolUse": [{
+                            "matcher": "Bash",
+                            "hooks": [{
+                                "type": "command",
+                                "command": "~/.claude/hooks/rtk-rewrite.sh"
+                            }]
+                        }]
+                    }
+                }"#,
+            )
+            .expect("write settings");
+
+            assert_eq!(
+                hook_status(),
+                crate::hooks::hook_check::HookStatus::Missing,
+                "settings.json pointing at deleted rtk-rewrite.sh must report Missing"
+            );
+        });
+    }
+
+    #[test]
+    fn test_hook_status_binary_hook_with_leftover_script_is_outdated() {
+        let tmp = test_isolation::tempdir();
+        with_claude_dir_override(&tmp, |claude_dir| {
+            let hooks_dir = claude_dir.join(HOOKS_SUBDIR);
+            fs::create_dir_all(&hooks_dir).expect("create hooks dir");
+            fs::write(
+                hooks_dir.join(REWRITE_HOOK_FILE),
+                format!(
+                    "#!/usr/bin/env bash\n# rtk-hook-version: {}\n",
+                    crate::hooks::hook_check::CURRENT_HOOK_VERSION
+                ),
+            )
+            .expect("write leftover script");
+            fs::write(
+                claude_dir.join(SETTINGS_JSON),
+                r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook claude"}]}]}}"#,
+            )
+            .expect("write settings");
+
+            assert_eq!(
+                hook_status(),
+                crate::hooks::hook_check::HookStatus::Outdated,
+                "a leftover legacy script next to the binary hook means migration is unfinished"
+            );
+        });
+    }
+
+    #[test]
+    fn test_hook_status_v4_script_in_settings_is_ok() {
+        let tmp = test_isolation::tempdir();
+        with_claude_dir_override(&tmp, |claude_dir| {
+            let hooks_dir = claude_dir.join(HOOKS_SUBDIR);
+            fs::create_dir_all(&hooks_dir).expect("create hooks dir");
+            fs::write(
+                hooks_dir.join(REWRITE_HOOK_FILE),
+                "#!/usr/bin/env bash\n# rtk-hook-version: 4\n",
+            )
+            .expect("write v4 script");
+            fs::write(
+                claude_dir.join(SETTINGS_JSON),
+                r#"{
+                    "hooks": {
+                        "PreToolUse": [{
+                            "matcher": "Bash",
+                            "hooks": [{
+                                "type": "command",
+                                "command": "~/.claude/hooks/rtk-rewrite.sh"
+                            }]
+                        }]
+                    }
+                }"#,
+            )
+            .expect("write settings");
+
+            assert_eq!(
+                hook_status(),
+                crate::hooks::hook_check::HookStatus::Ok,
+                "registered v4 script must report Ok, not Outdated"
+            );
+        });
+    }
+
+    #[test]
+    fn test_hook_status_post_tool_use_only_is_missing() {
+        let tmp = test_isolation::tempdir();
+        with_claude_dir_override(&tmp, |claude_dir| {
+            fs::write(
+                claude_dir.join(SETTINGS_JSON),
+                r#"{
+                    "hooks": {
+                        "PostToolUse": [{
+                            "matcher": "Bash",
+                            "hooks": [{
+                                "type": "command",
+                                "command": "rtk hook claude"
+                            }]
+                        }]
+                    }
+                }"#,
+            )
+            .expect("write settings");
+
+            assert_eq!(
+                hook_status(),
+                crate::hooks::hook_check::HookStatus::Missing,
+                "PostToolUse-only entry must report Missing"
+            );
+        });
+    }
+
+    #[test]
+    fn test_hook_status_unreadable_script_is_outdated() {
+        let tmp = test_isolation::tempdir();
+        with_claude_dir_override(&tmp, |claude_dir| {
+            let hook_path = claude_dir.join(HOOKS_SUBDIR).join(REWRITE_HOOK_FILE);
+            fs::create_dir_all(hook_path.parent().unwrap()).expect("create hooks dir");
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::write(&hook_path, "#!/usr/bin/env bash\n# rtk-hook-version: 4\n")
+                    .expect("write script");
+                let mut perms = fs::metadata(&hook_path).expect("meta").permissions();
+                perms.set_mode(0o000);
+                fs::set_permissions(&hook_path, perms.clone()).expect("chmod 000");
+
+                // If running as root in a container, mode 000 is bypassed; fall back to
+                // making the path a directory so read_to_string deterministically fails.
+                if fs::read_to_string(&hook_path).is_ok() {
+                    perms.set_mode(0o644);
+                    let _ = fs::set_permissions(&hook_path, perms);
+                    fs::remove_file(&hook_path).expect("remove file");
+                    fs::create_dir_all(&hook_path).expect("create dir at hook_path");
+                    assert_eq!(
+                        hook_status(),
+                        crate::hooks::hook_check::HookStatus::Outdated,
+                        "unreadable hook path must report Outdated"
+                    );
+                    return;
+                }
+
+                let status = hook_status();
+                perms.set_mode(0o644);
+                fs::set_permissions(&hook_path, perms).expect("restore chmod 644");
+                assert_eq!(
+                    status,
+                    crate::hooks::hook_check::HookStatus::Outdated,
+                    "unreadable script file must report Outdated"
+                );
+            }
+
+            #[cfg(not(unix))]
+            {
+                // On non-Unix, a directory at `hook_path` makes `exists()` true and `read_to_string()` Err.
+                fs::create_dir_all(&hook_path).expect("create dir at hook_path");
+                assert_eq!(
+                    hook_status(),
+                    crate::hooks::hook_check::HookStatus::Outdated,
+                    "unreadable hook path must report Outdated"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn test_claude_hooks_reject_user_commands_mentioning_rtk_rewrite() {
+        let non_invocations = [
+            "echo rtk-rewrite.sh",
+            "/custom/rtk-rewrite.sh.backup",
+            "python3 /custom/audit.py --label rtk-rewrite.sh",
+            "audit.sh --mirror ~/.claude/hooks/rtk-rewrite.sh",
+            "~/.claude/hooks/rtk-rewrite.sh && logger -t audit done",
+            "~/.claude/hooks/rtk-rewrite.sh | tee -a /tmp/audit.log",
+            "~/.claude/hooks/rtk-rewrite.sh --flag",
+            "/custom/my-rtk-rewrite.sh",
+        ];
+
+        for cmd in non_invocations {
+            let json = serde_json::json!({
+                "hooks": {
+                    PRE_TOOL_USE_KEY: [{
+                        "matcher": "Bash",
+                        "hooks": [{"type": "command", "command": cmd}]
+                    }]
+                }
+            });
+            assert!(
+                !hook_already_present(&json, PRE_TOOL_USE_KEY, CLAUDE_HOOK_COMMAND),
+                "must not claim '{cmd}' is already present"
+            );
+            assert!(
+                rtk_hook_matchers(&json, PRE_TOOL_USE_KEY).is_empty(),
+                "rtk_hook_matchers must not cover '{cmd}'"
+            );
+
+            let mut json_clone = json.clone();
+            assert!(
+                !remove_hook_from_json(&mut json_clone),
+                "must not remove '{cmd}' during uninstall"
+            );
+            assert_eq!(json_clone, json, "json must remain unchanged for '{cmd}'");
+
+            let mut json_clone2 = json.clone();
+            assert!(
+                !remove_legacy_hook_entries_from_json(&mut json_clone2),
+                "must not strip '{cmd}' during legacy migration"
+            );
+            assert_eq!(json_clone2, json, "json must remain unchanged for '{cmd}'");
+        }
+
+        let valid_invocations = [
+            "~/.claude/hooks/rtk-rewrite.sh",
+            "/path/to/rtk-rewrite.sh",
+            "./hooks/rtk-rewrite.sh",
+        ];
+
+        for cmd in valid_invocations {
+            let json = serde_json::json!({
+                "hooks": {
+                    PRE_TOOL_USE_KEY: [{
+                        "matcher": "Bash",
+                        "hooks": [{"type": "command", "command": cmd}]
+                    }]
+                }
+            });
+            assert!(
+                hook_already_present(&json, PRE_TOOL_USE_KEY, CLAUDE_HOOK_COMMAND),
+                "must detect '{cmd}' as existing hook"
+            );
+            assert_eq!(
+                rtk_hook_matchers(&json, PRE_TOOL_USE_KEY),
+                vec!["Bash".to_string()],
+                "rtk_hook_matchers must cover '{cmd}'"
+            );
+
+            let mut json_clone = json.clone();
+            assert!(
+                remove_hook_from_json(&mut json_clone),
+                "must remove '{cmd}' during uninstall"
+            );
+
+            let mut json_clone2 = json.clone();
+            assert!(
+                remove_legacy_hook_entries_from_json(&mut json_clone2),
+                "must strip '{cmd}' during legacy migration"
+            );
+        }
+    }
+
+    #[test]
+    fn test_claude_install_and_uninstall_preserves_user_hooks_mentioning_rtk_rewrite() {
+        let tmp = test_isolation::tempdir();
+        with_claude_dir_override(&tmp, |claude_dir| {
+            let settings = claude_dir.join(SETTINGS_JSON);
+            let user_hook = "python3 /custom/audit.py --label rtk-rewrite.sh";
+            let seeded = serde_json::json!({
+                "hooks": {
+                    PRE_TOOL_USE_KEY: [{
+                        "matcher": "Bash",
+                        "hooks": [{"type": "command", "command": user_hook}]
+                    }]
+                }
+            });
+            fs::write(
+                &settings,
+                serde_json::to_string_pretty(&seeded).expect("serialize settings"),
+            )
+            .expect("write settings");
+
+            // Install should not skip claiming "already present", but successfully patch
+            let patch_result = patch_settings_json_command(
+                CLAUDE_HOOK_COMMAND,
+                PatchMode::Auto,
+                false,
+                InitContext::default(),
+                HookInstallScope::UserGlobal,
+            )
+            .expect("patch settings");
+            assert_eq!(patch_result, PatchResult::Patched);
+
+            let after_install: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&settings).expect("read settings"))
+                    .expect("parse settings");
+            let pre_hooks = after_install["hooks"][PRE_TOOL_USE_KEY]
+                .as_array()
+                .expect("pre hooks array");
+            let commands: Vec<&str> = pre_hooks
+                .iter()
+                .filter_map(|e| e.get("hooks")?.as_array())
+                .flatten()
+                .filter_map(|h| h.get("command")?.as_str())
+                .collect();
+            assert!(commands.contains(&user_hook));
+            assert!(commands.contains(&CLAUDE_HOOK_COMMAND));
+
+            // Uninstall should remove only RTK hook, leaving user hook
+            assert_eq!(
+                remove_settings_entries(InitContext::default()).expect("remove settings"),
+                SettingsRemoval {
+                    hook: true,
+                    proxy_base_url: false,
+                }
+            );
+
+            let after_uninstall: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&settings).expect("read settings"))
+                    .expect("parse settings");
+            let remaining_commands: Vec<&str> = after_uninstall["hooks"][PRE_TOOL_USE_KEY]
+                .as_array()
+                .expect("pre hooks array")
+                .iter()
+                .filter_map(|e| e.get("hooks")?.as_array())
+                .flatten()
+                .filter_map(|h| h.get("command")?.as_str())
+                .collect();
+            assert_eq!(remaining_commands, vec![user_hook]);
         });
     }
 }

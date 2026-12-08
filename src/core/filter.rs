@@ -554,10 +554,10 @@ pub(crate) fn smart_truncate_numbered(content: &str, max_lines: usize) -> String
     for line in lines {
         match line {
             TruncatedLine::Source { number, text } => {
-                output.push_str(&format!("{number:>width$} │ {text}\n"));
+                output.push_str(&format!("{number:>width$}\t{text}\n"));
             }
             TruncatedLine::Omitted { count } => {
-                output.push_str(&format!("{:width$} │ {}\n", "", omission_marker(count)));
+                output.push_str(&format!("{:width$}\t{}\n", "", omission_marker(count)));
             }
         }
     }

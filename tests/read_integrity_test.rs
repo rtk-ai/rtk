@@ -56,10 +56,10 @@ fn numbered_truncation_uses_source_line_numbers() {
     assert!(output.status.success());
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains(" 5 │     if user.is_banned {"));
-    assert!(stdout.contains("   │ [1 line omitted]"));
-    assert!(stdout.contains(" 7 │     }"));
-    assert!(!stdout.contains(" 6 │     }"));
+    assert!(stdout.contains(" 5\t    if user.is_banned {"));
+    assert!(stdout.contains("  \t[1 line omitted]"));
+    assert!(stdout.contains(" 7\t    }"));
+    assert!(!stdout.contains(" 6\t    }"));
 }
 
 #[test]
