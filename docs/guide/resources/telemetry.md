@@ -132,7 +132,7 @@ A field whose data RTK could not read that day is sent as `null`, never as zero.
 
 | Field | Example | Description |
 |-------|---------|-------------|
-| `engine_30d` | `[{"site":"hook","kind":"method","name":"cap","names":1,"calls":50,"tokens_in":90000,"tokens_out":30000}]` | Last 30 days: calls and estimated tokens before and after, per built-in compression method, per built-in pipeline and per kind of tool output (`shell`, `read`, ...). A pipeline you wrote is reported as `custom`. Rules and tasks are summed under `all`; `names` says how many distinct ones were folded into the row. `worker-spend` rows hold the tokens used by the models RTK delegated a task to |
+| `engine_30d` | `[{"site":"hook","kind":"method","name":"cap","names":1,"calls":50,"tokens_in":90000,"tokens_out":30000}]` | Last 30 days: calls and estimated tokens before and after, per built-in compression method, per built-in pipeline and per kind of tool output (`shell`, `read`, ...). A pipeline you wrote is reported as `custom`. Rules and tasks are summed under `all`; `names` says how many distinct ones were folded into the row. `worker-spend` rows hold the tokens used by the models RTK delegated a task to. At most the 40 busiest rows are sent; the rest are summed under `other` |
 | `pipeline_status` | `{"fell_back":false,"pipeline":"rtk:default","codes":{"W004":1}}` | Only when a pipeline load in the last 30 days reported a problem: the diagnostic codes and how often each occurred. The messages, which can name a file, are not sent |
 
 ### LLM proxy
@@ -141,7 +141,7 @@ Sent only if you run `rtk llm-proxy`.
 
 | Field | Example | Description |
 |-------|---------|-------------|
-| `proxy_30d` | `[{"provider":"anthropic","family":"sonnet","requests":200,"tokens_in":900000,"tokens_saved":40000,"cost_usd":3.2,"cost_without_usd":3.4}]` | Last 30 days, per provider and model family: requests (total, failed, trimmed, routed), tokens in, out and saved, cache tokens, tokens saved per mechanism, recall calls, total latency, the time RTK's own processing added (`pipeline_us`, in microseconds, over the `pipeline_timed_requests` requests that were timed), and the estimated cost with and without RTK. The model name is reduced to a family from a fixed list (`opus`, `sonnet`, `haiku`, `fable`, `mythos`, `gpt`, `gemini`, `other`) |
+| `proxy_30d` | `[{"provider":"anthropic","family":"sonnet","requests":200,"tokens_in":900000,"tokens_saved":40000,"cost_usd":3.2,"cost_without_usd":3.4}]` | Last 30 days, per provider and model family: requests (total, failed, trimmed, routed), tokens in, out and saved, cache tokens, tokens saved per mechanism, recall calls, total latency, the time RTK's own processing added (`pipeline_us`, in microseconds, over the `pipeline_timed_requests` requests that were timed), and the estimated cost with and without RTK. The model name is reduced to a family from a fixed list (`opus`, `sonnet`, `haiku`, `fable`, `mythos`, `gpt`, `gemini`, `other`). At most the 8 busiest rows are sent; the rest are summed under `other` |
 
 RTK reads these numbers from the proxy's local database, read-only. The proxy itself sends nothing.
 
