@@ -771,6 +771,7 @@ fn should_sample_cleanup(key: &str, rate: u32) -> bool {
 
 const META_SITE: &str = "cli";
 const META_KIND: &str = "meta";
+pub const WORKER_SPEND_KIND: &str = "worker-spend";
 
 /// Tools that route by a subcommand of their own, so the word after them is still RTK's
 /// routing rather than something the user typed.
@@ -1122,12 +1123,15 @@ impl Tracker {
     }
 
     pub fn meta_use_count(&self, name: &str) -> Result<i64> {
-        let count: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(calls), 0) FROM engine_attribution
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(calls), 0) FROM engine_attribution
              WHERE site = ?1 AND kind = ?2 AND name = ?3",
-            params![META_SITE, META_KIND, name],
-            |row| row.get(0),
-        )?;
+                params![META_SITE, META_KIND, name],
+                |row| row.get(0),
+            )
+            .context("Failed to count the runs of an rtk command")?;
         Ok(count)
     }
 
@@ -1135,13 +1139,16 @@ impl Tracker {
         let cutoff = (Utc::now() - chrono::Duration::days(days as i64))
             .format("%Y-%m-%d")
             .to_string();
-        let mut stmt = self.conn.prepare(
-            "SELECT site, kind, name, SUM(calls), SUM(tokens_in), SUM(tokens_out)
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT site, kind, name, SUM(calls), SUM(tokens_in), SUM(tokens_out)
              FROM engine_attribution
              WHERE day >= ?1
              GROUP BY site, kind, name
              ORDER BY site, kind, name",
-        )?;
+            )
+            .context("Failed to prepare the engine attribution query")?;
         let rows = stmt
             .query_map(params![cutoff], |row| {
                 Ok(AttributionEntry {
@@ -1152,8 +1159,10 @@ impl Tracker {
                     tokens_in: row.get(4)?,
                     tokens_out: row.get(5)?,
                 })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            })
+            .context("Failed to query the engine attribution rows")?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to read an engine attribution row")?;
         Ok(rows)
     }
 
@@ -1526,17 +1535,22 @@ impl Tracker {
     }
 
     pub fn hook_decision_counts(&self, since: DateTime<Utc>) -> Result<Vec<(&'static str, i64)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT decision, COUNT(*) FROM hook_decisions
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT decision, COUNT(*) FROM hook_decisions
              WHERE timestamp >= ?1
              GROUP BY decision
              ORDER BY decision",
-        )?;
+            )
+            .context("Failed to prepare the hook decision count query")?;
         let rows = stmt
             .query_map(params![since.to_rfc3339()], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            })
+            .context("Failed to query the hook decision counts")?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to read a hook decision count")?;
         Ok(rows
             .into_iter()
             .filter_map(|(decision, count)| {
@@ -1551,12 +1565,15 @@ impl Tracker {
         since: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT raw_cmd FROM hook_decisions
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT raw_cmd FROM hook_decisions
              WHERE decision = ?1 AND timestamp >= ?2
              ORDER BY timestamp DESC, id DESC
              LIMIT ?3",
-        )?;
+            )
+            .context("Failed to prepare the deferred command query")?;
         let rows = stmt
             .query_map(
                 params![
@@ -1565,19 +1582,24 @@ impl Tracker {
                     limit as i64
                 ],
                 |row| row.get::<_, String>(0),
-            )?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            )
+            .context("Failed to query the deferred commands")?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to read a deferred command")?;
         Ok(rows)
     }
 
     pub fn parse_failure_commands(&self, since: DateTime<Utc>) -> Result<Vec<(String, bool, i64)>> {
         let ts = since.format("%Y-%m-%dT%H:%M:%S").to_string();
-        let mut stmt = self.conn.prepare(
-            "SELECT raw_command, fallback_succeeded, COUNT(*) FROM parse_failures
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT raw_command, fallback_succeeded, COUNT(*) FROM parse_failures
              WHERE timestamp >= ?1
              GROUP BY raw_command, fallback_succeeded
              ORDER BY raw_command, fallback_succeeded",
-        )?;
+            )
+            .context("Failed to prepare the parse failure query")?;
         let rows = stmt
             .query_map(params![ts], |row| {
                 Ok((
@@ -1585,8 +1607,10 @@ impl Tracker {
                     row.get::<_, bool>(1)?,
                     row.get::<_, i64>(2)?,
                 ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            })
+            .context("Failed to query the parse failures")?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to read a parse failure row")?;
         Ok(rows)
     }
 
@@ -2421,25 +2445,30 @@ impl Tracker {
 
     pub fn tool_usage_since(&self, since: DateTime<Utc>) -> Result<Vec<ToolUsage>> {
         let ts = since.format("%Y-%m-%dT%H:%M:%S").to_string();
-        let mut stmt = self.conn.prepare(&format!(
-            "WITH split AS (
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "WITH split AS (
                  SELECT LTRIM(SUBSTR(rtk_cmd, INSTR(rtk_cmd || ' ', ' '))) AS rest,
                         input_tokens, output_tokens, COALESCE(exec_time_ms, 0) AS exec_ms
                  FROM commands WHERE timestamp >= ?1
              )
              SELECT {} AS tool, COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(exec_ms)
              FROM split GROUP BY tool",
-            first_word_key_sql("rest")
-        ))?;
-        let rows = stmt.query_map(params![ts], |row| {
-            Ok(ToolUsage {
-                tool: row.get(0)?,
-                calls: row.get(1)?,
-                tokens_in: row.get(2)?,
-                tokens_out: row.get(3)?,
-                exec_ms: row.get(4)?,
+                first_word_key_sql("rest")
+            ))
+            .context("Failed to prepare the per-tool usage query")?;
+        let rows = stmt
+            .query_map(params![ts], |row| {
+                Ok(ToolUsage {
+                    tool: row.get(0)?,
+                    calls: row.get(1)?,
+                    tokens_in: row.get(2)?,
+                    tokens_out: row.get(3)?,
+                    exec_ms: row.get(4)?,
+                })
             })
-        })?;
+            .context("Failed to query the per-tool usage")?;
         let mut usage: HashMap<String, ToolUsage> = HashMap::new();
         for row in rows.filter_map(|r| r.ok()) {
             let word = key_word(row.tool);

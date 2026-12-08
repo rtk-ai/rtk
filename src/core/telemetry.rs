@@ -246,7 +246,7 @@ fn public_engine_name(kind: &str, name: &str) -> Option<(&'static str, String)> 
         )),
         "rule" => Some(("rule", ALL.to_string())),
         "llm-spend" => Some(("llm-spend", ALL.to_string())),
-        "worker-spend" => Some(("worker-spend", ALL.to_string())),
+        tracking::WORKER_SPEND_KIND => Some((tracking::WORKER_SPEND_KIND, ALL.to_string())),
         "task" => Some(("task", ALL.to_string())),
         _ => None,
     }
@@ -330,15 +330,11 @@ fn build_hook_decisions(counts: Vec<(&'static str, i64)>) -> serde_json::Value {
     serde_json::json!(decisions)
 }
 
-fn is_assignment(word: &str) -> bool {
-    word.split_once('=').is_some_and(|(name, _)| {
-        !name.is_empty() && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
-    })
-}
-
 fn command_program(cmd: &str) -> Option<&str> {
-    cmd.split_whitespace()
-        .find(|word| !is_assignment(word))
+    let (_, command) = crate::discover::registry::split_env_prefix(cmd);
+    command
+        .split_whitespace()
+        .next()
         .map(|word| word.rsplit(['/', '\\']).next().unwrap_or(word))
 }
 
@@ -2227,11 +2223,25 @@ mod tests {
             ("FOO=1 /usr/local/bin/htop -d 5", NO_REWRITE),
             ("rtk git status", ALREADY_RTK),
             ("RTK_TEE=0 rtk git status", ALREADY_RTK),
+            ("MSG='two words' env LANG=C rtk git status", ALREADY_RTK),
             ("echo $(date)", UNATTESTABLE),
             ("rtk git log > out.txt", UNATTESTABLE),
             ("", NO_REWRITE),
         ] {
             assert_eq!(defer_reason(cmd), reason, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn the_program_is_the_word_after_the_env_prefix() {
+        for (cmd, program) in [
+            ("htop -d 5", Some("htop")),
+            ("FOO=1 /usr/local/bin/htop", Some("htop")),
+            ("MSG='two words' env LANG=C git status", Some("git")),
+            ("C:\\tools\\git.exe status", Some("git.exe")),
+            ("", None),
+        ] {
+            assert_eq!(command_program(cmd), program, "{cmd}");
         }
     }
 

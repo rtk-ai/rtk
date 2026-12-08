@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
 
+const READ_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// The daemon binary's name, as installed next to `rtk`.
 const PROXY_BIN: &str = if cfg!(windows) {
     "rtk-proxy.exe"
@@ -288,7 +290,7 @@ fn read_gain_summary_at(db: &std::path::Path) -> Option<ProxyGainSummary> {
     let conn =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?;
-    conn.busy_timeout(Duration::from_millis(500)).ok()?;
+    conn.busy_timeout(READ_BUSY_TIMEOUT).ok()?;
     // One pass over the table, newest columns included. A DB written by an
     // older proxy lacks them and this connection is read-only, so it cannot be
     // migrated here -- fall back to the older column list rather than losing
@@ -463,7 +465,7 @@ fn usage_by_model_since_at(
     let conn =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?;
-    conn.busy_timeout(Duration::from_millis(500)).ok()?;
+    conn.busy_timeout(READ_BUSY_TIMEOUT).ok()?;
     let mut stmt = conn
         .prepare(&usage_by_model_sql(true))
         .or_else(|_| conn.prepare(&usage_by_model_sql(false)))
@@ -576,7 +578,7 @@ fn savings_by_pipeline_at(db: &std::path::Path) -> Option<Vec<ProxyPipelineRow>>
     let conn =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?;
-    conn.busy_timeout(Duration::from_millis(500)).ok()?;
+    conn.busy_timeout(READ_BUSY_TIMEOUT).ok()?;
     let rows = |rules: bool| -> Option<Vec<ProxyPipelineRow>> {
         let rules_col = if rules {
             "COALESCE(SUM(saved_engine_methods),0)"

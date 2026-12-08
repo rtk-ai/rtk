@@ -678,7 +678,7 @@ mod tests {
         };
         assert_eq!(rows(TASK_KIND), [("summarize".to_string(), 2, 10_000, 400)]);
         assert_eq!(
-            rows(WORKER_SPEND_KIND),
+            rows(crate::core::tracking::WORKER_SPEND_KIND),
             [("summarize".to_string(), 2, 10_700, 370)]
         );
     }
@@ -1012,7 +1012,6 @@ fn answer_with(
 
 const TASK_SITE: &str = "task";
 const TASK_KIND: &str = "task";
-const WORKER_SPEND_KIND: &str = "worker-spend";
 
 fn record_delegation(
     tracker: &Tracker,
@@ -1021,7 +1020,13 @@ fn record_delegation(
     (worker_in, worker_out): (usize, usize),
 ) {
     let _ = tracker.record_attribution(TASK_SITE, TASK_KIND, task, corpus_tokens, summary_tokens);
-    let _ = tracker.record_attribution(TASK_SITE, WORKER_SPEND_KIND, task, worker_in, worker_out);
+    let _ = tracker.record_attribution(
+        TASK_SITE,
+        crate::core::tracking::WORKER_SPEND_KIND,
+        task,
+        worker_in,
+        worker_out,
+    );
 }
 
 /// `mode = "answer"` on a `route` rule: run the task inside the hook and hand
