@@ -108,8 +108,38 @@ This data directly drives our roadmap. For example, if telemetry shows that 40% 
 |-------|---------|---------|
 | `meta_usage` | `{"gain": 5, "discover": 2}` | How often `gain`, `discover`, `learn`, `verify`, `init` and `bypass` are run |
 
+### Per-tool usage
+
+| Field | Example | Purpose |
+|-------|---------|---------|
+| `command_stats_30d` | `[{"tool":"git","calls":100,"tokens_in":50000,"tokens_out":10000,"exec_ms":900}]` | 30-day calls, estimated tokens before and after, and total run time for the 20 most used tools — which filters carry the savings and which are slow. Tool names come from the public list; the rest is summed under `other` |
+
+### Agents and hooks
+
+| Field | Example | Purpose |
+|-------|---------|---------|
+| `agents` | `["claude", "gemini"]` | Every agent with an RTK hook installed — multi-agent setups, which `hook_type` cannot show |
+| `is_ci` | `false` | Whether `CI` is set — separates automated runs from people |
+| `hook_decisions_30d` | `{"allow":100,"ask":2,"deny":0,"defer":5}` | 30-day count per `HookOutcome` — how often the Claude Code hook rewrites and how often it has to leave a command alone |
+
+### Engine and pipelines
+
+| Field | Example | Purpose |
+|-------|---------|---------|
+| `engine_30d` | `[{"site":"hook","kind":"method","name":"cap","names":1,"calls":50,"tokens_in":90000,"tokens_out":30000}]` | 30-day rows of `engine_attribution` per site (`hook`/`shadow`/`task`) and kind — which method, built-in pipeline and tool-output slice saves what. Names are kept only from `ENGINE_METHODS`, `BUILTIN_PIPELINES` and `ENGINE_SUBJECTS`; a user pipeline is `custom`, and `rule`, `task` and `llm-spend` rows are summed under `all` with `names` as the distinct count |
+| `pipeline_status` | `{"fell_back":false,"pipeline":"rtk:default","codes":{"W004":1}}` | Diagnostic codes of the last failed or noisy pipeline load (`pipeline-status.json`) — which mistakes people make in pipeline files. `null` on a clean load. The message text is never read into the payload |
+
+### LLM proxy
+
+| Field | Example | Purpose |
+|-------|---------|---------|
+| `proxy_30d` | `[{"provider":"anthropic","family":"sonnet","requests":200,"tokens_in":900000,"tokens_saved":40000,"cost_usd":3.2,"cost_without_usd":3.4}]` | 30-day sums of `usage_records` per provider and model family, one counter per entry of `USAGE_COUNTERS` in `src/llm_proxy.rs`, plus the estimated cost with and without RTK — what the daemon saves, per mechanism and per model tier. The CLI reads the proxy database read-only; the daemon still makes no call of its own. `model` is reduced to a `MODEL_FAMILIES` entry; `client`, `project`, `session`, `pipeline`, `routed_from` and `saved_rules` are never selected |
+
 ## What is NOT collected
 
+- Prompts, responses, transcripts or any tool output
+- Session, project, client or model deployment identifiers
+- Names of pipelines, rules or tasks the user wrote
 - Source code or file contents
 - Full command lines or arguments (only tool names like "git", "cargo")
 - Names of your own scripts, internal tools or aliases (only names on the public list are sent)
@@ -189,4 +219,4 @@ When adding new fields:
 3. Populate it in `get_enriched_stats()`
 4. Add it to the JSON payload in `send_ping()`
 5. Update this document and the README.md privacy table
-6. Ensure the field contains only **aggregate counts or names from the public list** — no raw paths, arguments, or user data. A string read from a local database is filtered through `public_tool` / `public_word` before it is sent, and the `the_payload_carries_no_private_name` test must cover the new field
+6. Ensure the field contains only **aggregate counts or names from the public list** — no raw paths, arguments, or user data. A string read from a local database is filtered through `public_tool` / `public_word` before it is sent, and the `the_payload_carries_no_private_name` test must cover the new field. A name from the engine or the proxy goes through its own fixed list (`ENGINE_METHODS`, `BUILTIN_PIPELINES`, `ENGINE_SUBJECTS`, `PROXY_PROVIDERS`, `MODEL_FAMILIES`), and `every_name_the_engine_writes_is_public` fails when the engine gains a name the list lacks
