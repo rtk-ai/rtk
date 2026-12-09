@@ -66,7 +66,12 @@ listing into `head`, `tail`, or `cat`.
 | `eslint` | Violations grouped by rule |
 | `pnpm list` | Compact dependency tree |
 | `pnpm outdated` | Package + current + latest only |
-| `yarn install` / `add` / `remove` / `up` | Progress and info lines stripped, warnings and errors kept (v1 and Berry) |
+| `yarn install` | Progress and info lines stripped, warnings and errors kept (v1 and Berry) |
+| `yarn add` | Progress and info lines stripped, warnings and errors kept |
+| `yarn remove` | Progress and info lines stripped, warnings and errors kept |
+| `yarn upgrade` | Progress and info lines stripped, warnings and errors kept |
+| `yarn up` | Berry upgrade, informational YN0000 lines stripped |
+| `yarn dedupe` | Berry dedupe, informational YN0000 lines stripped |
 | `next build` | Route summary + errors only |
 | `ng build` | Compact Angular build tables; every bundle and diagnostic retained |
 | `prisma migrate` | Migration status only |
