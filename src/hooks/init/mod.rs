@@ -53,7 +53,8 @@ use cursor::{
 use gemini::uninstall_gemini;
 use instructions_agents::{run_cline_mode, run_windsurf_mode};
 use opencode::{
-    opencode_plugin_path, remove_opencode_plugin, resolve_opencode_dir, run_opencode_only_mode,
+    PluginShape, opencode_plugin_path, plugin_shape, remove_opencode_plugin, resolve_opencode_dir,
+    run_opencode_only_mode,
 };
 use pi::*;
 
@@ -2335,14 +2336,21 @@ fn show_claude_config() -> Result<()> {
         println!("[--] settings.json: not found");
     }
 
-    // Check OpenCode plugin
     match resolve_opencode_dir() {
         Ok(opencode_dir) => {
             let plugin = opencode_plugin_path(&opencode_dir);
-            if plugin.exists() {
-                println!("[ok] OpenCode: plugin installed ({})", plugin.display());
-            } else {
-                println!("[--] OpenCode: plugin not found");
+            match plugin_shape(&plugin) {
+                PluginShape::LegacyV1 => {
+                    println!(
+                        "[warn] OpenCode: plugin is an outdated V1 template that OpenCode 2.x cannot load ({})",
+                        plugin.display()
+                    );
+                    println!("    Upgrade rtk, then run: rtk init -g --opencode");
+                }
+                PluginShape::Current | PluginShape::Custom => {
+                    println!("[ok] OpenCode: plugin installed ({})", plugin.display());
+                }
+                PluginShape::Missing => println!("[--] OpenCode: plugin not found"),
             }
         }
         _ => println!("[--] OpenCode: config dir not found"),
