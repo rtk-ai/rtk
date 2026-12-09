@@ -1458,6 +1458,7 @@ retention_days = 30         # Entry retention
 [telemetry]
 enabled = false             # Anonymous telemetry (1 ping/day, requires consent)
 # consent_given = true      # Set automatically by `rtk init` or `rtk telemetry enable`
+# consent_version = 2       # Which consent question was answered; an older one is asked again by `rtk init`
 # consent_date = "..."      # Consent date (RFC 3339)
 
 [hooks]

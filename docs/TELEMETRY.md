@@ -119,11 +119,11 @@ This data directly drives our roadmap. For example, if telemetry shows that 40% 
 
 | Field | Example | Purpose |
 |-------|---------|---------|
-| `agents` | `["claude", "gemini"]` | Every agent with RTK installed (hook, plugin or instructions file; same names as `hook_type`) — multi-agent setups, which `hook_type` cannot show. Project-scoped installs (copilot, windsurf, cline, kilocode, kimi) are seen only from inside that project |
+| `agents` | `["claude", "gemini"]` | Every agent with RTK installed (hook, plugin or instructions file; same names as `hook_type`) — multi-agent setups, which `hook_type` cannot show. Project-scoped installs (windsurf, cline, kilocode, kimi, and a copilot hook installed for one project) are seen only from inside that project |
 | `is_ci` | `false` | Whether `CI` is set to anything but empty, `0` or `false` — separates automated runs from people |
 | `hook_decisions_30d` | `{"allow":100,"ask":2,"deny":0,"defer":5}` | 30-day count per `HookOutcome` — how often the Claude Code hook rewrites and how often it has to leave a command alone |
-| `hook_defers_30d` | `{"no_rewrite":4,"unattestable":1,"already_rtk":0}` | Why a command was deferred — missing filters versus shell constructs the lexer cannot attest. `no_rewrite` is every deferral that is neither `unattestable` nor `already_rtk`, so it also holds commands the user excluded and commands a permission rule deferred: the stored row cannot tell them apart. Worked out at ping time from the newest 5000 deferred rows of `hook_decisions`, so the three counts add up to the sample size, which is below `hook_decisions_30d.defer` for a heavy user; nothing is written on the hook path |
-| `hook_unrewritten_top` | `["htop:3", "other:1"]` | The programs behind `no_rewrite`, max 10 — which filters to write next. Public list only; the rest is `other` |
+| `hook_defers_30d` | `{"no_rewrite":4,"withheld":2,"unattestable":1,"already_rtk":0}` | Why a command was deferred — missing filters versus shell constructs the lexer cannot attest. `withheld` is a command RTK has a built-in rule for (`classify_command` on any part of the chain) and still left alone: the user excluded it, it is `git` inside a Claude Code worktree, a permission rule deferred it, or the rule does not take that form of the command. `no_rewrite` is what remains: no built-in rule at all. Worked out at ping time from the newest 5000 deferred rows of `hook_decisions`, with the rules of the running version, so the four counts add up to the sample size, which is below `hook_decisions_30d.defer` for a heavy user; nothing is written on the hook path |
+| `hook_unrewritten_top` | `["htop:3", "other:1"]` | The programs behind `no_rewrite`, max 10 — which filters to write next. `withheld` commands are left out, since a rule already exists for them. Public list only; the rest is `other` |
 
 ### Engine and pipelines
 
@@ -163,7 +163,7 @@ This data directly drives our roadmap. For example, if telemetry shows that 40% 
 
 ## Consent
 
-Telemetry requires explicit opt-in consent (GDPR Art. 6, 7). Consent is requested during `rtk init` or via `rtk telemetry enable`. Without consent, no data is sent.
+Telemetry requires explicit opt-in consent (GDPR Art. 6, 7). Consent is requested during `rtk init` or via `rtk telemetry enable`. Without consent, no data is sent. Someone who agreed with an earlier version, when the ping held fewer fields, keeps that choice and it covers the fields listed here; the next `rtk init` run in a terminal asks once more (`consent_version` in `config.toml` records which question was answered), and that answer replaces the earlier one.
 
 ```bash
 rtk telemetry status     # Check current consent state

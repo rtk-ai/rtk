@@ -122,10 +122,10 @@ The same rule covers every other name in the payload: compression methods, pipel
 
 | Field | Example | Description |
 |-------|---------|-------------|
-| `agents` | `["claude", "gemini"]` | Every AI agent with RTK installed, as a hook, a plugin or an instructions file (same names as `hook_type`). An install made for one project only (copilot, windsurf, cline, kilocode, kimi) is seen only when RTK runs in that project |
+| `agents` | `["claude", "gemini"]` | Every AI agent with RTK installed, as a hook, a plugin or an instructions file (same names as `hook_type`). An install made for one project only (windsurf, cline, kilocode, kimi, or a copilot hook installed in one project) is seen only when RTK runs in that project |
 | `is_ci` | `false` | Whether the `CI` environment variable is set (empty, `0` and `false` count as not set) |
 | `hook_decisions_30d` | `{"allow":100,"ask":2,"deny":0,"defer":5}` | Last 30 days: how often the Claude Code hook rewrote a command (`allow`, `ask`) or left it alone (`deny`, `defer`). Counts only, no command |
-| `hook_defers_30d` | `{"no_rewrite":4,"unattestable":1,"already_rtk":0}` | Why the hook left a command alone, worked out again from the 5,000 most recent of these commands: it uses a shell construct RTK does not rewrite (`unattestable`), it already runs through RTK (`already_rtk`), or anything else (`no_rewrite`: RTK has no filter for it, you excluded it, or a permission rule applied). Counts only |
+| `hook_defers_30d` | `{"no_rewrite":4,"withheld":2,"unattestable":1,"already_rtk":0}` | Why the hook left a command alone, worked out again from the 5,000 most recent of these commands: it uses a shell construct RTK does not rewrite (`unattestable`), it already runs through RTK (`already_rtk`), RTK has a built-in filter for it but did not apply it (`withheld`: you excluded it, it is `git` inside a Claude Code worktree, or a permission rule applied), or RTK has no built-in filter for it (`no_rewrite`). Counts only |
 | `hook_unrewritten_top` | `["htop:3", "other:1"]` | The programs of the `no_rewrite` commands, with their counts (max 10). See [Tool names](#tool-names) |
 
 ### Engine and pipelines
@@ -162,6 +162,8 @@ RTK reads these numbers from the proxy's local database, read-only. The proxy it
 ## Consent
 
 Telemetry requires explicit opt-in consent (GDPR Art. 6, 7). Consent is requested during `rtk init` or via `rtk telemetry enable`. Without consent, no data is sent.
+
+If you agreed with an earlier version of RTK, when the ping held fewer fields, your choice still stands and covers the fields listed on this page. The next time you run `rtk init` in a terminal, it asks you once more; the answer you give then replaces the earlier one.
 
 ```bash
 rtk telemetry status     # Check current consent state
