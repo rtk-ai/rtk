@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use std::fs;
 use std::path::Path;
+use toml_edit::Value;
 
 const MAX_DEPS: usize = CAP_WARNINGS;
 // dev deps are secondary to prod — show fewer.
@@ -243,7 +244,7 @@ fn pyproject_dependencies(content: &str) -> Option<Vec<String>> {
             .collect();
     }
 
-    // Older Poetry projects declare their direct requirements as an ordered table.
+    // Older Poetry projects list base requirements, extras and the Python constraint together.
     let Some(deps) = manifest
         .get("tool")
         .and_then(|t| t.get("poetry"))
@@ -251,14 +252,55 @@ fn pyproject_dependencies(content: &str) -> Option<Vec<String>> {
     else {
         return Some(Vec::new());
     };
-    deps.as_table_like()?
-        .iter()
-        .map(|(name, item)| {
-            let mut constraint = item.clone().into_value().ok()?;
-            constraint.decor_mut().clear();
-            Some(format!("{name} = {constraint}"))
-        })
-        .collect()
+    let mut requirements = Vec::new();
+    for (name, item) in deps.as_table_like()?.iter() {
+        if name.eq_ignore_ascii_case("python") {
+            continue;
+        }
+        let mut constraint = item.clone().into_value().ok()?;
+        if poetry_constraint_is_optional(&constraint) {
+            continue;
+        }
+        if let Some(alternatives) = constraint.as_array_mut() {
+            alternatives.retain(|alternative| !poetry_constraint_is_optional(alternative));
+            if alternatives.is_empty() {
+                continue;
+            }
+        }
+        compact_poetry_constraint(&mut constraint);
+        requirements.push(format!("{name} = {constraint}"));
+    }
+    Some(requirements)
+}
+
+fn poetry_constraint_is_optional(constraint: &Value) -> bool {
+    constraint
+        .as_inline_table()
+        .and_then(|table| table.get("optional"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn compact_poetry_constraint(constraint: &mut Value) {
+    constraint.decor_mut().clear();
+    match constraint {
+        Value::Array(array) => {
+            for item in array.iter_mut() {
+                compact_poetry_constraint(item);
+            }
+            array.fmt();
+        }
+        Value::InlineTable(table) => {
+            for (_, value) in table.iter_mut() {
+                compact_poetry_constraint(value);
+            }
+            table.fmt();
+            table.set_trailing_comma(false);
+            table.set_trailing("");
+        }
+        Value::String(string) if string.display_repr().contains('\n') => string.fmt(),
+        _ => {}
+    }
 }
 
 fn summarize_gomod_str(path: &Path) -> Result<String> {
@@ -328,8 +370,9 @@ mod tests {
             "[\n  \"httpx[http2]>=0.27,<1\", # HTTP client\n  \"rich>=13; python_version >= '3.10'\",\n] # end",
         ] {
             let manifest = format!(
-                "[project]\nname = 'demo'\ndependencies = {array}\n\n\
-                 [project.optional-dependencies]\ndev = ['pytest']\n\n[tool.ruff]\nline-length = 100\n"
+                "[project]\nname = 'demo'\nrequires-python = '>=3.10'\ndependencies = {array}\n\n\
+                 [project.optional-dependencies]\ndev = ['pytest']\n\n\
+                 [tool.poetry.dependencies]\nlegacy = '*'\n\n[tool.ruff]\nline-length = 100\n"
             );
             fs::write(&path, manifest).expect("write pyproject");
             let summary = summarize_pyproject_str(&path).expect("summarize");
@@ -338,27 +381,88 @@ mod tests {
                 "  Dependencies (2):\n    httpx[http2]>=0.27,<1\n    rich>=13; python_version >= '3.10'\n"
             );
         }
-        fs::write(
-            &path,
-            "[project]\ndependencies = []\n[tool.ruff]\nline-length = 100\n",
-        )
-        .expect("write empty list");
-        assert_eq!(summarize_pyproject_str(&path).expect("summarize"), "");
+    }
+
+    #[test]
+    fn pyproject_without_base_dependencies_has_no_summary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pyproject.toml");
+        for manifest in [
+            "[project]\ndependencies = []\n[tool.poetry.dependencies]\nlegacy = '*'\n",
+            "[tool.ruff]\nline-length = 100\n",
+            "[tool.poetry.dependencies]\npython = '^3.10'\nrich = {version = '^13', optional = true}\n",
+        ] {
+            fs::write(&path, manifest).expect("write pyproject");
+            assert_eq!(summarize_pyproject_str(&path).expect("summarize"), "");
+        }
     }
 
     #[test]
     fn pyproject_legacy_poetry_dependencies_stop_at_their_table() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("pyproject.toml");
-        let manifest = "[tool.poetry.dependencies]\nzebra = '^1'\nhttpx = {version = '^0.27'}\n\
+        let manifest = "[tool.poetry.dependencies]\npython = '^3.10'\nzebra = '^1' # keep first\n\
+                        rich = {version = '^13', optional = true}\nhttpx = {version = '^0.27', optional = false}\n\
+                        [tool.poetry.dependencies.pillow]\nversion = '^10'\noptional = true\n\
+                        [tool.poetry.extras]\npretty = ['rich', 'pillow']\n\
                         [tool.poetry.group.dev.dependencies]\npytest = '^8'\n[tool.ruff]\nline-length = 100\n";
         fs::write(&path, manifest).expect("write Poetry project");
-        let summary = summarize_pyproject_str(&path).expect("summarize");
-        let lines: Vec<_> = summary.lines().collect();
-        assert_eq!(lines.len(), 3, "{summary}");
-        assert_eq!(lines[0], "  Dependencies (2):");
-        assert!(lines[1].contains("zebra") && lines[1].contains("^1"));
-        assert!(lines[2].contains("httpx") && lines[2].contains("^0.27"));
+        assert_eq!(
+            summarize_pyproject_str(&path).expect("summarize"),
+            "  Dependencies (2):\n    zebra = '^1'\n    httpx = { version = '^0.27', optional = false }\n"
+        );
+    }
+
+    #[test]
+    fn pyproject_legacy_poetry_multiline_constraints_use_one_line_per_dependency() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pyproject.toml");
+        let manifest = r#"[tool.poetry.dependencies]
+torch = [
+    # First Python range
+    { version = '^2.1', python = '<3.12' },
+    { version = '^2.2', python = '>=3.12' },
+]
+httpx = {
+    version = """^0.27\
+        """,
+    extras = ['http2'], # trailing inline-table comment
+}
+
+[tool.poetry.dependencies.requests]
+version = '^2.32' # version comment
+extras = [
+    'socks', # array element comment
+    # trailing array comment
+]
+"#;
+        fs::write(&path, manifest).expect("write Poetry project");
+        assert_eq!(
+            summarize_pyproject_str(&path).expect("summarize"),
+            concat!(
+                "  Dependencies (3):\n",
+                "    torch = [{ version = '^2.1', python = '<3.12' }, { version = '^2.2', python = '>=3.12' }]\n",
+                "    httpx = { version = \"^0.27\", extras = ['http2'] }\n",
+                "    requests = { version = '^2.32', extras = ['socks'] }\n",
+            )
+        );
+    }
+
+    #[test]
+    fn pyproject_legacy_poetry_skips_optional_constraint_alternatives() {
+        let manifest = r#"[tool.poetry]
+dependencies = {
+    rich = [{ version = '^13', optional = true }],
+    torch = [
+        { version = '^2.1', markers = "extra == 'gpu'", optional = true },
+        { version = '^2.2', markers = "platform_release == 'build#1'" },
+    ],
+}
+"#;
+        assert_eq!(
+            pyproject_dependencies(manifest).expect("parse Poetry dependencies"),
+            [r#"torch = [{ version = '^2.2', markers = "platform_release == 'build#1'" }]"#]
+        );
     }
 
     #[test]
@@ -367,12 +471,14 @@ mod tests {
         let path = dir.path().join("pyproject.toml");
         for manifest in [
             "[project]\ndependencies = [",
-            "[project]\ndependencies = [42]",
+            "[project]\ndependencies = [42]\n",
+            "[project]\ndependencies = 'httpx'\n",
+            "[tool.poetry]\ndependencies = ['httpx']\n",
         ] {
             fs::write(&path, manifest).expect("write invalid declaration");
             assert_eq!(
                 summarize_pyproject_str(&path).expect("summarize"),
-                format!("{manifest}\n")
+                format!("{}\n", manifest.trim_end_matches('\n'))
             );
         }
     }
