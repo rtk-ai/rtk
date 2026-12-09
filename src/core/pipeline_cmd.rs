@@ -1662,13 +1662,16 @@ pub fn run_status() -> Result<i32> {
     match pipeline_config::read_status() {
         None => {
             let loaded = load_for_cli();
-            let load_failed =
-                loaded.fell_back || !loaded.dropped.is_empty() || has_errors(&loaded.diagnostics);
-            if load_failed {
-                println!("pipeline: problems loading the current configuration");
-                print_diagnostics(&loaded);
-            } else {
+            let healthy =
+                !loaded.fell_back && loaded.dropped.is_empty() && !has_errors(&loaded.diagnostics);
+            if healthy {
                 println!("pipeline: ok — no recorded load problems");
+            } else {
+                println!("pipeline: the current configuration does not load cleanly");
+                print_diagnostics(&loaded);
+                if loaded.fell_back {
+                    println!("hooks are running the built-in rtk:default until this is fixed");
+                }
             }
             println!("active: {}", loaded.resolved.name);
             print_auth_guidance(&loaded.resolved);
@@ -1685,7 +1688,7 @@ pub fn run_status() -> Result<i32> {
             if !has_proxy_rules {
                 println!("note: no proxy.request rules — a running daemon forwards unchanged");
             }
-            Ok(i32::from(load_failed))
+            Ok(if healthy { 0 } else { 1 })
         }
         Some(status) => {
             println!("pipeline: problems recorded at the last hook invocation");
@@ -2182,6 +2185,45 @@ mod tests {
         validate,
     };
 
+    fn status_exit_code(pipeline_toml: Option<&str>) -> i32 {
+        let home = tempfile::tempdir().expect("scratch home");
+        let config_dir = home.path().join("config");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        if let Some(text) = pipeline_toml {
+            std::fs::write(config_dir.join("pipeline.toml"), text).expect("pipeline.toml");
+        }
+        let config_dir = config_dir.to_string_lossy().into_owned();
+        crate::core::test_isolation::with_root(home.path(), || {
+            crate::core::user_env::with_vars(
+                &[("RTK_CONFIG_DIR", Some(config_dir.as_str()))],
+                || {
+                    assert!(crate::core::pipeline_config::read_status().is_none());
+                    super::run_status().expect("rtk pipeline status")
+                },
+            )
+        })
+    }
+
+    #[test]
+    fn status_without_hook_history_checks_the_current_configuration() {
+        assert_eq!(status_exit_code(None), 0);
+        assert_eq!(
+            status_exit_code(Some(
+                "[pipeline]\nname = \"mine\"\nextends = \"rtk:default\"\n"
+            )),
+            0
+        );
+        assert_eq!(
+            status_exit_code(Some(
+                "[pipeline]\nname = \"mine\"\nextends = \"rtk:default\"\n\n\
+                 [task.claude]\nkind = \"summarize\"\n\n\
+                 [task.other]\nkind = \"summarize\"\n"
+            )),
+            1
+        );
+        assert_eq!(status_exit_code(Some("[pipeline\nname = ")), 1);
+    }
+
     fn kept_as_is_entry() -> crate::core::pipeline_log::LogEntry {
         crate::core::pipeline_log::LogEntry {
             site: "hook".into(),
@@ -2227,28 +2269,6 @@ mod tests {
             !lines.iter().any(|l| l.starts_with("outcome:")),
             "{lines:#?}"
         );
-    }
-
-    #[test]
-    fn status_reports_a_rejected_pipeline_without_hook_history() {
-        let root = tempfile::tempdir().expect("temporary pipeline directory");
-        let config = root.path().join("pipeline.toml");
-        let directory = root.path().to_str().expect("UTF-8 test path");
-        let valid = "[pipeline]\nname = \"mine\"\nextends = \"rtk:default\"\n";
-
-        crate::core::test_isolation::with_root(root.path(), || {
-            crate::core::user_env::with_vars(&[("RTK_CONFIG_DIR", Some(directory))], || {
-                std::fs::write(
-                    &config,
-                    format!("{valid}\n[task.claude]\nkind = \"summarize\"\n"),
-                )
-                .expect("write rejected pipeline");
-                assert_eq!(super::run_status().expect("status"), 1);
-
-                std::fs::write(&config, valid).expect("write valid pipeline");
-                assert_eq!(super::run_status().expect("status"), 0);
-            });
-        });
     }
 
     #[test]
