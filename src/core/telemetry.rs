@@ -6,7 +6,7 @@ use crate::core::tracking;
 use crate::core::user_dirs;
 use base16ct::HexDisplay;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as IoWrite;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, OnceLock};
@@ -97,8 +97,9 @@ const UNREWRITTEN_LIMIT: usize = 10;
 const RTK: &str = "rtk";
 const UNATTESTABLE: &str = "unattestable";
 const ALREADY_RTK: &str = "already_rtk";
+const WITHHELD: &str = "withheld";
 const NO_REWRITE: &str = "no_rewrite";
-const DEFER_REASONS: [&str; 3] = [UNATTESTABLE, ALREADY_RTK, NO_REWRITE];
+const DEFER_REASONS: [&str; 4] = [UNATTESTABLE, ALREADY_RTK, WITHHELD, NO_REWRITE];
 const RECOVERY_SOURCES: [&str; 2] = ["recall", "unknown"];
 const HOOK_DECISIONS: [&str; 4] = ["allow", "ask", "deny", "defer"];
 const PROXY_PROVIDERS: [&str; 3] = ["anthropic", "openai", "google"];
@@ -115,7 +116,7 @@ const PUBLIC_TOOL_NAMES: &str = "
     ctest curl cursor cut cypress dart date defaults deno deps df diff dig direnv discover dlv
     dmesg dnf docker docker-buildx docker-compose doctl dotnet dpkg drush du duckdb echo ecs
     eksctl elixir emulator entr env erl err esbuild eslint exa expo export eza fail2ban-client
-    fallback: fastlane fd ffmpeg find firebase fish flake8 flatpak flutter flux fly flyctl fnm
+    fastlane fd ffmpeg find firebase fish flake8 flatpak flutter flux fly flyctl fnm
     format free fzf g++ gain gcc gcloud gdb gem gemini gh ghc git git-lfs gitleaks glab go gofmt
     golangci-lint goose gopls gpg gradle gradlew grep grpcurl gron grype gsutil gt gunzip gzip
     hadolint hatch head helm heroku hey hg hook hook-audit host hostname htmlq htop http httpie
@@ -337,29 +338,51 @@ fn command_program(cmd: &str) -> Option<&str> {
         .map(|word| word.rsplit(['/', '\\']).next().unwrap_or(word))
 }
 
+fn has_builtin_rule(cmd: &str) -> bool {
+    use crate::discover::registry::{Classification, classify_command, split_command_chain};
+    split_command_chain(cmd)
+        .into_iter()
+        .any(|part| matches!(classify_command(part), Classification::Supported { .. }))
+}
+
 fn defer_reason(cmd: &str) -> &'static str {
     if crate::discover::lexer::contains_unattestable_construct(cmd) {
         UNATTESTABLE
     } else if command_program(cmd) == Some(RTK) {
         ALREADY_RTK
+    } else if has_builtin_rule(cmd) {
+        WITHHELD
     } else {
         NO_REWRITE
     }
 }
 
-fn build_hook_defers(commands: &[String]) -> serde_json::Value {
-    let mut reasons: BTreeMap<&str, i64> = DEFER_REASONS.iter().map(|name| (*name, 0)).collect();
-    for cmd in commands {
-        *reasons.entry(defer_reason(cmd)).or_default() += 1;
-    }
-    serde_json::json!(reasons)
-}
-
-fn unrewritten_programs(commands: &[String]) -> Vec<(String, i64)> {
+fn defer_reasons(commands: &[String]) -> Vec<&'static str> {
+    let mut known: HashMap<&str, &'static str> = HashMap::new();
     commands
         .iter()
-        .filter(|cmd| defer_reason(cmd) == NO_REWRITE)
-        .filter_map(|cmd| command_program(cmd))
+        .map(|cmd| {
+            *known
+                .entry(cmd.as_str())
+                .or_insert_with(|| defer_reason(cmd))
+        })
+        .collect()
+}
+
+fn build_hook_defers(reasons: &[&'static str]) -> serde_json::Value {
+    let mut counts: BTreeMap<&str, i64> = DEFER_REASONS.iter().map(|name| (*name, 0)).collect();
+    for reason in reasons {
+        *counts.entry(reason).or_default() += 1;
+    }
+    serde_json::json!(counts)
+}
+
+fn unrewritten_programs(commands: &[String], reasons: &[&'static str]) -> Vec<(String, i64)> {
+    commands
+        .iter()
+        .zip(reasons)
+        .filter(|(_, reason)| **reason == NO_REWRITE)
+        .filter_map(|(cmd, _)| command_program(cmd))
         .map(|program| (program.to_string(), 1))
         .collect()
 }
@@ -537,19 +560,25 @@ fn usage_fields(sources: &Sources) -> serde_json::Map<String, serde_json::Value>
     let since = window_start();
     let tracker = sources.tracker;
     let deferred = tracker.and_then(|t| t.deferred_hook_commands(since, DEFER_SCAN_LIMIT).ok());
+    let reasons = deferred.as_deref().map(defer_reasons);
     let fields = [
         (
             "hook_defers_30d",
-            or_null(deferred.as_deref().map(build_hook_defers)),
+            or_null(reasons.as_deref().map(build_hook_defers)),
         ),
         (
             "hook_unrewritten_top",
-            or_null(deferred.as_deref().map(|commands| {
-                serde_json::json!(public_passthrough(
-                    unrewritten_programs(commands),
-                    UNREWRITTEN_LIMIT
-                ))
-            })),
+            or_null(
+                deferred
+                    .as_deref()
+                    .zip(reasons.as_deref())
+                    .map(|(commands, reasons)| {
+                        serde_json::json!(public_passthrough(
+                            unrewritten_programs(commands, reasons),
+                            UNREWRITTEN_LIMIT
+                        ))
+                    }),
+            ),
         ),
         (
             "parse_failures_30d",
@@ -1752,7 +1781,7 @@ mod tests {
         let payload = payload_from(&sources(Some(&hostile_tracker()), &[]));
         assert_eq!(
             payload_strings(&payload, "top_commands"),
-            ["git", "other", "fallback:", "rake"]
+            ["git", "other", "rake"]
         );
         assert_eq!(payload_strings(&payload, "passthrough_top"), ["other:6"]);
         let mut low_savings = payload_strings(&payload, "low_savings_commands");
@@ -2171,7 +2200,7 @@ mod tests {
         assert_eq!(payload["proxy_30d"], serde_json::json!([]));
         assert_eq!(
             payload["hook_defers_30d"],
-            serde_json::json!({"already_rtk": 0, "no_rewrite": 0, "unattestable": 0})
+            serde_json::json!({"already_rtk": 0, "no_rewrite": 0, "unattestable": 0, "withheld": 0})
         );
         assert_eq!(payload["hook_unrewritten_top"], serde_json::json!([]));
         assert_eq!(
@@ -2188,7 +2217,7 @@ mod tests {
         assert_eq!(payload["hook_decisions_30d"]["allow"], serde_json::json!(1));
         assert_eq!(
             payload["hook_defers_30d"],
-            serde_json::json!({"already_rtk": 1, "no_rewrite": 1, "unattestable": 1})
+            serde_json::json!({"already_rtk": 1, "no_rewrite": 1, "unattestable": 1, "withheld": 0})
         );
         assert_eq!(
             payload["hook_unrewritten_top"],
@@ -2204,7 +2233,7 @@ mod tests {
             .iter()
             .map(|row| row["tool"].as_str().expect("a tool"))
             .collect();
-        assert_eq!(tools, ["git", "other", "fallback:", "rake"]);
+        assert_eq!(tools, ["other", "git", "rake"]);
         assert!(
             !payload["engine_30d"]
                 .as_array()
@@ -2218,10 +2247,14 @@ mod tests {
     }
 
     #[test]
-    fn a_deferred_command_gets_one_of_three_reasons() {
+    fn a_deferred_command_gets_one_of_four_reasons() {
         for (cmd, reason) in [
             ("htop", NO_REWRITE),
             ("FOO=1 /usr/local/bin/htop -d 5", NO_REWRITE),
+            ("cd /tmp && htop", NO_REWRITE),
+            ("git status", WITHHELD),
+            ("LANG=C git -C /tmp log -5", WITHHELD),
+            ("cd /tmp && git status", WITHHELD),
             ("rtk git status", ALREADY_RTK),
             ("RTK_TEE=0 rtk git status", ALREADY_RTK),
             ("MSG='two words' env LANG=C rtk git status", ALREADY_RTK),
@@ -2254,18 +2287,32 @@ mod tests {
             "acmectl sync",
             "rtk git status",
             "echo $(date)",
+            "git status",
+            "git status",
+            "cargo test",
         ]);
+        let reasons = defer_reasons(&deferred);
         assert_eq!(
-            build_hook_defers(&deferred),
-            serde_json::json!({"already_rtk": 1, "no_rewrite": 3, "unattestable": 1})
+            build_hook_defers(&reasons),
+            serde_json::json!({
+                "already_rtk": 1,
+                "no_rewrite": 3,
+                "unattestable": 1,
+                "withheld": 3
+            })
         );
         assert_eq!(
-            public_passthrough(unrewritten_programs(&deferred), 10),
+            public_passthrough(unrewritten_programs(&deferred, &reasons), 10),
             ["htop:2", "other:1"]
         );
         assert_eq!(
             build_hook_defers(&[]),
-            serde_json::json!({"already_rtk": 0, "no_rewrite": 0, "unattestable": 0})
+            serde_json::json!({
+                "already_rtk": 0,
+                "no_rewrite": 0,
+                "unattestable": 0,
+                "withheld": 0
+            })
         );
     }
 

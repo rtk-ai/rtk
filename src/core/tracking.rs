@@ -891,6 +891,18 @@ fn first_word_key_sql(column: &str) -> String {
     )
 }
 
+const FALLBACK_LABEL: &str = "fallback: ";
+
+fn tracked_program_rest_sql() -> String {
+    let rest = "LTRIM(SUBSTR(rtk_cmd, INSTR(rtk_cmd || ' ', ' ')))";
+    format!(
+        "CASE WHEN SUBSTR({rest}, 1, {len}) = '{FALLBACK_LABEL}'
+              THEN LTRIM(SUBSTR({rest}, {next})) ELSE {rest} END",
+        len = FALLBACK_LABEL.len(),
+        next = FALLBACK_LABEL.len() + 1,
+    )
+}
+
 /// The word a [`first_word_key_sql`] key stands for.
 fn key_word(key: String) -> String {
     if key.starts_with(['\'', '"']) {
@@ -2195,9 +2207,10 @@ impl Tracker {
     pub fn top_commands(&self, limit: usize) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(&format!(
             "WITH split AS (
-                 SELECT LTRIM(SUBSTR(rtk_cmd, INSTR(rtk_cmd || ' ', ' '))) AS rest FROM commands
+                 SELECT {} AS rest FROM commands
              )
              SELECT {} AS tool, COUNT(*) AS cnt FROM split GROUP BY tool",
+            tracked_program_rest_sql(),
             first_word_key_sql("rest")
         ))?;
         let rows = stmt.query_map([], |row| {
@@ -2449,12 +2462,13 @@ impl Tracker {
             .conn
             .prepare(&format!(
                 "WITH split AS (
-                 SELECT LTRIM(SUBSTR(rtk_cmd, INSTR(rtk_cmd || ' ', ' '))) AS rest,
+                 SELECT {} AS rest,
                         input_tokens, output_tokens, COALESCE(exec_time_ms, 0) AS exec_ms
                  FROM commands WHERE timestamp >= ?1
              )
              SELECT {} AS tool, COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(exec_ms)
              FROM split GROUP BY tool",
+                tracked_program_rest_sql(),
                 first_word_key_sql("rest")
             ))
             .context("Failed to prepare the per-tool usage query")?;
@@ -3484,6 +3498,12 @@ mod tests {
         tracker
             .record("/opt/bin/make all", "rtk:toml /opt/bin/make all", 50, 40, 1)
             .expect("record");
+        tracker
+            .record("make test", "rtk fallback: make test", 0, 0, 3)
+            .expect("record");
+        tracker
+            .record("'my tool' run", "rtk fallback: 'my tool' run", 0, 0, 2)
+            .expect("record");
         let since = Utc::now() - chrono::Duration::days(1);
         assert_eq!(
             tracker.tool_usage_since(since).expect("query"),
@@ -3497,12 +3517,23 @@ mod tests {
                 },
                 ToolUsage {
                     tool: "make".into(),
-                    calls: 1,
+                    calls: 2,
                     tokens_in: 50,
                     tokens_out: 40,
-                    exec_ms: 1,
+                    exec_ms: 4,
+                },
+                ToolUsage {
+                    tool: "my tool".into(),
+                    calls: 1,
+                    tokens_in: 0,
+                    tokens_out: 0,
+                    exec_ms: 2,
                 },
             ]
+        );
+        assert_eq!(
+            tracker.top_commands(5).expect("query"),
+            ["git", "make", "my tool"]
         );
         let later = Utc::now() + chrono::Duration::days(1);
         assert!(tracker.tool_usage_since(later).expect("query").is_empty());
