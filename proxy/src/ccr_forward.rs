@@ -70,7 +70,18 @@ async fn post_once(
     body: &serde_json::Value,
 ) -> Option<(u16, Vec<u8>)> {
     let body_bytes = serde_json::to_vec(body).ok()?;
-    let mut builder = state.buffered_post(url).body(body_bytes);
+    // A buffered round sends nothing until the completion is done, so the
+    // streaming client's per-read silence limit would cut any long one. Bound
+    // it per round by `upstream_timeout_secs` instead (0 = no total bound, so
+    // keep the read timeout as the only guard).
+    let mut builder = match state.config.upstream_timeout_secs {
+        0 => state.http.post(url),
+        secs => state
+            .http_buffered
+            .post(url)
+            .timeout(Duration::from_secs(secs)),
+    }
+    .body(body_bytes);
     for (k, v) in headers.iter() {
         if forwardable_to_upstream(k.as_str()) {
             builder = builder.header(k, v);
@@ -839,6 +850,49 @@ mod tests {
         assert_eq!(outcome.status, 502);
     }
 
+    /// An upstream that reads the whole request, stays silent for `delay`,
+    /// then answers 200 with `body`. Returns its base URL.
+    fn slow_upstream(delay: std::time::Duration, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(n) = conn.read(&mut chunk) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let len = text[..end]
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if buf.len() >= end + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                    std::thread::sleep(delay);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = conn.write_all(resp.as_bytes());
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
     /// Every CCR round is a buffered call: a long generation sends nothing
     /// until it is done, so the per-read silence limit must not cut it.
     #[tokio::test]
@@ -864,7 +918,7 @@ mod tests {
             std::time::Duration::from_secs(5),
             std::time::Duration::from_millis(200),
         );
-        let base = crate::http_client_tests::slow_upstream(
+        let base = slow_upstream(
             std::time::Duration::from_millis(600),
             r#"{"type":"message","content":[]}"#,
         );
