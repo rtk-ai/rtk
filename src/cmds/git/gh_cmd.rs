@@ -13,6 +13,7 @@ use crate::git_cmd;
 use anyhow::Result;
 use regex::Regex;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::process::Command;
 use std::sync::LazyLock;
 
@@ -850,6 +851,28 @@ fn list_runs(args: &[String], _verbose: u8) -> Result<i32> {
     run_gh_json(cmd, "run list", format_run_list)
 }
 
+fn run_status_icon(status: &str, conclusion: &str) -> Cow<'static, str> {
+    match conclusion {
+        "success" => Cow::Borrowed("[ok]"),
+        "failure" | "startup_failure" => Cow::Borrowed("[FAIL]"),
+        "timed_out" => Cow::Borrowed("[timeout]"),
+        "cancelled" => Cow::Borrowed("[X]"),
+        "skipped" => Cow::Borrowed("[skip]"),
+        "neutral" => Cow::Borrowed("[neutral]"),
+        "action_required" => Cow::Borrowed("[action]"),
+        "stale" => Cow::Borrowed("[stale]"),
+        other if !other.is_empty() => Cow::Owned(format!("[{}]", other)),
+        _ => match status {
+            "in_progress" => Cow::Borrowed("[time]"),
+            "queued" | "waiting" | "pending" | "requested" => Cow::Borrowed("[pending]"),
+            "action_required" => Cow::Borrowed("[action]"),
+            "completed" => Cow::Borrowed("[done]"),
+            other if !other.is_empty() => Cow::Owned(format!("[{}]", other)),
+            _ => Cow::Borrowed("[unknown]"),
+        },
+    }
+}
+
 fn format_run_list(json: &Value) -> String {
     let runs = match json.as_array() {
         Some(runs) => runs,
@@ -860,15 +883,9 @@ fn format_run_list(json: &Value) -> String {
     for run in runs {
         let id = run["databaseId"].as_i64().unwrap_or(0);
         let name = run["name"].as_str().unwrap_or("???");
-        let status = run["status"].as_str().unwrap_or("???");
+        let status = run["status"].as_str().unwrap_or("");
         let conclusion = run["conclusion"].as_str().unwrap_or("");
-        let icon = match conclusion {
-            "success" => "[ok]",
-            "failure" => "[FAIL]",
-            "cancelled" => "[X]",
-            _ if status == "in_progress" => "[time]",
-            _ => "[pending]",
-        };
+        let icon = run_status_icon(status, conclusion);
         out.push_str(&format!("  {} {} [{}]\n", icon, truncate(name, 50), id));
     }
     out
@@ -1975,5 +1992,74 @@ ___
             "expected fallback note when issue body filters to empty, got:\n{}",
             out
         );
+    }
+
+    // --- format_run_list tests ---
+
+    #[test]
+    fn test_format_run_list_completed_conclusions() {
+        let json = serde_json::json!([
+            {"databaseId": 1, "name": "CI", "status": "completed", "conclusion": "success"},
+            {"databaseId": 2, "name": "Lint", "status": "completed", "conclusion": "failure"},
+            {"databaseId": 3, "name": "Bad YAML", "status": "completed", "conclusion": "startup_failure"},
+            {"databaseId": 4, "name": "Slow Suite", "status": "completed", "conclusion": "timed_out"},
+            {"databaseId": 5, "name": "Superseded", "status": "completed", "conclusion": "cancelled"},
+            {"databaseId": 6, "name": "Docs Only", "status": "completed", "conclusion": "skipped"},
+            {"databaseId": 7, "name": "Advisory", "status": "completed", "conclusion": "neutral"},
+            {"databaseId": 8, "name": "Fork PR", "status": "completed", "conclusion": "action_required"},
+            {"databaseId": 9, "name": "Old Check", "status": "completed", "conclusion": "stale"},
+            {"databaseId": 10, "name": "Future Outcome", "status": "completed", "conclusion": "future_state"},
+            {"databaseId": 11, "name": "No Conclusion", "status": "completed", "conclusion": ""},
+        ]);
+
+        let out = format_run_list(&json);
+        let expected = "\
+Workflow Runs
+  [ok] CI [1]
+  [FAIL] Lint [2]
+  [FAIL] Bad YAML [3]
+  [timeout] Slow Suite [4]
+  [X] Superseded [5]
+  [skip] Docs Only [6]
+  [neutral] Advisory [7]
+  [action] Fork PR [8]
+  [stale] Old Check [9]
+  [future_state] Future Outcome [10]
+  [done] No Conclusion [11]
+";
+        assert_eq!(out, expected);
+        assert!(
+            !out.contains("[pending]"),
+            "completed runs must never render as [pending], got:\n{}",
+            out
+        );
+    }
+
+    #[test]
+    fn test_format_run_list_active_and_pending_statuses() {
+        let json = serde_json::json!([
+            {"databaseId": 20, "name": "Running", "status": "in_progress", "conclusion": ""},
+            {"databaseId": 21, "name": "Queued", "status": "queued", "conclusion": ""},
+            {"databaseId": 22, "name": "Waiting", "status": "waiting", "conclusion": null},
+            {"databaseId": 23, "name": "Pending", "status": "pending", "conclusion": ""},
+            {"databaseId": 24, "name": "Requested", "status": "requested", "conclusion": ""},
+            {"databaseId": 25, "name": "Needs Approval", "status": "action_required", "conclusion": ""},
+            {"databaseId": 26, "name": "Custom State", "status": "custom_state", "conclusion": ""},
+            {"databaseId": 27, "name": "Missing Status"},
+        ]);
+
+        let out = format_run_list(&json);
+        let expected = "\
+Workflow Runs
+  [time] Running [20]
+  [pending] Queued [21]
+  [pending] Waiting [22]
+  [pending] Pending [23]
+  [pending] Requested [24]
+  [action] Needs Approval [25]
+  [custom_state] Custom State [26]
+  [unknown] Missing Status [27]
+";
+        assert_eq!(out, expected);
     }
 }
