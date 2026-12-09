@@ -23,7 +23,6 @@ const LABEL_PREFIXES: [&str; 3] = ["rtk", "rtk:toml", "rtk:passthrough"];
 const RECALL_MODES: [&str; 2] = ["sqlite", "tee"];
 const RECALL_SLUG_MAX_LEN: usize = 32;
 const LEGACY_PROJECT_CLAUDE_HOOK: &str = ".claude/hooks/rtk-rewrite.sh";
-const PROJECT_COPILOT_HOOK: &str = ".github/hooks/rtk-rewrite.json";
 const PROJECT_FILTERS_TOML: &str = ".rtk/filters.toml";
 
 const WINDOW_DAYS: u32 = 30;
@@ -1051,13 +1050,10 @@ fn detect_hook_type() -> String {
     if let Some(agent) = crate::hooks::hook_check::configured_agents().first() {
         return agent.to_string();
     }
-    if let Some(cwd) = user_dirs::working_dir() {
-        if cwd.join(LEGACY_PROJECT_CLAUDE_HOOK).exists() {
-            return "claude".to_string();
-        }
-        if cwd.join(PROJECT_COPILOT_HOOK).exists() {
-            return "copilot".to_string();
-        }
+    if let Some(cwd) = user_dirs::working_dir()
+        && cwd.join(LEGACY_PROJECT_CLAUDE_HOOK).exists()
+    {
+        return "claude".to_string();
     }
     "none".to_string()
 }
@@ -1561,7 +1557,7 @@ mod tests {
     }
 
     const PRIVATE_MARKERS: [&str; 4] = ["acme", "s3cr3t", "alice", "zzprivate"];
-    const HOOK_TYPES: [&str; 14] = [
+    const HOOK_TYPES: [&str; 19] = [
         "claude",
         "gemini",
         "codex",
@@ -1574,6 +1570,11 @@ mod tests {
         "hermes",
         "pi",
         "copilot",
+        "omp",
+        "windsurf",
+        "cline",
+        "kilocode",
+        "kimi",
         "none",
         "unknown",
     ];

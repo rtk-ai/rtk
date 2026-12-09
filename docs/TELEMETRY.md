@@ -92,7 +92,7 @@ This data directly drives our roadmap. For example, if telemetry shows that 40% 
 
 | Field | Example | Purpose |
 |-------|---------|---------|
-| `hook_type` | `claude` | Which AI agent has an RTK hook installed (claude/gemini/codex/cursor/vibe/opencode/antigravity/droid/trae/hermes/pi/copilot/none, or `unknown` without a home directory), from each agent's own install probe. One value: the first agent found |
+| `hook_type` | `claude` | Which AI agent has RTK installed, as a hook, a plugin or an instructions file (claude/gemini/codex/cursor/vibe/opencode/antigravity/droid/trae/hermes/pi/copilot/omp/windsurf/cline/kilocode/kimi/none, or `unknown` without a home directory), from each agent's own install probe. One value: the first agent found |
 | `custom_toml_filters` | `1` | Number of custom filter files in use (`.rtk/filters.toml` and the global `filters.toml`), 0 to 2 — DSL adoption |
 
 ### Configuration (user maturity)
@@ -119,7 +119,7 @@ This data directly drives our roadmap. For example, if telemetry shows that 40% 
 
 | Field | Example | Purpose |
 |-------|---------|---------|
-| `agents` | `["claude", "gemini"]` | Every agent with an RTK hook installed — multi-agent setups, which `hook_type` cannot show |
+| `agents` | `["claude", "gemini"]` | Every agent with RTK installed (hook, plugin or instructions file; same names as `hook_type`) — multi-agent setups, which `hook_type` cannot show. Project-scoped installs (copilot, windsurf, cline, kilocode, kimi) are seen only from inside that project |
 | `is_ci` | `false` | Whether `CI` is set to anything but empty, `0` or `false` — separates automated runs from people |
 | `hook_decisions_30d` | `{"allow":100,"ask":2,"deny":0,"defer":5}` | 30-day count per `HookOutcome` — how often the Claude Code hook rewrites and how often it has to leave a command alone |
 | `hook_defers_30d` | `{"no_rewrite":4,"unattestable":1,"already_rtk":0}` | Why a command was deferred — missing filters versus shell constructs the lexer cannot attest. `no_rewrite` is every deferral that is neither `unattestable` nor `already_rtk`, so it also holds commands the user excluded and commands a permission rule deferred: the stored row cannot tell them apart. Worked out at ping time from the newest 5000 deferred rows of `hook_decisions`, so the three counts add up to the sample size, which is below `hook_decisions_30d.defer` for a heavy user; nothing is written on the hook path |

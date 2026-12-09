@@ -928,25 +928,18 @@ fn print_omp_extension_status(label: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Returns true if Pi or OMP RTK extension is installed.
+/// Returns true if the Pi RTK extension is installed (local or global).
 pub fn is_configured() -> bool {
-    // 1. Pi extension (local or global)
-    for global in [false, true] {
-        if let Ok(path) = pi_plugin_path_for_scope(global)
-            && path.is_file()
-        {
-            return true;
-        }
-    }
-    // 2. OMP extension (local or global)
-    for global in [false, true] {
-        if let Ok(path) = omp_extension_path_for_scope(global)
-            && path.is_file()
-        {
-            return true;
-        }
-    }
-    false
+    [false, true]
+        .into_iter()
+        .any(|global| pi_plugin_path_for_scope(global).is_ok_and(|path| path.is_file()))
+}
+
+/// Returns true if the OMP RTK extension is installed (local or global).
+pub fn is_omp_configured() -> bool {
+    [false, true]
+        .into_iter()
+        .any(|global| omp_extension_path_for_scope(global).is_ok_and(|path| path.is_file()))
 }
 
 #[cfg(test)]

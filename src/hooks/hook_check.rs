@@ -19,8 +19,9 @@ pub enum HookStatus {
 
 type AgentProbe = (&'static str, fn() -> bool);
 
-/// All non-Claude agent probes for active RTK hook/plugin installation.
-/// Every agent owns its own probe inside `src/hooks/init/<agent>.rs`.
+/// All non-Claude agent probes for an active RTK installation: hook, plugin or,
+/// for the agents without a command hook, instructions file.
+/// Every agent owns its own probe inside `src/hooks/init/`.
 const AGENT_PROBES: &[AgentProbe] = &[
     ("gemini", super::init::gemini::is_configured),
     ("codex", super::init::codex::is_configured),
@@ -32,6 +33,21 @@ const AGENT_PROBES: &[AgentProbe] = &[
     ("trae", super::init::trae::is_configured),
     ("hermes", super::init::hermes::is_configured),
     ("pi", super::init::pi::is_configured),
+    ("copilot", super::init::copilot::is_configured),
+    ("omp", super::init::pi::is_omp_configured),
+    (
+        "windsurf",
+        super::init::instructions_agents::is_windsurf_configured,
+    ),
+    (
+        "cline",
+        super::init::instructions_agents::is_cline_configured,
+    ),
+    (
+        "kilocode",
+        super::init::instructions_agents::is_kilocode_configured,
+    ),
+    ("kimi", super::init::instructions_agents::is_kimi_configured),
 ];
 
 const CLAUDE_AGENT: &str = "claude";
@@ -424,6 +440,42 @@ mod tests {
     }
 
     #[test]
+    fn test_configured_agents_names_the_project_scoped_agents() {
+        for (file, content, agent) in [
+            (".github/hooks/rtk-rewrite.json", "{}", "copilot"),
+            (".windsurfrules", "Use rtk git status\n", "windsurf"),
+            (".clinerules", "Use rtk git status\n", "cline"),
+            (".kilocode/rules/rtk-rules.md", "# RTK\n", "kilocode"),
+            ("AGENTS.md", "<!-- rtk-instructions v2 -->\n", "kimi"),
+        ] {
+            in_isolated_home(|home| {
+                let ws = home.parent().expect("the test dir").join("ws");
+                write_agent_file(&ws, file, content);
+                assert_eq!(configured_agents(), [agent], "{file}");
+            });
+        }
+    }
+
+    #[test]
+    fn test_project_files_without_rtk_are_not_an_install() {
+        in_isolated_home(|home| {
+            let ws = home.parent().expect("the test dir").join("ws");
+            write_agent_file(&ws, ".windsurfrules", "Prefer small commits\n");
+            write_agent_file(&ws, ".clinerules", "Prefer small commits\n");
+            write_agent_file(&ws, "AGENTS.md", "# my own notes\n@RTK.md\n");
+            assert!(configured_agents().is_empty());
+        });
+    }
+
+    #[test]
+    fn test_configured_agents_names_a_global_copilot_install() {
+        in_isolated_home(|home| {
+            write_agent_file(home, ".copilot/hooks/rtk-rewrite.json", "{}");
+            assert_eq!(configured_agents(), ["copilot"]);
+        });
+    }
+
+    #[test]
     fn test_check_and_warn_suppressed_when_agent_configured() {
         let tmp = test_isolation::tempdir();
         let home = tmp.path().join("home");
@@ -654,6 +706,7 @@ mod tests {
             )
             .unwrap();
             assert!(is_any_agent_configured(), "omp local");
+            assert_eq!(configured_agents(), ["omp"], "omp is not reported as pi");
             std::fs::remove_file(user_dirs::in_working_dir(".omp/extensions/rtk.ts")).unwrap();
             assert!(!is_any_agent_configured(), "omp local removed");
 

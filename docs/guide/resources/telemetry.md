@@ -95,7 +95,7 @@ The same rule covers every other name in the payload: compression methods, pipel
 
 | Field | Example | Description |
 |-------|---------|-------------|
-| `hook_type` | `claude` | Which AI agent has an RTK hook installed (claude/gemini/codex/cursor/vibe/opencode/antigravity/droid/trae/hermes/pi/copilot/none, or `unknown` when no home directory is found). One value: the first agent found |
+| `hook_type` | `claude` | Which AI agent has RTK installed, as a hook, a plugin or an instructions file (claude/gemini/codex/cursor/vibe/opencode/antigravity/droid/trae/hermes/pi/copilot/omp/windsurf/cline/kilocode/kimi/none, or `unknown` when no home directory is found). One value: the first agent found |
 | `custom_toml_filters` | `1` | Number of custom filter files in use (`.rtk/filters.toml` and your global `filters.toml`), 0 to 2 |
 
 ### Configuration
@@ -122,7 +122,7 @@ The same rule covers every other name in the payload: compression methods, pipel
 
 | Field | Example | Description |
 |-------|---------|-------------|
-| `agents` | `["claude", "gemini"]` | Every AI agent with an RTK hook installed (same names as `hook_type`) |
+| `agents` | `["claude", "gemini"]` | Every AI agent with RTK installed, as a hook, a plugin or an instructions file (same names as `hook_type`). An install made for one project only (copilot, windsurf, cline, kilocode, kimi) is seen only when RTK runs in that project |
 | `is_ci` | `false` | Whether the `CI` environment variable is set (empty, `0` and `false` count as not set) |
 | `hook_decisions_30d` | `{"allow":100,"ask":2,"deny":0,"defer":5}` | Last 30 days: how often the Claude Code hook rewrote a command (`allow`, `ask`) or left it alone (`deny`, `defer`). Counts only, no command |
 | `hook_defers_30d` | `{"no_rewrite":4,"unattestable":1,"already_rtk":0}` | Why the hook left a command alone, worked out again from the 5,000 most recent of these commands: it uses a shell construct RTK does not rewrite (`unattestable`), it already runs through RTK (`already_rtk`), or anything else (`no_rewrite`: RTK has no filter for it, you excluded it, or a permission rule applied). Counts only |
