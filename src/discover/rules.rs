@@ -1111,6 +1111,15 @@ pub const RULES: &[RtkRule] = &[
         ..RtkRule::DEFAULT
     },
     RtkRule {
+        pattern: r"^yarn(?:\s+(?:install|add|remove|upgrade|up|dedupe)\b|\s*$)",
+        rtk_cmd: "rtk yarn",
+        pipeline_safety: PipelineSafety::ProducerOnly,
+        rewrite_prefixes: &["yarn"],
+        category: "PackageManager",
+        savings_pct: 80.0,
+        ..RtkRule::DEFAULT
+    },
+    RtkRule {
         pattern: r"^yamllint\b",
         rtk_cmd: "rtk yamllint",
         pipeline_safety: PipelineSafety::ProducerOnly,
