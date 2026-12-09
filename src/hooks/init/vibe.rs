@@ -3,7 +3,7 @@
 use super::*;
 use crate::hooks::constants::{
     VIBE_BASH_MATCH, VIBE_DIR, VIBE_HOOK_COMMAND, VIBE_HOOK_NAME, VIBE_HOOKS_FILE,
-    VIBE_PROMPT_FILE, VIBE_PROMPTS_SUBDIR,
+    VIBE_NOTICE_COMMAND, VIBE_NOTICE_HOOK_NAME, VIBE_PROMPT_FILE, VIBE_PROMPTS_SUBDIR,
 };
 
 // Vibe integration
@@ -16,7 +16,8 @@ fn resolve_vibe_dir() -> Result<PathBuf> {
 ///
 /// Installs a `pre_tool` hook into `~/.vibe/hooks.toml` (Vibe CLI's hook
 /// registry, see <https://docs.mistral.ai/vibe/code/cli/hooks>) that routes
-/// bash tool calls through the native `rtk hook vibe` binary. When not
+/// bash tool calls through the native `rtk hook vibe` binary, and a
+/// `session_start` hook that shows a new rtk release to the user. When not
 /// `hook_only`, also drops an `~/.vibe/prompts/rtk.md` system prompt file
 /// as a belt-and-suspenders fallback if the hook is disabled.
 pub fn run_vibe_mode(
@@ -121,7 +122,15 @@ fn patch_vibe_hooks_toml(
         String::new()
     };
 
-    if vibe_hooks_toml_has_rtk(&existing) {
+    // An install from before the notice hook existed gets only the notice.
+    let mut entries = Vec::new();
+    if !vibe_hooks_toml_has_rtk(&existing) {
+        entries.push(vibe_hook_entry());
+    }
+    if !vibe_hooks_toml_has_entry(&existing, VIBE_NOTICE_HOOK_NAME) {
+        entries.push(vibe_notice_hook_entry());
+    }
+    if entries.is_empty() {
         if verbose > 0 {
             eprintln!("Vibe hooks.toml already has RTK hook");
         }
@@ -158,7 +167,7 @@ fn patch_vibe_hooks_toml(
         }
     }
 
-    let entry = vibe_hook_entry();
+    let entry = entries.join("\n");
     let new_content = if existing.is_empty() {
         entry.clone()
     } else if existing.ends_with("\n\n") {
@@ -203,6 +212,23 @@ description = "Rewrite bash commands through rtk to save tokens."
     )
 }
 
+/// TOML entry for the `session_start` hook that shows a pending rtk release
+/// as its own line in the conversation. Its `system_message` never reaches the
+/// model, and it prints nothing when there is no release to announce.
+fn vibe_notice_hook_entry() -> String {
+    format!(
+        r#"[[hooks]]
+name = "{name}"
+type = "session_start"
+command = "{command}"
+timeout = 5.0
+description = "Show a new rtk release to you, never to the model."
+"#,
+        name = VIBE_NOTICE_HOOK_NAME,
+        command = VIBE_NOTICE_COMMAND,
+    )
+}
+
 /// Detect an existing RTK entry by looking for the hook `name` field. Scanning
 /// the raw string is enough because `name` is required by Vibe and must be
 /// unique, so a substring match is both necessary and sufficient.
@@ -212,8 +238,20 @@ description = "Rewrite bash commands through rtk to save tokens."
 /// and cause a duplicate append on re-install. Acceptable because our own
 /// installer only ever writes the canonical spacing.
 fn vibe_hooks_toml_has_rtk(content: &str) -> bool {
-    let needle = format!(r#"name = "{VIBE_HOOK_NAME}""#);
-    content.contains(&needle)
+    vibe_hooks_toml_has_entry(content, VIBE_HOOK_NAME)
+}
+
+fn vibe_hooks_toml_has_entry(content: &str, name: &str) -> bool {
+    content.contains(&format!(r#"name = "{name}""#))
+}
+
+/// Whether `~/.vibe/hooks.toml` has the `session_start` notice hook, which
+/// shows a release better than the `pre_tool` answer can.
+pub fn notice_hook_installed() -> bool {
+    resolve_vibe_dir()
+        .ok()
+        .and_then(|dir| fs::read_to_string(dir.join(VIBE_HOOKS_FILE)).ok())
+        .is_some_and(|content| vibe_hooks_toml_has_entry(&content, VIBE_NOTICE_HOOK_NAME))
 }
 
 /// Public entry point for `rtk init -g --agent vibe --uninstall`.
@@ -279,7 +317,14 @@ fn uninstall_vibe_at(vibe_dir: &Path, ctx: InitContext) -> Result<Vec<String>> {
     if hooks_path.exists() {
         let content = fs::read_to_string(&hooks_path)
             .with_context(|| format!("Failed to read {}", hooks_path.display()))?;
-        if let Some(new_content) = strip_vibe_rtk_entry(&content) {
+        let stripped = [VIBE_HOOK_NAME, VIBE_NOTICE_HOOK_NAME].iter().fold(
+            None,
+            |acc: Option<String>, name| {
+                let current = acc.as_deref().unwrap_or(&content);
+                strip_vibe_entry(current, name).or(acc)
+            },
+        );
+        if let Some(new_content) = stripped {
             if dry_run {
                 println!(
                     "[dry-run] would remove RTK hook from Vibe hooks.toml: {}",
@@ -294,7 +339,7 @@ fn uninstall_vibe_at(vibe_dir: &Path, ctx: InitContext) -> Result<Vec<String>> {
                     .with_context(|| format!("Failed to write {}", hooks_path.display()))?;
             }
             removed.push(format!(
-                "Vibe hooks.toml: removed RTK entry ({})",
+                "Vibe hooks.toml: removed RTK entries ({})",
                 hooks_path.display()
             ));
         }
@@ -307,12 +352,12 @@ fn uninstall_vibe_at(vibe_dir: &Path, ctx: InitContext) -> Result<Vec<String>> {
     Ok(removed)
 }
 
-/// Extract and drop the `[[hooks]]` block whose `name = "rtk-rewrite"` field
-/// is set. Returns `None` when the entry is absent, `Some(new_content)` after
+/// Extract and drop the `[[hooks]]` block whose `name` field is `name`.
+/// Returns `None` when the entry is absent, `Some(new_content)` after
 /// removal (with surrounding blank lines collapsed). The scan walks `[[hooks]]`
 /// section boundaries — anything else in the file is preserved verbatim.
-fn strip_vibe_rtk_entry(content: &str) -> Option<String> {
-    let needle = format!(r#"name = "{VIBE_HOOK_NAME}""#);
+fn strip_vibe_entry(content: &str, name: &str) -> Option<String> {
+    let needle = format!(r#"name = "{name}""#);
     if !content.contains(&needle) {
         return None;
     }
@@ -397,13 +442,13 @@ mod tests {
     #[test]
     fn test_vibe_strip_returns_none_when_entry_absent() {
         let content = "[[hooks]]\nname = \"other\"\ntype = \"post_tool\"\n";
-        assert!(strip_vibe_rtk_entry(content).is_none());
+        assert!(strip_vibe_entry(content, VIBE_HOOK_NAME).is_none());
     }
 
     #[test]
     fn test_vibe_strip_removes_only_rtk_entry() {
         let content = "[[hooks]]\nname = \"user-audit\"\ntype = \"post_tool\"\nmatch = \"*\"\ncommand = \"audit.py\"\n\n[[hooks]]\nname = \"rtk-rewrite\"\ntype = \"pre_tool\"\nmatch = \"bash\"\ncommand = \"rtk hook vibe\"\n";
-        let stripped = strip_vibe_rtk_entry(content).expect("expected removal");
+        let stripped = strip_vibe_entry(content, VIBE_HOOK_NAME).expect("expected removal");
         assert!(stripped.contains(r#"name = "user-audit""#));
         assert!(!stripped.contains(r#"name = "rtk-rewrite""#));
         assert!(!stripped.contains("rtk hook vibe"));
@@ -432,6 +477,41 @@ mod tests {
 
         let hooks_content = fs::read_to_string(vibe_dir.join(VIBE_HOOKS_FILE)).unwrap();
         assert_eq!(hooks_content.matches("rtk-rewrite").count(), 1);
+        assert_eq!(hooks_content.matches("rtk-update").count(), 1);
+    }
+
+    #[test]
+    fn test_vibe_install_adds_session_start_notice_hook() {
+        let temp = TempDir::new().unwrap();
+        let vibe_dir = temp.path().join(".vibe");
+        run_vibe_mode_at(&vibe_dir, true, PatchMode::Auto, InitContext::default()).unwrap();
+
+        let hooks_content = fs::read_to_string(vibe_dir.join(VIBE_HOOKS_FILE)).unwrap();
+        let notice: toml::Value = toml::from_str(&hooks_content).expect("valid TOML");
+        let hooks = notice["hooks"].as_array().expect("hooks array");
+        let entry = hooks
+            .iter()
+            .find(|h| h["name"].as_str() == Some("rtk-update"))
+            .expect("notice hook installed");
+        assert_eq!(entry["type"].as_str(), Some("session_start"));
+        assert_eq!(entry["command"].as_str(), Some("rtk hook notice --vibe"));
+        // Vibe rejects `strict` and ignores `match` on session_start hooks.
+        assert!(entry.get("strict").is_none());
+        assert!(entry.get("match").is_none());
+    }
+
+    #[test]
+    fn test_vibe_reinstall_adds_notice_hook_to_an_older_install() {
+        let temp = TempDir::new().unwrap();
+        let vibe_dir = temp.path().join(".vibe");
+        fs::create_dir_all(&vibe_dir).unwrap();
+        fs::write(vibe_dir.join(VIBE_HOOKS_FILE), vibe_hook_entry()).unwrap();
+
+        run_vibe_mode_at(&vibe_dir, true, PatchMode::Auto, InitContext::default()).unwrap();
+
+        let hooks_content = fs::read_to_string(vibe_dir.join(VIBE_HOOKS_FILE)).unwrap();
+        assert_eq!(hooks_content.matches("rtk-rewrite").count(), 1);
+        assert_eq!(hooks_content.matches("rtk-update").count(), 1);
     }
 
     #[test]
@@ -495,6 +575,7 @@ mod tests {
         let remaining = fs::read_to_string(vibe_dir.join(VIBE_HOOKS_FILE)).unwrap();
         assert!(remaining.contains(r#"name = "user-audit""#));
         assert!(!remaining.contains(r#"name = "rtk-rewrite""#));
+        assert!(!remaining.contains(r#"name = "rtk-update""#));
     }
 
     #[test]

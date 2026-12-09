@@ -767,6 +767,10 @@ enum Commands {
     /// Show RTK adoption across Claude Code sessions
     Session {},
 
+    /// Record the latest rtk release; rtk runs it detached, at most once a day
+    #[command(name = "update-check", hide = true)]
+    UpdateCheck,
+
     /// Manage telemetry consent and data (RGPD/GDPR)
     Telemetry {
         #[command(subcommand)]
@@ -1309,6 +1313,17 @@ enum HookCommands {
         /// Raw command to judge and rewrite
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// Print the pending new-release notice once, for an agent UI that shows
+    /// it to the user (OpenCode's TUI plugin, the Vibe and Antigravity
+    /// session-start hooks); prints nothing otherwise
+    Notice {
+        /// Answer as a Vibe session_start hook (`{"system_message": …}`)
+        #[arg(long, conflicts_with = "antigravity")]
+        vibe: bool,
+        /// Answer as an Antigravity SessionStart hook (an `errorMessage` step)
+        #[arg(long)]
+        antigravity: bool,
     },
     /// Check how a command would be rewritten by the hook engine (dry-run)
     Check {
@@ -2514,6 +2529,19 @@ fn pings_telemetry(parsed: &Result<Cli, clap::Error>) -> bool {
     )
 }
 
+/// Whether this command may start the daily release check. Not a hook: it runs
+/// on every tool call an agent makes, and the commands it rewrites to start the
+/// check anyway. Not `update-check`, which is the check.
+fn refreshes_version(parsed: &Result<Cli, clap::Error>) -> bool {
+    !matches!(
+        parsed,
+        Ok(Cli {
+            command: Commands::Hook { .. } | Commands::UpdateCheck,
+            ..
+        })
+    )
+}
+
 fn run_cli() -> Result<i32> {
     let parsed = try_parse_cli_from(std::env::args_os());
 
@@ -2522,10 +2550,22 @@ fn run_cli() -> Result<i32> {
         core::telemetry::maybe_ping();
     }
 
+    // Release check (1/day, in a detached process, non-blocking)
+    if refreshes_version(&parsed) {
+        core::version_check::maybe_refresh();
+    }
+
     let cli = match parsed {
         Ok(cli) => cli,
         Err(e) => {
-            if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+            if e.kind() == ErrorKind::DisplayVersion {
+                let _ = e.print();
+                if let Some(notice) = core::version_check::terminal_notice() {
+                    eprintln!("{notice}");
+                }
+                std::process::exit(0);
+            }
+            if e.kind() == ErrorKind::DisplayHelp {
                 e.exit();
             }
             return run_fallback(e);
@@ -3489,6 +3529,11 @@ fn run_cli() -> Result<i32> {
             0
         }
 
+        Commands::UpdateCheck => {
+            core::version_check::run_update_check();
+            0
+        }
+
         Commands::LlmProxy { command } => {
             llm_proxy::run(&command)?;
             0
@@ -3688,6 +3733,17 @@ fn run_cli() -> Result<i32> {
             }
             HookCommands::Opencode { agent, args } => {
                 hooks::hook_cmd::run_opencode(&args.join(" "), agent.as_deref())?;
+                0
+            }
+            HookCommands::Notice { vibe, antigravity } => {
+                let format = if vibe {
+                    hooks::hook_cmd::NoticeFormat::Vibe
+                } else if antigravity {
+                    hooks::hook_cmd::NoticeFormat::Antigravity
+                } else {
+                    hooks::hook_cmd::NoticeFormat::Plain
+                };
+                hooks::hook_cmd::run_notice(format)?;
                 0
             }
             HookCommands::Check { agent, command } => {

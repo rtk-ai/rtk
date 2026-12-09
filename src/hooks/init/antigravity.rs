@@ -1,4 +1,5 @@
-//! Google Antigravity support: transparent command rewriting via PreToolUse lifecycle hook plugin.
+//! Google Antigravity support: transparent command rewriting via PreToolUse lifecycle hook plugin,
+//! plus a SessionStart hook that shows a new rtk release to the user.
 
 use super::*;
 use crate::core::user_dirs;
@@ -24,6 +25,16 @@ pub const ANTIGRAVITY_HOOKS_JSON: &str = r#"{
             "timeout": 10
           }
         ]
+      }
+    ]
+  },
+  "rtk-update": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "rtk hook notice --antigravity",
+        "timeout": 5
       }
     ]
   }
@@ -520,6 +531,12 @@ mod tests {
         let hooks = fs::read_to_string(&hooks_path).unwrap();
         assert!(hooks.contains(r#""rtk-rewrite""#));
         assert!(hooks.contains(r#""command": "rtk hook antigravity""#));
+        let parsed: serde_json::Value = serde_json::from_str(&hooks).expect("valid hooks.json");
+        // SessionStart is flat: its handlers sit directly in the list.
+        assert_eq!(
+            parsed.pointer("/rtk-update/SessionStart/0/command"),
+            Some(&serde_json::json!("rtk hook notice --antigravity"))
+        );
     }
 
     #[test]
