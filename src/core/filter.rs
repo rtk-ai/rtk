@@ -40,17 +40,51 @@ pub trait FilterStrategy {
 
 pub use rtk_text::smart_truncate;
 
-/// The last component of a `/`-separated interpreter path.
+/// The last component of a `/`- or `\`-separated interpreter path, without a
+/// trailing `.exe`: `C:\Python312\python.exe` is `python`.
 fn file_name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match name.len().checked_sub(4) {
+        Some(stem) if name.is_char_boundary(stem) && name[stem..].eq_ignore_ascii_case(".exe") => {
+            &name[..stem]
+        }
+        _ => name,
+    }
 }
 
-/// `python`, `python3`, `python3.12`, `pypy3` and the like.
+/// `python`, `python3`, `python3.12`, `python3.13t` (free-threaded), `pypy3`
+/// and the like.
 fn is_python_interpreter(name: &str) -> bool {
     ["python", "pypy"].iter().any(|prefix| {
-        name.strip_prefix(prefix)
-            .is_some_and(|version| version.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        name.strip_prefix(prefix).is_some_and(|version| {
+            let version = version
+                .strip_suffix('t')
+                .filter(|v| !v.is_empty())
+                .unwrap_or(version);
+            version.chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
     })
+}
+
+/// The program an `env` shebang runs: the first word after env's own options
+/// and `NAME=VALUE` assignments. The value of `-u`/`--unset` and `-C`/`--chdir`
+/// is skipped with its option, and `--` ends the options.
+fn env_program<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut options = true;
+    while let Some(word) = words.next() {
+        if options && word == "--" {
+            options = false;
+        } else if options && matches!(word, "-u" | "--unset" | "-C" | "--chdir") {
+            words.next();
+        } else if options && word.starts_with('-') {
+            // -i, -S, --unset=NAME, --chdir=DIR and the like.
+        } else if word.contains('=') {
+            // NAME=VALUE
+        } else {
+            return Some(word);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,11 +146,7 @@ impl Language {
         let mut words = line.split_whitespace();
         let mut name = words.next().map(file_name).unwrap_or_default();
         if name == "env" {
-            // The first word that is neither an option nor a NAME=VALUE assignment.
-            name = words
-                .find(|w| !w.starts_with('-') && !w.contains('='))
-                .map(file_name)
-                .unwrap_or_default();
+            name = env_program(words).map(file_name).unwrap_or_default();
         }
         if is_python_interpreter(name) {
             Language::Python
@@ -516,6 +546,72 @@ mod tests {
             assert_eq!(
                 Language::from_shebang(&content),
                 Language::Python,
+                "{first}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_options_that_take_a_value_are_skipped() {
+        for first in [
+            "#!/usr/bin/env -S -u PYTHONPATH python3",
+            "#!/usr/bin/env -u PYTHONPATH python3",
+            "#!/usr/bin/env --unset PYTHONPATH python3",
+            "#!/usr/bin/env --unset=PYTHONPATH python3",
+            "#!/usr/bin/env -C /app python3",
+            "#!/usr/bin/env --chdir /app python3",
+            "#!/usr/bin/env --chdir=/app python3",
+            "#!/usr/bin/env -i -C /app PYTHONUTF8=1 python3 -u",
+            "#!/usr/bin/env -- python3",
+        ] {
+            let content = format!("{first}\nimport sys\n");
+            assert_eq!(
+                Language::from_shebang(&content),
+                Language::Python,
+                "{first}"
+            );
+        }
+        // The value of -u or -C is a variable name or directory, not the
+        // program to run.
+        for first in [
+            "#!/usr/bin/env -u python3 node",
+            "#!/usr/bin/env -u python3 ruby",
+            "#!/usr/bin/env -C python3 ruby",
+        ] {
+            assert_eq!(
+                Language::from_shebang(&format!("{first}\n")),
+                Language::Unknown,
+                "{first}"
+            );
+        }
+    }
+
+    #[test]
+    fn free_threaded_and_windows_interpreters_name_python() {
+        for first in [
+            "#!/usr/bin/python3.13t",
+            "#!/usr/bin/env python3.13t",
+            "#!/usr/bin/python3t",
+            r"#!C:\Python312\python.exe",
+            r"#!C:\Python312\python.EXE",
+            "#!C:/Python313/python3.13t.exe",
+            "#!/usr/bin/env pypy3.exe",
+        ] {
+            let content = format!("{first}\nimport sys\n");
+            assert_eq!(
+                Language::from_shebang(&content),
+                Language::Python,
+                "{first}"
+            );
+        }
+        for first in [
+            "#!/usr/bin/pythont",
+            "#!/usr/bin/python3.tt",
+            r"#!C:\node.exe",
+        ] {
+            assert_eq!(
+                Language::from_shebang(&format!("{first}\n")),
+                Language::Unknown,
                 "{first}"
             );
         }
