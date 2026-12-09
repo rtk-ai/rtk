@@ -163,7 +163,7 @@ RTK reads these numbers from the proxy's local database, read-only. The proxy it
 
 Telemetry requires explicit opt-in consent (GDPR Art. 6, 7). Consent is requested during `rtk init` or via `rtk telemetry enable`. Without consent, no data is sent.
 
-If you agreed with an earlier version of RTK, when the ping held fewer fields, your choice still stands and covers the fields listed on this page. The next time you run `rtk init` in a terminal, it asks you once more; the answer you give then replaces the earlier one.
+If you agreed with an earlier version of RTK, when the ping held fewer fields, your choice still stands and covers the fields listed on this page. The next time you run `rtk init` in a terminal, it asks you once more; the answer you give then replaces the earlier one. That question needs an explicit `y` or `n`: pressing Enter alone does not change your choice.
 
 ```bash
 rtk telemetry status     # Check current consent state

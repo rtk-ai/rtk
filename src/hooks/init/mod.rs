@@ -1453,8 +1453,36 @@ pub fn save_telemetry_consent(accepted: bool) -> Result<()> {
         .context("Failed to save telemetry consent to config.toml")
 }
 
+fn explicit_consent_answer(line: &str) -> Option<bool> {
+    match line.trim().to_lowercase().as_str() {
+        "y" | "yes" => Some(true),
+        "n" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn read_consent_answer(
+    input: &mut impl std::io::BufRead,
+    question: crate::core::config::ConsentQuestion,
+) -> Result<Option<bool>> {
+    loop {
+        let mut line = String::new();
+        let read = input
+            .read_line(&mut line)
+            .context("Failed to read user input")?;
+        let answer = explicit_consent_answer(&line);
+        if question != crate::core::config::ConsentQuestion::Again {
+            return Ok(Some(answer == Some(true)));
+        }
+        if answer.is_some() || read == 0 {
+            return Ok(answer);
+        }
+        eprint!("Please answer y or n: ");
+    }
+}
+
 fn prompt_telemetry_consent() -> Result<()> {
-    use std::io::{self, BufRead, IsTerminal};
+    use std::io::{self, IsTerminal};
 
     use crate::core::config::ConsentQuestion;
 
@@ -1494,18 +1522,16 @@ fn prompt_telemetry_consent() -> Result<()> {
     eprintln!("           request erasure with `rtk telemetry forget`");
     eprintln!("  Details: https://github.com/rtk-ai/rtk/blob/master/docs/TELEMETRY.md");
     eprintln!();
-    eprint!("Enable anonymous telemetry? [y/N] ");
+    if question == ConsentQuestion::Again {
+        eprint!("Enable anonymous telemetry? [y/n] ");
+    } else {
+        eprint!("Enable anonymous telemetry? [y/N] ");
+    }
 
-    let stdin = io::stdin();
-    let mut line = String::new();
-    stdin
-        .lock()
-        .read_line(&mut line)
-        .context("Failed to read user input")?;
-
-    let accepted = {
-        let response = line.trim().to_lowercase();
-        response == "y" || response == "yes"
+    let Some(accepted) = read_consent_answer(&mut io::stdin().lock(), question)? else {
+        eprintln!();
+        eprintln!("  No answer: your earlier choice stays. `rtk init` will ask again.");
+        return Ok(());
     };
 
     save_telemetry_consent(accepted)?;
@@ -3516,6 +3542,52 @@ level = "high"
             .status()
             .expect("run chmod");
         assert!(status.success(), "chmod {args:?} failed");
+    }
+
+    #[test]
+    fn test_the_repeated_question_takes_only_an_explicit_answer() {
+        use crate::core::config::ConsentQuestion;
+
+        for (typed, answer) in [
+            ("y\n", Some(true)),
+            ("YES\n", Some(true)),
+            ("n\n", Some(false)),
+            ("no\n", Some(false)),
+            ("\n\ny\n", Some(true)),
+            ("\nn\n", Some(false)),
+            ("maybe\nno\n", Some(false)),
+            ("\n", None),
+            ("\n\n\n", None),
+            ("", None),
+        ] {
+            let mut input = std::io::Cursor::new(typed);
+            assert_eq!(
+                read_consent_answer(&mut input, ConsentQuestion::Again).expect("read"),
+                answer,
+                "{typed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_the_first_question_takes_anything_but_yes_as_no() {
+        use crate::core::config::ConsentQuestion;
+
+        for (typed, answer) in [
+            ("y\n", true),
+            ("yes\n", true),
+            ("\n", false),
+            ("n\n", false),
+            ("maybe\n", false),
+            ("", false),
+        ] {
+            let mut input = std::io::Cursor::new(typed);
+            assert_eq!(
+                read_consent_answer(&mut input, ConsentQuestion::First).expect("read"),
+                Some(answer),
+                "{typed:?}"
+            );
+        }
     }
 
     #[test]

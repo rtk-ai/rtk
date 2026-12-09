@@ -163,7 +163,7 @@ This data directly drives our roadmap. For example, if telemetry shows that 40% 
 
 ## Consent
 
-Telemetry requires explicit opt-in consent (GDPR Art. 6, 7). Consent is requested during `rtk init` or via `rtk telemetry enable`. Without consent, no data is sent. Someone who agreed with an earlier version, when the ping held fewer fields, keeps that choice and it covers the fields listed here; the next `rtk init` run in a terminal asks once more (`consent_version` in `config.toml` records which question was answered), and that answer replaces the earlier one.
+Telemetry requires explicit opt-in consent (GDPR Art. 6, 7). Consent is requested during `rtk init` or via `rtk telemetry enable`. Without consent, no data is sent. Someone who agreed with an earlier version, when the ping held fewer fields, keeps that choice and it covers the fields listed here; the next `rtk init` run in a terminal asks once more (`consent_version` in `config.toml` records which question was answered), and that answer replaces the earlier one. That second question takes only an explicit `y` or `n`: Enter alone is asked again, and input that ends without an answer leaves the earlier choice in place.
 
 ```bash
 rtk telemetry status     # Check current consent state
