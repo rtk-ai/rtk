@@ -229,6 +229,9 @@ impl Default for FilterConfig {
     }
 }
 
+pub const TELEMETRY_CONSENT_VERSION: u32 = 2;
+const FIRST_TELEMETRY_CONSENT_VERSION: u32 = 1;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct TelemetryConfig {
     pub enabled: bool,
@@ -236,6 +239,28 @@ pub struct TelemetryConfig {
     pub consent_given: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consent_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent_version: Option<u32>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum ConsentQuestion {
+    NotNeeded,
+    First,
+    Again,
+}
+
+impl TelemetryConfig {
+    pub fn consent_question(&self) -> ConsentQuestion {
+        let answered = self
+            .consent_version
+            .unwrap_or(FIRST_TELEMETRY_CONSENT_VERSION);
+        match self.consent_given {
+            None => ConsentQuestion::First,
+            Some(true) if answered < TELEMETRY_CONSENT_VERSION => ConsentQuestion::Again,
+            Some(_) => ConsentQuestion::NotNeeded,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -774,6 +799,56 @@ enabled = true
         assert!(config.telemetry.enabled);
         assert!(config.telemetry.consent_given.is_none());
         assert!(config.telemetry.consent_date.is_none());
+        assert!(config.telemetry.consent_version.is_none());
+    }
+
+    fn telemetry_with(
+        consent_given: Option<bool>,
+        consent_version: Option<u32>,
+    ) -> TelemetryConfig {
+        TelemetryConfig {
+            consent_given,
+            consent_version,
+            ..TelemetryConfig::default()
+        }
+    }
+
+    #[test]
+    fn test_consent_is_asked_again_only_after_an_earlier_yes() {
+        for (given, version, question) in [
+            (None, None, ConsentQuestion::First),
+            (Some(true), None, ConsentQuestion::Again),
+            (Some(true), Some(1), ConsentQuestion::Again),
+            (
+                Some(true),
+                Some(TELEMETRY_CONSENT_VERSION),
+                ConsentQuestion::NotNeeded,
+            ),
+            (
+                Some(true),
+                Some(TELEMETRY_CONSENT_VERSION + 1),
+                ConsentQuestion::NotNeeded,
+            ),
+            (Some(false), None, ConsentQuestion::NotNeeded),
+            (Some(false), Some(1), ConsentQuestion::NotNeeded),
+        ] {
+            assert_eq!(
+                telemetry_with(given, version).consent_question(),
+                question,
+                "{given:?} {version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_consent_version_roundtrip() {
+        let toml = "[telemetry]\nenabled = true\nconsent_given = true\nconsent_version = 2\n";
+        let config: Config = toml::from_str(toml).expect("valid toml");
+        assert_eq!(config.telemetry.consent_version, Some(2));
+        let saved = toml::to_string(&config).expect("serializes");
+        assert!(saved.contains("consent_version = 2"), "{saved}");
+        let never_asked = toml::to_string(&Config::default()).expect("serializes");
+        assert!(!never_asked.contains("consent_version"), "{never_asked}");
     }
 
     #[test]
