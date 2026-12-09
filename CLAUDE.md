@@ -22,7 +22,6 @@ If `rtk gain` fails, you have the wrong package installed.
 
 ## Development Commands
 
-> **Note**: If rtk is installed, prefer `rtk <cmd>` over raw commands for token-optimized output.
 > All commands work with passthrough support even for subcommands rtk doesn't specifically handle.
 
 ### Build & Run
