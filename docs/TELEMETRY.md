@@ -120,7 +120,7 @@ This data directly drives our roadmap. For example, if telemetry shows that 40% 
 
 ## Consent
 
-Telemetry requires explicit opt-in consent (GDPR Art. 6, 7). Consent is requested during `rtk init` or via `rtk telemetry enable`. Without consent, no data is sent.
+Telemetry requires explicit opt-in consent (GDPR Art. 6, 7). Consent is requested by `rtk init` (project or `--global`, whichever agents you set up), as the last setup question, or via `rtk telemetry enable`. `rtk init` asks only when stdin is a terminal, never with `--dry-run` or `RTK_TELEMETRY_DISABLED=1`, and only while you have no answer or your answer is more than 6 months old. RTK keeps a Yes or a No for 6 months, then asks again at the next interactive `rtk init`, with all the information above, defaulting to No. Until then your answer stands, and `rtk telemetry status` shows when it will be asked again. Without consent, no data is sent.
 
 ```bash
 rtk telemetry status     # Check current consent state
@@ -133,6 +133,8 @@ Environment variable override (blocks telemetry regardless of consent):
 ```bash
 export RTK_TELEMETRY_DISABLED=1
 ```
+
+This stops telemetry only. `rtk init -g` in a terminal, `rtk init --pipeline <name>` and `rtk pipeline add` of a pinned pipeline still download the list of reviewed pipelines from `https://www.rtk-ai.app/pipelines/index.json`, to offer pipelines and tell which ones rtk-ai reviewed. That request carries no device hash and no usage data; without a network, rtk uses the copy it saved last or the one it shipped with.
 
 ## Retention Policy
 
@@ -179,7 +181,7 @@ The telemetry implementation lives in `src/core/telemetry.rs`. Key design decisi
 - **Fire-and-forget**: errors are silently ignored, never shown to users
 - **Non-blocking**: runs in a `std::thread::spawn`, 2-second timeout
 - **No async**: consistent with RTK's single-threaded design
-- **Compile-time gating**: if `RTK_TELEMETRY_URL` is not set at build time, all telemetry code is dead — the binary makes zero network calls
+- **Compile-time gating**: if `RTK_TELEMETRY_URL` is not set at build time, all telemetry code is dead and sends nothing (the pipeline catalog `rtk init` downloads is not telemetry and is not gated by it)
 - **23-hour interval**: prevents clock-drift accumulation that a strict 24h interval would cause
 
 When adding new fields:

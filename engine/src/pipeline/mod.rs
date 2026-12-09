@@ -20,8 +20,9 @@ pub use eval::{
 pub use position::{Position, SiteKind};
 pub use resolve::{Guards, Resolved, ResolvedDirective, ResolvedRule, Scope, SourceFile, resolve};
 pub use schema::{
-    ClassifierDef, DirectiveDef, MethodDef, OverrideDef, ParseResult, PipelineFile, RuleDef,
-    TaskDef, UpstreamDef, parse,
+    BinaryDef, ClassifierDef, DependencyDef, DirectiveDef, Installer, LockedPackage, MethodDef,
+    NOTE_MAX, OverrideDef, ParseResult, PipelineFile, RuleDef, TaskDef, UpstreamDef, local_listen,
+    npm_lock_packages, parse, url_authority, valid_file_name, version_triple,
 };
 pub use validate::{
     DIRECTIVE_CHANNELS, ValidateCtx, after_tool_extractable, proxy_members, task_kind_names,

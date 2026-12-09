@@ -153,7 +153,7 @@ fn validate_stock_pi_plugin_path(
         if !is_known_stock {
             if ctx.dry_run {
                 return match patch_mode {
-                    PatchMode::Ask => {
+                    PatchMode::Ask | PatchMode::Picked => {
                         println!(
                             "[dry-run] would prompt before overwriting {}: {}",
                             name,
@@ -183,9 +183,13 @@ fn validate_stock_pi_plugin_path(
             let should_overwrite = match patch_mode {
                 PatchMode::Auto => true,
                 PatchMode::Skip => false,
-                PatchMode::Ask => {
+                PatchMode::Ask | PatchMode::Picked => {
                     let prompt = format!("Overwrite the non-stock {} at {}?", name, path.display());
-                    prompt_user_confirmation(&prompt)?
+                    prompt_user_confirmation(
+                        &prompt,
+                        "replace it with the stock RTK extension; your edits are not kept",
+                        "keep your file; init stops without changing it",
+                    )?
                 }
             };
 
@@ -462,7 +466,7 @@ fn confirm_shared_extension_uninstall(
             }
             Ok(false)
         }
-        PatchMode::Ask => {
+        PatchMode::Ask | PatchMode::Picked => {
             if ctx.dry_run {
                 println!(
                     "[dry-run] would prompt before removing shared Pi/OMP extension: {}",
@@ -472,7 +476,11 @@ fn confirm_shared_extension_uninstall(
             }
 
             let prompt = format!("Remove the shared Pi/OMP extension at {}?", path.display());
-            if prompt_user_confirmation(&prompt)? {
+            if prompt_user_confirmation(
+                &prompt,
+                "remove it; the other agent loses it too",
+                "keep it in place",
+            )? {
                 Ok(true)
             } else {
                 println!("Skipped removal of shared Pi/OMP extension.");

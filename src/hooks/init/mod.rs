@@ -30,6 +30,7 @@ mod copilot;
 pub(crate) mod cursor;
 pub(crate) mod droid;
 pub(crate) mod gemini;
+mod guided;
 pub(crate) mod hermes;
 mod instructions_agents;
 pub(crate) mod opencode;
@@ -63,8 +64,14 @@ pub(crate) use copilot::{COPILOT_HOOK_JSON, copilot_user_dir};
 pub use copilot::{run_copilot, run_copilot_global, uninstall_copilot, uninstall_copilot_global};
 pub use droid::{run_droid_mode, uninstall_droid};
 pub use gemini::run_gemini;
+#[cfg(feature = "engine")]
+pub use guided::pipeline_step_or_warn;
+pub use guided::{guided_allowed, print_default_agent_hint, run_guided};
 pub use hermes::{run_hermes_mode, uninstall_hermes};
-pub use instructions_agents::{run_kilocode_mode, run_kimi_mode};
+pub use instructions_agents::{
+    run_kilocode_mode, run_kimi_mode, uninstall_cline, uninstall_kilocode, uninstall_kimi,
+    uninstall_windsurf,
+};
 pub use pi::{run_omp_mode_with_patch_mode, run_pi_mode_with_patch_mode};
 pub use trae::{run_trae_mode, uninstall_trae_mode};
 pub use vibe::{run_vibe_mode, uninstall_vibe};
@@ -120,9 +127,10 @@ pub(super) const RTK_BLOCK_END: &str = "<!-- /rtk-instructions -->";
 /// Control flow for settings.json patching
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PatchMode {
-    Ask,  // Default: prompt user [y/N]
-    Auto, // --auto-patch: no prompt
-    Skip, // --no-patch: manual instructions
+    Ask,
+    Auto,
+    Skip,
+    Picked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -536,7 +544,6 @@ pub fn run(
     }
 
     if !dry_run {
-        prompt_telemetry_consent()?;
         // Best-effort: unconditionally re-run tracking-DB schema migrations during
         // install/upgrade (bypassing the `user_version` gate `Tracker::new()` uses
         // on its hot path). This both pre-warms the schema so the first PreToolUse
@@ -710,7 +717,7 @@ fn resolve_atomic_target(path: &Path) -> PathBuf {
 /// leaves it wider.
 /// On Unix any other existing file is left owner-only, and a new file gets the
 /// mode `fs::write` would create it with.
-pub(super) fn atomic_write(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, content: &str) -> Result<()> {
     let target = resolve_atomic_target(path);
     let access = FileAccess::for_replaced(&target)
         .with_context(|| format!("Failed to read who can access {}", target.display()))?;
@@ -954,10 +961,30 @@ fn replace_backup(path: &Path, backup_path: &Path) -> Result<()> {
 }
 
 /// Prompt user for confirmation.
-/// Prints to stderr (stdout may be piped), reads from stdin, and defaults to
-/// No in non-interactive environments.
-pub(super) fn prompt_user_confirmation(prompt: &str) -> Result<bool> {
+pub(super) fn prompt_user_confirmation(
+    prompt: &str,
+    yes_hint: &str,
+    no_hint: &str,
+) -> Result<bool> {
+    confirm_in_terminal(prompt, yes_hint, no_hint, false)
+}
+
+fn confirm_in_terminal(
+    prompt: &str,
+    yes_hint: &str,
+    no_hint: &str,
+    yes_first: bool,
+) -> Result<bool> {
     use std::io::{self, BufRead, IsTerminal};
+
+    if crate::core::ask::interactive() {
+        println!();
+        return if yes_first {
+            crate::core::ask::confirm_yes(prompt, yes_hint, no_hint)
+        } else {
+            crate::core::ask::confirm(prompt, yes_hint, no_hint)
+        };
+    }
 
     eprint!("\n{} [y/N] ", prompt);
     io::stderr().flush().context("Failed to flush prompt")?;
@@ -1019,6 +1046,52 @@ pub(super) fn proxy_env_target() -> Option<String> {
 }
 
 #[cfg(feature = "engine")]
+pub(crate) fn daemon_ready() -> bool {
+    let base_url = format!("http://{}", crate::llm_proxy::daemon_bind());
+    proxy_env_target().as_deref() == Some(base_url.as_str()) || crate::llm_proxy::is_reachable()
+}
+
+#[cfg(feature = "engine")]
+pub(crate) fn daemon_unavailable() -> Option<String> {
+    if !crate::llm_proxy::binary_available() && crate::core::proxy_download::asset().is_none() {
+        return Some(
+            "rtk-proxy is not installed, and none is published for this computer".to_string(),
+        );
+    }
+    if crate::core::user_env::var("RTK_ONRAMP_DISABLED").as_deref() == Some("1") {
+        return Some("RTK_ONRAMP_DISABLED=1 turns off the question that sets it up".to_string());
+    }
+    None
+}
+
+#[cfg(feature = "engine")]
+static DAEMON_DECLINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "engine")]
+fn decline_daemon() {
+    DAEMON_DECLINED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "engine")]
+fn daemon_declined() -> bool {
+    DAEMON_DECLINED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(feature = "engine")]
+pub(crate) fn ask_daemon(pipeline: &str) -> Result<bool> {
+    if daemon_declined() {
+        return Ok(daemon_ready());
+    }
+    let settings_path = resolve_claude_dir()?.join(SETTINGS_JSON);
+    println!();
+    println!(
+        "  {pipeline} needs the RTK daemon: its rules act on the requests your agent sends to the model."
+    );
+    offer_proxy_onramp(&settings_path, PatchMode::Ask, InitContext::default())?;
+    Ok(daemon_ready())
+}
+
+#[cfg(feature = "engine")]
 fn verify_proxy_setup(base_url: &str, persistence: Option<&str>) {
     for line in proxy_verification_lines(
         base_url,
@@ -1050,7 +1123,7 @@ fn proxy_verification_lines(
             if reachable {
                 "responding".to_string()
             } else {
-                format!("NOT responding on {}", crate::llm_proxy::DEFAULT_BIND)
+                format!("NOT responding on {}", crate::llm_proxy::daemon_bind())
             }
         ),
         format!(
@@ -1122,13 +1195,107 @@ fn project_scope_footer_lines(
 }
 
 #[cfg(feature = "engine")]
+fn proxy_download_dir() -> String {
+    crate::core::proxy_download::managed_binary()
+        .and_then(|bin| bin.parent().map(|dir| dir.display().to_string()))
+        .unwrap_or_else(|| "rtk's data folder".to_string())
+}
+
+#[cfg(feature = "engine")]
+fn ask_yes(menu: bool, question: &str, yes: &str, no: &str) -> Result<bool> {
+    use std::io::BufRead;
+    if menu {
+        return crate::core::ask::confirm(question, yes, no);
+    }
+    eprint!("{question} [y/N] ");
+    let mut line = String::new();
+    let n = std::io::stdin().lock().read_line(&mut line)?;
+    Ok(n > 0 && matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+#[cfg(feature = "engine")]
+fn ask_proxy_download(menu: bool) -> Result<bool> {
+    ask_yes(
+        menu,
+        &format!(
+            "  Download rtk-proxy {} (BUSL-1.1) from github.com/rtk-ai/rtk?",
+            crate::core::proxy_download::version()
+        ),
+        &format!("into {}", proxy_download_dir()),
+        "nothing changes",
+    )
+}
+
+#[cfg(feature = "engine")]
+fn fetch_proxy() -> bool {
+    use colored::Colorize;
+    let version = crate::core::proxy_download::version();
+    match crate::core::proxy_download::install() {
+        Ok(path) => {
+            println!("  rtk-proxy {version}: installed at {}", path.display());
+            true
+        }
+        Err(e) => {
+            eprintln!(
+                "{}",
+                format!(
+                    "  rtk-proxy {version} could not be downloaded: {e:#}. Nothing was changed; run `rtk init -g` again to retry."
+                )
+                .yellow()
+            );
+            false
+        }
+    }
+}
+
+#[cfg(feature = "engine")]
+fn offer_proxy_update(menu: bool) -> Result<()> {
+    let Some(bin) = crate::llm_proxy::located_binary() else {
+        return Ok(());
+    };
+    if !crate::core::proxy_download::is_managed(&bin) {
+        return Ok(());
+    }
+    let ours = crate::core::proxy_download::version();
+    let theirs = crate::core::proxy_download::reported_version(&bin);
+    if theirs.as_deref() == Some(ours) {
+        return Ok(());
+    }
+    eprintln!();
+    match theirs.as_deref() {
+        Some(theirs) => {
+            eprintln!("  The rtk-proxy rtk downloaded is version {theirs}; this rtk is {ours}.")
+        }
+        None => eprintln!(
+            "  The rtk-proxy rtk downloaded ({}) does not run.",
+            bin.display()
+        ),
+    }
+    let question = format!("  Update rtk-proxy to {ours}?");
+    if !ask_yes(
+        menu,
+        &question,
+        "download it from github.com/rtk-ai/rtk",
+        "keep the current one",
+    )? {
+        return Ok(());
+    }
+    if fetch_proxy() && crate::llm_proxy::is_reachable() {
+        println!(
+            "  The running daemon keeps the previous version until it restarts: rtk llm-proxy stop && rtk llm-proxy start"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "engine")]
 fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitContext) -> Result<()> {
     use std::io::{BufRead, IsTerminal};
     // Only `PatchMode::Ask` may prompt. `--auto-patch` exists to run without a
     // terminal, and neither it nor `--no-patch` may adopt the proxy on the
     // user's behalf: routing an agent's traffic through a daemon is not a
     // "supported init change", it is a feature the user has to choose.
-    if !matches!(patch_mode, PatchMode::Ask) {
+    if !matches!(patch_mode, PatchMode::Ask | PatchMode::Picked) {
         return Ok(());
     }
     if ctx.dry_run || !std::io::stdin().is_terminal() {
@@ -1137,7 +1304,13 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
     if crate::core::user_env::var("RTK_ONRAMP_DISABLED").as_deref() == Some("1") {
         return Ok(());
     }
-    let base_url = format!("http://{}", crate::llm_proxy::DEFAULT_BIND);
+    if daemon_declined() {
+        return Ok(());
+    }
+    let bind = crate::llm_proxy::daemon_bind();
+    let base_url = format!("http://{bind}");
+    let menu = crate::core::ask::interactive();
+    offer_proxy_update(menu)?;
 
     let mut root: serde_json::Value = if settings_path.exists() {
         let content = fs::read_to_string(settings_path)?;
@@ -1155,18 +1328,38 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
         .and_then(|v| v.as_str().map(str::to_string));
     let aimed_here = already.as_deref() == Some(base_url.as_str());
     let autostart_present = session_start_entry_present(&root);
-    if aimed_here && autostart_present {
+    let missing = !crate::llm_proxy::binary_available();
+    if aimed_here && autostart_present && !missing {
         return Ok(());
     }
     // Routing Claude Code at a daemon that cannot be started breaks every
     // session (#4604): only offer the proxy when its binary is installed, so
     // the SessionStart hook can start it again after a reboot. A daemon that
     // merely answers on the port today may not be startable tomorrow.
-    if !crate::llm_proxy::binary_available() {
+    if missing && crate::core::proxy_download::asset().is_none() {
         eprintln!();
         eprintln!(
-            "  RTK proxy not offered: rtk-proxy is not installed (`rtk llm-proxy start` says where to get it)."
+            "  RTK daemon not offered: rtk-proxy is not installed, and none is published for this computer."
         );
+        return Ok(());
+    }
+
+    if aimed_here && autostart_present {
+        eprintln!();
+        eprintln!(
+            "  settings.json routes Claude Code through the RTK daemon, but rtk-proxy is not installed, so the daemon cannot start."
+        );
+        if !ask_proxy_download(menu)? {
+            println!("  Skipped — run `rtk init -g` again to download it.");
+            decline_daemon();
+            return Ok(());
+        }
+        if fetch_proxy() {
+            match crate::llm_proxy::ensure_running(&bind) {
+                Ok(_) => println!("  rtk-proxy: running"),
+                Err(e) => println!("  [warn] rtk-proxy not started: {e}"),
+            }
+        }
         return Ok(());
     }
 
@@ -1178,6 +1371,16 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
         eprintln!(
             "  The RTK proxy is configured in settings.json, but nothing restarts the daemon after a reboot."
         );
+        if missing {
+            if !ask_proxy_download(menu)? {
+                println!("  Skipped — run `rtk init -g` again to download it.");
+                decline_daemon();
+                return Ok(());
+            }
+            if !fetch_proxy() {
+                return Ok(());
+            }
+        }
     } else {
         eprintln!();
         eprintln!(
@@ -1187,44 +1390,105 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
             "  For Remote Control in plain `claude` sessions, leave ANTHROPIC_BASE_URL unset"
         );
         eprintln!("  in settings.json and your shell; use `rtk claude` only for proxied sessions.");
-        if let Some(foreign) = already.as_deref() {
+        if missing {
+            eprintln!(
+                "  rtk-proxy is not installed: Yes downloads rtk-proxy {} (BUSL-1.1) from github.com/rtk-ai/rtk into {}.",
+                crate::core::proxy_download::version(),
+                proxy_download_dir()
+            );
+        }
+        let read_yes = || -> Result<bool> {
+            let mut line = String::new();
+            let n = std::io::stdin().lock().read_line(&mut line)?;
+            Ok(n > 0 && matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
+        };
+        let accepted = if let Some(foreign) = already.as_deref() {
             eprintln!(
                 "  settings.json already routes Claude Code through {foreign} — another proxy or gateway."
             );
-            eprint!("  Replace it with the RTK proxy? Your current routing stops working. [y/N] ");
+            if menu {
+                crate::core::ask::confirm(
+                    "  Replace it with the RTK daemon?",
+                    "your current routing stops working",
+                    "keep your current routing",
+                )?
+            } else {
+                eprint!(
+                    "  Replace it with the RTK daemon? Your current routing stops working. [y/N] "
+                );
+                read_yes()?
+            }
+        } else if menu {
+            crate::core::ask::confirm(
+                "  Set up the RTK daemon? It runs your pipeline on the requests Claude Code sends to the model (model routing, tool-result compression and more).",
+                if missing {
+                    "download rtk-proxy, then choose how it comes back after a reboot"
+                } else {
+                    "next, choose how it comes back after a reboot"
+                },
+                "nothing changes",
+            )?
         } else {
             eprint!(
-                "  Set up the RTK proxy (routes Claude Code's API traffic through a local daemon)? [y/N] "
+                "  Set up the RTK daemon? It runs your pipeline on the requests Claude Code sends to the model (model routing, tool-result compression and more). [y/N] "
             );
-        }
-        let mut line = String::new();
-        let n = std::io::stdin().lock().read_line(&mut line)?;
-        if n == 0 || !matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
+            read_yes()?
+        };
+        if !accepted {
             println!("  Skipped — enable later with `rtk init -g` or `rtk llm-proxy start --env`.");
+            decline_daemon();
+            return Ok(());
+        }
+        if missing && !fetch_proxy() {
             return Ok(());
         }
     }
 
-    eprintln!("  How should the daemon come back after a reboot?");
-    eprintln!(
-        "    1) SessionStart hook — start it automatically when a Claude session begins (recommended)"
-    );
-    eprintln!("    2) Background service — `rtk llm-proxy service install`");
-    eprintln!("    3) Neither — print the export line; settings.json is not touched");
-    eprint!("  [1/2/3, default 1] ");
-    let mut choice_line = String::new();
-    let n = std::io::stdin().lock().read_line(&mut choice_line)?;
-    if n == 0 {
-        println!("  No answer — nothing changed. Re-run `rtk init -g` to decide later.");
-        return Ok(());
-    }
-    let choice = match choice_line.trim() {
-        "" | "1" => 1,
-        "2" => 2,
-        "3" => 3,
-        other => {
-            println!("  Unrecognized `{other}` — nothing changed.");
+    let choice = if menu {
+        match crate::core::ask::choose(
+            "  How should the daemon come back after a reboot?",
+            &[
+                (
+                    "SessionStart hook",
+                    "start it automatically when a Claude session begins (recommended)",
+                ),
+                ("Background service", "`rtk llm-proxy service install`"),
+                (
+                    "Neither",
+                    "print the export line; settings.json is not touched",
+                ),
+            ],
+            0,
+        )? {
+            Some(i) => i + 1,
+            None => {
+                println!("  No answer — nothing changed. Re-run `rtk init -g` to decide later.");
+                decline_daemon();
+                return Ok(());
+            }
+        }
+    } else {
+        eprintln!("  How should the daemon come back after a reboot?");
+        eprintln!(
+            "    1) SessionStart hook — start it automatically when a Claude session begins (recommended)"
+        );
+        eprintln!("    2) Background service — `rtk llm-proxy service install`");
+        eprintln!("    3) Neither — print the export line; settings.json is not touched");
+        eprint!("  [1/2/3, default 1] ");
+        let mut choice_line = String::new();
+        let n = std::io::stdin().lock().read_line(&mut choice_line)?;
+        if n == 0 {
+            println!("  No answer — nothing changed. Re-run `rtk init -g` to decide later.");
             return Ok(());
+        }
+        match choice_line.trim() {
+            "" | "1" => 1,
+            "2" => 2,
+            "3" => 3,
+            other => {
+                println!("  Unrecognized `{other}` — nothing changed.");
+                return Ok(());
+            }
         }
     };
 
@@ -1272,7 +1536,7 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
         }
     }
 
-    match crate::llm_proxy::ensure_running(crate::llm_proxy::DEFAULT_BIND) {
+    match crate::llm_proxy::ensure_running(&bind) {
         Ok(_) => println!("  rtk-proxy: running"),
         Err(e) => {
             println!("  [warn] rtk-proxy not started: {e}");
@@ -1377,69 +1641,24 @@ fn ensure_pipeline_extends(builtin: &str, extra_body: &str) -> PipelineChange {
     }
 }
 
-#[cfg(feature = "engine")]
-/// Delegation on-ramp: offer delegated reads. Writes the
-/// adoption block only into a fresh pipeline.toml; an existing file gets the
-/// block printed for the user to merge by hand.
-fn offer_delegation_onramp(patch_mode: PatchMode, ctx: InitContext) -> Result<()> {
-    use std::io::{BufRead, IsTerminal};
-    if !matches!(patch_mode, PatchMode::Ask) {
-        return Ok(());
-    }
-    if ctx.dry_run || !std::io::stdin().is_terminal() {
-        return Ok(());
-    }
-    if crate::core::user_env::var("RTK_ONRAMP_DISABLED").as_deref() == Some("1") {
-        return Ok(());
-    }
-    let loaded = crate::core::pipeline_config::load();
-    if loaded
-        .resolved
-        .tasks
-        .values()
-        .any(|(task, _)| task.upstream.is_some())
-    {
-        return Ok(());
-    }
-
-    eprintln!();
-    eprint!("  Delegate oversize reads to a cheaper model (needs a model API key)? [y/N] ");
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
-    if !matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
-        println!(
-            "  Skipped — adopt later with `extends = \"rtk:delegate-reads\"` (see `rtk pipeline show rtk:delegate-reads`)."
-        );
-        return Ok(());
-    }
-
-    const ADOPTION_BODY: &str = "\n[upstream.flash]\nprovider    = \"google\"\nmodel       = \"gemini-2.5-flash\"\napi_key_env = \"GEMINI_API_KEY\"\n\n[task.bulk-read]\nupstream = \"flash\"\n\n[task.code-write]\nupstream = \"flash\"\n";
-    match ensure_pipeline_extends("rtk:delegate-reads", ADOPTION_BODY) {
-        PipelineChange::Created(path) => {
-            println!("  {path}: created with the rtk:delegate-reads adoption block");
-            crate::core::pipeline_cmd::print_auth_guidance(
-                &crate::core::pipeline_config::load().resolved,
-            );
-            println!(
-                "  Set GEMINI_API_KEY (or edit the [upstream.flash] block), then re-run `rtk init -g`."
-            );
-        }
-        PipelineChange::AlreadyActive => {}
-        PipelineChange::ManualNeeded => {
-            println!("  Merge this into your pipeline.toml:");
-            println!("    [pipeline]");
-            println!("    extends = \"rtk:delegate-reads\"");
-            for body_line in ADOPTION_BODY.lines().filter(|l| !l.is_empty()) {
-                println!("    {body_line}");
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Prompt user for consent to patch settings.json.
 pub(super) fn prompt_user_consent(settings_path: &Path) -> Result<bool> {
-    prompt_user_confirmation(&format!("Patch existing {}?", settings_path.display()))
+    let (question, yes) = if settings_path.exists() {
+        (
+            format!("Patch existing {}?", settings_path.display()),
+            "add the RTK hook entries to it",
+        )
+    } else {
+        (
+            format!("Create {}?", settings_path.display()),
+            "create it with the RTK hook entries",
+        )
+    };
+    confirm_in_terminal(
+        &question,
+        yes,
+        "leave it alone and print the lines to add by hand",
+        true,
+    )
 }
 
 pub fn save_telemetry_consent(accepted: bool) -> Result<()> {
@@ -1452,14 +1671,23 @@ pub fn save_telemetry_consent(accepted: bool) -> Result<()> {
         .context("Failed to save telemetry consent to config.toml")
 }
 
+pub fn ask_telemetry_consent(dry_run: bool) -> Result<()> {
+    if dry_run {
+        return Ok(());
+    }
+    prompt_telemetry_consent()
+}
+
 fn prompt_telemetry_consent() -> Result<()> {
     use std::io::{self, BufRead, IsTerminal};
 
     let config = crate::core::config::Config::load().unwrap_or_default();
-    match config.telemetry.consent_given {
-        Some(true) => return Ok(()),
-        Some(false) => return Ok(()),
-        None => {}
+    if !crate::core::telemetry_cmd::consent_due(
+        config.telemetry.consent_given,
+        config.telemetry.consent_date.as_deref(),
+        chrono::Utc::now(),
+    ) {
+        return Ok(());
     }
 
     // Explicit opt-out must short-circuit before the TTY heuristic: some
@@ -1472,31 +1700,56 @@ fn prompt_telemetry_consent() -> Result<()> {
         return Ok(());
     }
 
-    if !io::stdin().is_terminal() {
+    if !io::stdin().is_terminal() || crate::core::ask::in_ci() {
         return Ok(());
     }
 
-    eprintln!();
-    eprintln!("--- Telemetry ---");
-    eprintln!("RTK collects anonymous usage metrics once per day to improve filters.");
-    eprintln!();
-    eprintln!("  What:    command names (not arguments), token savings, OS, version");
-    eprintln!("  Why:     prioritize filter development for the most-used commands");
-    eprintln!("  Who:     RTK AI Labs, contact@rtk-ai.app");
-    eprintln!("  Rights:  disable anytime with `rtk telemetry disable`,");
-    eprintln!("           request erasure with `rtk telemetry forget`");
-    eprintln!("  Details: https://github.com/rtk-ai/rtk/blob/master/docs/TELEMETRY.md");
-    eprintln!();
-    eprint!("Enable anonymous telemetry? [y/N] ");
+    let menu = crate::core::ask::interactive();
+    let explain = |line: &str| {
+        if menu {
+            println!("{line}");
+        } else {
+            eprintln!("{line}");
+        }
+    };
+    explain("");
+    explain("--- Telemetry ---");
+    explain("RTK collects anonymous usage metrics once per day to improve filters.");
+    explain("");
+    explain("  What:    command names (not arguments), token savings, OS, version");
+    explain("  Why:     prioritize filter development for the most-used commands");
+    explain("  Who:     RTK AI Labs, contact@rtk-ai.app");
+    explain("  Rights:  disable anytime with `rtk telemetry disable`,");
+    explain("           request erasure with `rtk telemetry forget`");
+    explain("  Details: https://github.com/rtk-ai/rtk/blob/master/docs/TELEMETRY.md");
+    explain("");
+    if let (Some(answer), Some(date)) = (
+        config.telemetry.consent_given,
+        config.telemetry.consent_date.as_deref(),
+    ) {
+        explain(&format!(
+            "You answered {} on {}. RTK asks again every {} months.",
+            if answer { "Yes" } else { "No" },
+            date.get(..10).unwrap_or(date),
+            crate::core::telemetry_cmd::CONSENT_VALID_MONTHS
+        ));
+        explain("");
+    }
 
-    let stdin = io::stdin();
-    let mut line = String::new();
-    stdin
-        .lock()
-        .read_line(&mut line)
-        .context("Failed to read user input")?;
-
-    let accepted = {
+    let accepted = if menu {
+        crate::core::ask::confirm(
+            "Enable anonymous telemetry?",
+            "send the daily metrics described above",
+            "send nothing",
+        )?
+    } else {
+        eprint!("Enable anonymous telemetry? [y/N] ");
+        let stdin = io::stdin();
+        let mut line = String::new();
+        stdin
+            .lock()
+            .read_line(&mut line)
+            .context("Failed to read user input")?;
         let response = line.trim().to_lowercase();
         response == "y" || response == "yes"
     };
@@ -1504,9 +1757,9 @@ fn prompt_telemetry_consent() -> Result<()> {
     save_telemetry_consent(accepted)?;
 
     if accepted {
-        eprintln!("  Telemetry enabled. Disable anytime: rtk telemetry disable");
+        explain("  Telemetry enabled. Disable anytime: rtk telemetry disable");
     } else {
-        eprintln!("  Telemetry disabled.");
+        explain("  Telemetry disabled.");
     }
 
     Ok(())
@@ -1770,6 +2023,23 @@ pub fn uninstall_with_patch_mode(
     let cursor_removed = remove_cursor_hooks(ctx)?;
     removed.extend(cursor_removed);
 
+    #[cfg(feature = "engine")]
+    match crate::core::deps::remove_all(dry_run) {
+        Ok(dirs) => removed.extend(dirs.into_iter().map(|dir| {
+            format!(
+                "pipeline dependency: stopped and removed {} (data it keeps elsewhere, such as a model cache, is not removed)",
+                dir.display()
+            )
+        })),
+        Err(e) => eprintln!("  [warn] pipeline dependencies were not removed: {e:#}"),
+    }
+
+    #[cfg(feature = "engine")]
+    match crate::core::proxy_download::remove(dry_run) {
+        Ok(lines) => removed.extend(lines),
+        Err(e) => eprintln!("  [warn] the rtk-proxy rtk downloaded was not removed: {e:#}"),
+    }
+
     // Report results
     if removed.is_empty() {
         println!("RTK was not installed (nothing to remove)");
@@ -1970,13 +2240,15 @@ pub(super) fn insert_hook_entry(
         .as_array_mut()
         .with_context(|| format!("{event_key} value is not an array"))?;
 
-    event_array.push(serde_json::json!({
-        "matcher": matcher,
-        "hooks": [{
-            "type": "command",
-            "command": hook_command
-        }]
-    }));
+    let hooks = serde_json::json!([{
+        "type": "command",
+        "command": hook_command
+    }]);
+    event_array.push(if matcher.is_empty() {
+        serde_json::json!({ "hooks": hooks })
+    } else {
+        serde_json::json!({ "matcher": matcher, "hooks": hooks })
+    });
     Ok(())
 }
 
@@ -2152,6 +2424,118 @@ pub(super) fn resolve_claude_dir_from(
     )
 }
 
+pub fn warn_if_rtk_missing(dry_run: bool) {
+    if dry_run {
+        return;
+    }
+    let line = match rtk_path_problem() {
+        Some(PathProblem::Missing(warning)) => format!(
+            "[warn] {warning}; until it is, the hooks and instructions RTK wrote do nothing."
+        ),
+        Some(PathProblem::Other(warning)) => format!("[warn] {warning}."),
+        None => return,
+    };
+    use colored::Colorize;
+    eprintln!("\n{}", line.yellow());
+}
+
+enum PathProblem {
+    Missing(String),
+    Other(String),
+}
+
+fn rtk_path_problem() -> Option<PathProblem> {
+    let program = CLAUDE_HOOK_COMMAND.split_whitespace().next()?;
+    let exe = std::env::current_exe().ok();
+    let dir = exe
+        .as_deref()
+        .and_then(Path::parent)
+        .map(|d| d.display().to_string());
+    let Ok(found) = which::which(program) else {
+        return Some(PathProblem::Missing(match dir {
+            Some(dir) => format!(
+                "`{program}` is not on your PATH (it is in {dir}), so a hook calling it exits 127; add that folder to PATH and restart your agent"
+            ),
+            None => format!(
+                "`{program}` is not on your PATH, so a hook calling it exits 127; add its folder to PATH and restart your agent"
+            ),
+        }));
+    };
+    let exe = exe?;
+    if same_file(&found, &exe) {
+        return None;
+    }
+    other_rtk(
+        program,
+        &found,
+        &exe,
+        version_line(&found).as_deref(),
+        version_line(&exe).as_deref(),
+    )
+    .map(PathProblem::Other)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn other_rtk(
+    program: &str,
+    found: &Path,
+    exe: &Path,
+    theirs: Option<&str>,
+    ours: Option<&str>,
+) -> Option<String> {
+    if theirs.is_some() && theirs == ours {
+        return None;
+    }
+    let what = theirs.unwrap_or("it does not answer `--version`");
+    let folder = exe
+        .parent()
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|| exe.display().to_string());
+    Some(format!(
+        "the `{program}` on your PATH is {} ({what}), not this rtk ({}), and the hooks RTK wrote run that one; put {folder} first on your PATH or remove the other copy, then restart your agent",
+        found.display(),
+        ours.unwrap_or("this build")
+    ))
+}
+
+fn version_line(program: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = crate::core::utils::resolved_command(program.to_str()?)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut text = String::new();
+    child.stdout.take()?.read_to_string(&mut text).ok()?;
+    text.lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
 /// Show current rtk configuration
 pub fn show_config(codex: bool, omp: bool) -> Result<()> {
     if omp {
@@ -2187,7 +2571,17 @@ fn show_claude_config() -> Result<()> {
     };
 
     if binary_hook_registered {
-        println!("[ok] Hook: {} (native binary command)", CLAUDE_HOOK_COMMAND);
+        match rtk_path_problem() {
+            Some(PathProblem::Missing(warning)) => println!(
+                "[warn] Hook: {} is registered, but cannot run: {warning}",
+                CLAUDE_HOOK_COMMAND
+            ),
+            Some(PathProblem::Other(warning)) => println!(
+                "[warn] Hook: {} is registered, but {warning}",
+                CLAUDE_HOOK_COMMAND
+            ),
+            None => println!("[ok] Hook: {} (native binary command)", CLAUDE_HOOK_COMMAND),
+        }
     } else if hook_path.exists() {
         #[cfg(unix)]
         {
@@ -2564,6 +2958,29 @@ mod tests {
         insert_trae_hook_entry, remove_trae_hook_from_json, trae_hook_already_present,
     };
     use super::*;
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn the_daemon_check_names_the_moved_address() {
+        crate::core::user_env::with_vars(&[("RTK_PROXY_BIND", Some("127.0.0.1:8580"))], || {
+            let lines = proxy_verification_lines(
+                "http://127.0.0.1:8580",
+                false,
+                Some("http://127.0.0.1:8580"),
+                None,
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("NOT responding on 127.0.0.1:8580")),
+                "{lines:?}"
+            );
+            assert!(
+                lines.iter().any(|l| l.contains("NOT fully configured")),
+                "{lines:?}"
+            );
+        });
+    }
     use crate::hooks::constants::{
         CLAUDE_PRE_MATCHER, CODEX_HOOK_COMMAND, CURSOR_HOOK_COMMAND, TRAE_HOOK_COMMAND,
         TRAE_RUN_COMMAND_MATCHER,
@@ -3511,6 +3928,37 @@ level = "high"
         assert!(status.success(), "chmod {args:?} failed");
     }
 
+    #[test]
+    fn another_rtk_on_path_is_named_unless_it_is_the_same_version() {
+        let found = Path::new("/opt/homebrew/bin/rtk");
+        let exe = Path::new("/home/me/.local/bin/rtk");
+        assert!(other_rtk("rtk", found, exe, Some("rtk 1.3.0"), Some("rtk 1.3.0")).is_none());
+        let warning = other_rtk("rtk", found, exe, Some("rtk 0.21.1"), Some("rtk 1.3.0"))
+            .expect("an older copy is named");
+        assert!(
+            warning.contains("/opt/homebrew/bin/rtk (rtk 0.21.1)"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("put /home/me/.local/bin first"),
+            "{warning}"
+        );
+        let silent = other_rtk("rtk", found, exe, None, Some("rtk 1.3.0")).expect("named");
+        assert!(silent.contains("does not answer `--version`"), "{silent}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_this_rtk_is_the_same_file() {
+        let temp = TempDir::new().expect("create temp dir");
+        let real = temp.path().join("rtk");
+        fs::write(&real, "bin").expect("write");
+        let link = temp.path().join("shim");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        assert!(same_file(&link, &real));
+        assert!(!same_file(&link, &temp.path().join("missing")));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn test_atomic_write_keeps_the_acl() {
@@ -4027,6 +4475,8 @@ level = "high"
 
     #[test]
     fn test_uninstall_handles_both_artifacts() {
+        #[cfg(feature = "engine")]
+        let _deps = crate::core::deps::test_root_lock();
         let temp = TempDir::new().expect("create isolated home");
         with_claude_dir_override(&temp, |claude_dir| {
             let claude_md = claude_dir.join(CLAUDE_MD);
@@ -4085,6 +4535,8 @@ level = "high"
 
     #[test]
     fn test_uninstall_preserves_prose_without_exact_rtk_reference() {
+        #[cfg(feature = "engine")]
+        let _deps = crate::core::deps::test_root_lock();
         let temp = TempDir::new().expect("create isolated home");
         with_claude_dir_override(&temp, |claude_dir| {
             let claude_md = claude_dir.join(CLAUDE_MD);
@@ -4113,6 +4565,8 @@ level = "high"
 
     #[test]
     fn test_uninstall_dry_run_preserves_instruction_artifacts() {
+        #[cfg(feature = "engine")]
+        let _deps = crate::core::deps::test_root_lock();
         let temp = TempDir::new().expect("create isolated home");
         with_claude_dir_override(&temp, |claude_dir| {
             let claude_md = claude_dir.join(CLAUDE_MD);

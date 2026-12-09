@@ -102,7 +102,7 @@ pub fn insert_classifier_facts(
         if spent > 0
             && let Some(t) = tracker.as_ref()
         {
-            let _ = t.record_attribution("hook", "llm-spend", upstream_name, 0, spent);
+            let _ = t.record_attribution("hook", spend_kind(upstream), upstream_name, 0, spent);
         }
         for (name, def) in &misses {
             let Some(answer) = answers.get(*name) else {
@@ -127,9 +127,8 @@ fn classify_batch(
     clip: bool,
     questions: &[(&str, &ClassifierDef)],
 ) -> Option<(BTreeMap<String, Answer>, (i64, i64))> {
-    let env = upstream.api_key_env.as_deref()?;
-    let key = std::env::var(env).ok()?;
     let url = upstream.base_url.as_deref()?;
+    let key = credential(upstream, url)?;
     let head = questions
         .iter()
         .map(|(_, d)| d.input_chars.unwrap_or(DEFAULT_INPUT_CHARS))
@@ -142,12 +141,37 @@ fn classify_batch(
     };
     let body = build_request(upstream, content, questions);
     let timeout = Duration::from_secs(upstream.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS));
-    let request = ureq::post(url).header("authorization", format!("Bearer {key}"));
-    let mut response = http::global_timeout(request, timeout)
-        .send_json(&body)
-        .ok()?;
+    let request = ureq::post(url);
+    let request = match key {
+        Some(key) => request.header("authorization", format!("Bearer {key}")),
+        None => request,
+    };
+    let mut response = match http::global_timeout(request, timeout).send_json(&body) {
+        Ok(response) => response,
+        Err(_) => {
+            crate::core::deps::wake(upstream);
+            return None;
+        }
+    };
     let json = http::read_json(&mut response).ok()?;
     Some((parse_answers(&json), usage_of(&json)))
+}
+
+fn credential(upstream: &UpstreamDef, url: &str) -> Option<Option<String>> {
+    let key = upstream
+        .api_key_env
+        .as_deref()
+        .and_then(|env| std::env::var(env).ok())
+        .filter(|key| !key.is_empty());
+    match key {
+        Some(key) => Some(Some(key)),
+        None if is_local(url) => Some(None),
+        None => None,
+    }
+}
+
+fn is_local(url: &str) -> bool {
+    rtk_engine::pipeline::url_authority(url).is_some_and(rtk_engine::pipeline::local_listen)
 }
 
 fn usage_of(response: &serde_json::Value) -> (i64, i64) {
@@ -330,10 +354,44 @@ fn answer_from_json(json: &str) -> Option<Answer> {
     }
 }
 
+fn spend_kind(upstream: &rtk_engine::pipeline::UpstreamDef) -> &'static str {
+    let local = upstream
+        .base_url
+        .as_deref()
+        .and_then(rtk_engine::pipeline::url_authority)
+        .is_some_and(rtk_engine::pipeline::local_listen);
+    if local {
+        "llm-spend-local"
+    } else {
+        "llm-spend"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rtk_engine::pipeline::ClassifierDef;
+
+    #[test]
+    fn a_local_judge_is_not_counted_as_spend() {
+        let upstream = |url: Option<&str>| rtk_engine::pipeline::UpstreamDef {
+            base_url: url.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(
+            spend_kind(&upstream(Some("http://127.0.0.1:41733/v1/systemone"))),
+            "llm-spend-local"
+        );
+        assert_eq!(
+            spend_kind(&upstream(Some("http://localhost:8000"))),
+            "llm-spend-local"
+        );
+        assert_eq!(
+            spend_kind(&upstream(Some("https://api.example.com/v1"))),
+            "llm-spend"
+        );
+        assert_eq!(spend_kind(&upstream(None)), "llm-spend");
+    }
 
     fn intent() -> ClassifierDef {
         let mut def = ClassifierDef {
@@ -420,6 +478,39 @@ mod tests {
             }
         );
         assert_eq!(answers["is_error"], Answer::Noul { value: 0.97 });
+    }
+
+    #[test]
+    fn only_a_local_upstream_is_called_without_a_key() {
+        let upstream = |url: &str, env: Option<&str>| UpstreamDef {
+            base_url: Some(url.to_string()),
+            api_key_env: env.map(str::to_string),
+            ..UpstreamDef::default()
+        };
+        let remote = "https://classifier.example.com/v1/systemone";
+        let local = "http://127.0.0.1:41733/v1/systemone";
+        temp_env::with_vars(
+            [
+                ("RTK_TEST_CREDENTIAL_SET", Some("sk-test")),
+                ("RTK_TEST_CREDENTIAL_UNSET", None),
+            ],
+            || {
+                assert_eq!(credential(&upstream(remote, None), remote), None);
+                assert_eq!(
+                    credential(&upstream(remote, Some("RTK_TEST_CREDENTIAL_UNSET")), remote),
+                    None
+                );
+                assert_eq!(
+                    credential(&upstream(remote, Some("RTK_TEST_CREDENTIAL_SET")), remote),
+                    Some(Some("sk-test".to_string()))
+                );
+                assert_eq!(credential(&upstream(local, None), local), Some(None));
+                assert_eq!(
+                    credential(&upstream(local, Some("RTK_TEST_CREDENTIAL_UNSET")), local),
+                    Some(None)
+                );
+            },
+        );
     }
 
     #[test]

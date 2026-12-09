@@ -1974,6 +1974,7 @@ dependencies = [
  "rtk-plugin",
  "rtk-text",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.1",
