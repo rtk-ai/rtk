@@ -19,12 +19,13 @@
 //! [`read_gain_summary`], for `rtk gain`. Read-only and best-effort: `rtk
 //! gain` must never fail or block because the proxy is mid-write.
 
+use crate::core::child_command::ChildCommand;
 use crate::core::http;
 use crate::core::utils::tool_exists;
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
@@ -704,9 +705,10 @@ fn launch_plan(existing: Option<&str>, proxy_url: &str, daemon_up: bool) -> Laun
     }
 }
 
-/// Start the daemon if possible, point this agent at it, and hand over the
-/// process. On Unix this `exec`s, so signals, stdio and the exit code behave
-/// exactly as if the agent had been launched directly. Never blocks the
+/// Preserve an existing provider route, starting the daemon only when this
+/// agent will use it, and hand over the process. On Unix this `exec`s, so
+/// signals, stdio and the exit code behave exactly as if the agent had been
+/// launched directly. Never blocks the
 /// agent: when the daemon cannot run, the agent launches unproxied with a
 /// loud warning instead of failing.
 pub fn run_agent(agent: &ProxyAgent, args: &[String]) -> Result<i32> {
@@ -717,14 +719,19 @@ pub fn run_agent(agent: &ProxyAgent, args: &[String]) -> Result<i32> {
     let bind = daemon_bind();
     let base_url = format!("http://{bind}");
     let existing = std::env::var(agent.base_url_var).ok();
-    let daemon_up = match ensure_running(&bind) {
-        Ok(_) => true,
-        Err(e) => {
-            eprintln!("rtk: proxy unavailable ({e:#})");
-            false
-        }
-    };
-    let mut cmd = Command::new(agent.name);
+    let needs_proxy = existing
+        .as_deref()
+        .is_none_or(|url| url.is_empty() || url.trim_end_matches('/') == base_url);
+    let daemon_up = needs_proxy
+        && match ensure_running(&bind) {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("rtk: proxy unavailable ({e:#})");
+                false
+            }
+        };
+    // nosemgrep: dynamic-command-execution -- the agent the subcommand names
+    let mut cmd = ChildCommand::new(agent.name);
     cmd.args(args);
     match launch_plan(existing.as_deref(), &base_url, daemon_up) {
         LaunchPlan::Proxied => {
@@ -755,7 +762,6 @@ pub fn run_agent(agent: &ProxyAgent, args: &[String]) -> Result<i32> {
 
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
         let err = cmd.exec();
         Err(anyhow::Error::new(err).context(format!("exec {}", agent.name)))
     }
@@ -852,7 +858,8 @@ pub(crate) fn ensure_running(bind: &str) -> Result<Option<DaemonPaths>> {
         .with_context(|| format!("creating {}", log_path.display()))?;
     let log_file_err = log_file.try_clone().context("cloning log file handle")?;
 
-    Command::new(&bin)
+    // nosemgrep: dynamic-command-execution -- bin is the rtk-proxy daemon from locate_binary
+    ChildCommand::new(&bin)
         .arg("start")
         .arg("--bind")
         .arg(bind)
@@ -911,7 +918,8 @@ fn forward_raw(subcmd: &str, extra: &[String]) -> Result<()> {
 
 fn exec(args: &[String]) -> Result<()> {
     let bin = locate_binary()?;
-    let status = Command::new(&bin)
+    // nosemgrep: dynamic-command-execution -- bin is the rtk-proxy daemon from locate_binary
+    let status = ChildCommand::new(&bin)
         .args(args)
         .status()
         .with_context(|| format!("failed to run {} {}", bin.display(), args.join(" ")))?;

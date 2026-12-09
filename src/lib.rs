@@ -1,3 +1,6 @@
+// No raw `std::process::Command::new` in production code (clippy.toml).
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 mod analytics;
 mod cmds;
 mod core;
@@ -28,7 +31,7 @@ use cmds::rust::{cargo_cmd, runner};
 use cmds::scala::sbt_cmd;
 use cmds::system::{
     ast_grep_cmd, ctest_cmd, deps, env_cmd, find_cmd, format_cmd, json_cmd, local_llm, log_cmd, ls,
-    pipe_cmd, read, search, summary, tree, wc_cmd,
+    nix_cmd, pipe_cmd, read, search, summary, tree, wc_cmd,
 };
 
 use anyhow::{Context, Result};
@@ -665,6 +668,13 @@ enum Commands {
     /// Next.js build with compact output
     Next {
         /// Next.js build arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// Nix search with compact output. Every other nix command passes through.
+    Nix {
+        /// Arguments passed to nix
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -1885,8 +1895,6 @@ where
 }
 
 fn run_fallback(parse_error: clap::Error) -> Result<i32> {
-    use crate::core::utils::ChildArgExt;
-
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let Some(args) = fallback_command_args(&raw_args) else {
         parse_error.exit();
@@ -1958,14 +1966,14 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
         let result = if filter.filter_stderr {
             // Merge stderr into stdout so the filter can strip banners emitted by tools like liquibase
             core::utils::resolved_command(&args[0])
-                .child_args(&args[1..])
+                .args(&args[1..])
                 .stdin(std::process::Stdio::inherit())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped()) // captured for merging
                 .output()
         } else {
             core::utils::resolved_command(&args[0])
-                .child_args(&args[1..])
+                .args(&args[1..])
                 .stdin(std::process::Stdio::inherit())
                 .stdout(std::process::Stdio::piped()) // capture
                 .stderr(std::process::Stdio::inherit()) // stderr always direct
@@ -2038,7 +2046,7 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
     } else {
         // No TOML match: original passthrough behaviour (Stdio::inherit, streaming)
         let status = core::utils::resolved_command(&args[0])
-            .child_args(&args[1..])
+            .args(&args[1..])
             .stdin(std::process::Stdio::inherit())
             .stdout(std::process::Stdio::inherit())
             .stderr(std::process::Stdio::inherit())
@@ -3141,6 +3149,8 @@ fn run_cli() -> Result<i32> {
             }
         }
 
+        Commands::Nix { args } => nix_cmd::run(&args, cli.verbose)?,
+
         Commands::Wc { args } => wc_cmd::run(&args, cli.verbose)?,
 
         Commands::Gain(gain_args) => {
@@ -3797,7 +3807,6 @@ fn run_cli() -> Result<i32> {
         })?,
 
         Commands::Bypass { args } => {
-            use crate::core::utils::ChildArgExt;
             use std::io::{Read, Write};
             use std::process::Stdio;
             use std::sync::atomic::{AtomicU32, Ordering};
@@ -3886,7 +3895,7 @@ fn run_cli() -> Result<i32> {
 
             let mut child = ChildGuard(Some(
                 core::utils::resolved_command(cmd_name.as_ref())
-                    .child_args(&cmd_args)
+                    .args(&cmd_args)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()
@@ -4060,6 +4069,7 @@ fn is_operational_command(cmd: &Commands) -> bool {
             | Commands::Prisma { .. }
             | Commands::Tsc { .. }
             | Commands::Next { .. }
+            | Commands::Nix { .. }
             | Commands::Ng { .. }
             | Commands::Lint { .. }
             | Commands::Prettier { .. }
@@ -4691,6 +4701,7 @@ mod tests {
             "prisma",
             "tsc",
             "next",
+            "nix",
             "ng",
             "lint",
             "prettier",

@@ -156,3 +156,89 @@ fn attached_c_switch_preserves_embedded_quotes() {
         assert_lines(&output, &[r#""a b""#]);
     }
 }
+
+#[test]
+fn attached_c_switch_with_split_word_keeps_the_command() {
+    for route in ROUTES {
+        let output = invocation(route, "cmd.exe")
+            .args(["/D", "/cecho", "hi"])
+            .output()
+            .expect("run attached /C with split word");
+        assert_lines(&output, &["hi"]);
+    }
+}
+
+// This test executable doubles as the native argv probe so the integration
+// case needs no external compiler. The extra libtest filters follow '--'.
+#[test]
+#[ignore = "spawned by split_directory_stays_one_native_argument"]
+fn forwarded_argv_probe() {
+    if std::env::var_os("RTK_CMD_SELF_PROBE").is_none() {
+        return;
+    }
+    let mut args = std::env::args_os().skip_while(|arg| arg != "--").skip(1);
+    assert_eq!(
+        args.next().as_deref(),
+        Some(std::ffi::OsStr::new("forwarded_argv_probe"))
+    );
+    let directory = std::env::var_os("RTK_CMD_SELF_PROBE").unwrap();
+    assert_eq!(args.next().as_ref(), Some(&directory));
+    assert_eq!(args.next().as_deref(), Some(std::ffi::OsStr::new("next")));
+    assert_eq!(args.next(), None);
+    println!("RTK_CMD_ARGV_OK");
+}
+
+#[test]
+fn split_directory_stays_one_native_argument() {
+    let probe = std::env::current_exe().expect("argv probe executable");
+    for route in ROUTES {
+        for directory in [r"dir space\", r"no-space\"] {
+            let output = invocation(route, "cmd.exe")
+                .env("RTK_CMD_SELF_PROBE", directory)
+                .args(["/D", "/C"])
+                .arg(&probe)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "--nocapture",
+                    "--",
+                    "forwarded_argv_probe",
+                    directory,
+                    "next",
+                ])
+                .output()
+                .expect("run native argv probe");
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("RTK_CMD_ARGV_OK"),
+                "{output:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn trailing_backslash_preserves_a_whole_script_and_split_directory_builtins() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    std::fs::create_dir(dir.path().join("dir space")).unwrap();
+    std::fs::write(dir.path().join("dir space\\marker.txt"), "fixture").unwrap();
+    for route in ROUTES {
+        let echo = invocation(route, "cmd.exe")
+            .args(["/D", "/C", r"echo a b\"])
+            .output()
+            .unwrap();
+        assert_lines(&echo, &[r"a b\"]);
+        let dir_output = invocation(route, "cmd.exe")
+            .current_dir(dir.path())
+            .args(["/D", "/C", "dir", "/B", r"dir space\"])
+            .output()
+            .unwrap();
+        assert_lines(&dir_output, &["marker.txt"]);
+        let exists = invocation(route, "cmd.exe")
+            .current_dir(dir.path())
+            .args(["/D", "/C", "if", "exist", r"dir space\", "echo", "FOUND"])
+            .output()
+            .unwrap();
+        assert_lines(&exists, &["FOUND"]);
+    }
+}
