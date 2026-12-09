@@ -1124,7 +1124,14 @@ enum PipelineCommands {
         name: Option<String>,
     },
     /// Validate every pipeline file; exits non-zero on errors
-    Validate,
+    Validate {
+        #[arg(
+            long,
+            value_delimiter = ',',
+            help = "Also report what each named agent cannot serve (`all` for every agent)"
+        )]
+        agent: Vec<String>,
+    },
     /// Explain what fires for a given agent/tool/format and why
     Explain {
         /// Agent to explain for (claude-code, cursor, cline, ...)
@@ -1297,7 +1304,13 @@ enum HookCommands {
     /// Process Factory Droid PreToolUse hook (reads JSON from stdin)
     Droid,
     /// Process Google Antigravity PreToolUse hook (reads JSON from stdin)
-    Antigravity,
+    Antigravity {
+        #[arg(
+            long,
+            help = "The event this registration serves when the payload does not say (SessionStart)"
+        )]
+        event: Option<String>,
+    },
     /// Process Mistral Vibe CLI pre_tool hook (reads JSON from stdin)
     Vibe,
     /// Answer for OpenCode's plugin: the rewrite as JSON, or `{}` when
@@ -3228,7 +3241,7 @@ fn run_cli() -> Result<i32> {
         #[cfg(feature = "engine")]
         Commands::Pipeline { command } => match *command {
             PipelineCommands::Show { name } => core::pipeline_cmd::run_show(name.as_deref())?,
-            PipelineCommands::Validate => core::pipeline_cmd::run_validate()?,
+            PipelineCommands::Validate { agent } => core::pipeline_cmd::run_validate(&agent)?,
             PipelineCommands::Explain {
                 agent,
                 tool,
@@ -3678,8 +3691,8 @@ fn run_cli() -> Result<i32> {
                 hooks::hook_cmd::run_droid()?;
                 0
             }
-            HookCommands::Antigravity => {
-                hooks::hook_cmd::run_antigravity()?;
+            HookCommands::Antigravity { event } => {
+                hooks::hook_cmd::run_antigravity(event.as_deref())?;
                 0
             }
             HookCommands::Vibe => {
@@ -4356,6 +4369,28 @@ mod tests {
     fn test_try_parse_valid_git_status() {
         let result = try_parse_cli_from(["rtk", "git", "status"]);
         assert!(result.is_ok(), "git status should parse successfully");
+    }
+
+    #[test]
+    #[cfg(feature = "engine")]
+    fn pipeline_validate_takes_agents_comma_separated_or_repeated() {
+        for args in [
+            vec!["rtk", "pipeline", "validate", "--agent", "codex,vibe"],
+            vec![
+                "rtk", "pipeline", "validate", "--agent", "codex", "--agent", "vibe",
+            ],
+        ] {
+            let cli = try_parse_cli_from(args.clone()).unwrap();
+            match cli.command {
+                Commands::Pipeline { command } => match *command {
+                    PipelineCommands::Validate { agent } => {
+                        assert_eq!(agent, ["codex", "vibe"], "{args:?}")
+                    }
+                    _ => panic!("Expected pipeline validate"),
+                },
+                _ => panic!("Expected Pipeline command"),
+            }
+        }
     }
 
     #[test]
