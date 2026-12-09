@@ -357,7 +357,7 @@ fn run_diff(
 
         if !result.success() {
             if !result.stderr.trim().is_empty() {
-                eprintln!("{}", result.stderr.trim());
+                eprint!("{}", result.stderr);
             }
             timer.track(
                 &tracked,
@@ -505,8 +505,9 @@ fn run_show(
     // so their source order does not affect which one runs.
     let positionals = show_positionals(args, &tokens);
     // Authoritative blob decision (belt-and-suspenders). `show_route` is the cheap pure
-    // pre-filter: does ANY positional look like `rev:path`? Only then do we probe with
-    // `git cat-file -t` — and we probe EVERY colon positional, not just the first.
+    // pre-filter: does ANY positional look like it could name a blob (`rev:path`, a bare
+    // hex object id, a `^{blob}`/`^{}` peel)? Only then do we probe with
+    // `git cat-file -t` — and we probe EVERY such positional, not just the first.
     // `show_positionals` already drops option-value operands (`-S 'url:1'`, the `-G` value
     // in `-wG a:b HEAD:blob`, …), but probing all candidates means that even if the grammar
     // ever missed some option's value, a non-object like `a:b` is still rejected by
@@ -807,9 +808,36 @@ fn emits_word_diff(tokens: &[Token]) -> bool {
     word_diff
 }
 
-/// `rev:path` names a blob. The caller filters to free positionals first, so a flag's own
-/// value (`--pretty=format:...`) never reaches here.
+/// The shortest object-name abbreviation git resolves (its `MINIMUM_ABBREV`).
+const MIN_ABBREV_LEN: usize = 4;
+
+/// An argument that could name a blob object: `<rev>:<path>`, a bare object ID (full SHA-1 /
+/// SHA-256, or any abbreviation git accepts), or a peel that can land on a blob
+/// (`<rev>^{blob}`, `<rev>^{object}`, `<rev>^{}`).
+///
+/// This is a cheap, pure pre-filter: the caller subsequently verifies candidates with
+/// `probe_is_blob` (`git cat-file -t <arg> == "blob"`).
 fn is_blob_show_arg(arg: &str) -> bool {
+    if arg.starts_with('-') {
+        return false;
+    }
+
+    // Peels that can resolve to a blob: `^{blob}` explicitly, `^{object}` (any object,
+    // unpeeled) and `^{}` (a tag peeled to whatever it points at). `^{commit}`,
+    // `^{tree}` and `^{/text}` never name a blob, so they are not candidates.
+    if arg.ends_with("^{blob}") || arg.ends_with("^{object}") || arg.ends_with("^{}") {
+        return true;
+    }
+
+    // Bare hex object ID: full SHA-1/SHA-256 or an abbreviation down to git's minimum of
+    // 4 hex digits (`MINIMUM_ABBREV`). A commit or tree hash — or a hex-looking branch name —
+    // is rejected by the `probe_is_blob` call and falls back to the commit-diff route.
+    if (MIN_ABBREV_LEN..=SHA256_NAME_LEN).contains(&arg.len())
+        && arg.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return true;
+    }
+
     // Detect `rev:path` style arguments while ignoring flags like `--pretty=format:...`.
     // `:/text` is a commit-message search, not a blob, so it is excluded. `:path` and
     // `:N:path` (index / merge-stage blobs) start with `:` but ARE blobs, so only the
@@ -820,8 +848,7 @@ fn is_blob_show_arg(arg: &str) -> bool {
     // ever appear as pathspecs, so exclude them too. An option value with a colon
     // (`git show -S 'a:b' HEAD`) is handled by `show_positionals`, which skips a
     // flag's operand via git's argument grammar, so it never reaches here as a blob.
-    !arg.starts_with('-')
-        && !arg.starts_with(":/")
+    !arg.starts_with(":/")
         && !arg.starts_with(":(")
         && !arg.starts_with(":!")
         && !arg.starts_with(":^")
@@ -850,7 +877,7 @@ fn show_positionals<'a>(args: &'a [String], tokens: &[Token<'_>]) -> Vec<&'a Str
         .collect()
 }
 
-/// The `git show` positionals that look like `<rev>:<path>` blob objects — the
+/// The `git show` positionals that could name a blob object (see `is_blob_show_arg`) — the
 /// windowing candidates. ALL of them are returned (not just the first) so `run_show`
 /// can `cat-file`-probe every one: a value operand a missed exotic cluster might leave
 /// behind is rejected by the probe, while the real blob elsewhere on the line is found.
@@ -884,7 +911,8 @@ fn has_trailing_pathspec(args: &[String]) -> bool {
 /// Which `git show` handler an invocation routes to.
 #[derive(Debug, PartialEq, Eq)]
 enum ShowRoute {
-    /// A `<rev>:<path>` blob dump → byte-safe decode/window path.
+    /// A blob dump (`<rev>:<path>`, a bare blob id, a peel to a blob) → byte-safe
+    /// decode/window path.
     Blob,
     /// `--stat`/`--numstat`/`--shortstat`/`--pretty`/`--format` with NO blob target
     /// → summary-only passthrough.
@@ -901,8 +929,9 @@ enum ShowRoute {
 /// byte-safe path fixes, so the blob case is checked first.
 ///
 /// This is a cheap, pure PRE-FILTER: a `Blob` result here only means SOME positional
-/// *looks like* `rev:path`. The authoritative blob decision is a `git cat-file -t`
-/// probe run by `run_show` (see `probe_is_blob`) on those candidates — the pre-filter
+/// *looks like* it could name a blob (see `is_blob_show_arg`). The authoritative blob
+/// decision is a `git cat-file -t` probe run by `run_show` (see `probe_is_blob`) on
+/// those candidates — the pre-filter
 /// keeps the probe off every other invocation.
 fn show_route(args: &[String], tokens: &[Token<'_>]) -> ShowRoute {
     if !blob_candidates(args, tokens).is_empty() {
@@ -940,8 +969,9 @@ fn commit_or_stat_route(tokens: &[Token<'_>]) -> ShowRoute {
 /// Run with the SAME global args as the command (`git_cmd(global_args)`) so `-C`,
 /// `-c`, `--git-dir`, `--work-tree` resolve the object in the right repo — the same
 /// requirement the recovery hint has. Only called on the path where the arg already
-/// looks like `rev:path` (the `show_route` pre-filter), so the ~1 ms subprocess never
-/// runs on an ordinary commit show.
+/// could name a blob (the `show_route` pre-filter), so the subprocess never runs for a
+/// symbolic commit show (`HEAD`, `main`, `HEAD~1`); a bare hex id pays it, because a hex
+/// id alone cannot say whether it names a commit or a blob.
 fn probe_is_blob(global_args: &[String], arg: &str) -> bool {
     let mut cmd = git_cmd(global_args);
     cmd.args(["cat-file", "-t", arg]);
@@ -3426,12 +3456,6 @@ fn filter_status_with_args(output: &str) -> String {
             continue;
         }
 
-        // Special case: clean working tree
-        if trimmed.contains("nothing to commit") && trimmed.contains("working tree clean") {
-            result.push(trimmed.to_string());
-            break;
-        }
-
         result.push(line.to_string());
     }
 
@@ -4183,15 +4207,7 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
     }
 
     // List mode: show compact branch list
-    let mut cmd = git_cmd(global_args);
-    cmd.arg("branch");
-    if !has_list_flag {
-        cmd.arg("-a");
-    }
-    cmd.arg("--no-color");
-    for arg in args {
-        cmd.arg(arg);
-    }
+    let mut cmd = branch_list_cmd(args, global_args);
 
     let result = exec_capture(&mut cmd).context("Failed to run git branch")?;
 
@@ -4225,6 +4241,14 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
     );
 
     Ok(0)
+}
+
+/// Plain `git branch` lists local branches only, so `-a` is never added for the user.
+fn branch_list_cmd(args: &[String], global_args: &[String]) -> ChildCommand {
+    let mut cmd = git_cmd(global_args);
+    cmd.arg("branch").arg("--no-color");
+    cmd.args(args);
+    cmd
 }
 
 /// Compacts a `git branch` listing, one newline-terminated line per entry. An empty listing
@@ -6005,6 +6029,29 @@ mod tests {
         // A colons-only token is not a blob object.
         assert!(!is_blob_show_arg(":"));
         assert!(!is_blob_show_arg("::"));
+
+        // Bare hex object IDs (40-char SHA-1, 64-char SHA-256, abbreviated 4..=64 hex).
+        assert!(is_blob_show_arg("44624a8bcb26332b298c2078d0f68675aa1ed269"));
+        assert!(is_blob_show_arg(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        ));
+        assert!(is_blob_show_arg("44624a8"));
+        // git resolves abbreviations down to 4 hex digits (MINIMUM_ABBREV), any case.
+        assert!(is_blob_show_arg("44624"));
+        assert!(is_blob_show_arg("4462"));
+        assert!(is_blob_show_arg("44624A8"));
+        assert!(!is_blob_show_arg("446")); // below git's minimum abbreviation
+        assert!(!is_blob_show_arg("main"));
+        assert!(!is_blob_show_arg("HEAD~1"));
+
+        // Peels that can land on a blob.
+        assert!(is_blob_show_arg("HEAD^{blob}"));
+        assert!(is_blob_show_arg("v1.0^{blob}"));
+        assert!(is_blob_show_arg("v1.0^{}"));
+        assert!(is_blob_show_arg("44624a8^{object}"));
+        assert!(!is_blob_show_arg("HEAD^{commit}"));
+        assert!(!is_blob_show_arg("HEAD^{tree}"));
+        assert!(!is_blob_show_arg("HEAD^{/fix the bug}"));
     }
 
     /// Helper: build an args slice from string literals.
@@ -6152,6 +6199,18 @@ mod tests {
         assert_eq!(show_route(&show_args(&["HEAD"])), ShowRoute::CommitDiff);
         assert_eq!(
             show_route(&show_args(&["HEAD:src/main.rs"])),
+            ShowRoute::Blob
+        );
+        assert_eq!(
+            show_route(&show_args(&["44624a8bcb26332b298c2078d0f68675aa1ed269"])),
+            ShowRoute::Blob
+        );
+        assert_eq!(show_route(&show_args(&["HEAD^{blob}"])), ShowRoute::Blob);
+        assert_eq!(
+            show_route(&show_args(&[
+                "--stat",
+                "44624a8bcb26332b298c2078d0f68675aa1ed269"
+            ])),
             ShowRoute::Blob
         );
     }
@@ -6378,6 +6437,21 @@ mod tests {
             "a Latin-1 .pck is not valid UTF-8, so it must pass through byte-identically \
              (exact recovery is impossible once transcoded)"
         );
+    }
+
+    #[test]
+    fn branch_list_cmd_does_not_add_all_flag_for_plain_branch() {
+        let cmd = branch_list_cmd(&[], &[]);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["branch", "--no-color"]);
+    }
+
+    #[test]
+    fn branch_list_cmd_keeps_the_users_list_flags() {
+        let user = vec!["-a".to_string()];
+        let cmd = branch_list_cmd(&user, &[]);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["branch", "--no-color", "-a"]);
     }
 
     #[test]
@@ -8489,6 +8563,68 @@ no changes added to commit (use "git add" and/or "git commit -a")
         let output = "nothing to commit, working tree clean\n";
         let result = filter_status_with_args(output);
         assert!(result.contains("nothing to commit"));
+    }
+
+    #[test]
+    fn test_filter_status_with_args_keeps_entries_after_clean_phrase_path() {
+        // A path may spell git's clean-tree sentence; it must not end the listing.
+        let short = "?? \"nothing to commit, working tree clean\"\n?? zz-after.txt\n";
+        let result = filter_status_with_args(short);
+        assert!(result.contains("?? zz-after.txt"), "{result}");
+
+        let long = "On branch main
+Untracked files:
+  (use \"git add <file>...\" to include in what will be committed)
+\tnothing to commit, working tree clean
+\tzz-after.txt
+
+nothing added to commit but untracked files present (use \"git add\" to track)
+";
+        let result = filter_status_with_args(long);
+        assert!(result.contains("\tzz-after.txt"), "{result}");
+    }
+
+    #[test]
+    fn test_filter_status_with_args_keeps_clean_phrase_path_line_verbatim() {
+        // The status columns and indentation are part of the entry: trimmed, the unstaged
+        // ` M` would read as a staged `M`, and the long-form path as git's own sentence.
+        let porcelain = " M \"nothing to commit, working tree clean\"\n M zz-after.txt\n";
+        assert_eq!(
+            filter_status_with_args(porcelain),
+            " M \"nothing to commit, working tree clean\"\n M zz-after.txt"
+        );
+
+        let long = "On branch main
+Untracked files:
+  (use \"git add <file>...\" to include in what will be committed)
+\tnothing to commit, working tree clean
+\tzz-after.txt
+
+nothing added to commit but untracked files present (use \"git add\" to track)
+";
+        let result = filter_status_with_args(long);
+        assert!(
+            result.starts_with(
+                "On branch main\nUntracked files:\n\tnothing to commit, working tree clean\n\tzz-after.txt"
+            ),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn test_filter_status_with_args_keeps_stash_summary_after_clean_tree() {
+        // `git status --show-stash` prints its summary after the clean-tree sentence.
+        let raw = "On branch main
+Your branch is ahead of 'up' by 1 commit.
+  (use \"git push\" to publish your local commits)
+
+nothing to commit, working tree clean
+Your stash currently has 1 entry
+";
+        assert_eq!(
+            filter_status_with_args(raw),
+            "On branch main\nYour branch is ahead of 'up' by 1 commit.\nnothing to commit, working tree clean\nYour stash currently has 1 entry"
+        );
     }
 
     #[test]

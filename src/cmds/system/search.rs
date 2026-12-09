@@ -313,8 +313,8 @@ fn extract_pattern_path(
                 if is_show_file_token(t) {
                     show_file_flag = Some(true);
                 }
-                if let Some(recurses) = recursion_set_by(engine, t, tokens) {
-                    recursive = recurses;
+                if recursion_set_by(engine, t, tokens) == Some(true) {
+                    recursive = true;
                 }
                 if is_show_line_on_token(t) {
                     show_line_flag = Some(true);
@@ -378,8 +378,8 @@ fn extract_pattern_path(
                     } else if is_show_line_off_token(engine, c) {
                         show_line_flag = Some(false);
                     }
-                    if let Some(recurses) = recursion_set_by(engine, c, tokens) {
-                        recursive = recurses;
+                    if recursion_set_by(engine, c, tokens) == Some(true) {
+                        recursive = true;
                     }
                 }
                 if cluster.iter().any(|c| is_context_token(engine, c)) {
@@ -460,6 +460,31 @@ fn unparsed_signal(stdout: &str) -> usize {
             !trimmed.is_empty() && trimmed != "--" && parse_match_line(line).is_none()
         })
         .count()
+}
+
+fn is_unsupported_parse_flag_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("unrecognized option")
+        || lower.contains("invalid option")
+        || lower.contains("illegal option")
+}
+
+fn grep_supports_flags(flags: &[&str]) -> bool {
+    let mut cmd = resolved_command(Engine::Grep.bin());
+    for f in flags {
+        cmd.arg(f);
+    }
+    cmd.args(["-q", ""]);
+    let Ok(out) = cmd.stdin(std::process::Stdio::null()).output() else {
+        return true;
+    };
+    if out.status.code() == Some(2) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if is_unsupported_parse_flag_stderr(&stderr) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Run real grep so matches and the savings baseline match the agent's command;
@@ -695,7 +720,10 @@ fn passthrough<T: AsRef<str>>(
     fold_file_list: bool,
 ) -> Result<i32> {
     let mut cmd = resolved_command(engine.bin());
-    if stream_stdin && !std::io::stdout().is_terminal() {
+    if stream_stdin
+        && !std::io::stdout().is_terminal()
+        && (engine != Engine::Grep || grep_supports_flags(&["--line-buffered"]))
+    {
         // Keep passthrough output live when stdout is piped.
         cmd.arg("--line-buffered");
     }
@@ -874,6 +902,11 @@ pub fn run(
     }
 
     if reads_piped_stdin {
+        if engine == Engine::Grep
+            && !grep_supports_flags(&[engine.parse_flags(), &["--line-buffered"]].concat())
+        {
+            return passthrough(&timer, engine, args, &real_cmd, true, false);
+        }
         return run_streaming_search(
             &timer,
             engine,
@@ -894,6 +927,16 @@ pub fn run(
     // Unparseable shape re-runs verbatim below (with its own stderr), so handle it
     // before surfacing this run's stderr (#2333).
     if unparsed_signal(&raw_output) > 0 {
+        return passthrough(&timer, engine, args, &real_cmd, false, false);
+    }
+
+    // BusyBox/non-GNU grep rejects RTK's injected parse aids (BusyBox: `--null`) with
+    // exit 2 and no stdout; fall back to the agent's original command verbatim (#5192).
+    if engine == Engine::Grep
+        && exit_code == 2
+        && raw_output.trim().is_empty()
+        && is_unsupported_parse_flag_stderr(&result.stderr)
+    {
         return passthrough(&timer, engine, args, &real_cmd, false, false);
     }
 
@@ -2294,14 +2337,34 @@ mod tests {
             &["-d", "re"][..],
             &["-d", "=recurse"][..],
             &["-d"][..],
-            &["-r", "-d", "read"][..],
-            &["-rd", "skip"][..],
-            &["-d", "recurse", "-d", "read"][..],
+            &["-d", "read", "-d", "skip"][..],
         ] {
             assert!(!detected(args).recursive, "{args:?} does not recurse");
         }
         // ripgrep's `-d` is `--max-depth`.
         assert!(!detected_for(Engine::Rg, &["-d", "recurse"]).recursive);
+    }
+
+    #[test]
+    fn recursion_keeps_the_filename_default_under_a_later_directory_action() {
+        for args in [
+            &["-r", "-d", "read"][..],
+            &["-r", "-d", "skip"][..],
+            &["-R", "-d", "read"][..],
+            &["-rd", "skip"][..],
+            &["-rnd", "read"][..],
+            &["--recursive", "--directories=read"][..],
+            &["--dereference-recursive", "--directories", "skip"][..],
+            &["-d", "recurse", "-d", "read"][..],
+            &["-d", "recurse", "-d", "skip"][..],
+        ] {
+            let d = detected(args);
+            assert!(d.recursive, "{args:?} keeps the filename default");
+            assert_eq!(d.show_file, None, "{args:?} is not an explicit request");
+        }
+        assert_eq!(detected(&["-r", "-d", "read", "-h"]).show_file, Some(false));
+        assert_eq!(detected(&["-h", "-r", "-d", "read"]).show_file, Some(false));
+        assert!(!detected_for(Engine::Rg, &["-r", "X", "-d", "1"]).recursive);
     }
 
     /// Recursion prefixes the filename for every operand, as BSD grep does: a lone file as well
@@ -2528,6 +2591,22 @@ mod tests {
         assert!(f(&["--before-context=2"]));
         assert!(f(&["--context=1"]));
         assert!(!f(&["--color", "auto"]));
+    }
+
+    #[test]
+    fn test_is_unsupported_parse_flag_stderr() {
+        assert!(is_unsupported_parse_flag_stderr(
+            "/bin/grep: unrecognized option: null\nBusyBox v1.36.1"
+        ));
+        assert!(is_unsupported_parse_flag_stderr(
+            "grep: invalid option -- 'I'"
+        ));
+        assert!(is_unsupported_parse_flag_stderr(
+            "grep: illegal option -- I"
+        ));
+        assert!(!is_unsupported_parse_flag_stderr(
+            "grep: missing.txt: No such file or directory"
+        ));
     }
 
     #[test]

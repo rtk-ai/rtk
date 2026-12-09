@@ -45,7 +45,7 @@ def write_fake_rtk(bin_dir):
             [
                 f"#!{sys.executable}",
                 "import sys",
-                "if sys.argv[1:] == ['rewrite', 'git status']:",
+                "if sys.argv[1:] == ['rewrite', '--', 'git status']:",
                 "    print('rtk git status')",
                 "    raise SystemExit(0)",
                 "print('unexpected rtk args:', sys.argv[1:], file=sys.stderr)",
@@ -146,7 +146,7 @@ class RtkRewritePluginTest(unittest.TestCase):
                     directive = callback(tool_name="terminal", args=args)
 
                 run.assert_called_once_with(
-                    ["rtk", "rewrite", "git status"],
+                    ["rtk", "rewrite", "--", "git status"],
                     shell=False,
                     stdin=subprocess.DEVNULL,
                     timeout=5,
@@ -253,7 +253,7 @@ class RtkRewritePluginTest(unittest.TestCase):
         module, callback = self.load_callback()
         args = {"command": "git status"}
 
-        timeout = subprocess.TimeoutExpired(cmd=["rtk", "rewrite", "git status"], timeout=5)
+        timeout = subprocess.TimeoutExpired(cmd=["rtk", "rewrite", "--", "git status"], timeout=5)
         with mock.patch.object(module.subprocess, "run", side_effect=timeout):
             with mock.patch.object(module.sys, "stderr", new_callable=io.StringIO) as stderr:
                 self.assertIsNone(callback(tool_name="terminal", args=args))

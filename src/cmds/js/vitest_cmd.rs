@@ -237,6 +237,13 @@ fn vitest_invocation(args: &[String]) -> TestInvocation {
 }
 
 fn jest_invocation(args: &[String]) -> TestInvocation {
+    // jest has no `run` subcommand and would read a leading `run` as a path
+    // pattern; rtk drops it by the same convention as the `jest run` rewrite
+    // rule. A later `run` is forwarded: a flag value (`-t run`) or a pattern.
+    let args = match args.split_first() {
+        Some((first, rest)) if first == "run" => rest,
+        _ => args,
+    };
     let mut effective = vec![
         // Force non-watch mode
         "--no-watch".to_string(),
@@ -256,10 +263,7 @@ fn jest_invocation(args: &[String]) -> TestInvocation {
 }
 
 fn should_skip_jest_arg(arg: &str) -> bool {
-    arg == "run"
-        || arg.starts_with("--json")
-        || arg.starts_with("--reporter")
-        || arg.starts_with("--watch")
+    arg.starts_with("--json") || arg.starts_with("--reporter") || arg.starts_with("--watch")
 }
 
 fn run_framework_test(invocation: TestInvocation, verbose: u8) -> Result<i32> {
@@ -480,6 +484,33 @@ mod tests {
             invocation.args,
             args(&["--no-watch", "--json", "-t", "adds", "src/a.test.js"])
         );
+    }
+
+    #[test]
+    fn test_jest_invocation_keeps_run_after_first_arg() {
+        let invocation = jest_invocation(&args(&["-t", "run", "src/ok.test.js"]));
+
+        assert_eq!(
+            invocation.args,
+            args(&["--no-watch", "--json", "-t", "run", "src/ok.test.js"])
+        );
+
+        let invocation = jest_invocation(&args(&["run", "-t", "run"]));
+
+        assert_eq!(
+            invocation.args,
+            args(&["--no-watch", "--json", "-t", "run"])
+        );
+
+        // Only the raw first argument is checked, before skipped flags are removed.
+        let invocation = jest_invocation(&args(&["--watch", "run"]));
+
+        assert_eq!(invocation.args, args(&["--no-watch", "--json", "run"]));
+
+        // Only the first leading `run` is dropped, not every leading `run`.
+        let invocation = jest_invocation(&args(&["run", "run"]));
+
+        assert_eq!(invocation.args, args(&["--no-watch", "--json", "run"]));
     }
 
     #[test]
