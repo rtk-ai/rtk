@@ -64,6 +64,28 @@ jobs:
 
   # ─── Parallel gates (all need code to compile) ───
 
+  baseline-cpu:
+    name: Linux x86-64 baseline CPU
+    runs-on: ubuntu-latest
+    needs: clippy
+    env:
+      CFLAGS_x86_64_unknown_linux_musl: "-march=x86-64 -mtune=generic"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: *rust_toolchain
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools qemu-user
+      - uses: Swatinem/rust-cache@v2
+      - name: Test full edition on CPUs without AVX and AVX2
+        run: |
+          cargo build --locked --release --target x86_64-unknown-linux-musl
+          bash scripts/test-baseline-cpu.sh target/x86_64-unknown-linux-musl/release/rtk
+      - name: Test Apache edition on CPUs without AVX and AVX2
+        run: |
+          cargo build --locked --release --no-default-features --target x86_64-unknown-linux-musl
+          bash scripts/test-baseline-cpu.sh target/x86_64-unknown-linux-musl/release/rtk
+
   # `proxy/` is not a workspace member -- a second binary-bearing package
   # breaks `cargo install --git`, the command every README prints. So the
   # daemon gets its own lint and test job here; --workspace above covers only
