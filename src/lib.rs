@@ -1016,6 +1016,9 @@ enum Commands {
 
     /// Go commands with compact output
     Go {
+        /// Run in DIR first, like `go -C DIR` (Go takes it only before the subcommand)
+        #[arg(short = 'C', long = "C", value_name = "DIR")]
+        chdir: Option<OsString>,
         #[command(subcommand)]
         command: GoCommands,
     },
@@ -3630,12 +3633,21 @@ fn run_cli() -> Result<i32> {
 
         Commands::Uv { args } => uv_cmd::run(&args, cli.verbose)?,
 
-        Commands::Go { command } => match command {
-            GoCommands::Test { args } => go_cmd::run_test(&args, cli.verbose)?,
-            GoCommands::Build { args } => go_cmd::run_build(&args, cli.verbose)?,
-            GoCommands::Vet { args } => go_cmd::run_vet(&args, cli.verbose)?,
-            GoCommands::Other(args) => go_cmd::run_other(&args, cli.verbose)?,
-        },
+        Commands::Go { chdir, command } => {
+            let chdir: Vec<OsString> = chdir
+                .into_iter()
+                .flat_map(|dir| [OsString::from("-C"), dir])
+                .collect();
+            match command {
+                GoCommands::Test { args } => go_cmd::run_test(&chdir, &args, cli.verbose)?,
+                GoCommands::Build { args } => go_cmd::run_build(&chdir, &args, cli.verbose)?,
+                GoCommands::Vet { args } => go_cmd::run_vet(&chdir, &args, cli.verbose)?,
+                GoCommands::Other(mut args) => {
+                    args.splice(0..0, chdir);
+                    go_cmd::run_other(&args, cli.verbose)?
+                }
+            }
+        }
 
         Commands::Sbt { command } => match command {
             SbtCommands::Test { args } => sbt_cmd::run_test(&args, cli.verbose)?,
@@ -4132,6 +4144,41 @@ mod tests {
     use super::*;
     use crate::core::test_isolation;
     use std::cell::Cell;
+
+    #[test]
+    fn test_go_cli_takes_the_chdir_flag_before_the_subcommand() {
+        for flag in [
+            vec!["-C", "sub"],
+            vec!["--C", "sub"],
+            vec!["-C=sub"],
+            vec!["--C=sub"],
+        ] {
+            let args = ["rtk", "go"]
+                .into_iter()
+                .chain(flag)
+                .chain(["test", "-run", "X", "./..."]);
+            let cli = try_parse_cli_from(args).unwrap();
+            let Commands::Go {
+                chdir,
+                command: GoCommands::Test { args },
+            } = cli.command
+            else {
+                panic!("expected go test");
+            };
+            assert_eq!(chdir, Some(OsString::from("sub")));
+            assert_eq!(args, ["-run", "X", "./..."]);
+        }
+        let cli = try_parse_cli_from(["rtk", "go", "test", "-C", "sub"]).unwrap();
+        let Commands::Go {
+            chdir,
+            command: GoCommands::Test { args },
+        } = cli.command
+        else {
+            panic!("expected go test");
+        };
+        assert_eq!(chdir, None);
+        assert_eq!(args, ["-C", "sub"]);
+    }
 
     #[test]
     fn test_cargo_cli_preserves_global_options_and_separators() {
