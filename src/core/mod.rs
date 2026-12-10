@@ -4,6 +4,7 @@ pub mod arg_tokenizer;
 pub mod args_utils;
 #[cfg(feature = "engine")]
 pub mod call_context;
+pub mod child_command;
 #[cfg(feature = "engine")]
 pub mod classify;
 pub mod config;
@@ -46,3 +47,5 @@ pub mod truncate;
 pub mod user_dirs;
 pub mod user_env;
 pub mod utils;
+#[cfg(any(windows, test))]
+mod windows_cmd;
