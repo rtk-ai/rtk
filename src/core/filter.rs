@@ -40,6 +40,53 @@ pub trait FilterStrategy {
 
 pub use rtk_text::smart_truncate;
 
+/// The last component of a `/`- or `\`-separated interpreter path, without a
+/// trailing `.exe`: `C:\Python312\python.exe` is `python`.
+fn file_name(path: &str) -> &str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match name.len().checked_sub(4) {
+        Some(stem) if name.is_char_boundary(stem) && name[stem..].eq_ignore_ascii_case(".exe") => {
+            &name[..stem]
+        }
+        _ => name,
+    }
+}
+
+/// `python`, `python3`, `python3.12`, `python3.13t` (free-threaded), `pypy3`
+/// and the like.
+fn is_python_interpreter(name: &str) -> bool {
+    ["python", "pypy"].iter().any(|prefix| {
+        name.strip_prefix(prefix).is_some_and(|version| {
+            let version = version
+                .strip_suffix('t')
+                .filter(|v| !v.is_empty())
+                .unwrap_or(version);
+            version.chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
+    })
+}
+
+/// The program an `env` shebang runs: the first word after env's own options
+/// and `NAME=VALUE` assignments. The value of `-u`/`--unset` and `-C`/`--chdir`
+/// is skipped with its option, and `--` ends the options.
+fn env_program<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut options = true;
+    while let Some(word) = words.next() {
+        if options && word == "--" {
+            options = false;
+        } else if options && matches!(word, "-u" | "--unset" | "-C" | "--chdir") {
+            words.next();
+        } else if options && word.starts_with('-') {
+            // -i, -S, --unset=NAME, --chdir=DIR and the like.
+        } else if word.contains('=') {
+            // NAME=VALUE
+        } else {
+            return Some(word);
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     Rust,
@@ -60,7 +107,7 @@ impl Language {
     pub fn from_extension(ext: &str) -> Self {
         match ext.to_lowercase().as_str() {
             "rs" => Language::Rust,
-            "py" | "pyw" => Language::Python,
+            "py" | "pyw" | "pyi" => Language::Python,
             "js" | "mjs" | "cjs" => Language::JavaScript,
             "ts" | "tsx" => Language::TypeScript,
             "go" => Language::Go,
@@ -74,6 +121,37 @@ impl Language {
                 Language::Data
             }
             _ => Language::Unknown,
+        }
+    }
+
+    /// The language of `content` read from a file with extension `ext`, or from
+    /// stdin when `ext` is `None`. An extension that names a language wins; with
+    /// none, or one rtk does not know, a `#!` first line decides.
+    pub fn detect(ext: Option<&str>, content: &str) -> Self {
+        match ext.map(Language::from_extension) {
+            Some(lang) if lang != Language::Unknown => lang,
+            _ => Language::from_shebang(content),
+        }
+    }
+
+    /// The language a `#!` first line names: `#!/usr/bin/python3`,
+    /// `#!/usr/bin/env python3`, `#!/usr/bin/env -S python3 -u`. Only Python is
+    /// recognised; anything else, or no `#!` line, is `Unknown`. The content
+    /// itself is never guessed at: an ES module starts with `import` too, and
+    /// the Python rules would strip its `#private` fields.
+    pub fn from_shebang(content: &str) -> Self {
+        let Some(line) = content.lines().next().and_then(|l| l.strip_prefix("#!")) else {
+            return Language::Unknown;
+        };
+        let mut words = line.split_whitespace();
+        let mut name = words.next().map(file_name).unwrap_or_default();
+        if name == "env" {
+            name = env_program(words).map(file_name).unwrap_or_default();
+        }
+        if is_python_interpreter(name) {
+            Language::Python
+        } else {
+            Language::Unknown
         }
     }
 
@@ -444,6 +522,130 @@ mod tests {
         assert_eq!(Language::from_extension("rs"), Language::Rust);
         assert_eq!(Language::from_extension("lock"), Language::Data);
         assert_eq!(Language::from_extension("xyz"), Language::Unknown);
+    }
+
+    #[test]
+    fn python_stubs_take_the_python_rules() {
+        assert_eq!(Language::from_extension("pyi"), Language::Python);
+        assert_eq!(Language::from_extension("PYI"), Language::Python);
+    }
+
+    #[test]
+    fn a_python_shebang_names_python() {
+        for first in [
+            "#!/usr/bin/python",
+            "#!/usr/bin/python3",
+            "#!/usr/local/bin/python3.12",
+            "#!/usr/bin/env python3",
+            "#! /usr/bin/env python",
+            "#!/usr/bin/env -S python3 -u",
+            "#!/usr/bin/env PYTHONUTF8=1 python3",
+            "#!/usr/bin/pypy3",
+        ] {
+            let content = format!("{first}\nimport sys\n");
+            assert_eq!(
+                Language::from_shebang(&content),
+                Language::Python,
+                "{first}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_options_that_take_a_value_are_skipped() {
+        for first in [
+            "#!/usr/bin/env -S -u PYTHONPATH python3",
+            "#!/usr/bin/env -u PYTHONPATH python3",
+            "#!/usr/bin/env --unset PYTHONPATH python3",
+            "#!/usr/bin/env --unset=PYTHONPATH python3",
+            "#!/usr/bin/env -C /app python3",
+            "#!/usr/bin/env --chdir /app python3",
+            "#!/usr/bin/env --chdir=/app python3",
+            "#!/usr/bin/env -i -C /app PYTHONUTF8=1 python3 -u",
+            "#!/usr/bin/env -- python3",
+        ] {
+            let content = format!("{first}\nimport sys\n");
+            assert_eq!(
+                Language::from_shebang(&content),
+                Language::Python,
+                "{first}"
+            );
+        }
+        // The value of -u or -C is a variable name or directory, not the
+        // program to run.
+        for first in [
+            "#!/usr/bin/env -u python3 node",
+            "#!/usr/bin/env -u python3 ruby",
+            "#!/usr/bin/env -C python3 ruby",
+        ] {
+            assert_eq!(
+                Language::from_shebang(&format!("{first}\n")),
+                Language::Unknown,
+                "{first}"
+            );
+        }
+    }
+
+    #[test]
+    fn free_threaded_and_windows_interpreters_name_python() {
+        for first in [
+            "#!/usr/bin/python3.13t",
+            "#!/usr/bin/env python3.13t",
+            "#!/usr/bin/python3t",
+            r"#!C:\Python312\python.exe",
+            r"#!C:\Python312\python.EXE",
+            "#!C:/Python313/python3.13t.exe",
+            "#!/usr/bin/env pypy3.exe",
+        ] {
+            let content = format!("{first}\nimport sys\n");
+            assert_eq!(
+                Language::from_shebang(&content),
+                Language::Python,
+                "{first}"
+            );
+        }
+        for first in [
+            "#!/usr/bin/pythont",
+            "#!/usr/bin/python3.tt",
+            r"#!C:\node.exe",
+        ] {
+            assert_eq!(
+                Language::from_shebang(&format!("{first}\n")),
+                Language::Unknown,
+                "{first}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_first_lines_name_no_language() {
+        for content in [
+            "",
+            "import glob\n",
+            "import fs from 'node:fs';\n",
+            "#!/bin/sh\n",
+            "#!/usr/bin/env node\n",
+            "#!/usr/bin/env\n",
+            "#!\n",
+            "#!/usr/bin/python-config\n",
+            "# !/usr/bin/python3\n",
+            "x = 1\n#!/usr/bin/python3\n",
+        ] {
+            assert_eq!(
+                Language::from_shebang(content),
+                Language::Unknown,
+                "{content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_known_extension_wins_over_the_shebang() {
+        let script = "#!/usr/bin/env python3\nprint(1)\n";
+        assert_eq!(Language::detect(None, script), Language::Python);
+        assert_eq!(Language::detect(Some("cgi"), script), Language::Python);
+        assert_eq!(Language::detect(Some("rs"), script), Language::Rust);
+        assert_eq!(Language::detect(None, "print(1)\n"), Language::Unknown);
     }
 
     #[test]
