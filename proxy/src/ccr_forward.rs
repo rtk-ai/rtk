@@ -628,7 +628,15 @@ fn synthesize_openai_sse(bytes: &[u8]) -> String {
         }
     }
     if let Some(tool_calls) = message.get("tool_calls") {
-        delta["tool_calls"] = tool_calls.clone();
+        // Stream deltas address each tool call by `index`; the buffered
+        // message has none.
+        let mut tool_calls = tool_calls.clone();
+        for (i, call) in tool_calls.as_array_mut().into_iter().flatten().enumerate() {
+            if let Some(call) = call.as_object_mut() {
+                call.insert("index".to_string(), serde_json::json!(i));
+            }
+        }
+        delta["tool_calls"] = tool_calls;
     }
 
     let chunk = serde_json::json!({
@@ -710,5 +718,51 @@ mod tests {
         assert!(sse.contains(r#""data":"EqQBCgIYAhIM""#), "{sse}");
         assert!(!sse.contains("thinking_delta"), "{sse}");
         assert!(sse.contains("content_block_stop"), "{sse}");
+    }
+
+    #[test]
+    fn synthesised_openai_sse_adds_index_to_delta_tool_calls() {
+        let body = serde_json::json!({
+            "id": "chatcmpl-123",
+            "object": "chat.completion",
+            "model": "gpt-4o",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": { "name": "read_file", "arguments": "{\"path\":\"a.rs\"}" }
+                        },
+                        {
+                            "id": "call_2",
+                            "type": "function",
+                            "function": { "name": "read_file", "arguments": "{\"path\":\"b.rs\"}" }
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+
+        let sse = synthesize_openai_sse(body.to_string().as_bytes());
+        let first_data = sse
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("missing first SSE data line");
+        let chunk: serde_json::Value =
+            serde_json::from_str(first_data).expect("first SSE chunk must be valid JSON");
+        let tool_calls = chunk["choices"][0]["delta"]["tool_calls"]
+            .as_array()
+            .expect("delta.tool_calls must be an array");
+
+        assert_eq!(tool_calls.len(), 2);
+        assert_eq!(tool_calls[0]["index"], serde_json::json!(0));
+        assert_eq!(tool_calls[0]["id"], serde_json::json!("call_1"));
+        assert_eq!(tool_calls[1]["index"], serde_json::json!(1));
+        assert_eq!(tool_calls[1]["id"], serde_json::json!("call_2"));
     }
 }
