@@ -63,6 +63,22 @@ impl Sandbox {
         }
     }
 
+    /// A sandbox whose project settings deny exactly these `Read(...)` patterns.
+    fn with_read_deny(read_rules: &[&str]) -> Self {
+        let sb = Self::bare();
+        let deny = read_rules
+            .iter()
+            .map(|r| format!("\"Read({r})\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        std::fs::write(
+            sb.project.join(".claude/settings.json"),
+            format!(r#"{{"permissions": {{"deny": [{deny}]}}}}"#),
+        )
+        .expect("write read-deny settings");
+        sb
+    }
+
     /// A sandbox with no permission rules at all — every command lands on the
     /// `Default` verdict.
     fn bare() -> Self {
@@ -220,14 +236,24 @@ impl Sandbox {
 impl Sandbox {
     /// Feed a Claude PreToolUse payload to the in-process hook and return stdout.
     fn hook_claude(&self, cmd: &str) -> String {
+        self.hook_claude_with_env(cmd, &[])
+    }
+
+    /// [`Sandbox::hook_claude`] with extra environment variables.
+    fn hook_claude_with_env(&self, cmd: &str, env: &[(&str, &str)]) -> String {
         use std::io::Write;
         use std::process::Stdio;
         let payload = serde_json::json!({
             "tool_name": "Bash",
             "tool_input": { "command": cmd },
+            "cwd": self.project.to_string_lossy(),
         })
         .to_string();
-        let mut child = common::rtk_command()
+        let mut command = common::rtk_command();
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let mut child = command
             .args(["hook", "claude"])
             .current_dir(&self.project)
             .env("HOME", &self.home)
@@ -416,6 +442,109 @@ mod recall_tracking {
         let sb = Sandbox::bare();
         sb.rewrite("git status");
         assert!(!sb.recorded_a_recall());
+    }
+}
+
+/// Claude Code `Read(...)` deny rules still govern shell commands that read files.
+///
+/// The hook must leave those commands in their original spelling: once `cat`
+/// becomes `rtk read`, Claude Code's own `Read` matcher no longer sees the
+/// file access it was configured to deny.
+mod claude_read_deny_rules {
+    use super::Sandbox;
+
+    #[test]
+    fn statically_resolved_read_operands_are_not_rewritten() {
+        let sb = Sandbox::with_read_deny(&["//**/.env", "~/.ssh/**"]);
+        for cmd in [
+            "cat .env",
+            "head -5 .env",
+            "grep KEY .env",
+            "rg KEY .env",
+            "wc -l .env",
+            "cat ~/.ssh/id_test",
+        ] {
+            assert_eq!(
+                sb.hook_claude_rewrite(cmd),
+                None,
+                "rtk hook claude on: {cmd}"
+            );
+        }
+        assert!(
+            sb.hook_claude_rewrite("cat README.md").is_some(),
+            "an undenied file read still rewrites"
+        );
+    }
+
+    #[test]
+    fn redirection_and_file_flag_operands_are_not_rewritten() {
+        let sb = Sandbox::with_read_deny(&["//**/.env"]);
+        for cmd in [
+            "cat < .env",
+            "wc -l < .env",
+            "grep -f .env x",
+            "rg --file=.env x",
+            "rg --file .env x",
+        ] {
+            assert_eq!(
+                sb.hook_claude_rewrite(cmd),
+                None,
+                "rtk hook claude on: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamically_expanded_paths_are_left_for_claude_code_to_check() {
+        let sb = Sandbox::with_read_deny(&["//**/.env", "~/.ssh/**"]);
+        for cmd in ["cat $HOME/.ssh/id_test", "cat .e*", "cat \"$(echo .env)\""] {
+            assert_eq!(
+                sb.hook_claude_rewrite(cmd),
+                None,
+                "rtk hook claude on: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_settings_read_deny_rules_are_not_rewritten() {
+        let sb = Sandbox::bare();
+        std::fs::write(
+            sb.claude_home.join("settings.json"),
+            r#"{"permissions":{"deny":["Read(//**/.env)"]}}"#,
+        )
+        .expect("write user settings");
+        assert_eq!(sb.hook_claude_rewrite("cat .env"), None);
+    }
+
+    #[test]
+    fn managed_settings_read_deny_rules_are_not_rewritten() {
+        let sb = Sandbox::bare();
+        let managed = sb._root.path().join("managed");
+        std::fs::create_dir_all(&managed).expect("mkdir managed settings");
+        std::fs::write(
+            managed.join("managed-settings.json"),
+            r#"{"permissions":{"deny":["Read(//**/.env)"]}}"#,
+        )
+        .expect("write managed settings");
+        let managed = managed.to_string_lossy().into_owned();
+        assert_eq!(
+            sb.hook_claude_with_env(
+                "cat .env",
+                &[("CLAUDE_CODE_MANAGED_SETTINGS_PATH", managed.as_str())],
+            )
+            .trim(),
+            ""
+        );
+    }
+
+    #[test]
+    fn no_read_rules_means_no_new_gate() {
+        let sb = Sandbox::bare();
+        assert!(
+            sb.hook_claude_rewrite("cat .env").is_some(),
+            "without Read rules the existing cat rewrite must still apply"
+        );
     }
 }
 

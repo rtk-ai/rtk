@@ -266,7 +266,7 @@ fn decide_hook_action(cmd: &str, host: permissions::Host, cwd: Option<&str>) -> 
 /// shares `Host::Claude` for its verdict but judges the returned command
 /// itself, so it keeps [`decide_hook_action`].
 fn decide_claude_hook_action(cmd: &str, cwd: Option<&str>) -> HookDecision {
-    let permissions = permissions::check_claude_hook_command(cmd);
+    let permissions = permissions::check_claude_hook_command(cmd, cwd);
     if permissions.verdict == PermissionVerdict::Deny {
         return HookDecision::Deny;
     }
