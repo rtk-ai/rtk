@@ -1,9 +1,11 @@
 //! Filters find results by grouping files by directory.
 
+use crate::core::child_command::ChildCommand;
+use crate::core::operand_glob::{self, ChildGlobs};
+use crate::core::runner::{self, RunMode, RunOptions};
 use crate::core::shell::{display_args, with_args};
 use crate::core::tracking;
 use crate::core::truncate::CAP_INVENTORY;
-use crate::core::utils::ChildArgExt;
 use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use std::collections::{HashMap, HashSet};
@@ -67,13 +69,16 @@ enum Dispatch {
     },
     Compress {
         options: Vec<String>,
+        /// The starting points, expanded, or as typed for find to glob where `globs` says so.
         paths: Vec<String>,
+        globs: ChildGlobs,
         expr: Vec<String>,
         max: Option<usize>,
         file_type: Option<String>,
         label: String,
     },
-    Verbatim(Vec<String>),
+    /// find's whole argv, and the starting points in it left for find to glob.
+    Verbatim(Vec<String>, ChildGlobs),
 }
 
 fn is_expression_token(token: &str) -> bool {
@@ -167,18 +172,39 @@ fn dispatch(original: &[String]) -> Result<Dispatch> {
         .iter()
         .position(|t| is_expression_token(t))
         .unwrap_or(rest.len());
-    let paths = rest[..split].to_vec();
+    // Only the starting points are files; the expression's `-name '*.rs'` must reach find as
+    // written, and so must a legacy pattern, which is rewritten into one. Past the command-line
+    // limit they go to find as typed, for it to glob itself (see `operand_glob::for_child`).
+    let expand = |path: &str| operand_glob::expand_operands([path]);
     let expr = rest[split..].to_vec();
 
     if expr.iter().any(|t| VERBATIM_ACTIONS.contains(&t.as_str())) {
-        let verbatim = if legacy {
+        // `args` is `full` less the rtk flags peeled off its end, which go to find as well so it
+        // refuses them; both put the same options and starting points first.
+        let full = if legacy {
             legacy_to_find_syntax(original)
         } else {
             original.to_vec()
         };
-        return Ok(Dispatch::Verbatim(verbatim));
+        let starting_points = (options.len()..options.len() + split).collect();
+        let (verbatim, globs) = operand_glob::for_child(&full, &starting_points, expand, |argv| {
+            operand_glob::fits(&verbatim_command(argv, &ChildGlobs::default()))
+        });
+        return Ok(Dispatch::Verbatim(verbatim, globs));
     }
+    let (paths, globs) =
+        operand_glob::for_child(&rest[..split], &(0..split).collect(), expand, |paths| {
+            operand_glob::fits(&compress_command(
+                &options,
+                paths,
+                &ChildGlobs::default(),
+                &expr,
+                file_type.as_deref(),
+            ))
+        });
+    // rtk walks a single starting point itself, but not one it left for find to glob.
     if options.is_empty()
+        && globs.is_empty()
         && let Some(mut parsed) = parse_subset(&paths, &expr)
     {
         let repeated_max = max.is_some() && parsed.max_explicit;
@@ -201,6 +227,7 @@ fn dispatch(original: &[String]) -> Result<Dispatch> {
     Ok(Dispatch::Compress {
         options,
         paths,
+        globs,
         expr,
         max,
         file_type,
@@ -248,9 +275,49 @@ fn peel_trailing_rtk_flags(args: &[String]) -> (Vec<String>, Option<usize>, Opti
     (args[..end].to_vec(), max, file_type)
 }
 
-fn run_verbatim(args: &[String], verbose: u8) -> Result<i32> {
+/// find with `args` as its argv, each one `globs` names left for it to glob.
+fn verbatim_command(args: &[String], globs: &ChildGlobs) -> ChildCommand {
+    let mut cmd = crate::core::utils::resolved_command("find");
+    globs.push_all(&mut cmd, args);
+    cmd
+}
+
+fn run_verbatim(args: &[String], globs: &ChildGlobs, verbose: u8) -> Result<i32> {
+    if verbose > 0 {
+        eprintln!("find passthrough: {:?}", args);
+    }
     let os_args: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
-    crate::core::runner::run_passthrough("find", &os_args, verbose)
+    runner::run(
+        verbatim_command(args, globs),
+        "find",
+        &tracking::args_display(&os_args),
+        RunMode::Passthrough,
+        RunOptions::default(),
+    )
+}
+
+/// The find whose results `run_compress` groups: the expression in parentheses, so an `-o` in
+/// it cannot escape the `-type` and `-print0` that follow.
+fn compress_command(
+    options: &[String],
+    paths: &[String],
+    globs: &ChildGlobs,
+    expr: &[String],
+    file_type: Option<&str>,
+) -> ChildCommand {
+    let mut cmd = crate::core::utils::resolved_command("find");
+    cmd.args(options);
+    globs.push_all(&mut cmd, paths);
+    if !expr.is_empty() {
+        cmd.arg("(");
+        cmd.args(expr);
+        cmd.arg(")");
+    }
+    if let Some(t) = file_type {
+        cmd.arg("-type").arg(t);
+    }
+    cmd.arg("-print0");
+    cmd
 }
 
 /// The tracked command for a find run: the arguments exactly as they were passed to
@@ -259,9 +326,11 @@ fn find_label(args: &[String]) -> String {
     with_args("find", &display_args(args))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_compress(
     options: &[String],
     paths: &[String],
+    globs: &ChildGlobs,
     expr: &[String],
     max: Option<usize>,
     file_type: Option<&str>,
@@ -274,18 +343,8 @@ fn run_compress(
     }
     let max_results = max.unwrap_or(CAP_INVENTORY);
     let max_explicit = max.is_some();
-    let mut cmd = crate::core::utils::resolved_command("find");
-    cmd.child_args(options).child_args(paths);
-    if !expr.is_empty() {
-        cmd.child_arg("(");
-        cmd.child_args(expr);
-        cmd.child_arg(")");
-    }
-    if let Some(t) = file_type {
-        cmd.child_arg("-type").child_arg(t);
-    }
-    cmd.child_arg("-print0")
-        .stdin(std::process::Stdio::inherit());
+    let mut cmd = compress_command(options, paths, globs, expr, file_type);
+    cmd.stdin(std::process::Stdio::inherit());
     let output = cmd.output().context("Failed to execute find")?;
     let exit_code = crate::core::utils::exit_code_from_output(&output, "find");
     {
@@ -333,7 +392,7 @@ fn run_compress(
 pub fn run_from_args(args: &[String], verbose: u8) -> Result<i32> {
     // dispatch() would read a lone `--help` as find's legacy name pattern (#4198).
     if crate::core::runner::requests_help_args("find", args) {
-        return run_verbatim(args, verbose);
+        return run_verbatim(args, &ChildGlobs::default(), verbose);
     }
     match dispatch(args)? {
         Dispatch::Native { parsed, label } => run(
@@ -350,6 +409,7 @@ pub fn run_from_args(args: &[String], verbose: u8) -> Result<i32> {
         Dispatch::Compress {
             options,
             paths,
+            globs,
             expr,
             max,
             file_type,
@@ -357,13 +417,14 @@ pub fn run_from_args(args: &[String], verbose: u8) -> Result<i32> {
         } => run_compress(
             &options,
             &paths,
+            &globs,
             &expr,
             max,
             file_type.as_deref(),
             &label,
             verbose,
         ),
-        Dispatch::Verbatim(args) => run_verbatim(&args, verbose),
+        Dispatch::Verbatim(args, globs) => run_verbatim(&args, &globs, verbose),
     }
 }
 
@@ -785,7 +846,7 @@ mod tests {
         match dispatch(a)? {
             Dispatch::Native { parsed, .. } => Ok(parsed),
             Dispatch::Compress { .. } => anyhow::bail!("dispatched to compress"),
-            Dispatch::Verbatim(_) => anyhow::bail!("dispatched to verbatim"),
+            Dispatch::Verbatim(..) => anyhow::bail!("dispatched to verbatim"),
         }
     }
 
@@ -793,7 +854,7 @@ mod tests {
         match dispatch(&args(a)) {
             Ok(Dispatch::Native { .. }) => "native",
             Ok(Dispatch::Compress { .. }) => "compress",
-            Ok(Dispatch::Verbatim(_)) => "verbatim",
+            Ok(Dispatch::Verbatim(..)) => "verbatim",
             Err(_) => "error",
         }
     }
@@ -801,7 +862,7 @@ mod tests {
     #[test]
     fn rtk_flags_before_actions_reach_find_so_it_refuses_them() {
         match dispatch(&args(&["*.rs", "src", "-delete", "-m", "1"])).unwrap() {
-            Dispatch::Verbatim(a) => {
+            Dispatch::Verbatim(a, _) => {
                 assert_eq!(a, args(&["src", "-name", "*.rs", "-delete", "-m", "1"]))
             }
             _ => panic!("expected verbatim"),
@@ -811,8 +872,35 @@ mod tests {
         ]))
         .unwrap()
         {
-            Dispatch::Verbatim(a) => assert!(a.ends_with(&args(&["-t", "d"]))),
+            Dispatch::Verbatim(a, _) => assert!(a.ends_with(&args(&["-t", "d"]))),
             _ => panic!("expected verbatim"),
+        }
+    }
+
+    /// A verbatim action keeps every word once, in order: the starting points are rebuilt from
+    /// the expanded list, and the expression after them follows unchanged. `src` is a directory
+    /// in the crate root, where the tests run.
+    #[test]
+    fn a_verbatim_action_reaches_find_with_its_argv_unchanged() {
+        for words in [
+            &["src", "-name", "*.rs", "-exec", "echo", "hit", "{}", ";"][..],
+            &[
+                "-L", "src", "-name", "*.rs", "-exec", "echo", "hit", "{}", ";",
+            ],
+            &["src", "src", "-print"],
+        ] {
+            match dispatch(&args(words)).unwrap() {
+                Dispatch::Verbatim(a, _) => assert_eq!(a, args(words), "{words:?}"),
+                _ => panic!("{words:?}: expected verbatim"),
+            }
+        }
+        // A legacy pattern is rewritten into `-name`, after the starting point it named.
+        match dispatch(&args(&["*.rs", "src", "-exec", "echo", "hit", "{}", ";"])).unwrap() {
+            Dispatch::Verbatim(a, _) => assert_eq!(
+                a,
+                args(&["src", "-name", "*.rs", "-exec", "echo", "hit", "{}", ";"])
+            ),
+            _ => panic!("legacy: expected verbatim"),
         }
     }
 
@@ -860,7 +948,7 @@ mod tests {
             _ => panic!("expected compress"),
         }
         match dispatch(&args(&["*.rs", "-exec", "rm", "{}", ";"])).unwrap() {
-            Dispatch::Verbatim(a) => {
+            Dispatch::Verbatim(a, _) => {
                 assert_eq!(a, args(&["-name", "*.rs", "-exec", "rm", "{}", ";"]))
             }
             _ => panic!("expected verbatim"),
@@ -1456,7 +1544,7 @@ mod tests {
                         assert!(!files.is_empty(), "{words:?} matches no entry");
                     }
                     Dispatch::Compress { .. } => assert!(!*native, "{words:?} went to compress"),
-                    Dispatch::Verbatim(_) => panic!("{words:?} went verbatim"),
+                    Dispatch::Verbatim(..) => panic!("{words:?} went verbatim"),
                 }
                 run_from_args(&given, 0).expect("find");
             }
