@@ -26,12 +26,12 @@ mod agents_md;
 pub(crate) mod antigravity;
 pub(crate) mod claude;
 pub(crate) mod codex;
-mod copilot;
+pub(crate) mod copilot;
 pub(crate) mod cursor;
 pub(crate) mod droid;
 pub(crate) mod gemini;
 pub(crate) mod hermes;
-mod instructions_agents;
+pub(crate) mod instructions_agents;
 pub(crate) mod opencode;
 pub(crate) mod pi;
 pub(crate) mod trae;
@@ -1447,19 +1447,49 @@ pub fn save_telemetry_consent(accepted: bool) -> Result<()> {
     config.telemetry.consent_given = Some(accepted);
     config.telemetry.enabled = accepted;
     config.telemetry.consent_date = Some(chrono::Utc::now().to_rfc3339());
+    config.telemetry.consent_version = Some(crate::core::config::TELEMETRY_CONSENT_VERSION);
     config
         .save()
         .context("Failed to save telemetry consent to config.toml")
 }
 
+fn explicit_consent_answer(line: &str) -> Option<bool> {
+    match line.trim().to_lowercase().as_str() {
+        "y" | "yes" => Some(true),
+        "n" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn read_consent_answer(
+    input: &mut impl std::io::BufRead,
+    question: crate::core::config::ConsentQuestion,
+) -> Result<Option<bool>> {
+    loop {
+        let mut line = String::new();
+        let read = input
+            .read_line(&mut line)
+            .context("Failed to read user input")?;
+        let answer = explicit_consent_answer(&line);
+        if question != crate::core::config::ConsentQuestion::Again {
+            return Ok(Some(answer == Some(true)));
+        }
+        if answer.is_some() || read == 0 {
+            return Ok(answer);
+        }
+        eprint!("Please answer y or n: ");
+    }
+}
+
 fn prompt_telemetry_consent() -> Result<()> {
-    use std::io::{self, BufRead, IsTerminal};
+    use std::io::{self, IsTerminal};
+
+    use crate::core::config::ConsentQuestion;
 
     let config = crate::core::config::Config::load().unwrap_or_default();
-    match config.telemetry.consent_given {
-        Some(true) => return Ok(()),
-        Some(false) => return Ok(()),
-        None => {}
+    let question = config.telemetry.consent_question();
+    if question == ConsentQuestion::NotNeeded {
+        return Ok(());
     }
 
     // Explicit opt-out must short-circuit before the TTY heuristic: some
@@ -1478,27 +1508,30 @@ fn prompt_telemetry_consent() -> Result<()> {
 
     eprintln!();
     eprintln!("--- Telemetry ---");
+    if question == ConsentQuestion::Again {
+        eprintln!("You enabled telemetry earlier. It now reports more usage counts,");
+        eprintln!("so RTK asks once more.");
+        eprintln!();
+    }
     eprintln!("RTK collects anonymous usage metrics once per day to improve filters.");
     eprintln!();
-    eprintln!("  What:    command names (not arguments), token savings, OS, version");
+    crate::core::telemetry_cmd::print_what_is_collected();
     eprintln!("  Why:     prioritize filter development for the most-used commands");
     eprintln!("  Who:     RTK AI Labs, contact@rtk-ai.app");
     eprintln!("  Rights:  disable anytime with `rtk telemetry disable`,");
     eprintln!("           request erasure with `rtk telemetry forget`");
     eprintln!("  Details: https://github.com/rtk-ai/rtk/blob/master/docs/TELEMETRY.md");
     eprintln!();
-    eprint!("Enable anonymous telemetry? [y/N] ");
+    if question == ConsentQuestion::Again {
+        eprint!("Enable anonymous telemetry? [y/n] ");
+    } else {
+        eprint!("Enable anonymous telemetry? [y/N] ");
+    }
 
-    let stdin = io::stdin();
-    let mut line = String::new();
-    stdin
-        .lock()
-        .read_line(&mut line)
-        .context("Failed to read user input")?;
-
-    let accepted = {
-        let response = line.trim().to_lowercase();
-        response == "y" || response == "yes"
+    let Some(accepted) = read_consent_answer(&mut io::stdin().lock(), question)? else {
+        eprintln!();
+        eprintln!("  No answer: your earlier choice stays. `rtk init` will ask again.");
+        return Ok(());
     };
 
     save_telemetry_consent(accepted)?;
@@ -3509,6 +3542,94 @@ level = "high"
             .status()
             .expect("run chmod");
         assert!(status.success(), "chmod {args:?} failed");
+    }
+
+    #[test]
+    fn test_the_repeated_question_takes_only_an_explicit_answer() {
+        use crate::core::config::ConsentQuestion;
+
+        for (typed, answer) in [
+            ("y\n", Some(true)),
+            ("YES\n", Some(true)),
+            ("n\n", Some(false)),
+            ("no\n", Some(false)),
+            ("\n\ny\n", Some(true)),
+            ("\nn\n", Some(false)),
+            ("maybe\nno\n", Some(false)),
+            ("\n", None),
+            ("\n\n\n", None),
+            ("", None),
+        ] {
+            let mut input = std::io::Cursor::new(typed);
+            assert_eq!(
+                read_consent_answer(&mut input, ConsentQuestion::Again).expect("read"),
+                answer,
+                "{typed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_the_first_question_takes_anything_but_yes_as_no() {
+        use crate::core::config::ConsentQuestion;
+
+        for (typed, answer) in [
+            ("y\n", true),
+            ("yes\n", true),
+            ("\n", false),
+            ("n\n", false),
+            ("maybe\n", false),
+            ("", false),
+        ] {
+            let mut input = std::io::Cursor::new(typed);
+            assert_eq!(
+                read_consent_answer(&mut input, ConsentQuestion::First).expect("read"),
+                Some(answer),
+                "{typed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_saved_consent_answers_the_current_question() {
+        use crate::core::config::{Config, ConsentQuestion, TELEMETRY_CONSENT_VERSION};
+        use crate::core::test_isolation;
+
+        let tmp = test_isolation::tempdir();
+        test_isolation::with_root(tmp.path(), || {
+            let never_asked = Config::load().unwrap_or_default();
+            assert_eq!(
+                never_asked.telemetry.consent_question(),
+                ConsentQuestion::First
+            );
+
+            save_telemetry_consent(true).expect("save the consent");
+            let agreed = Config::load().expect("load the saved config");
+            assert!(agreed.telemetry.enabled);
+            assert_eq!(
+                agreed.telemetry.consent_version,
+                Some(TELEMETRY_CONSENT_VERSION)
+            );
+            assert_eq!(
+                agreed.telemetry.consent_question(),
+                ConsentQuestion::NotNeeded
+            );
+
+            let mut earlier = agreed;
+            earlier.telemetry.consent_version = None;
+            earlier.save().expect("save an earlier consent");
+            let earlier = Config::load().expect("load the earlier consent");
+            assert!(earlier.telemetry.enabled);
+            assert_eq!(earlier.telemetry.consent_question(), ConsentQuestion::Again);
+
+            save_telemetry_consent(false).expect("save the refusal");
+            let refused = Config::load().expect("load the refusal");
+            assert!(!refused.telemetry.enabled);
+            assert_eq!(
+                refused.telemetry.consent_question(),
+                ConsentQuestion::NotNeeded
+            );
+        });
     }
 
     #[cfg(target_os = "macos")]

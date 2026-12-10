@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
 
+const READ_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// The daemon binary's name, as installed next to `rtk`.
 const PROXY_BIN: &str = if cfg!(windows) {
     "rtk-proxy.exe"
@@ -288,7 +290,7 @@ fn read_gain_summary_at(db: &std::path::Path) -> Option<ProxyGainSummary> {
     let conn =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?;
-    conn.busy_timeout(Duration::from_millis(500)).ok()?;
+    conn.busy_timeout(READ_BUSY_TIMEOUT).ok()?;
     // One pass over the table, newest columns included. A DB written by an
     // older proxy lacks them and this connection is read-only, so it cannot be
     // migrated here -- fall back to the older column list rather than losing
@@ -390,6 +392,103 @@ fn read_gain_summary_at(db: &std::path::Path) -> Option<ProxyGainSummary> {
     Some(s)
 }
 
+const PIPELINE_US: &str = "pipeline_us";
+const PIPELINE_TIMED_REQUESTS: &str = "pipeline_timed_requests";
+
+pub const USAGE_COUNTERS: [(&str, &str); 18] = [
+    ("requests", "COUNT(*)"),
+    (
+        "failed_requests",
+        "SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END)",
+    ),
+    (
+        "trimmed_requests",
+        "SUM(CASE WHEN tokens_saved > 0 THEN 1 ELSE 0 END)",
+    ),
+    (
+        "routed_requests",
+        "SUM(CASE WHEN routed_from IS NOT NULL THEN 1 ELSE 0 END)",
+    ),
+    ("tokens_in", "SUM(tokens_in)"),
+    ("tokens_out", "SUM(tokens_out)"),
+    ("tokens_saved", "SUM(tokens_saved)"),
+    ("cache_read_tokens", "SUM(cache_read_tokens)"),
+    ("cache_creation_tokens", "SUM(cache_creation_tokens)"),
+    ("retrieve_calls", "SUM(ccr_retrieve_calls)"),
+    ("saved_ingest_filter", "SUM(saved_ingest_filter)"),
+    ("saved_pixel_compress", "SUM(saved_pixel_compress)"),
+    ("saved_ccr", "SUM(saved_ccr)"),
+    ("saved_normalize", "SUM(saved_normalize)"),
+    ("saved_engine_methods", "SUM(saved_engine_methods)"),
+    ("latency_ms", "SUM(latency_ms)"),
+    (PIPELINE_US, "SUM(pipeline_us)"),
+    (PIPELINE_TIMED_REQUESTS, "COUNT(pipeline_us)"),
+];
+
+fn usage_by_model_sql(with_pipeline_time: bool) -> String {
+    let counters = USAGE_COUNTERS
+        .iter()
+        .map(|(name, sql)| match *name {
+            PIPELINE_US | PIPELINE_TIMED_REQUESTS if !with_pipeline_time => "0".to_string(),
+            _ => format!("COALESCE({sql}, 0)"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "SELECT provider, model, COALESCE(SUM(cost_usd), 0), COALESCE(SUM(cost_without), 0), \
+         {counters} FROM usage_records WHERE ts >= ?1 GROUP BY provider, model \
+         ORDER BY provider, model"
+    )
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelUsage {
+    pub provider: String,
+    pub model: String,
+    pub counters: Vec<i64>,
+    pub cost_usd: f64,
+    pub cost_without_usd: f64,
+}
+
+pub fn usage_by_model_since(since: chrono::DateTime<chrono::Utc>) -> Option<Vec<ModelUsage>> {
+    let path = db_path()?;
+    if !path.is_file() {
+        return None;
+    }
+    usage_by_model_since_at(&path, since)
+}
+
+fn usage_by_model_since_at(
+    db: &std::path::Path,
+    since: chrono::DateTime<chrono::Utc>,
+) -> Option<Vec<ModelUsage>> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    conn.busy_timeout(READ_BUSY_TIMEOUT).ok()?;
+    let mut stmt = conn
+        .prepare(&usage_by_model_sql(true))
+        .or_else(|_| conn.prepare(&usage_by_model_sql(false)))
+        .ok()?;
+    let cutoff = since.format("%Y-%m-%dT%H:%M:%S").to_string();
+    let rows = stmt
+        .query_map([cutoff], |row| {
+            Ok(ModelUsage {
+                provider: row.get(0)?,
+                model: row.get(1)?,
+                cost_usd: row.get(2)?,
+                cost_without_usd: row.get(3)?,
+                counters: (0..USAGE_COUNTERS.len())
+                    .map(|index| row.get(index + 4))
+                    .collect::<rusqlite::Result<Vec<i64>>>()?,
+            })
+        })
+        .ok()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .ok()?;
+    Some(rows)
+}
+
 pub const RULES_METHOD: &str = "rules";
 
 fn savings_by_rule(conn: &rusqlite::Connection) -> Vec<(String, i64)> {
@@ -479,7 +578,7 @@ fn savings_by_pipeline_at(db: &std::path::Path) -> Option<Vec<ProxyPipelineRow>>
     let conn =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?;
-    conn.busy_timeout(Duration::from_millis(500)).ok()?;
+    conn.busy_timeout(READ_BUSY_TIMEOUT).ok()?;
     let rows = |rules: bool| -> Option<Vec<ProxyPipelineRow>> {
         let rules_col = if rules {
             "COALESCE(SUM(saved_engine_methods),0)"
@@ -1212,6 +1311,150 @@ mod tests {
         assert_eq!(s.saved_ccr, 90);
         // A CCR-only daemon reports one method, not three with two zeroes.
         assert_eq!(s.savings_by_method(), vec![("ccr", 90)]);
+    }
+
+    const USAGE_SCHEMA: &str = "CREATE TABLE usage_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        tokens_in INTEGER NOT NULL DEFAULT 0,
+        tokens_out INTEGER NOT NULL DEFAULT 0,
+        tokens_saved INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        status INTEGER NOT NULL DEFAULT 0,
+        latency_ms INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+        ccr_retrieve_calls INTEGER NOT NULL DEFAULT 0,
+        saved_ingest_filter INTEGER NOT NULL DEFAULT 0,
+        saved_pixel_compress INTEGER NOT NULL DEFAULT 0,
+        saved_ccr INTEGER NOT NULL DEFAULT 0,
+        saved_normalize INTEGER NOT NULL DEFAULT 0,
+        project TEXT,
+        session TEXT,
+        routed_from TEXT,
+        cost_without REAL NOT NULL DEFAULT 0,
+        saved_engine_methods INTEGER NOT NULL DEFAULT 0,
+        pipeline_us INTEGER
+    );";
+
+    fn counter(usage: &ModelUsage, name: &str) -> i64 {
+        let index = USAGE_COUNTERS
+            .iter()
+            .position(|(counter, _)| *counter == name)
+            .expect("a known counter");
+        usage.counters[index]
+    }
+
+    #[test]
+    fn usage_by_model_adds_up_each_model_inside_the_window() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("rtk-proxy.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        conn.execute_batch(USAGE_SCHEMA).expect("create schema");
+        conn.execute_batch(
+            "INSERT INTO usage_records
+                (ts, provider, model, tokens_in, tokens_out, tokens_saved, cost_usd, cost_without,
+                 status, latency_ms, saved_ccr, routed_from, pipeline_us)
+             VALUES
+                ('2026-06-01T10:00:00Z', 'anthropic', 'claude-sonnet-4-5', 100, 50, 30, 0.5, 0.75, 200, 40, 30, NULL, NULL),
+                ('2026-06-02T10:00:00Z', 'anthropic', 'claude-sonnet-4-5', 200, 80, 0, 0.25, 0.25, 429, 60, 0, 'claude-opus-4-5', 4200),
+                ('2026-06-02T11:00:00Z', 'anthropic', 'claude-haiku-4-5', 10, 5, 2, 0.01, 0.02, 200, 5, 2, NULL, 0),
+                ('2025-01-01T00:00:00Z', 'anthropic', 'claude-haiku-4-5', 900, 900, 900, 9.0, 9.0, 200, 9, 9, NULL, 9);",
+        )
+        .expect("seed db");
+        drop(conn);
+
+        let since = chrono::DateTime::parse_from_rfc3339("2026-05-15T00:00:00Z")
+            .expect("a timestamp")
+            .with_timezone(&chrono::Utc);
+        let usage = usage_by_model_since_at(&db_path, since).expect("usage");
+        assert_eq!(
+            usage.iter().map(|u| u.model.as_str()).collect::<Vec<_>>(),
+            ["claude-haiku-4-5", "claude-sonnet-4-5"]
+        );
+        let sonnet = &usage[1];
+        assert_eq!(sonnet.provider, "anthropic");
+        assert_eq!(sonnet.counters.len(), USAGE_COUNTERS.len());
+        for (name, expected) in [
+            ("requests", 2),
+            ("failed_requests", 1),
+            ("trimmed_requests", 1),
+            ("routed_requests", 1),
+            ("tokens_in", 300),
+            ("tokens_out", 130),
+            ("tokens_saved", 30),
+            ("saved_ccr", 30),
+            ("latency_ms", 100),
+            ("pipeline_us", 4200),
+            ("pipeline_timed_requests", 1),
+        ] {
+            assert_eq!(counter(sonnet, name), expected, "{name}");
+        }
+        assert_eq!((sonnet.cost_usd, sonnet.cost_without_usd), (0.75, 1.0));
+        let haiku = &usage[0];
+        assert_eq!(counter(haiku, "tokens_in"), 10);
+        assert_eq!(
+            (
+                counter(haiku, "pipeline_us"),
+                counter(haiku, "pipeline_timed_requests")
+            ),
+            (0, 1)
+        );
+    }
+
+    #[test]
+    fn usage_by_model_is_none_without_a_readable_database() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let since = chrono::Utc::now();
+        assert!(usage_by_model_since_at(&dir.path().join("nope.db"), since).is_none());
+
+        let old = dir.path().join("old.db");
+        let conn = rusqlite::Connection::open(&old).expect("open db");
+        conn.execute_batch(
+            "CREATE TABLE usage_records (id INTEGER PRIMARY KEY, ts TEXT NOT NULL);",
+        )
+        .expect("create an old schema");
+        drop(conn);
+        assert!(usage_by_model_since_at(&old, since).is_none());
+    }
+
+    #[test]
+    fn usage_by_model_reads_a_database_from_before_the_pipeline_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("rtk-proxy.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        let older = USAGE_SCHEMA.replace(",\n        pipeline_us INTEGER", "");
+        assert_ne!(older, USAGE_SCHEMA);
+        conn.execute_batch(&older).expect("create the older schema");
+        conn.execute_batch(
+            "INSERT INTO usage_records (ts, provider, model, tokens_in, status)
+             VALUES ('2026-06-01T10:00:00Z', 'anthropic', 'claude-sonnet-4-5', 100, 200);",
+        )
+        .expect("seed db");
+        drop(conn);
+
+        let since = chrono::DateTime::parse_from_rfc3339("2026-05-15T00:00:00Z")
+            .expect("a timestamp")
+            .with_timezone(&chrono::Utc);
+        let usage = usage_by_model_since_at(&db_path, since).expect("usage");
+        assert_eq!(counter(&usage[0], "tokens_in"), 100);
+        assert_eq!(counter(&usage[0], "pipeline_us"), 0);
+        assert_eq!(counter(&usage[0], "pipeline_timed_requests"), 0);
+    }
+
+    #[test]
+    fn usage_by_model_leaves_the_database_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("rtk-proxy.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        conn.execute_batch(USAGE_SCHEMA).expect("create schema");
+        drop(conn);
+        let before = std::fs::read(&db_path).expect("read db");
+        let usage = usage_by_model_since_at(&db_path, chrono::Utc::now()).expect("usage");
+        assert!(usage.is_empty());
+        assert_eq!(std::fs::read(&db_path).expect("read db"), before);
     }
 
     #[test]
