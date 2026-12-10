@@ -7,6 +7,7 @@ use crate::cmds::system::search::{Engine, is_bare_file_list};
 use crate::core::arg_tokenizer::{self, Dialect, Grammar, TokenKind as ArgTokenKind};
 use crate::core::utils::composer_bin_dirs;
 use regex::{Regex, RegexSet};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -1477,19 +1478,26 @@ fn rewrite_pipeline_producer(
 fn emit_segment(
     out: &mut String,
     cmd: &str,
-    start: usize,
-    end: usize,
+    range: Range<usize>,
+    context: RewriteContext,
     excluded: &[ExcludePattern],
     transparent_prefixes: &[String],
     shell_wrapper_depth: usize,
 ) -> bool {
-    let raw = &cmd[start..end];
+    let raw = &cmd[range];
     let trimmed = raw.trim();
     let lead = raw.len() - raw.trim_start().len();
 
     out.push_str(&raw[..lead]);
-    let rewritten = rewrite_segment(trimmed, excluded, transparent_prefixes, shell_wrapper_depth)
-        .unwrap_or_else(|| trimmed.to_string());
+    let rewritten = rewrite_segment_inner(
+        trimmed,
+        excluded,
+        transparent_prefixes,
+        context,
+        0,
+        shell_wrapper_depth,
+    )
+    .unwrap_or_else(|| trimmed.to_string());
     out.push_str(&rewritten);
     out.push_str(&raw[lead + trimmed.len()..]);
     rewritten != trimmed
@@ -1525,8 +1533,8 @@ fn rewrite_compound(
                 any_changed |= emit_segment(
                     &mut result,
                     cmd,
-                    seg_start,
-                    tok.offset,
+                    seg_start..tok.offset,
+                    RewriteContext::Normal,
                     excluded,
                     transparent_prefixes,
                     shell_wrapper_depth,
@@ -1584,8 +1592,8 @@ fn rewrite_compound(
                 any_changed |= emit_segment(
                     &mut result,
                     cmd,
-                    seg_start,
-                    tok.offset,
+                    seg_start..tok.offset,
+                    RewriteContext::Background,
                     excluded,
                     transparent_prefixes,
                     shell_wrapper_depth,
@@ -1600,8 +1608,8 @@ fn rewrite_compound(
     any_changed |= emit_segment(
         &mut result,
         cmd,
-        seg_start,
-        cmd.len(),
+        seg_start..cmd.len(),
+        RewriteContext::Normal,
         excluded,
         transparent_prefixes,
         shell_wrapper_depth,
@@ -1804,8 +1812,15 @@ const MAX_SHELL_WRAPPER_DEPTH: usize = 1;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RewriteContext {
     Normal,
+    Background,
     PipelineFinal,
     PipelineProducer,
+}
+
+impl RewriteContext {
+    fn is_pipeline(self) -> bool {
+        matches!(self, Self::PipelineFinal | Self::PipelineProducer)
+    }
 }
 
 /// Checks whether grep or rg reads patterns from a file.
@@ -1905,22 +1920,6 @@ pub(crate) fn normalize_transparent_prefixes(prefixes: &[String]) -> Vec<String>
     normalized.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     normalized.dedup();
     normalized
-}
-
-fn rewrite_segment(
-    seg: &str,
-    excluded: &[ExcludePattern],
-    transparent_prefixes: &[String],
-    shell_wrapper_depth: usize,
-) -> Option<String> {
-    rewrite_segment_inner(
-        seg,
-        excluded,
-        transparent_prefixes,
-        RewriteContext::Normal,
-        0,
-        shell_wrapper_depth,
-    )
 }
 
 /// Rewrite the portable commands inside an exact quoted `sh|bash|zsh|fish -c`
@@ -2225,9 +2224,7 @@ fn rewrite_segment_inner(
         return Some(trimmed.to_string());
     }
 
-    if context == RewriteContext::Normal
-        && (cmd_part.starts_with("head ") || cmd_part.starts_with("tail "))
-    {
+    if !context.is_pipeline() && (cmd_part.starts_with("head ") || cmd_part.starts_with("tail ")) {
         // head/tail rewrite to `rtk read`, so honour exclude_commands here too:
         // this branch returns before the checks below. Any env prefix has already
         // been peeled by strip_disabled_prefix above.
@@ -2250,6 +2247,16 @@ fn rewrite_segment_inner(
     // Use classify_command for correct ignore/prefix handling
     let rtk_equivalent = match classify_command(cmd_part) {
         Classification::Supported { rtk_equivalent, .. } => {
+            // TOML capture does not relay signals to the child. Keep background
+            // jobs and invocations under wrappers such as `timeout` native.
+            if rtk_equivalent == "rtk v4l2-ctl"
+                && (context == RewriteContext::Background
+                    || depth > 0
+                    || shell_wrapper_depth > 0
+                    || crate::core::toml_filter::toml_disabled())
+            {
+                return None;
+            }
             let cmd_clean = split_env_prefix(cmd_part).1;
             if !excluded.is_empty()
                 && (is_excluded(cmd_clean, excluded)
@@ -2261,7 +2268,7 @@ fn rewrite_segment_inner(
         }
         // TOML-only commands: consult the registry so the hook filters them too (#2179).
         Classification::Unsupported { .. } => {
-            if context != RewriteContext::Normal {
+            if context.is_pipeline() {
                 return None;
             }
             if crate::core::toml_filter::toml_disabled() {
@@ -2308,6 +2315,9 @@ fn rewrite_segment_inner(
 /// Rewrite the command part of a segment (trailing redirects already split
 /// off) with `rule`, or `None` when this rule does not rewrite it.
 fn rewrite_command_part(rule: &RtkRule, cmd_part: &str) -> Option<String> {
+    if rule.rtk_cmd == "rtk v4l2-ctl" {
+        return Some(format!("rtk {cmd_part}"));
+    }
     if rule.rtk_cmd == "rtk cargo"
         && cmd_part
             .strip_prefix("cargo")
@@ -9774,6 +9784,67 @@ mod tests {
             rewrite_command_no_prefixes("nohup /opt/tools/jj log", &[]),
             Some("nohup rtk /opt/tools/jj log".into()),
         );
+    }
+
+    #[test]
+    fn test_v4l2_ctl_formats_rewrite_matches_the_filter() {
+        use crate::core::toml_filter::command_matches_filter;
+
+        for cmd in [
+            "v4l2-ctl --list-formats-ext",
+            "v4l2-ctl\t-d /dev/video1 --list-formats-ext",
+            "v4l2-ctl --list-formats-ext --device=1",
+            "v4l2-ctl -d1 --list-formats-ext",
+            "v4l2-ctl --device 1 --list-formats-ext",
+        ] {
+            assert!(command_matches_filter(cmd), "{cmd}");
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(format!("rtk {cmd}"))
+            );
+        }
+
+        let redirected = "/usr/bin/v4l2-ctl --list-formats-ext 2>&1";
+        assert!(matches!(
+            classify_command(redirected),
+            Classification::Supported {
+                rtk_equivalent: "rtk v4l2-ctl",
+                ..
+            }
+        ));
+        assert_eq!(
+            rewrite_command_no_prefixes(redirected, &[]),
+            Some(format!("rtk {redirected}"))
+        );
+
+        for cmd in [
+            "v4l2-ctl --list-devices 2>&1",
+            "v4l2-ctl --list-formats",
+            "v4l2-ctl --list-formats-ext=all",
+            "v4l2-ctl --list-formats-ext --verbose",
+            "v4l2-ctl -d /dev/video1 --list-formats-ext --stream-mmap",
+        ] {
+            assert!(!command_matches_filter(cmd), "{cmd}");
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+        assert_eq!(
+            rewrite_command_no_prefixes("v4l2-ctl --list-formats-ext | head", &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn test_v4l2_ctl_formats_skips_wrappers_and_background_jobs() {
+        for cmd in [
+            "/usr/bin/timeout --foreground 5 v4l2-ctl --list-formats-ext",
+            "exec v4l2-ctl --list-formats-ext",
+            "bash -c 'v4l2-ctl --list-formats-ext'",
+            "v4l2-ctl --list-formats-ext &",
+            "v4l2-ctl --list-formats-ext 2>&1 & wait",
+            "RTK_NO_TOML=1 v4l2-ctl --list-formats-ext",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
     }
 
     #[test]
