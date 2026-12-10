@@ -9777,6 +9777,17 @@ mod tests {
     }
 
     #[test]
+    fn test_toml_filter_does_not_rewrite_executable_name_prefixes() {
+        for command in ["jq-wrapper .", "/usr/bin/jq-wrapper .", "xcodebuild-hosted"] {
+            assert_eq!(rewrite_command_no_prefixes(command, &[]), None, "{command}");
+        }
+        assert_eq!(
+            rewrite_command_no_prefixes("/usr/bin/jq .", &[]),
+            Some("rtk /usr/bin/jq .".into()),
+        );
+    }
+
+    #[test]
     fn test_path_qualified_liquibase_is_not_rewritten() {
         // #3757 originally requested path-qualified rewriting, but registry
         // normalization currently classifies the basename without rewriting
