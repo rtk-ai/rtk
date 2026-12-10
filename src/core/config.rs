@@ -207,24 +207,35 @@ impl Default for DisplayConfig {
     }
 }
 
+fn default_ignore_dirs() -> Vec<String> {
+    vec![
+        ".git".into(),
+        "node_modules".into(),
+        "target".into(),
+        "__pycache__".into(),
+        ".venv".into(),
+        "vendor".into(),
+        ".claude/worktrees".into(),
+    ]
+}
+
+fn default_ignore_files() -> Vec<String> {
+    vec!["*.lock".into(), "*.min.js".into(), "*.min.css".into()]
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FilterConfig {
+    #[serde(default = "default_ignore_dirs")]
     pub ignore_dirs: Vec<String>,
+    #[serde(default = "default_ignore_files")]
     pub ignore_files: Vec<String>,
 }
 
 impl Default for FilterConfig {
     fn default() -> Self {
         Self {
-            ignore_dirs: vec![
-                ".git".into(),
-                "node_modules".into(),
-                "target".into(),
-                "__pycache__".into(),
-                ".venv".into(),
-                "vendor".into(),
-            ],
-            ignore_files: vec!["*.lock".into(), "*.min.js".into(), "*.min.css".into()],
+            ignore_dirs: default_ignore_dirs(),
+            ignore_files: default_ignore_files(),
         }
     }
 }
@@ -292,6 +303,12 @@ impl Default for LimitsConfig {
 /// Get limits config. Falls back to defaults if config can't be loaded.
 pub fn limits() -> LimitsConfig {
     Config::load().map(|c| c.limits).unwrap_or_default()
+}
+
+/// Get configured directory ignore patterns (`[filters].ignore_dirs`).
+/// Falls back to defaults if config can't be loaded.
+pub fn filter_ignore_dirs() -> Vec<String> {
+    cached_config().filters.ignore_dirs.clone()
 }
 
 /// Get `(exclude_commands, transparent_prefixes)` for hook-rewrite decisions.
@@ -1116,5 +1133,46 @@ enabled = false
         let err = apply_recall_mode("[tee]\nmax_files = -1\n", RecoveryMode::Tee)
             .expect_err("a negative count is rejected, as on load");
         assert!(err.to_string().contains("[tee].max_files"), "{err}");
+    }
+
+    #[test]
+    fn test_filter_config_partial_toml_uses_field_defaults() {
+        // Only ignore_dirs specified: ignore_files must default cleanly instead of
+        // failing deserialization and dropping the entire Config.
+        let only_dirs = "[filters]\nignore_dirs = [\"sandbox\"]\n";
+        let cfg = Config::from_toml(only_dirs).expect("partial [filters] must parse");
+        assert_eq!(cfg.filters.ignore_dirs, vec!["sandbox"]);
+        assert_eq!(
+            cfg.filters.ignore_files,
+            FilterConfig::default().ignore_files
+        );
+
+        // Only ignore_files specified: ignore_dirs keeps all defaults.
+        let only_files = "[filters]\nignore_files = [\"*.snap\"]\n";
+        let cfg = Config::from_toml(only_files).expect("partial [filters] must parse");
+        assert_eq!(cfg.filters.ignore_dirs, FilterConfig::default().ignore_dirs);
+        assert_eq!(cfg.filters.ignore_files, vec!["*.snap"]);
+
+        // Empty [filters] table uses defaults for both fields.
+        let empty = "[filters]\n";
+        let cfg = Config::from_toml(empty).expect("empty [filters] must parse");
+        assert_eq!(cfg.filters.ignore_dirs, FilterConfig::default().ignore_dirs);
+        assert_eq!(
+            cfg.filters.ignore_files,
+            FilterConfig::default().ignore_files
+        );
+    }
+
+    #[test]
+    fn test_filter_config_default_includes_claude_worktrees() {
+        let defaults = FilterConfig::default();
+        assert!(defaults.ignore_dirs.contains(&"node_modules".to_string()));
+        assert!(defaults.ignore_dirs.contains(&"target".to_string()));
+        assert!(
+            defaults
+                .ignore_dirs
+                .contains(&".claude/worktrees".to_string()),
+            "default ignore_dirs must include .claude/worktrees (#2147)"
+        );
     }
 }
