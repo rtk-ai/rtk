@@ -718,8 +718,13 @@ pub fn exec_capture(cmd: &mut Command) -> Result<CaptureResult> {
 /// without the usage guard: its callers pass the caller's argv through verbatim or decide on
 /// it first.
 pub fn exec_capture_stdin(cmd: &mut Command) -> Result<CaptureResult> {
+    Ok(exec_capture_stdin_bytes(cmd)?.into_text())
+}
+
+/// Like [`exec_capture_stdin`], leaving the streams undecoded.
+pub fn exec_capture_stdin_bytes(cmd: &mut Command) -> Result<CaptureBytes> {
     cmd.stdin(Stdio::inherit());
-    capture(cmd)
+    capture_raw(cmd)
 }
 
 /// Buffered capture with verbatim decoded streams, stdin and cancellation relay.
@@ -778,12 +783,7 @@ fn show_usage_if_asked(cmd: &mut Command) -> Result<()> {
 /// `.output()` keep the diagnostic instead of losing it. The program name is
 /// used as the label so no call site has to pass one.
 fn capture(cmd: &mut Command) -> Result<CaptureResult> {
-    let raw = capture_raw(cmd)?;
-    Ok(CaptureResult {
-        stdout: super::utils::decode_process_output(&raw.stdout),
-        stderr: super::utils::decode_process_output(&raw.stderr),
-        exit_code: raw.exit_code,
-    })
+    Ok(capture_raw(cmd)?.into_text())
 }
 
 /// Run `cmd` to completion and return its raw bytes plus a signal-aware exit code.
@@ -812,6 +812,14 @@ pub struct CaptureBytes {
 }
 
 impl CaptureBytes {
+    pub fn into_text(self) -> CaptureResult {
+        CaptureResult {
+            stdout: super::utils::decode_process_output(&self.stdout),
+            stderr: super::utils::decode_process_output(&self.stderr),
+            exit_code: self.exit_code,
+        }
+    }
+
     pub fn success(&self) -> bool {
         self.exit_code == 0
     }
