@@ -665,6 +665,35 @@ pub fn trim_family(cfg: &RetrieverConfig, prefix: &str, keep: usize) {
     });
 }
 
+/// Remove one stored entry, and roll back the elision it counted.
+///
+/// The posthook's size gate can only decide whether a compressed result will
+/// reach the model *after* the store write — the recall hint's own length is
+/// part of the comparison it makes. A rejected result must be taken back out:
+/// otherwise `rtk recall --list` keeps listing an entry nothing points at, and
+/// the raw (unredacted) bytes stay readable through `rtk recall`.
+#[cfg(feature = "engine")]
+pub fn discard(cfg: &RetrieverConfig, hash: &str) {
+    let _ = with_open(cfg, |conn| {
+        let command: Option<String> = conn
+            .query_row(
+                "SELECT command FROM recall WHERE hash = ?1",
+                params![hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        conn.execute("DELETE FROM recall WHERE hash = ?1", params![hash])?;
+        if let Some(command) = command {
+            let _ = conn.execute(
+                "UPDATE recall_stats SET elisions = elisions - 1
+                 WHERE slug = ?1 AND mode = 'sqlite' AND elisions > 0",
+                params![stat_key(&command)],
+            );
+        }
+        Ok(())
+    });
+}
+
 pub fn store(
     cfg: &RetrieverConfig,
     content: &[u8],
@@ -1688,6 +1717,33 @@ mod tests {
             .expect("stat row");
         assert_eq!(row.elisions, 2);
         assert_eq!(row.recalls, 0);
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn test_discard_rolls_back_the_elision_it_counted() {
+        // The posthook's size gate takes back an entry it decided not to
+        // serve; the elision the store counted must come back out with it, or
+        // the stats claim a saving the model never saw.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = temp_cfg(dir.path());
+        let stored = store_inner(&cfg, b"out1\n", "cargo-test", Some(1), 1).unwrap();
+
+        let before = stats_snapshot_with(&cfg).unwrap();
+        let row = before
+            .iter()
+            .find(|s| s.slug == "cargo-test" && s.mode == "sqlite")
+            .expect("stat row");
+        assert_eq!(row.elisions, 1, "premise: storing counted the elision");
+
+        discard(&cfg, &stored.hash);
+
+        let after = stats_snapshot_with(&cfg).unwrap();
+        let row = after
+            .iter()
+            .find(|s| s.slug == "cargo-test" && s.mode == "sqlite")
+            .expect("stat row after discard");
+        assert_eq!(row.elisions, 0, "discard must decrement elisions");
     }
 
     #[test]
