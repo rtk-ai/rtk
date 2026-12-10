@@ -795,6 +795,7 @@ const SUBCOMMAND_ROUTERS: &[&str] = &[
     "jest",
     "kubectl",
     "mvn",
+    "netlify",
     "next",
     "ng",
     "nix",

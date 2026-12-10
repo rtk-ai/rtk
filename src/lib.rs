@@ -10,7 +10,7 @@ mod llm_proxy;
 mod parser;
 
 // Re-export command modules for routing
-use cmds::cloud::{aws_cmd, container, curl_cmd, psql_cmd, wget_cmd};
+use cmds::cloud::{aws_cmd, container, curl_cmd, netlify_cmd, psql_cmd, wget_cmd};
 use cmds::dotnet::{binlog, dotnet_cmd, dotnet_format_report, dotnet_trx};
 use cmds::git::{diff_cmd, gh_cmd, git_cmd, glab_cmd, gt_cmd};
 use cmds::go::{go_cmd, golangci_cmd};
@@ -665,6 +665,13 @@ enum Commands {
     /// Next.js build with compact output
     Next {
         /// Next.js build arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// Netlify CLI with compact deploy, log, API, env, and status output
+    Netlify {
+        /// Arguments passed to netlify
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -3418,6 +3425,8 @@ fn run_cli() -> Result<i32> {
 
         Commands::Next { args } => next_cmd::run(&args, cli.verbose)?,
 
+        Commands::Netlify { args } => netlify_cmd::run(&args, cli.verbose)?,
+
         Commands::Ng { args } => ng_cmd::run(&args, cli.verbose)?,
 
         Commands::Lint { args } => lint_cmd::run(None, &args, cli.verbose)?,
@@ -4088,6 +4097,7 @@ fn is_operational_command(cmd: &Commands) -> bool {
             | Commands::Prisma { .. }
             | Commands::Tsc { .. }
             | Commands::Next { .. }
+            | Commands::Netlify { .. }
             | Commands::Nix { .. }
             | Commands::Ng { .. }
             | Commands::Lint { .. }
@@ -4173,6 +4183,7 @@ mod tests {
     fn test_hook_rewritten_commands_get_the_hook_integrity_check() {
         let commands: &[&[&str]] = &[
             &["aws", "s3", "ls"],
+            &["netlify", "status"],
             &["psql", "-c", "select 1"],
             &["wc", "-l", "src/lib.rs"],
             &["mypy", "src"],
