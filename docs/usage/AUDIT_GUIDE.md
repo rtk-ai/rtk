@@ -74,6 +74,8 @@ rtk gain --reset --yes    # skip prompt (CI/scripts)
 
 ## Output Examples
 
+Daily, weekly, and monthly breakdowns use UTC dates in every output format. The recent command history (`--history`) shows local time. For example, a command recorded at 23:30 UTC on Sunday can appear in Monday's history while still counting toward Sunday's UTC day and week.
+
 All values below are illustrative.
 
 ### Daily Breakdown
