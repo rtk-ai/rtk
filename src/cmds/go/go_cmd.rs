@@ -242,28 +242,69 @@ fn match_go_tool(args: &[OsString]) -> Option<(GoTool, &[OsString])> {
 
 /// Run `go tool golangci-lint` and filter its output via the golangci JSON filter.
 /// Reusing parts of golangci_cmd.
+/// The `golangci-lint` argv rtk runs for the arguments that followed
+/// `go tool golangci-lint`: the subcommand the user named, with rtk's JSON
+/// output flag added to a `run` — never a second `run` after the user's own
+/// one, which golangci-lint reads as a package directory (#4921).
+fn go_tool_golangci_argv(args: &[OsString], version: u32) -> Vec<OsString> {
+    let owned: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let subcommand = golangci_cmd::find_subcommand_index(&owned);
+    let has_format = has_golangci_format_flag(args);
+
+    let (flag, value) = if version >= 2 {
+        ("--output.json.path", "stdout")
+    } else {
+        ("--out-format=json", "")
+    };
+
+    match subcommand {
+        // `fmt`, `config`, `cache`, ...: not a lint run, rtk adds nothing.
+        Some(idx) if owned[idx] != "run" => return args.to_vec(),
+        // The user's own `run`: the output flag follows it, in place.
+        Some(run_idx) => {
+            let mut argv = Vec::with_capacity(args.len() + 2);
+            for (i, arg) in args.iter().enumerate() {
+                argv.push(arg.clone());
+                if i == run_idx && !has_format {
+                    argv.push(flag.into());
+                    if !value.is_empty() {
+                        argv.push(value.into());
+                    }
+                }
+            }
+            argv
+        }
+        // No subcommand named: the default `run` with the output flag.
+        None => {
+            let mut argv: Vec<OsString> = vec!["run".into()];
+            if !has_format {
+                argv.push(flag.into());
+                if !value.is_empty() {
+                    argv.push(value.into());
+                }
+            }
+            argv.extend_from_slice(args);
+            argv
+        }
+    }
+}
+
 fn run_go_tool_golangci_lint(args: &[OsString], verbose: u8) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
 
     let version = detect_go_tool_golangci_version();
 
+    let argv = go_tool_golangci_argv(args, version);
+
     let mut cmd = resolved_command("go");
     cmd.arg("tool").arg("golangci-lint");
-
-    let has_format = has_golangci_format_flag(args);
-
-    if !has_format {
-        if version >= 2 {
-            cmd.arg("run").arg("--output.json.path").arg("stdout");
-        } else {
-            cmd.arg("run").arg("--out-format=json");
-        }
-    } else {
-        cmd.arg("run");
+    for arg in &argv {
+        cmd.arg(arg);
     }
 
-    for arg in args {
-        cmd.arg(arg);
+    if verbose > 0 {
+        let printed: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        eprintln!("Running: go tool golangci-lint {}", display_args(&printed));
     }
 
     if verbose > 0 {
@@ -1304,6 +1345,41 @@ utils.go:15:5: unreachable code"#;
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn go_tool_golangci_argv_names_run_once() {
+        // `go tool golangci-lint run ./...` used to become
+        // `run --output.json.path stdout run ./...` (#4921).
+        let argv = go_tool_golangci_argv(&["run".into(), "./...".into()], 2);
+        let printed: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(printed, vec!["run", "--output.json.path", "stdout", "./..."]);
+
+        // A global flag before the user's own `run` keeps the flag after it.
+        let argv = go_tool_golangci_argv(
+            &["--verbose".into(), "run".into(), "./...".into()],
+            2,
+        );
+        let printed: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            printed,
+            vec!["--verbose", "run", "--output.json.path", "stdout", "./..."]
+        );
+
+        // No subcommand named: the default `run` with the output flag.
+        let argv = go_tool_golangci_argv(&["./...".into()], 2);
+        let printed: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(printed, vec!["run", "--output.json.path", "stdout", "./..."]);
+
+        // Another subcommand: passed through with nothing injected.
+        let argv = go_tool_golangci_argv(&["fmt".into(), "./...".into()], 2);
+        let printed: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(printed, vec!["fmt", "./..."]);
+
+        // v1 output flag.
+        let argv = go_tool_golangci_argv(&["run".into()], 1);
+        let printed: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(printed, vec!["run", "--out-format=json"]);
     }
 
     #[test]
