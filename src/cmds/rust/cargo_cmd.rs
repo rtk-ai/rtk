@@ -135,6 +135,28 @@ pub fn run(args: &[OsString], verbose: u8) -> Result<i32> {
     }
 }
 
+pub(super) fn requests_libtest_report(args: &[OsString]) -> bool {
+    let Some((CargoCommand::Test, index)) = CargoCommand::parse(args) else {
+        return false;
+    };
+    let mut harness_args = args[index + 1..]
+        .iter()
+        .skip_while(|arg| *arg != "--")
+        .skip(1);
+    let mut format = None;
+    while let Some(arg) = harness_args.next() {
+        if arg == "--format" {
+            format = harness_args.next().and_then(|value| value.to_str());
+        } else if let Some(value) = arg
+            .to_str()
+            .and_then(|value| value.strip_prefix("--format="))
+        {
+            format = Some(value);
+        }
+    }
+    matches!(format, Some("json" | "junit"))
+}
+
 // --- Stream handlers ---
 
 struct CargoBuildHandler {
