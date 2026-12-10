@@ -99,6 +99,18 @@ pub fn telemetry_disabled_by_env() -> bool {
     user_env::var(TELEMETRY_DISABLED_ENV).unwrap_or_default() == TELEMETRY_DISABLED_VALUE
 }
 
+const WHAT_IS_COLLECTED: [&str; 3] = [
+    "  What:    command names (not arguments), token savings, OS, version,",
+    "           installed agents, CI flag, hook and engine counts,",
+    "           LLM proxy tokens and estimated cost per provider",
+];
+
+pub fn print_what_is_collected() {
+    for line in WHAT_IS_COLLECTED {
+        eprintln!("{line}");
+    }
+}
+
 fn run_status() -> Result<()> {
     let config = crate::core::config::Config::load().unwrap_or_default();
 
@@ -161,7 +173,7 @@ fn run_enable() -> Result<()> {
 
     eprintln!("RTK collects anonymous usage metrics once per day to improve filters.");
     eprintln!();
-    eprintln!("  What:    command names (not arguments), token savings, OS, version");
+    print_what_is_collected();
     eprintln!("  Who:     RTK AI Labs, contact@rtk-ai.app");
     eprintln!("  Details: https://github.com/rtk-ai/rtk/blob/master/docs/TELEMETRY.md");
     eprintln!();

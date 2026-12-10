@@ -203,6 +203,19 @@ pub(crate) fn copilot_user_dir() -> Result<PathBuf> {
     )
 }
 
+/// Returns true if the Copilot RTK hook config is installed (project or global).
+pub fn is_configured() -> bool {
+    let project = user_dirs::in_working_dir(GITHUB_DIR)
+        .join(HOOKS_SUBDIR)
+        .join(COPILOT_HOOK_FILE);
+    let global = copilot_user_dir()
+        .ok()
+        .map(|dir| dir.join(HOOKS_SUBDIR).join(COPILOT_HOOK_FILE));
+    std::iter::once(project)
+        .chain(global)
+        .any(|path| path.is_file())
+}
+
 pub fn run_copilot_global(ctx: InitContext) -> Result<()> {
     let copilot_dir = copilot_user_dir()?;
     run_copilot_global_at(&copilot_dir, ctx)
