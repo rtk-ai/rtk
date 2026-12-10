@@ -1994,8 +1994,18 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
                     stdout_raw.to_string()
                 };
                 let success = output.status.success();
-                let (filtered, loss) =
-                    core::toml_filter::apply_filter_with_info(filter, &combined_raw);
+                let (filtered, loss) = core::toml_filter::apply_filter_with_line_transform(
+                    filter,
+                    &combined_raw,
+                    |lines| {
+                        if filter.is_builtin
+                            && filter.name == "basedpyright"
+                            && let Some(cwd) = core::user_dirs::working_dir()
+                        {
+                            cmds::python::basedpyright::relativize_diagnostic_paths(lines, &cwd);
+                        }
+                    },
+                );
                 let lossy = !matches!(loss, core::toml_filter::Lossiness::None);
 
                 let hint = if !success {
