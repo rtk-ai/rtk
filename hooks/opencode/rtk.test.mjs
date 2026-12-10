@@ -46,7 +46,7 @@ if (rest[0] === "--help") {
   console.log("rtk-mock")
   if (process.env.MOCK_PROBE_LOG) fs.appendFileSync(process.env.MOCK_PROBE_LOG, "probe\\n")
   // pre-#4349 rtk has no such subcommand and answers like clap does: exit 2
-  process.exit(process.env.MOCK_NO_SUB ? 2 : 0)
+  process.exit(process.env.MOCK_NO_SUB ? 2 : process.env.MOCK_PROBE_FAILED ? 1 : 0)
 }
 if (sub !== "opencode") process.exit(3)
 
@@ -268,6 +268,32 @@ test("the `hook opencode --help` probe is asked once per binary", async () => {
     assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 1)
   } finally {
     delete process.env.MOCK_PROBE_LOG
+    _resetCachedRtkPath()
+  }
+})
+
+test("a transient startup probe error leaves both OpenCode tool hooks available", async () => {
+  process.env.MOCK_PROBE_FAILED = "1"
+  _resetCachedRtkPath()
+  try {
+    const { hook, shellHook } = await captureSetup()
+    const { hooks } = await captureServer()
+    assert.equal(typeof hook, "function")
+    assert.equal(typeof hooks["tool.execute.before"], "function")
+
+    const shell = { env: { PATH: "/usr/bin" } }
+    shellHook(shell)
+    assert.equal(shell.env.PATH, `/usr/bin${delimiter}${mockDir}`)
+
+    const v2 = v2Event("ls -la")
+    await hook(v2)
+    assert.equal(v2.input.command, "rtk ls -la")
+
+    const v1 = v1Output("ls -la")
+    await hooks["tool.execute.before"](v1Input, v1)
+    assert.equal(v1.args.command, "rtk ls -la")
+  } finally {
+    delete process.env.MOCK_PROBE_FAILED
     _resetCachedRtkPath()
   }
 })
