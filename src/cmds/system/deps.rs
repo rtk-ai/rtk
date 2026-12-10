@@ -216,7 +216,7 @@ fn summarize_pyproject_str(path: &Path) -> Result<String> {
         if !content.ends_with('\n') {
             content.push('\n');
         }
-        return Ok(content);
+        return Ok(crate::core::utils::strip_leading_bom(&content).to_owned());
     };
 
     let mut out = String::new();
@@ -481,6 +481,11 @@ dependencies = {
                 format!("{}\n", manifest.trim_end_matches('\n'))
             );
         }
+        fs::write(&path, "\u{feff}[project]\ndependencies = [").expect("write BOM manifest");
+        assert_eq!(
+            summarize_pyproject_str(&path).expect("summarize"),
+            "[project]\ndependencies = [\n"
+        );
     }
 
     #[test]
