@@ -2,7 +2,7 @@
 
 use super::decision::{self, HookDecision};
 use super::permissions;
-use crate::core::user_dirs;
+use crate::core::{user_dirs, user_env};
 use std::io::Write;
 
 const TEE_READERS: &[&str] = &[
@@ -71,7 +71,7 @@ pub(crate) fn track_tee_read(cmd: &str) {
 /// | Exit | Stdout   | Meaning                                                                  |
 /// |------|----------|--------------------------------------------------------------------------|
 /// | 0    | rewritten| Allow rules cover every command — hook may auto-allow the rewrite.       |
-/// | 1    | (none)   | No rewrite, or [`decision::decide`] deferred (see [`permissions::PermissionVerdict::Defer`]) — hook passes through. |
+/// | 1    | (none)   | No rewrite, [`decision::decide`] deferred (see [`permissions::PermissionVerdict::Defer`]), or `RTK_DISABLED=1` exported — hook passes through. |
 /// | 2    | (none)   | Deny rule matched — hook defers to the host's native deny.               |
 /// | 3    | rewritten| Ask rule, or allow rules short of every command (also with no rules) — hook rewrites, host prompts. |
 ///
@@ -86,9 +86,15 @@ pub(crate) fn track_tee_read(cmd: &str) {
 /// as exit 3, so the host can keep prompting for the command the user asked
 /// about. `rtk rewrite` never wraps a fish script, so no wrap passes through
 /// here at all. [`decision::ApprovalOwner::apply`] cannot transform a
-/// [`HookDecision::Deny`]: an explicit deny still reaches this function as
-/// `Deny` and still renders as exit 2, for every delegate, named or not.
+/// [`HookDecision::Deny`]: an explicit deny still renders as exit 2 for every
+/// delegate when rewriting is enabled.
 pub fn run(cmd: &str) -> anyhow::Result<()> {
+    // Let the host handle the original command without consulting RTK's
+    // settings or registry. The in-command prefix is handled per segment.
+    if user_env::var("RTK_DISABLED").as_deref() == Some("1") {
+        std::process::exit(1);
+    }
+
     // `rtk rewrite` has one rule source for every delegate that shells out to
     // it -- hermes, omp, opencode, openclaw, pi -- and that is `~/.claude`'s
     // rules. The in-process `rtk hook <agent>` path is host-parameterized
