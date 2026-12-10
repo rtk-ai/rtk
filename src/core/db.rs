@@ -478,6 +478,16 @@ pub(crate) fn open_existing_and_migrate<V: Version>(
     claim(conn, identity, path, schema, mode, flags).map(Some)
 }
 
+/// Read an existing store for a report without creating it, repairing permissions or migrating it.
+pub(crate) fn open_read_only<V>(path: &Path, schema: &Schema<V>) -> Result<Option<Connection>> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Some((conn, (tag, stamp))) = open_existing_and_read(path, flags, schema.label())? else {
+        return Ok(None);
+    };
+    check_owner(&conn, schema, tag, stamp)?;
+    Ok(Some(conn))
+}
+
 /// Opens the file if it is there and reads its tag and stamp.
 fn open_existing_and_read(
     path: &Path,
@@ -800,14 +810,18 @@ pub(crate) fn column_exists(conn: &Connection, table: &str, column: &str) -> Res
 
 /// Whether `sqlite_master` holds an object of `kind` (`table`, `index`, …)
 /// named `name`.
-#[cfg(test)]
-pub(crate) fn schema_object_exists(conn: &Connection, kind: &str, name: &str) -> bool {
+pub(crate) fn has_schema_object(conn: &Connection, kind: &str, name: &str) -> Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)",
         [kind, name],
         |row| row.get(0),
     )
-    .expect("sqlite_master should be readable")
+    .context("Failed to inspect the database schema")
+}
+
+#[cfg(test)]
+pub(crate) fn schema_object_exists(conn: &Connection, kind: &str, name: &str) -> bool {
+    has_schema_object(conn, kind, name).expect("sqlite_master should be readable")
 }
 
 #[cfg(test)]
