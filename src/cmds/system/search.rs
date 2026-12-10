@@ -48,6 +48,19 @@ fn stdin_is_readable() -> bool {
     !std::io::stdin().is_terminal()
 }
 
+#[cfg(unix)]
+fn has_fifo_operand(paths: &[String]) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    paths
+        .iter()
+        .any(|path| std::fs::metadata(path).is_ok_and(|m| m.file_type().is_fifo()))
+}
+
+#[cfg(not(unix))]
+fn has_fifo_operand(_: &[String]) -> bool {
+    false
+}
+
 /// Every grep/rg value-taking flag claims even a literal `--` as its value, unlike git/cargo --
 /// verified against both engines for short and long, numeric- and file-typed flags alike.
 const VALUE: ValueSpec = ValueSpec::value().claiming_dash_dash();
@@ -710,17 +723,17 @@ fn run_streaming_search(
 ///
 /// One exception: a bare file list (`-l`/`-L`/`--files`, see [`is_bare_file_list`]) has its
 /// shared directory prefix folded into a header when captured. The streaming form reads
-/// stdin, where the only "file" is `(standard input)`, so it has nothing to fold.
+/// inputs that may stay open, so it emits each result without accumulating the list.
 fn passthrough<T: AsRef<str>>(
     timer: &tracking::TimedExecution,
     engine: Engine,
     args: &[T],
     real_cmd: &str,
-    stream_stdin: bool,
+    stream_input: bool,
     fold_file_list: bool,
 ) -> Result<i32> {
     let mut cmd = resolved_command(engine.bin());
-    if stream_stdin
+    if stream_input
         && !std::io::stdout().is_terminal()
         && (engine != Engine::Grep || grep_supports_flags(&["--line-buffered"]))
     {
@@ -731,7 +744,7 @@ fn passthrough<T: AsRef<str>>(
         cmd.child_arg(a.as_ref());
     }
 
-    if stream_stdin {
+    if stream_input {
         let exit_code =
             stream::run_streaming(&mut cmd, StdinMode::Inherit, FilterMode::Passthrough)
                 .context("search failed")?
@@ -894,14 +907,16 @@ pub fn run(
 
     let reads_piped_stdin =
         stdin_is_readable() && (paths.is_empty() || paths.iter().any(|path| path == "-"));
+    // A named pipe can keep producing indefinitely, just like piped stdin.
+    let stream_input = reads_piped_stdin || has_fifo_operand(&paths);
 
     // format/shape flags (-c/-l/-o/...): already-minimal native output, passthrough.
     if extra_args_has_format_flag {
         let fold = tokens_are_bare_file_list(engine, &tokens);
-        return passthrough(&timer, engine, args, &real_cmd, reads_piped_stdin, fold);
+        return passthrough(&timer, engine, args, &real_cmd, stream_input, fold);
     }
 
-    if reads_piped_stdin {
+    if stream_input {
         if engine == Engine::Grep
             && !grep_supports_flags(&[engine.parse_flags(), &["--line-buffered"]].concat())
         {
