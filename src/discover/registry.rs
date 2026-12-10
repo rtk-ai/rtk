@@ -82,10 +82,17 @@ static ENV_ASSIGN: LazyLock<Regex> =
 /// line it rewrote is still rewritten, and left alone for the names only [`ENV_ASSIGN`] knows.
 static UPPERCASE_ASSIGN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Z_][A-Z0-9_]*=").unwrap());
+/// Single POSIX shell argument word: double-quoted, single-quoted, backslash-escaped, or unquoted.
+const SHELL_WORD_PATTERN: &str = r#"(?:"(?:[^"\\]|\\.)*"|'[^']*'|\\.|[^\s"'\\])+"#;
+
 // Git global options that appear before the subcommand: -C <path>, -c <key=val>,
-// --git-dir <dir>, --work-tree <dir>, and flag-only options (#163)
+// --git-dir <dir>, --work-tree <dir>, and flag-only options (#163, #2896)
 static GIT_GLOBAL_OPT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|--no-pager|--no-optional-locks|--bare|--literal-pathspecs)\s+)+").unwrap()
+    let pattern = format!(
+        r"^(?:(?:-(?:C|c)\s+{w}|--(?:git-dir|work-tree)(?:=|\s+){w}|--no-pager|--no-optional-locks|--bare|--literal-pathspecs)\s+)+",
+        w = SHELL_WORD_PATTERN
+    );
+    Regex::new(&pattern).unwrap()
 });
 // Strip pnpm global options that precede the subcommand so `pnpm -r install`,
 // `pnpm --filter @app install`, `pnpm -w list` route to the same rules as their
@@ -441,7 +448,7 @@ fn strip_git_global_opts(cmd: &str) -> String {
     if !cmd.starts_with("git ") {
         return cmd.to_string();
     }
-    let after_git = &cmd[4..]; // skip "git "
+    let after_git = cmd[4..].trim_start(); // skip "git " and any extra leading whitespace
     let stripped = GIT_GLOBAL_OPT.replace(after_git, "");
     format!("git {}", stripped.trim())
 }
@@ -8844,9 +8851,73 @@ mod tests {
     #[test]
     fn test_strip_git_global_opts_helper() {
         assert_eq!(strip_git_global_opts("git -C /tmp status"), "git status");
+        assert_eq!(strip_git_global_opts("git  -C /tmp status"), "git status");
+        assert_eq!(
+            strip_git_global_opts(r#"git -C "/Users/Foo/Projects (Github)/repo" diff"#),
+            "git diff"
+        );
+        assert_eq!(
+            strip_git_global_opts("git -C '/Users/Foo/Projects (Github)/repo' status"),
+            "git status"
+        );
+        assert_eq!(
+            strip_git_global_opts(r"git -C /Users/Foo/Projects\ \(Github\)/repo log -5"),
+            "git log -5"
+        );
+        assert_eq!(
+            strip_git_global_opts(
+                r#"git --git-dir="/tmp/my repo/.git" --work-tree '/tmp/my repo' -c "user.name=Foo Bar" status"#
+            ),
+            "git status"
+        );
+        // Unclosed quote should not consume the subcommand
+        assert_eq!(
+            strip_git_global_opts(r#"git -C "/unclosed/path status"#),
+            r#"git -C "/unclosed/path status"#
+        );
         assert_eq!(strip_git_global_opts("git --no-pager log"), "git log");
         assert_eq!(strip_git_global_opts("git status"), "git status");
         assert_eq!(strip_git_global_opts("cargo test"), "cargo test");
+    }
+
+    #[test]
+    fn test_rewrite_git_dash_c_quoted_and_escaped_paths() {
+        for (cmd, expected) in [
+            (
+                r#"git -C "/Users/Foo/Projects (Github)/repo" diff"#,
+                Some(r#"rtk git -C "/Users/Foo/Projects (Github)/repo" diff"#),
+            ),
+            (
+                "git -C '/Users/Foo/Projects (Github)/repo' status",
+                Some("rtk git -C '/Users/Foo/Projects (Github)/repo' status"),
+            ),
+            (
+                r"git -C /Users/Foo/Projects\ \(Github\)/repo log -5",
+                Some(r"rtk git -C /Users/Foo/Projects\ \(Github\)/repo log -5"),
+            ),
+            (
+                r#"git --git-dir="/tmp/my repo/.git" --work-tree "/tmp/my repo" diff --stat"#,
+                Some(
+                    r#"rtk git --git-dir="/tmp/my repo/.git" --work-tree "/tmp/my repo" diff --stat"#,
+                ),
+            ),
+            (
+                r#"git -C "/Users/Foo/Projects (Github)/repo" ls-tree -r -z --name-only HEAD | head -5"#,
+                Some(
+                    r#"rtk git -C "/Users/Foo/Projects (Github)/repo" ls-tree -r -z --name-only HEAD | head -5"#,
+                ),
+            ),
+            (
+                r#"git -C "/Users/Foo/Projects (Github)/repo" ls-tree -r --name-only HEAD | head -5"#,
+                None,
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]).as_deref(),
+                expected,
+                "{cmd}"
+            );
+        }
     }
 
     #[test]
