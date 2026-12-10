@@ -701,7 +701,8 @@ fn resolve_atomic_target(path: &Path) -> PathBuf {
 /// Atomic write using tempfile + rename
 /// Prevents corruption on crash/interrupt
 /// Flushed to disk before the rename where the filesystem can sync; a sync that
-/// reports lost data fails the write.
+/// reports lost data fails the write. On Apple, a volume that rejects
+/// `F_FULLFSYNC` is flushed with `fsync` instead of skipping the flush.
 /// Follows symlinks so the link itself is preserved.
 /// An existing file keeps who can reach it (see [`FileAccess`]): on Unix, when
 /// RTK and its owner can read it, its rwx bits, group and ACL (Linux, macOS);
@@ -781,13 +782,65 @@ fn write_via_temp(target: &Path, content: &[u8], access: Option<&FileAccess>) ->
 }
 
 /// `sync_all`, failing only when the content did not reach the disk: some network
-/// filesystems report a failed write only when it is synced. Any other failure,
-/// such as a filesystem that cannot sync, is no error.
+/// filesystems report a failed write only when it is synced. On Apple, `sync_all`
+/// is `F_FULLFSYNC`, which SMB, NFS, exFAT and FUSE reject even when `fsync`
+/// works; that refusal is retried with `fsync` so a deferred full disk or I/O
+/// error still fails the write. Any other failure, such as a filesystem that
+/// cannot sync, is no error.
 fn sync_to_disk(file: &fs::File) -> std::io::Result<()> {
-    match file.sync_all() {
+    // `File::sync_all` is `fcntl(F_FULLFSYNC)` on Apple and does not fall back
+    // (Rust std, `target_vendor = "apple"`). Elsewhere it is already `fsync`
+    // or `FlushFileBuffers`, so an excused error means the filesystem cannot sync.
+    finish_sync(file.sync_all(), cfg!(target_vendor = "apple"), || {
+        fsync_fd(file)
+    })
+}
+
+/// Keep a lost write. When `fullfsync` is set, an excused `first` (the volume
+/// rejected `F_FULLFSYNC`) is retried with `fallback`; a lost write from that
+/// retry still fails, and any other result still proceeds.
+fn finish_sync(
+    first: std::io::Result<()>,
+    fullfsync: bool,
+    fallback: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match first {
         Err(error) if lost_write(&error) => Err(error),
+        Err(_) if fullfsync => match fallback() {
+            Err(error) if lost_write(&error) => Err(error),
+            _ => Ok(()),
+        },
         _ => Ok(()),
     }
+}
+
+/// Ordinary `fsync`, not `F_FULLFSYNC`. On Apple, `File::sync_all` and
+/// `File::sync_data` are both `F_FULLFSYNC`, so the fallback calls libc.
+#[cfg(unix)]
+fn fsync_fd(file: &fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    loop {
+        // SAFETY: `fd` is the open temp file. `fsync` flushes it and does not
+        // close or reuse the descriptor. A signal interrupt is retried, as
+        // `File::sync_all` does.
+        #[allow(unsafe_code)]
+        // nosemgrep: unsafe-block
+        let rc = unsafe { libc::fsync(fd) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn fsync_fd(_file: &fs::File) -> std::io::Result<()> {
+    // The only `F_FULLFSYNC` targets are Apple, which are Unix.
+    Ok(())
 }
 
 fn lost_write(error: &std::io::Error) -> bool {
@@ -4771,5 +4824,117 @@ level = "high"
         for code in excused {
             assert!(!lost_write(&Error::from_raw_os_error(code)), "{code}");
         }
+    }
+
+    #[test]
+    fn test_an_excused_fullfsync_keeps_a_lost_fsync() {
+        use std::io::{Error, ErrorKind};
+
+        let excused = || Error::from(ErrorKind::Unsupported);
+        let lost = || Error::from(ErrorKind::StorageFull);
+
+        // Apple: F_FULLFSYNC refused, fsync reports a lost write. Do not rename.
+        let err = finish_sync(Err(excused()), true, || Err(lost())).unwrap_err();
+        assert!(lost_write(&err));
+
+        // Apple: fsync itself is excused. The filesystem cannot sync; rename.
+        assert!(finish_sync(Err(excused()), true, || Err(excused())).is_ok());
+
+        // Apple: fsync succeeds. Rename.
+        assert!(finish_sync(Err(excused()), true, || Ok(())).is_ok());
+
+        // A lost sync_all is not papered over by a successful fsync.
+        let mut fallback_calls = 0;
+        let err = finish_sync(Err(lost()), true, || {
+            fallback_calls += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(lost_write(&err));
+        assert_eq!(fallback_calls, 0);
+
+        // Not a F_FULLFSYNC target: an excused sync_all stays success and does
+        // not call fsync, even when that fsync would have reported a lost write.
+        let mut fallback_calls = 0;
+        assert!(
+            finish_sync(Err(excused()), false, || {
+                fallback_calls += 1;
+                Err(lost())
+            })
+            .is_ok()
+        );
+        assert_eq!(fallback_calls, 0);
+
+        // Not a F_FULLFSYNC target: a lost sync_all still fails without
+        // calling fsync.
+        let mut fallback_calls = 0;
+        let err = finish_sync(Err(lost()), false, || {
+            fallback_calls += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(lost_write(&err));
+        assert_eq!(fallback_calls, 0);
+
+        // A successful sync_all does not consult fsync.
+        let mut fallback_calls = 0;
+        assert!(
+            finish_sync(Ok(()), true, || {
+                fallback_calls += 1;
+                Err(lost())
+            })
+            .is_ok()
+        );
+        assert_eq!(fallback_calls, 0);
+
+        // Errno values F_FULLFSYNC returns when the volume has no full sync.
+        #[cfg(unix)]
+        for code in [
+            libc::ENOTSUP,
+            libc::EOPNOTSUPP,
+            libc::ENOTTY,
+            libc::ENOSYS,
+            libc::EINVAL,
+        ] {
+            let err =
+                finish_sync(Err(Error::from_raw_os_error(code)), true, || Err(lost())).unwrap_err();
+            assert!(lost_write(&err), "{code}");
+        }
+        // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER.
+        #[cfg(windows)]
+        for code in [1, 50, 87] {
+            let err =
+                finish_sync(Err(Error::from_raw_os_error(code)), true, || Err(lost())).unwrap_err();
+            assert!(lost_write(&err), "{code}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_fsync_fd_flushes_an_open_file() {
+        use std::io::Write;
+
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("pending.json");
+        let mut file = fs::File::create(&path).expect("create file");
+        file.write_all(b"{\"a\":1}").expect("write");
+        fsync_fd(&file).expect("fsync");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_fsync_fd_reports_error_on_pipe() {
+        use std::os::fd::OwnedFd;
+
+        let (reader, _writer) = std::io::pipe().expect("create pipe");
+        let file = fs::File::from(OwnedFd::from(reader));
+        let err = fsync_fd(&file).unwrap_err();
+        assert!(
+            matches!(
+                err.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOTSUP | libc::EROFS)
+            ),
+            "unexpected fsync error on pipe: {err:?}"
+        );
     }
 }
