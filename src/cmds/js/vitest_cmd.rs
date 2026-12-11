@@ -219,17 +219,27 @@ fn extract_failures_regex(output: &str) -> Vec<TestFailure> {
 }
 
 pub fn run_vitest(args: &[String], verbose: u8) -> Result<i32> {
-    let report_file = tempfile::Builder::new()
-        .prefix("rtk_vitest_")
-        .suffix(".json")
-        .tempfile()
-        .map(tempfile::NamedTempFile::into_temp_path)
-        .ok();
+    let report_file = if asks_vitest_for_usage(args) {
+        None
+    } else {
+        tempfile::Builder::new()
+            .prefix("rtk_vitest_")
+            .suffix(".json")
+            .tempfile()
+            .map(tempfile::NamedTempFile::into_temp_path)
+            .ok()
+    };
     run_framework_test(
         vitest_invocation(args, report_file.as_deref()),
         report_file.as_deref(),
         verbose,
     )
+}
+
+fn asks_vitest_for_usage(args: &[String]) -> bool {
+    let mut cmd = package_manager_exec("vitest");
+    cmd.args(vitest_invocation(args, None).args);
+    crate::core::runner::requests_help(&cmd)
 }
 
 pub fn run_jest(args: &[String], verbose: u8) -> Result<i32> {
@@ -769,6 +779,16 @@ Scope: all 6 workspace projects
                 "--outputFile.junit=junit.xml",
             ])
         );
+    }
+
+    #[test]
+    fn test_usage_request_gets_no_report_file() {
+        for form in [&["--help"][..], &["--version"], &["-h"], &["run", "--help"]] {
+            assert!(asks_vitest_for_usage(&args(form)), "{form:?}");
+        }
+        for form in [&[][..], &["run"], &["-t", "help"], &["tests/help.test.ts"]] {
+            assert!(!asks_vitest_for_usage(&args(form)), "{form:?}");
+        }
     }
 
     #[test]
