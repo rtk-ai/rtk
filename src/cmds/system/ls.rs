@@ -8,9 +8,9 @@ use crate::core::args_utils;
 use crate::core::guard::never_worse;
 use crate::core::runner::{self, RunOptions};
 use crate::core::shell::display_args;
-use crate::core::tracking::estimate_tokens;
+use crate::core::tracking::{TimedExecution, estimate_tokens};
 use crate::core::truncate::CAP_INVENTORY;
-use crate::core::utils::{ChildArgExt, resolved_command};
+use crate::core::utils::{ChildArgExt, resolved_command, tool_exists};
 use anyhow::Result;
 use regex::Regex;
 use std::process::Stdio;
@@ -309,6 +309,26 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
         child_args,
     } = plan(args);
 
+    // On Windows (and any host lacking the Unix `ls` binary) fall back to a
+    // native Rust listing so `rtk ls` works without coreutils installed.
+    if !tool_exists("ls") {
+        let mut paths = Vec::new();
+        let mut operands_only = false;
+        for arg in args {
+            if !operands_only && arg == "--" {
+                operands_only = true;
+            } else if operands_only || !arg.starts_with('-') || arg == "-" {
+                paths.push(arg.as_str());
+            } else if !(matches!(arg.as_str(), "--all" | "--almost-all" | "--human-readable")
+                || (!arg.starts_with("--") && arg[1..].chars().all(|c| "aAlh".contains(c))))
+            {
+                eprintln!("ls: unsupported native option: {arg}");
+                return Ok(2);
+            }
+        }
+        return run_native(&paths, show_all, show_long, verbose);
+    }
+
     let mut cmd = resolved_command("ls");
     cmd.env("LC_ALL", "C");
     cmd.child_args(&child_args);
@@ -394,6 +414,188 @@ fn render(raw: &str, native: Option<&str>, show_all: bool, show_long: bool, verb
         Some(native) => never_worse(native, &out).to_string(),
         None => out,
     }
+}
+
+/// Native `ls` implementation used when the Unix binary is unavailable
+/// (e.g. on stock Windows). Synthesizes `ls -la`-style lines from the
+/// filesystem and reuses [`compact_ls`] so output matches the spawn path.
+///
+/// Note: POSIX permission bits don't exist on Windows, so synthetic perms
+/// (`drwxr-xr-x` for dirs, `-rw-r--r--` for files) are emitted; the `-l`
+/// octal column is therefore approximate on Windows.
+fn run_native(paths: &[&str], show_all: bool, show_long: bool, verbose: u8) -> Result<i32> {
+    let timer = TimedExecution::start();
+    let targets: Vec<&str> = if paths.is_empty() {
+        vec!["."]
+    } else {
+        paths.to_vec()
+    };
+
+    let mut files = Vec::new();
+    let mut directories = Vec::new();
+    let mut exit_code = 0;
+    for target in &targets {
+        let listing = (|| -> Result<()> {
+            let path = std::path::Path::new(target);
+            let meta = path.symlink_metadata()?;
+            if !meta.is_dir() {
+                files.push((*target, native_line(target, path, &meta)?));
+                return Ok(());
+            }
+            let mut entries = Vec::new();
+            for entry in path.read_dir()? {
+                let entry = entry?;
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("non-UTF-8 filename"))?;
+                if !show_all && is_hidden_entry(&entry, &name) {
+                    continue;
+                }
+                let line = native_line(&name, &entry.path(), &entry.path().symlink_metadata()?)?;
+                entries.push((name, line));
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            directories.push((
+                *target,
+                entries
+                    .into_iter()
+                    .map(|(_, line)| line)
+                    .collect::<String>(),
+            ));
+            Ok(())
+        })();
+        if let Err(e) = listing {
+            eprintln!("ls: {target}: {e}");
+            exit_code = 2;
+        }
+    }
+
+    files.sort_by_key(|(name, _)| *name);
+    directories.sort_by_key(|(name, _)| *name);
+    let mut blocks = Vec::new();
+    if !files.is_empty() {
+        blocks.push((
+            None,
+            files.into_iter().map(|(_, line)| line).collect::<String>(),
+        ));
+    }
+    for (name, lines) in directories {
+        blocks.push(((targets.len() > 1).then_some(name), lines));
+    }
+    let mut filtered = String::new();
+    let mut raw = String::new();
+    let mut truncated = Vec::new();
+    let mut hidden = Vec::new();
+    for (header, block) in blocks {
+        if let Some(name) = header {
+            if !filtered.is_empty() {
+                filtered.push('\n');
+            }
+            filtered.push_str(name);
+            filtered.push_str(":\n");
+        }
+        let (output, _, omitted, noise) = compact_ls(&block, show_all, show_long);
+        // A short listing may already cost fewer tokens than adding sizes.
+        // Match the external path's guard for single-target listings.
+        if targets.len() == 1 && !show_long && omitted.is_empty() && noise.is_empty() {
+            let names: String = block
+                .lines()
+                .filter_map(parse_ls_line)
+                .map(|(_, _, _, name)| format!("{name}\n"))
+                .collect();
+            filtered.push_str(never_worse(&names, &output));
+        } else {
+            filtered.push_str(&output);
+        }
+        truncated.extend(omitted);
+        hidden.extend(noise);
+        raw.push_str(&block);
+    }
+    if let Some(hint) = hidden_hint(&truncated, &hidden) {
+        filtered.push_str(&hint);
+        filtered.push('\n');
+    }
+
+    if verbose > 0 {
+        eprintln!("ls (native): {} target(s)", targets.len());
+    }
+
+    print!("{filtered}");
+    timer.track(
+        &format!("ls {}", display_args(&targets)),
+        "rtk ls",
+        &raw,
+        &filtered,
+    );
+    Ok(exit_code)
+}
+
+/// Whether the native listing (ls and tree) hides `entry` without `-a`.
+///
+/// On Windows the native path stands in for `Get-ChildItem` (PowerShell's `ls`
+/// and `dir` are aliases of it), which hides entries by the Hidden/System
+/// attributes, not by a leading dot: `.gitignore` is listed, while `.git`
+/// (which git marks Hidden) is not. Elsewhere it is POSIX `ls`.
+#[cfg(windows)]
+pub(crate) fn is_hidden_entry(entry: &std::fs::DirEntry, _name: &str) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+    entry
+        .metadata()
+        .is_ok_and(|m| m.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_hidden_entry(_entry: &std::fs::DirEntry, name: &str) -> bool {
+    name.starts_with('.')
+}
+
+fn native_line(name: &str, path: &std::path::Path, meta: &std::fs::Metadata) -> Result<String> {
+    anyhow::ensure!(
+        !name.contains(['\n', '\r']),
+        "unsupported newline in filename"
+    );
+    let name = if meta.is_symlink() {
+        format!("{name} -> {}", std::fs::read_link(path)?.display())
+    } else {
+        name.to_owned()
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        let mut perms = String::from(if meta.is_dir() {
+            "d"
+        } else if meta.is_symlink() {
+            "l"
+        } else {
+            "-"
+        });
+        for (i, c) in "rwxrwxrwx".chars().enumerate() {
+            perms.push(if mode & (1 << (8 - i)) != 0 { c } else { '-' });
+        }
+        Ok(format!(
+            "{perms} 1 user group {} Jan  1 00:00 {name}\n",
+            meta.len()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(format!(
+            "{}\n",
+            synth_ls_line(&name, meta.is_dir(), meta.len())
+        ))
+    }
+}
+
+#[cfg(any(not(unix), test))]
+/// Build a synthetic `ls -la` line that [`parse_ls_line`] can parse.
+/// The date is a fixed valid anchor (not shown in compact output).
+fn synth_ls_line(name: &str, is_dir: bool, size: u64) -> String {
+    let perms = if is_dir { "drwxr-xr-x" } else { "-rw-r--r--" };
+    format!("{perms} 1 user group {size} Jan  1 00:00 {name}")
 }
 
 /// Build the recovery hint for entries dropped from the listing —
@@ -718,6 +920,71 @@ mod tests {
             table.push(short);
             assert_takes_value_table(grammar, &table);
         }
+    }
+
+    #[test]
+    fn native_listing_hides_by_the_platform_rule() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in [".gitignore", "plain.txt", "hid.txt"] {
+            std::fs::write(dir.path().join(name), "x").expect("write fixture");
+        }
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("attrib")
+                .arg("+h")
+                .arg(dir.path().join("hid.txt"))
+                .status()
+                .expect("run attrib");
+            assert!(status.success());
+        }
+        let mut hidden: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                is_hidden_entry(&e, &name).then_some(name)
+            })
+            .collect();
+        hidden.sort();
+        // Windows follows Get-ChildItem (Hidden attribute), elsewhere POSIX ls (leading dot).
+        #[cfg(windows)]
+        assert_eq!(hidden, vec!["hid.txt"]);
+        #[cfg(not(windows))]
+        assert_eq!(hidden, vec![".gitignore"]);
+    }
+
+    #[test]
+    fn test_synth_ls_line_parses() {
+        // A synthetic native line must be parseable by parse_ls_line.
+        let line = synth_ls_line("constants.rs", false, 542);
+        let parsed = parse_ls_line(&line).expect("synth line should parse");
+        let (file_type, _perms, size, name) = parsed;
+        assert_eq!(file_type, '-');
+        assert_eq!(size, 542);
+        assert_eq!(name, "constants.rs");
+    }
+
+    #[test]
+    fn test_synth_ls_line_dir() {
+        let line = synth_ls_line("src", true, 0);
+        let (file_type, _perms, _size, name) = parse_ls_line(&line).expect("dir line parses");
+        assert_eq!(file_type, 'd');
+        assert_eq!(name, "src");
+    }
+
+    #[test]
+    fn test_native_raw_round_trips_through_compact_ls() {
+        // Simulate native run_native output and verify compact_ls compresses it.
+        let mut raw = String::new();
+        raw.push_str(&synth_ls_line("src", true, 0));
+        raw.push('\n');
+        raw.push_str(&synth_ls_line("Cargo.toml", false, 1234));
+        raw.push('\n');
+        let (entries, parsed, _, _) = compact_ls(&raw, false, true);
+        assert_eq!(parsed, 2);
+        assert!(entries.contains("src/"));
+        assert!(entries.contains("Cargo.toml"));
+        assert!(entries.contains("1.2K"));
     }
 
     #[test]
