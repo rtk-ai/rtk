@@ -35,6 +35,10 @@ struct VitestJsonOutput {
 #[derive(Debug, Deserialize)]
 struct VitestTestFile {
     name: String,
+    #[serde(default)]
+    status: serde_json::Value,
+    #[serde(default)]
+    message: serde_json::Value,
     #[serde(rename = "assertionResults")]
     assertion_results: Vec<VitestTest>,
 }
@@ -101,6 +105,7 @@ fn extract_failures_from_json(json: &VitestJsonOutput) -> Vec<TestFailure> {
     let mut failures = Vec::new();
 
     for file in &json.test_results {
+        let reported = failures.len();
         for test in &file.assertion_results {
             if test.status == "failed" {
                 let error_message = test.failure_messages.join("\n");
@@ -111,6 +116,18 @@ fn extract_failures_from_json(json: &VitestJsonOutput) -> Vec<TestFailure> {
                     stack_trace: None,
                 });
             }
+        }
+        let file_error = file.message.as_str().filter(|m| !m.trim().is_empty());
+        if let Some(message) = file_error
+            && failures.len() == reported
+            && file.status.as_str() == Some("failed")
+        {
+            failures.push(TestFailure {
+                test_name: file.name.clone(),
+                file_path: file.name.clone(),
+                error_message: message.to_string(),
+                stack_trace: None,
+            });
         }
     }
 
@@ -817,6 +834,39 @@ Scope: all 6 workspace projects
             filtered.text.contains("expected 3 to be 4"),
             "{}",
             filtered.text
+        );
+    }
+
+    #[test]
+    fn test_vitest_file_that_fails_to_load_shows_its_error() {
+        let report = r#"{"numTotalTestSuites": 1, "numFailedTestSuites": 1, "numTotalTests": 0, "numPassedTests": 0, "numFailedTests": 0, "numPendingTests": 0, "success": false, "testResults": [{"assertionResults": [], "status": "failed", "message": "Cannot find module '../src/does-not-exist.js' imported from /repo/tests/a.test.js", "name": "/repo/tests/a.test.js"}]}"#;
+
+        let filtered = format_test_output("vitest", Some(report), "", report, false, 0);
+
+        assert_eq!(
+            filtered.text,
+            "PASS (0) FAIL (0)\n\n1. /repo/tests/a.test.js\n   Cannot find module '../src/does-not-exist.js' imported from /repo/tests/a.test.js"
+        );
+    }
+
+    #[test]
+    fn test_report_with_unexpected_file_fields_still_parses() {
+        let report = r#"{"numTotalTests": 1, "numPassedTests": 1, "numFailedTests": 0, "numPendingTests": 0, "testResults": [{"name": "math.test.js", "status": 1, "message": null, "assertionResults": []}, {"name": "sum.test.js", "status": "failed", "message": {"text": "boom"}, "assertionResults": []}]}"#;
+
+        let filtered = format_test_output("vitest", Some(report), "", report, false, 0);
+
+        assert_eq!(filtered.text, "PASS (1) FAIL (0)");
+    }
+
+    #[test]
+    fn test_file_message_is_not_repeated_when_its_tests_report_the_failure() {
+        let report = r#"{"numTotalTests": 1, "numPassedTests": 0, "numFailedTests": 1, "numPendingTests": 0, "testResults": [{"name": "math.test.js", "status": "failed", "message": "math adds\n\nexpected 3 to be 4", "assertionResults": [{"fullName": "math adds", "status": "failed", "failureMessages": ["expected 3 to be 4"]}]}]}"#;
+
+        let filtered = format_test_output("jest", None, report, report, false, 0);
+
+        assert_eq!(
+            filtered.text,
+            "PASS (0) FAIL (1)\n\n1. math adds\n   expected 3 to be 4"
         );
     }
 
