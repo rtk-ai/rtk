@@ -191,6 +191,11 @@ pub fn classify_command(cmd: &str) -> Classification {
         }
     }
 
+    // A line that only sets variables runs nothing whose output the agent reads (#5473).
+    if is_assignment_statement(trimmed) {
+        return Classification::Ignored;
+    }
+
     // Strip env prefixes (env VAR=val, VAR=val); sudo is left untouched (#146)
     let cmd_clean = split_env_prefix(trimmed).1;
     if cmd_clean.is_empty() {
@@ -720,6 +725,66 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
         return ("", trimmed);
     }
     (&trimmed[..pos], trimmed[pos..].trim())
+}
+
+/// Whether `cmd` only assigns variables: every word is `NAME=value`, or it is one assignment
+/// of a command substitution or an array (`c=$(git log -1)`, `a=(x y)`), whose words the env
+/// scan cannot read. [`split_env_prefix`] hands such a line back whole as the command, and its
+/// value would otherwise be read as a program name: `d="/a/b/coop"` as `coop"`.
+fn is_assignment_statement(cmd: &str) -> bool {
+    if !ENV_ASSIGN.is_match(cmd) {
+        return false;
+    }
+    // A word whose end the scan could only guess is still whole when the line has no blank left.
+    env_words(cmd)
+        .all(|word| (word.known || word.next == cmd.len()) && ENV_ASSIGN.is_match(word.text))
+        || is_substitution_assignment(cmd)
+}
+
+/// `NAME=$(…)`, ``NAME=`…` `` or `NAME=(…)` with nothing after the closing token.
+fn is_substitution_assignment(cmd: &str) -> bool {
+    let tokens = tokenize(cmd);
+    let Some((name, value)) = tokens.split_first() else {
+        return false;
+    };
+    if name.kind != TokenKind::Arg
+        || !name.value.ends_with('=')
+        || !ENV_ASSIGN.is_match(&name.value)
+    {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut in_backtick = false;
+    for (i, token) in value.iter().enumerate() {
+        if token.kind != TokenKind::Shellism {
+            if i == 0 {
+                return false;
+            }
+            continue;
+        }
+        match token.value.as_str() {
+            "(" => depth += 1,
+            ")" => {
+                let Some(open) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = open;
+                if depth == 0 && !in_backtick {
+                    return i == value.len() - 1;
+                }
+            }
+            "`" => {
+                in_backtick = !in_backtick;
+                if depth == 0 && !in_backtick {
+                    return i == value.len() - 1;
+                }
+            }
+            "$" if i == 0 => {}
+            _ if i == 0 => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The command behind the first word of `cmd`, when that word is `env` or an
@@ -3500,6 +3565,64 @@ mod tests {
             classify_command("echo hello world"),
             Classification::Ignored
         );
+    }
+
+    #[test]
+    fn test_classify_assignment_statement_ignored() {
+        // A line that only sets variables runs nothing the agent reads (#5473).
+        for cmd in [
+            r#"d="$LOCALAPPDATA/SixM/builds/stable/coop""#,
+            r#"f="/c/Users/me/.claude/projects/x/tool-results/bw48vnpd3.txt""#,
+            "P=/tmp/build/jq",
+            "L=/bin/ls",
+            "x=${HOME}/bin",
+            "A=1 B='two words'",
+            r#"c=$(git -C "$d" log -1 --format='%h %cd')"#,
+            r#"c="$(git log -1)""#,
+            "c=`git rev-parse HEAD`",
+            "a=(git diff --stat)",
+        ] {
+            assert_eq!(classify_command(cmd), Classification::Ignored, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn test_classify_assignment_before_command_still_classified() {
+        for cmd in ["X=1 git status", r#"c="$(git log -1)" git status"#] {
+            assert!(
+                matches!(
+                    classify_command(cmd),
+                    Classification::Supported {
+                        rtk_equivalent: "rtk git",
+                        ..
+                    }
+                ),
+                "{cmd}"
+            );
+        }
+        assert_ne!(classify_command("env"), Classification::Ignored);
+    }
+
+    #[test]
+    fn test_rewrite_leaves_assignment_statement_alone() {
+        assert_eq!(rewrite_command_no_prefixes("P=/a/jq-x", &[]), None);
+        assert_eq!(
+            rewrite_command_no_prefixes("P=/a/jq-x; ls $P", &[]),
+            Some("P=/a/jq-x; rtk ls $P".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("A=1 && git status", &[]),
+            Some("A=1 && rtk git status".into())
+        );
+    }
+
+    #[test]
+    fn test_classify_test_brackets_ignored() {
+        assert_eq!(
+            classify_command("[ -d SixM-equipe/.git ]"),
+            Classification::Ignored
+        );
+        assert_eq!(classify_command("[[ -n \"$x\" ]]"), Classification::Ignored);
     }
 
     #[test]
