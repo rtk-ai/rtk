@@ -1458,6 +1458,7 @@ retention_days = 30         # Entry retention
 [telemetry]
 enabled = false             # Anonymous telemetry (1 ping/day, requires consent)
 # consent_given = true      # Set automatically by `rtk init` or `rtk telemetry enable`
+# consent_version = 2       # Which consent question was answered; an older one is asked again by `rtk init`
 # consent_date = "..."      # Consent date (RFC 3339)
 
 [hooks]
@@ -1526,7 +1527,7 @@ field for manual editing is `[retriever] mode`.
 
 RTK can send one anonymous ping per day (23-hour interval) for usage statistics. Telemetry is opt-in and **disabled by default**; it requires explicit consent (GDPR Art. 6, 7). `rtk init` asks for consent with a `[y/N]` prompt.
 
-**Data sent:** device hash (SHA-256 of a random salt), version, OS, architecture, command count over 24h, top commands, bash output reduction percentage, recall counters per filter family (elisions/retrievals -- names taken from a closed allowlist, never a hash, path, argument or content).
+**Data sent:** device hash (SHA-256 of a random salt), version, OS, architecture, and aggregate counts: commands and estimated tokens saved, per-tool usage, recall counters per filter family, hook decisions, engine and pipeline savings, and LLM proxy usage per provider and model family. Every name comes from a closed list built into RTK, never a hash, path, argument or content. The full list of fields is in [docs/TELEMETRY.md](../TELEMETRY.md).
 
 **Data controller:** `RTK AI Labs`, contact@rtk-ai.app
 
