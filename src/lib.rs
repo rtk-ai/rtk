@@ -1,5 +1,6 @@
 mod analytics;
 mod cmds;
+mod completions;
 mod core;
 mod discover;
 #[cfg(feature = "example-plugins")]
@@ -887,6 +888,13 @@ enum Commands {
         /// Fail if any filter has no inline tests (CI mode)
         #[arg(long)]
         require_all: bool,
+    },
+
+    /// Generate shell completion scripts (bash, zsh, fish, elvish, powershell)
+    Completions {
+        /// Shell to generate completions for
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
     },
 
     /// Ruff linter/formatter with compact output
@@ -4034,6 +4042,11 @@ fn run_cli() -> Result<i32> {
                 hooks::integrity::run_verify(cli.verbose)?;
                 hooks::verify_cmd::run(None, require_all)?;
             }
+            0
+        }
+
+        Commands::Completions { shell } => {
+            completions::generate(shell)?;
             0
         }
     };
