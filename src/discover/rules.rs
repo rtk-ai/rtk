@@ -1163,6 +1163,8 @@ pub const IGNORED_PREFIXES: &[&str] = &[
     "which ",
     "type ",
     "test ",
+    "[ ",
+    "[[ ",
     "true",
     "false",
     "sleep ",
