@@ -47,12 +47,17 @@ impl FilterResult {
 
 /// Run an AWS CLI command with token-optimized output
 pub fn run(subcommand: &str, args: &[String], verbose: u8) -> Result<i32> {
-    // Build the full sub-path: e.g. "sts" + ["get-caller-identity"] -> "sts get-caller-identity"
-    let full_sub = display_args(
-        &std::iter::once(subcommand)
-            .chain(args.iter().map(String::as_str))
-            .collect::<Vec<_>>(),
-    );
+    let argv = std::iter::once(subcommand).chain(args.iter().map(String::as_str));
+    // Let AWS render an explicit EKS projection in the caller's chosen format.
+    if subcommand == "eks"
+        && args
+            .iter()
+            .any(|arg| arg == "--query" || arg.starts_with("--query="))
+    {
+        let argv = argv.map(std::ffi::OsString::from).collect::<Vec<_>>();
+        return crate::core::runner::run_passthrough("aws", &argv, verbose);
+    }
+    let full_sub = display_args(&argv.collect::<Vec<_>>());
 
     // Route to specialized handlers
     match subcommand {
@@ -1311,12 +1316,12 @@ fn filter_s3_objects(json_str: &str) -> Option<FilterResult> {
 
 fn filter_eks_cluster(json_str: &str) -> Option<FilterResult> {
     let v: Value = serde_json::from_str(json_str).ok()?;
-    let cluster = &v["cluster"];
+    let cluster = v.get("cluster")?.as_object()?;
 
-    let name = cluster["name"].as_str().unwrap_or("?");
-    let status = cluster["status"].as_str().unwrap_or("?");
-    let version = cluster["version"].as_str().unwrap_or("?");
-    let endpoint = cluster["endpoint"].as_str().unwrap_or("?");
+    let name = cluster.get("name")?.as_str()?;
+    let status = cluster.get("status")?.as_str()?;
+    let version = cluster.get("version")?.as_str()?;
+    let endpoint = cluster.get("endpoint")?.as_str()?;
     // certificateAuthority intentionally NOT read (base64 cert, 1000+ chars)
 
     let text = format!("{} {} k8s/{} {}", name, status, version, endpoint);
@@ -2361,6 +2366,16 @@ mod tests {
         // certificateAuthority should NOT appear
         assert!(!result.text.contains("LS0tLS1CRUdJTi"));
         assert!(!result.text.contains("VERY_LONG"));
+    }
+
+    #[test]
+    fn test_filter_eks_cluster_rejects_query_shaped_responses() {
+        for json in [r#""ACTIVE""#, r#"["ACTIVE"]"#, "null"] {
+            assert!(
+                filter_eks_cluster(json).is_none(),
+                "query-shaped response must pass through unchanged: {json}"
+            );
+        }
     }
 
     #[test]
