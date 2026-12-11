@@ -103,14 +103,18 @@ since the agent must type `rtk` itself. `rtk init` prints a note when it does th
 
 ## Recall system
 
-When a command fails — or a filter trims a long list — RTK persists the full output to an embedded database and prints a recall hint:
+When a command fails or a filter trims a long list, RTK saves output up to the configured cap in an embedded database and prints a recall hint.
 
 ```
 FAILED: 2/15 tests
-[full output: rtk recall 36365b69eda6c4f1]
+[full output: rtk recall c_7d16363b493245f9857c323349f42ba0]
 ```
 
-Your AI assistant runs `rtk recall <hash>` exactly as printed in the hint — that is the whole agent interface. For humans inspecting the store: `rtk recall <hash> --full | --from N | --lines N | --grep PAT` and `rtk recall --list`. Storage is byte-faithful (`BLOB` + lossless gzip); the stored input is the captured command text, as with the previous tee files.
+Run `rtk recall <reference>` exactly as printed in the hint. To inspect the saved output, use `--full`, `--from N`, `--lines N` or `--grep PAT`. Use `rtk recall --list` to see recent references. Storage is byte-faithful (`BLOB` and lossless gzip).
+
+Each new `c_...` reference identifies one capture and preserves its saved bytes, starting line, working directory, exit status and truncation metadata. RTK deduplicates identical retained payloads from the same command. Use the complete `c_...` reference. Existing hashes and their unique prefixes remain readable.
+
+References expire when their payload is evicted or their capture record falls outside the latest 1,000 records. Repeating a command creates a fresh reference even if it saves identical bytes. `--full` returns all bytes saved under the cap in effect at capture time.
 
 ### Choosing the recovery mode
 
@@ -118,7 +122,7 @@ The simplest way is the CLI — no file editing needed:
 
 ```bash
 rtk config recall           # show the active mode and its source
-rtk config recall sqlite    # hash-addressed sqlite store (default)
+rtk config recall sqlite    # capture-addressed sqlite store (default)
 rtk config recall tee       # legacy .log files in ~/.local/share/rtk/tee/
 rtk config recall disabled  # no recovery storage
 ```

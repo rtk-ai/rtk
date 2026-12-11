@@ -239,9 +239,9 @@ Consumers must call `timer.track()` on **all** code paths — success, failure, 
 
 Consumers that parse structured output (JSON, NDJSON, state machines) should call `tee::tee_and_hint()` to persist raw output for LLM recovery on failure. It must be called before `std::process::exit()`.
 
-For truncation recovery on **success** (e.g. a list capped at 20 items), use `tee::force_tee_hint()` (multi-line blocks) or `tee::force_tee_tail_hint(content, slug, offset)` (flat lists). All three persist the full output to the content-addressed recall store ([`retriever.rs`](retriever.rs)) and emit a runnable hint — `[full output: rtk recall <hash>]` or `[+N hidden: rtk recall <hash>]` — instead of burning tokens working around missing data.
+For truncation recovery on **success** (e.g. a list capped at 20 items), use `tee::force_tee_hint()` (multi-line blocks) or `tee::force_tee_tail_hint(content, slug, offset)` (flat lists). In SQLite mode these functions save output up to the storage cap and emit a runnable hint, either `[full output: rtk recall <reference>]` or `[+N hidden: rtk recall <reference>]`. The recall store ([`retriever.rs`](retriever.rs)) assigns each capture its own reference and deduplicates saved bytes within a command.
 
-The agent runs `rtk recall <hash>` to get back exactly what was elided. For `force_tee_tail_hint`, `offset` is the 1-based first hidden line (`header_lines + MAX_CAP + 1`); it is stored so the default recall returns only the hidden tail. Storage is byte-faithful (`BLOB` + lossless gzip); tune limits via the `[retriever]` config section.
+The agent runs `rtk recall <reference>` to retrieve saved output. For `force_tee_tail_hint`, `offset` is the 1-based first hidden line (`header_lines + MAX_CAP + 1`). Each capture records where to start within its saved payload so the default recall returns the retained hidden tail. Use the complete `c_...` reference or a legacy hash. Tune storage limits in the `[retriever]` config section.
 
 ### Truncation Caps (`truncate`)
 
