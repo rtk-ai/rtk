@@ -19,6 +19,7 @@ use cmds::js::{
     prisma_cmd, tsc_cmd, vitest_cmd,
 };
 use cmds::jvm::{gradlew_cmd, mvn_cmd};
+use cmds::nix::nix_cmd;
 use cmds::php::{
     ecs_cmd, paratest_cmd, pest_cmd, php_cmd, phpstan_cmd, phpt_cmd, phpunit_cmd, pint_cmd,
 };
@@ -28,7 +29,7 @@ use cmds::rust::{cargo_cmd, runner};
 use cmds::scala::sbt_cmd;
 use cmds::system::{
     ast_grep_cmd, ctest_cmd, deps, env_cmd, find_cmd, format_cmd, json_cmd, local_llm, log_cmd, ls,
-    nix_cmd, pipe_cmd, read, search, summary, tree, wc_cmd,
+    pipe_cmd, read, search, summary, tree, wc_cmd,
 };
 
 use anyhow::{Context, Result};
@@ -669,13 +670,6 @@ enum Commands {
         args: Vec<String>,
     },
 
-    /// Nix search with compact output. Every other nix command passes through.
-    Nix {
-        /// Arguments passed to nix
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-
     /// ESLint with grouped rule violations
     Lint {
         /// Linter arguments
@@ -1060,6 +1054,37 @@ enum Commands {
     #[command(name = "mvnd")]
     Mvnd {
         /// Maven goals and arguments (e.g., clean install, -DskipTests test, -X)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// Nix commands with compact output (build, develop, flake, shell, etc.)
+    Nix {
+        /// Nix arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// nix-build (legacy) with compact output
+    #[command(name = "nix-build")]
+    NixBuild {
+        /// nix-build arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// nix-shell (legacy) with compact output
+    #[command(name = "nix-shell")]
+    NixShell {
+        /// nix-shell arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// nix-env (legacy) with compact output
+    #[command(name = "nix-env")]
+    NixEnv {
+        /// nix-env arguments
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -3167,8 +3192,6 @@ fn run_cli() -> Result<i32> {
             }
         }
 
-        Commands::Nix { args } => nix_cmd::run(&args, cli.verbose)?,
-
         Commands::Wc { args } => wc_cmd::run(&args, cli.verbose)?,
 
         Commands::Gain(gain_args) => {
@@ -3661,6 +3684,14 @@ fn run_cli() -> Result<i32> {
         Commands::Mvn { args } => mvn_cmd::run(&args, cli.verbose)?,
 
         Commands::Mvnd { args } => mvn_cmd::run_daemon(&args, cli.verbose)?,
+
+        Commands::Nix { args } => nix_cmd::run(&args, cli.verbose)?,
+
+        Commands::NixBuild { args } => nix_cmd::run_legacy("nix-build", &args, cli.verbose)?,
+
+        Commands::NixShell { args } => nix_cmd::run_legacy("nix-shell", &args, cli.verbose)?,
+
+        Commands::NixEnv { args } => nix_cmd::run_legacy("nix-env", &args, cli.verbose)?,
 
         Commands::HookAudit { since } => {
             hooks::hook_audit_cmd::run(since, cli.verbose)?;
@@ -4775,6 +4806,10 @@ mod tests {
             "bun",
             "bunx",
             "deno",
+            "nix",
+            "nix-build",
+            "nix-shell",
+            "nix-env",
         ];
 
         let unclassified: Vec<String> = Cli::command()
