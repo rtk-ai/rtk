@@ -11,11 +11,11 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use super::lexer::{
-    CaseTracker, ParsedToken, PipeKind, QuoteScan, TokenKind, ansi_c_quote_defeats_lexer,
-    contains_unattestable_construct_in, glued_to_a_word, is_crlf_at, is_word_boundary_whitespace,
-    opens_function_definition, opens_substitution, redirect_has_file_target, resolve_word_text,
-    shell_split, split_for_classify, split_for_permissions, tokenize, tokenize_with_newlines,
-    words_and_spans,
+    CaseTracker, ParsedToken, PipeKind, QuoteScan, SubstitutionDepth, TokenKind,
+    ansi_c_quote_defeats_lexer, contains_unattestable_construct_in, glued_to_a_word, is_crlf_at,
+    is_word_boundary_whitespace, opens_function_definition, redirect_has_file_target,
+    resolve_word_text, shell_split, split_for_classify, split_for_permissions, tokenize,
+    tokenize_with_newlines, word_spans, words_and_spans,
 };
 use super::rules::{IGNORED_EXACT, IGNORED_PREFIXES, RULES, RtkRule};
 use super::shell_wrapper::parse_shell_wrapper;
@@ -71,16 +71,15 @@ static COMPILED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 });
 /// One assignment word, in bash's own sense: a name of letters, digits and `_`
 /// not starting with a digit, then `=` or `+=`, in any case. The value is
-/// whatever the rest of the word is, since the word's end has already been
-/// found — quotes included.
+/// whatever the rest of the word is, since [`word_spans`] has already decided
+/// where the word ends — quotes included.
 ///
 /// Anything else before the `=` makes the word a command: bash runs `1a=b`,
 /// `foo-bar=x` and `"foo"=x` rather than assigning them.
 static ENV_ASSIGN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*\+?=").unwrap());
-/// The assignment words the pattern this replaced recognised: uppercase names and `=`. A value
-/// the scan cannot read ([`WordEnd::Guess`]) is read as that pattern read it for these, so a
-/// line it rewrote is still rewritten, and left alone for the names only [`ENV_ASSIGN`] knows.
+/// The assignment names the pattern this reader used to recognize. An uncertain value is
+/// still read at its first blank for these, so a word cannot hide a later command.
 static UPPERCASE_ASSIGN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Z_][A-Z0-9_]*=").unwrap());
 // Git global options that appear before the subcommand: -C <path>, -c <key=val>,
@@ -654,17 +653,17 @@ fn strip_absolute_path(cmd: &str) -> String {
 /// Whether one of the words of an env prefix is the `RTK_DISABLED=` assignment, or its
 /// appending form `RTK_DISABLED+=`. By words, because the prefix can hold a whole quoted
 /// value: `MSG='use RTK_DISABLED=1'` assigns `MSG` and disables nothing.
-pub(crate) fn prefix_contains_rtk_disabled(prefix_part: &str) -> bool {
-    env_words(prefix_part).any(|word| is_rtk_disabled_word(word.text))
-}
-
-/// The variable whose assignment bypasses the rewrite (#345).
 const RTK_DISABLED_NAME: &str = "RTK_DISABLED";
 
-/// Whether a word is the `RTK_DISABLED=` assignment or its appending form `RTK_DISABLED+=`.
 pub(crate) fn is_rtk_disabled_word(word: &str) -> bool {
     word.strip_prefix(RTK_DISABLED_NAME)
         .is_some_and(|rest| rest.starts_with('=') || rest.starts_with("+="))
+}
+
+pub(crate) fn prefix_contains_rtk_disabled(prefix_part: &str) -> bool {
+    word_spans(prefix_part)
+        .iter()
+        .any(|&(from, to)| is_rtk_disabled_word(&prefix_part[from..to]))
 }
 
 /// Whether a token is allowed in an analytics env/sudo prefix before/after
@@ -772,19 +771,19 @@ pub fn cmd_has_rtk_disabled_prefix(cmd: &str) -> bool {
 /// rtk as root (#146).
 pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
     let trimmed = cmd.trim();
-    let mut pos = 0;
+    let mut end = 0;
     for word in env_words(trimmed) {
         if !word.is_assignment() {
             break;
         }
-        // Where the command starts, not where the last assignment ends, so that
-        // whoever puts the two back together need not know what separated them.
-        pos = word.next;
+        // Up to where the command starts, not where the last assignment ends, so that
+        // whoever puts the two together need not know what separated them.
+        end = word.next;
     }
-    if pos == trimmed.len() {
+    if end == trimmed.len() {
         return ("", trimmed);
     }
-    (&trimmed[..pos], trimmed[pos..].trim())
+    (&trimmed[..end], trimmed[end..].trim())
 }
 
 /// The command behind the first word of `cmd`, when that word is `env` or an
@@ -795,7 +794,6 @@ pub fn split_env_prefix(cmd: &str) -> (&str, &str) {
 /// nothing.
 fn split_env_word(cmd: &str) -> Option<&str> {
     let trimmed = cmd.trim();
-    // The gate takes a guess at its word as the word end, so that the command behind it is read.
     let first = env_words(trimmed).next()?;
     if !is_env_word(first.text) {
         return None;
@@ -803,9 +801,9 @@ fn split_env_word(cmd: &str) -> Option<&str> {
     Some(trimmed[first.next..].trim()).filter(|rest| !rest.is_empty())
 }
 
-/// Whether `word` is `env` or an assignment, by any name bash accepts. The gate passes a word
-/// whose end is a guess as well, to read the command behind it; [`EnvWord::is_assignment`]
-/// asks only for the names the replaced pattern knew in that case.
+/// Whether `word` is `env` or an assignment, by any name bash accepts. The gate
+/// passes a guessed word too, to read the command behind it; [`EnvWord::is_assignment`]
+/// restricts rewriting guesses to the names the replaced pattern knew.
 fn is_env_word(word: &str) -> bool {
     word == "env" || ENV_ASSIGN.is_match(word)
 }
@@ -824,9 +822,9 @@ impl EnvWord<'_> {
         if self.known {
             is_env_word(self.text)
         } else {
-            // The word's end is a guess, taken at the first blank as the pattern took it. A name
-            // that pattern did not know is not an assignment here either, so `a=(git diff)`
-            // stays a word and nothing in it is rewritten.
+            // The word's end is a guess, taken at the first blank as the old
+            // pattern read it. A lowercase assignment stays opaque rather than
+            // exposing a command inside its value.
             UPPERCASE_ASSIGN.is_match(self.text)
         }
     }
@@ -856,14 +854,11 @@ fn env_words(s: &str) -> impl Iterator<Item = EnvWord<'_>> {
 enum WordEnd {
     /// The first blank that is not inside quotes.
     Known(usize),
-    /// The scan met something it does not read (`(`, a backtick, `${`, `$[`, a quote with no
-    /// closing), where a blank belongs to the word and where it ends is not settled. The
-    /// position is the first blank, as a pattern for the value would end it.
+    /// The scan met syntax it does not read, so the end is guessed at the first blank.
     Guess(usize),
 }
 
 impl WordEnd {
-    /// The position, whether the scan was sure of it or not.
     fn end(self) -> usize {
         match self {
             Self::Known(end) | Self::Guess(end) => end,
@@ -871,14 +866,10 @@ impl WordEnd {
     }
 }
 
-/// Where the word starting at `start` ends. Arrays, substitutions and expansions hold blanks
-/// in ways reading them is the lexer's job, so a word with one in it is a [`WordEnd::Guess`],
-/// taken at the first blank as the pattern this replaced took it: a word that swallowed the
-/// rest of the line would hide a command from a deny rule. The rewrite reads a guess that way
-/// only for the names that pattern knew ([`UPPERCASE_ASSIGN`]); for a name this change adds,
-/// such as `a=(git diff --stat)`, it finds no assignment and leaves the line alone.
+/// Arrays, substitutions and expansions can hold blanks that this reader cannot
+/// attest. Read those at their first blank rather than letting them hide a command.
 fn word_end_from(s: &str, start: usize) -> WordEnd {
-    match scan_word(s.as_bytes(), start) {
+    match scan_word(s, start) {
         Some(end) => WordEnd::Known(end),
         None => WordEnd::Guess(
             s.as_bytes()[start..]
@@ -889,67 +880,41 @@ fn word_end_from(s: &str, start: usize) -> WordEnd {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Quote {
-    Double,
-    Single,
-    /// `$'…'`: a backslash escapes in it, as it does in double quotes.
-    Ansi,
-}
-
-/// The first blank that is not inside quotes, or `None` when the scan meets something it does
-/// not read.
-///
-/// A quoted value is one word however many blanks it contains, which is the whole difficulty —
-/// `D='# shellcheck disable=SC2034'` is an assignment, and the `shellcheck` within it is not a
-/// command anybody ran. A backslash escapes inside double quotes and is literal inside single
-/// ones, so `FOO="he said \"hi\""` is one word and `FOO='it\'` ends at the quote.
-fn scan_word(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start;
-    let mut quote: Option<Quote> = None;
-    // Whether the byte before is a `$` that is neither escaped nor half of `$$`.
+/// The first blank outside quotes, or `None` when the scan meets syntax whose
+/// word boundary this reader cannot settle. Quote state comes from [`QuoteScan`].
+fn scan_word(s: &str, start: usize) -> Option<usize> {
+    let text = &s[start..];
+    let bytes = text.as_bytes();
+    let mut scan = QuoteScan::new(text);
     let mut dollar = false;
-    while i < bytes.len() {
-        let c = bytes[i];
+    for scanned in scan.by_ref() {
         let after_dollar = std::mem::take(&mut dollar);
-        match quote {
-            Some(Quote::Double) => {
-                if c == b'\\' {
-                    i += 1;
-                } else if c == b'"' {
-                    quote = None;
-                }
-            }
-            Some(open) => {
-                if open == Quote::Ansi && c == b'\\' {
-                    i += 1;
-                } else if c == b'\'' {
-                    quote = None;
-                }
-            }
-            None => match c {
-                b'\'' => {
-                    quote = Some(if after_dollar {
-                        Quote::Ansi
-                    } else {
-                        Quote::Single
-                    })
-                }
-                b'"' => quote = Some(Quote::Double),
-                // A backslash before a newline is a continuation, which the rewrite joins
-                // as a blank where bash joins nothing: where the word ends is not settled.
-                b'\\' if matches!(bytes.get(i + 1), Some(b'\n' | b'\r')) => return None,
-                b'\\' => i += 1,
-                b'$' => dollar = !after_dollar,
-                b'(' | b'`' => return None,
-                b'[' | b'{' if after_dollar => return None,
-                b if is_blank(b) => return Some(i),
-                _ => {}
-            },
+        let next = bytes.get(scanned.index + 1).copied();
+        if scanned.byte == b'\\' && !scanned.in_single && matches!(next, Some(b'\n' | b'\r')) {
+            return None;
         }
-        i += 1;
+        if scanned.escaped || scanned.in_single {
+            continue;
+        }
+        if scanned.in_double {
+            continue;
+        }
+        if scanned.byte == b'$' {
+            dollar = !after_dollar;
+            continue;
+        }
+        if after_dollar && matches!(scanned.byte, b'(' | b'[' | b'{') {
+            return None;
+        }
+        if matches!(scanned.byte, b'(' | b'`') {
+            return None;
+        }
+        if is_blank(scanned.byte) {
+            let end = start + scanned.index;
+            return (!ansi_c_quote_defeats_lexer(&s[start..end])).then_some(end);
+        }
     }
-    quote.is_none().then_some(bytes.len())
+    (scan.balanced() && !ansi_c_quote_defeats_lexer(text)).then_some(s.len())
 }
 
 fn skip_blanks(s: &str, from: usize) -> usize {
@@ -959,8 +924,7 @@ fn skip_blanks(s: &str, from: usize) -> usize {
         .count()
 }
 
-/// A blank between words of an env prefix: bash's word boundary, and a carriage return so that
-/// a CRLF line ends a word too.
+/// A blank between words of an env prefix: bash's word boundary, and CRLF's `\r`.
 fn is_blank(b: u8) -> bool {
     b == b'\r' || is_word_boundary_whitespace(char::from(b))
 }
@@ -1156,14 +1120,14 @@ fn comment_start(line: &str) -> Option<usize> {
     let bytes = line.as_bytes();
     // `#` starts a comment at any word start, incl. after an operator
     // byte — but not after `{`: `${#var}` is an expansion (#3188 review).
-    QuoteScan::new(line).find_map(|(i, b, in_single, in_double)| {
-        (b == b'#'
-            && !in_single
-            && !in_double
-            && (i == 0
-                || bytes[i - 1].is_ascii_whitespace()
-                || matches!(bytes[i - 1], b'|' | b'&' | b';' | b'(' | b')')))
-        .then_some(i)
+    QuoteScan::new(line).significant().find_map(|c| {
+        (c.byte == b'#'
+            && !c.in_single
+            && !c.in_double
+            && (c.index == 0
+                || bytes[c.index - 1].is_ascii_whitespace()
+                || matches!(bytes[c.index - 1], b'|' | b'&' | b';' | b'(' | b')')))
+        .then_some(c.index)
     })
 }
 
@@ -1173,11 +1137,11 @@ fn comment_start(line: &str) -> Option<usize> {
 fn line_has_unbalanced_grouping(code: &str) -> bool {
     let mut paren = 0i32;
     let mut brace = 0i32;
-    for (_, b, in_single, in_double) in QuoteScan::new(code) {
-        if in_single || in_double {
+    for c in QuoteScan::new(code).significant() {
+        if c.in_single || c.in_double {
             continue;
         }
-        match b {
+        match c.byte {
             b'(' => paren += 1,
             b')' => paren -= 1,
             b'{' => brace += 1,
@@ -1197,14 +1161,15 @@ fn line_has_unbalanced_grouping(code: &str) -> bool {
 fn line_has_unbalanced_test_brackets(code: &str) -> bool {
     let bytes = code.as_bytes();
     let mut depth = 0i32;
-    for (i, b, in_single, in_double) in QuoteScan::new(code) {
-        if in_single || in_double || !matches!(b, b'[' | b']') {
+    for c in QuoteScan::new(code).significant() {
+        if c.in_single || c.in_double || !matches!(c.byte, b'[' | b']') {
             continue;
         }
+        let i = c.index;
         let word_start = i == 0 || bytes[i - 1].is_ascii_whitespace();
-        let word_end = bytes.get(i + 2).is_none_or(|c| c.is_ascii_whitespace());
-        if bytes.get(i + 1) == Some(&b) && word_start && word_end {
-            depth += if b == b'[' { 1 } else { -1 };
+        let word_end = bytes.get(i + 2).is_none_or(|b| b.is_ascii_whitespace());
+        if bytes.get(i + 1) == Some(&c.byte) && word_start && word_end {
+            depth += if c.byte == b'[' { 1 } else { -1 };
             if depth < 0 {
                 return true;
             }
@@ -1601,11 +1566,19 @@ fn rewrite_compound(
     let mut result = String::with_capacity(cmd.len() + 32);
     let mut any_changed = false;
     let mut seg_start: usize = 0;
-    let mut substitution_depth: usize = 0;
+    let mut substitution = SubstitutionDepth::default();
     let mut cases = CaseTracker::default();
 
     for (index, tok) in tokens.iter().enumerate() {
         if tok.offset < seg_start {
+            continue;
+        }
+        // `$( )`, `<( )` and `>( )` all run a command in service of the outer
+        // one — as text it is built from, or as a file it reads. Filtering that
+        // output would change what the outer command parses rather than what
+        // reaches anyone, so nothing inside one is a boundary and nothing
+        // inside one is rewritten.
+        if substitution.absorbs(cmd, tok) || substitution.is_inside() {
             continue;
         }
         // Nothing but whitespace since the last boundary means this token is
@@ -1614,10 +1587,6 @@ fn rewrite_compound(
         let in_case_pattern = cases.in_pattern();
         cases.observe(tok, at_command_position);
         match tok.kind {
-            // Inside a substitution nothing ends a command out here: the whole
-            // `$( )` is one word of the command being built, and an operator
-            // within it separates commands whose output becomes that word.
-            TokenKind::Operator | TokenKind::Pipe(_) if substitution_depth > 0 => {}
             TokenKind::Operator => {
                 any_changed |= emit_segment(
                     &mut result,
@@ -1677,47 +1646,21 @@ fn rewrite_compound(
                     }
                 }
             }
-            // `$( )`, `<( )` and `>( )` all run a command in service of the
-            // outer one — as text it is built from, or as a file it reads.
-            // Filtering that output would change what the outer command parses
-            // rather than what reaches anyone, so the body is stepped over, and
-            // so is the `)` that ends it.
-            TokenKind::Shellism
-                if tok.value == "("
-                    && opens_substitution(cmd, tok.offset)
-                    && substitution_depth == 0 =>
-            {
-                substitution_depth += 1;
-            }
-            TokenKind::Shellism if tok.value == "(" && substitution_depth > 0 => {
-                substitution_depth += 1;
-            }
-            TokenKind::Shellism if tok.value == ")" && substitution_depth > 0 => {
-                substitution_depth -= 1;
-            }
             // `case x in (ls) …` is the same statement as `case x in ls) …`:
-            // the bracket opens the pattern, not a subshell. Rewriting inside
+            // that bracket opens the pattern, not a subshell. Rewriting inside
             // it would make the one-word pattern two words, which bash rejects.
             TokenKind::Shellism if tok.value == "(" && in_case_pattern => {}
             // `ls() { …; }` names a function, so the word before the pair runs
             // nothing: it stays as written, and the body is read as usual.
             TokenKind::Shellism
-                if tok.value == "("
-                    && substitution_depth == 0
-                    && opens_function_definition(&tokens, index) =>
+                if tok.value == "(" && opens_function_definition(&tokens, index) =>
             {
                 let pair_end = tokens[index + 1].offset + tokens[index + 1].value.len();
                 result.push_str(&cmd[seg_start..pair_end]);
                 seg_start = pair_end;
             }
             TokenKind::Shellism if tok.value == "(" && glued_to_a_word(&tokens, index) => {}
-            // A subshell runs the commands it wraps, so each one is its own
-            // rewrite candidate. Gluing the bracket to the text beside it left
-            // `(git status` matching nothing while `cargo build)` matched, which
-            // rewrote one command of a pair and dropped the other.
-            TokenKind::Shellism
-                if matches!(tok.value.as_str(), "&" | "(" | ")") && substitution_depth == 0 =>
-            {
+            TokenKind::Shellism if matches!(tok.value.as_str(), "&" | "(" | ")") => {
                 any_changed |= emit_segment(
                     &mut result,
                     cmd,
@@ -9327,6 +9270,14 @@ mod tests {
             ("=x git status", "", "=x git status"),
             ("foo-bar=x git status", "", "foo-bar=x git status"),
             ("\"foo\"=x git status", "", "\"foo\"=x git status"),
+            // A word of nothing but escapes ends the prefix like any other word
+            // that is not an assignment. Lose it and the assignment behind it is
+            // swallowed too, and `BAZ=1` stops being the env var it is.
+            (
+                "FOO=bar \\' BAZ=1 git status",
+                "FOO=bar ",
+                "\\' BAZ=1 git status",
+            ),
             // `sudo` is never stripped (#146).
             ("sudo docker ps", "", "sudo docker ps"),
         ] {
