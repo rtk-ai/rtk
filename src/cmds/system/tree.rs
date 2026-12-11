@@ -4,13 +4,15 @@
 //! to reduce token usage while preserving structure visibility.
 //!
 //! Token optimization: automatically excludes noise directories via -I pattern
-//! unless -a flag is present (respecting user intent).
+//! unless -a flag is present (respecting user intent). Windows' built-in
+//! `tree.com` takes no -I, so it runs without the pattern.
 
 use super::constants::NOISE_DIRS;
 use crate::core::runner::{self, RunOptions};
 use crate::core::shell::display_args;
 use crate::core::utils::{ChildArgExt, resolved_command, tool_exists};
 use anyhow::Result;
+use std::path::Path;
 
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     if !tool_exists("tree") {
@@ -27,8 +29,9 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
 
     let show_all = args.iter().any(|a| a == "-a" || a == "--all");
     let has_ignore = args.iter().any(|a| a == "-I" || a.starts_with("--ignore="));
+    let windows_tree = is_windows_tree(Path::new(cmd.get_program()));
 
-    if !show_all && !has_ignore {
+    if !show_all && !has_ignore && !windows_tree {
         let ignore_pattern = NOISE_DIRS.join("|");
         cmd.arg("-I").arg(&ignore_pattern);
     }
@@ -59,6 +62,14 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
             .early_exit_on_failure()
             .no_trailing_newline(),
     )
+}
+
+/// Windows ships `tree.com`, which only knows `/F` and `/A` and aborts with
+/// "Too many parameters" on GNU flags like `-I`.
+fn is_windows_tree(program: &Path) -> bool {
+    program
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("com"))
 }
 
 fn filter_tree_output(raw: &str) -> String {
@@ -152,6 +163,15 @@ mod tests {
                 "Should preserve file.txt in output"
             );
         }
+    }
+
+    #[test]
+    fn test_windows_tree_com_detected() {
+        assert!(is_windows_tree(Path::new(r"C:\Windows\System32\tree.com")));
+        assert!(is_windows_tree(Path::new(r"C:\Windows\System32\TREE.COM")));
+        assert!(!is_windows_tree(Path::new(r"C:\Tools\tree.exe")));
+        assert!(!is_windows_tree(Path::new("/usr/bin/tree")));
+        assert!(!is_windows_tree(Path::new("tree")));
     }
 
     #[test]
