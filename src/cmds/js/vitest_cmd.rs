@@ -202,8 +202,6 @@ fn extract_failures_regex(output: &str) -> Vec<TestFailure> {
 }
 
 pub fn run_vitest(args: &[String], verbose: u8) -> Result<i32> {
-    // Vitest 5's JSON reporter writes to a file and prints only its path unless told
-    // otherwise, so the report is sent to a temp file and read back from there.
     let report_file = tempfile::Builder::new()
         .prefix("rtk_vitest_")
         .suffix(".json")
@@ -297,8 +295,6 @@ fn run_framework_test(
     let result = exec_capture(&mut cmd).context(format!("Failed to run {}", framework))?;
     let report = report_path.and_then(read_report);
     let stdout = without_report_notice(&result.stdout, report_path);
-    // The report is part of what the command produced: it is what the guard compares the
-    // summary against, what recovery tees and what the savings are counted from.
     let raw = raw_output(&stdout, &result.stderr, report.as_deref());
 
     let filtered = format_test_output(
@@ -377,8 +373,6 @@ fn read_report(path: &Path) -> Option<String> {
     (!report.trim().is_empty()).then(|| report.into_owned())
 }
 
-/// `stdout` without the line vitest prints to say it wrote the report to rtk's temp file,
-/// which is gone by the time anyone could read it.
 fn without_report_notice<'a>(stdout: &'a str, report_path: Option<&Path>) -> Cow<'a, str> {
     let Some(name) = report_path
         .and_then(Path::file_name)
@@ -414,8 +408,6 @@ fn has_explicit_vitest_reporter(args: &[String]) -> bool {
         .any(|arg| arg == "--reporter" || arg.starts_with("--reporter="))
 }
 
-/// `--outputFile` and `--outputFile.json` (with or without `=value`) choose where the JSON
-/// report goes, so rtk leaves the destination to the user when either is given.
 fn has_explicit_vitest_output_file(args: &[String]) -> bool {
     let tokens = arg_tokenizer::tokenize(args);
     arg_tokenizer::before_dashdash(&tokens).iter().any(|token| {
@@ -428,8 +420,6 @@ fn should_skip_vitest_arg(arg: &str) -> bool {
     arg == "run" || arg.starts_with("--json") || arg.starts_with("--watch")
 }
 
-/// `report` is the JSON report file's contents when the run wrote one; otherwise the report is
-/// looked for in `stdout`, where vitest before 5 and jest print it.
 fn format_test_output(
     framework: &str,
     report: Option<&str>,
@@ -816,7 +806,6 @@ Scope: all 6 workspace projects
 
     #[test]
     fn test_vitest_reads_report_file_instead_of_stdout() {
-        // vitest 5 prints only where the report went.
         let stdout = "JSON report written to /project/.vitest/json/output.json\n";
         let report = r#"{"numTotalTests": 3, "numPassedTests": 2, "numFailedTests": 1, "numPendingTests": 0, "testResults": [{"name": "math.test.ts", "assertionResults": [{"fullName": "math adds", "status": "failed", "failureMessages": ["expected 3 to be 4"]}]}]}"#;
 
