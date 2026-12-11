@@ -609,13 +609,13 @@ Affects: lint, tsc, next, prettier, playwright, prisma, vitest, pnpm
 
 Flow:
 
-1. ESTIMATION (tracking.rs)
+1. ESTIMATION (rtk-text)
    ────────────
    estimate_tokens(text: &str) → usize {
        (text.len() as f64 / 4.0).ceil() as usize
    }
 
-   Heuristic: ~4 characters per token (GPT-style tokenization)
+   Heuristic: ~4 UTF-8 bytes per token
 
          ↓
 
