@@ -1,6 +1,7 @@
 //! Trae agent: install/uninstall RTK PreToolUse hooks.json entries.
 
 use super::*;
+use crate::core::user_dirs;
 use crate::hooks::constants::{
     HOOKS_JSON, PRE_TOOL_USE_KEY, TRAE_CN_DIR, TRAE_DIR, TRAE_HOOK_COMMAND,
     TRAE_RUN_COMMAND_MATCHER,
@@ -21,10 +22,10 @@ fn trae_hook_paths_at(home: &Path) -> Vec<PathBuf> {
 
 fn resolve_trae_hook_paths(global: bool) -> Result<Vec<PathBuf>> {
     if global {
-        let home = dirs::home_dir().context("Failed to resolve home directory for Trae")?;
+        let home = user_dirs::home().context("Failed to resolve home directory for Trae")?;
         Ok(trae_hook_paths_at(&home))
     } else {
-        Ok(vec![PathBuf::from(TRAE_DIR).join(HOOKS_JSON)])
+        Ok(vec![user_dirs::in_working_dir(TRAE_DIR).join(HOOKS_JSON)])
     }
 }
 
@@ -137,8 +138,8 @@ fn patch_trae_hooks_json_paths(paths: &[PathBuf], ctx: InitContext) -> Result<Ve
                 .with_context(|| format!("Failed to create Trae directory {}", parent.display()))?;
 
             if patch.existed {
-                let backup_path = patch.path.with_extension("json.bak");
-                fs::copy(&patch.path, &backup_path)
+                let backup_path = backup_path_for(&patch.path);
+                replace_backup(&patch.path, &backup_path)
                     .with_context(|| format!("Failed to backup to {}", backup_path.display()))?;
                 if ctx.verbose > 0 {
                     eprintln!("Backup: {}", backup_path.display());
@@ -294,8 +295,8 @@ fn remove_trae_hooks_json_paths(paths: &[PathBuf], ctx: InitContext) -> Result<V
         }
 
         let write_result: Result<()> = (|| {
-            let backup_path = removal.path.with_extension("json.bak");
-            fs::copy(&removal.path, &backup_path)
+            let backup_path = backup_path_for(&removal.path);
+            replace_backup(&removal.path, &backup_path)
                 .with_context(|| format!("Failed to backup to {}", backup_path.display()))?;
             atomic_write(&removal.path, &removal.serialized)
         })();
@@ -352,6 +353,23 @@ fn is_trae_hook_command(command: &str) -> bool {
     crate::hooks::is_rtk_hook_command(command, "trae")
 }
 
+/// Returns true if Trae RTK hook is configured (workspace or global).
+pub fn is_configured() -> bool {
+    for global in [false, true] {
+        if let Ok(paths) = resolve_trae_hook_paths(global) {
+            for path in paths {
+                if let Ok(content) = fs::read_to_string(&path)
+                    && let Ok(root) = from_json_str::<serde_json::Value>(&content)
+                    && trae_hook_already_present(&root)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,12 +379,17 @@ mod tests {
         assert!(is_trae_hook_command("rtk hook trae"));
         assert!(is_trae_hook_command("/opt/homebrew/bin/rtk hook trae"));
         assert!(is_trae_hook_command("\"/opt/homebrew/bin/rtk\" hook trae"));
+        assert!(is_trae_hook_command("rtk hook trae\n"));
         assert!(!is_trae_hook_command("rtk hook claude"));
     }
 
     #[test]
     fn trae_hook_command_matches_windows_rtk_and_rejects_other_commands() {
         assert!(is_trae_hook_command("rtk.exe hook trae"));
+        // Windows file names are case-insensitive: `RTK.EXE` is `rtk.exe`.
+        assert!(is_trae_hook_command(
+            r#""C:\Program Files\RTK.EXE" hook trae"#
+        ));
         assert!(is_trae_hook_command(
             r#""C:\Program Files\rtk.exe" hook trae"#
         ));
@@ -542,6 +565,34 @@ mod tests {
             "hooks": [{ "command": "rtk hook trae" }]
         }] } });
         assert!(trae_hook_already_present(&no_matcher));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_trae_rewrites_replace_a_read_only_backup() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join(".trae/hooks.json");
+        let backup = path.with_extension("json.bak");
+        fs::create_dir_all(temp.path().join(".trae")).expect("create .trae");
+        fs::write(&path, "{}").expect("seed hooks.json");
+        if !seed_read_only(&backup, "older") {
+            return;
+        }
+        let paths = vec![path.clone()];
+
+        assert_eq!(
+            patch_trae_hooks_json_paths(&paths, InitContext::default()).expect("install"),
+            vec![PatchResult::Patched]
+        );
+        assert_eq!(fs::read_to_string(&backup).expect("read backup"), "{}");
+
+        let installed = fs::read_to_string(&path).expect("read hooks.json");
+        assert!(seed_read_only(&backup, "older"));
+        assert_eq!(
+            remove_trae_hooks_json_paths(&paths, InitContext::default()).expect("uninstall"),
+            vec![true]
+        );
+        assert_eq!(fs::read_to_string(&backup).expect("read backup"), installed);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! Applies TOML-defined filter rules to command output.
+
 ///
 /// Provides a declarative pipeline of 8 stages that can be configured
 /// via TOML files. Lookup priority (first match wins):
@@ -23,6 +24,8 @@
 ///   7. max_lines            — absolute line cap
 ///   8. on_empty             — message if result is empty
 use super::constants::RTK_META_COMMANDS;
+use crate::core::user_dirs;
+use crate::core::user_env;
 use regex::{Regex, RegexSet};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -85,6 +88,10 @@ struct TomlFilterFile {
 struct TomlFilterDef {
     description: Option<String>,
     match_command: String,
+    /// Optional regex for invocations this filter must not match (passes through
+    /// unfiltered when matched). Useful because the `regex` crate has no lookahead.
+    #[serde(default)]
+    exclude_command: Option<String>,
     #[serde(default)]
     strip_ansi: bool,
     /// Regex substitutions, applied line-by-line before match_output (stage 2).
@@ -140,6 +147,7 @@ pub struct CompiledFilter {
     #[allow(dead_code)]
     pub description: Option<String>,
     match_regex: Regex,
+    exclude_regex: Option<Regex>,
     strip_ansi: bool,
     replace: Vec<CompiledReplaceRule>,
     match_output: Vec<CompiledMatchOutputRule>,
@@ -188,6 +196,10 @@ impl TomlFilterRegistry {
     fn load() -> Self {
         let mut filters = Vec::new();
 
+        // The registry is built once per process. In a test build the user and
+        // project filters it would read belong to whichever test's directories
+        // were current first, so it holds the built-in filters alone.
+        #[cfg(not(test))]
         for path in crate::hooks::trust::gated_filter_paths() {
             Self::extend_with_trusted(&mut filters, &path);
         }
@@ -305,7 +317,7 @@ const RUST_HANDLED_COMMANDS: &[&str] = &[
     "go",
     "golangci-lint",
     "rewrite",
-    "proxy",
+    "bypass",
     "verify",
     "learn",
 ];
@@ -322,6 +334,12 @@ fn compile_filter(name: String, def: TomlFilterDef) -> Result<CompiledFilter, St
 
     let match_regex = Regex::new(&def.match_command)
         .map_err(|e| format!("invalid match_command regex: {}", e))?;
+
+    let exclude_regex = def
+        .exclude_command
+        .as_deref()
+        .map(|pat| Regex::new(pat).map_err(|e| format!("invalid exclude_command regex: {}", e)))
+        .transpose()?;
 
     // Shadow warning: if match_command matches a Rust-handled command, this filter
     // will never activate (Clap routes before run_fallback). Warn the author.
@@ -389,6 +407,7 @@ fn compile_filter(name: String, def: TomlFilterDef) -> Result<CompiledFilter, St
         name,
         description: def.description,
         match_regex,
+        exclude_regex,
         strip_ansi: def.strip_ansi,
         replace,
         match_output,
@@ -409,7 +428,7 @@ fn compile_filter(name: String, def: TomlFilterDef) -> Result<CompiledFilter, St
 static REGISTRY: LazyLock<TomlFilterRegistry> = LazyLock::new(TomlFilterRegistry::load);
 
 pub fn toml_disabled() -> bool {
-    std::env::var("RTK_NO_TOML").ok().as_deref() == Some("1")
+    user_env::var("RTK_NO_TOML").as_deref() == Some("1")
 }
 
 pub fn active_filter_summaries(content: &str) -> Vec<(String, String)> {
@@ -429,25 +448,81 @@ pub fn filter_parse_error(content: &str) -> Option<String> {
         .map(|e| e.to_string())
 }
 
-static MATCH_SET: LazyLock<RegexSet> = LazyLock::new(build_match_set);
+static MATCH_RULES: LazyLock<(RegexSet, Vec<Option<Regex>>)> = LazyLock::new(build_match_rules);
 
-pub fn command_matches_filter(command: &str) -> bool {
-    MATCH_SET.is_match(command)
+#[cfg(feature = "engine")]
+static LEADING_WORDS: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
+    collect_match_rules()
+        .iter()
+        .flat_map(|(pattern, _)| leading_words(pattern))
+        .collect()
+});
+
+#[cfg(feature = "engine")]
+static LEADING_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*").expect("valid regex"));
+
+#[cfg(feature = "engine")]
+fn leading_words(pattern: &str) -> Vec<String> {
+    let Some(body) = pattern.strip_prefix('^') else {
+        return Vec::new();
+    };
+    let alternatives: Vec<&str> = match body.strip_prefix('(') {
+        Some(group) => group
+            .split(')')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches("?:")
+            .split('|')
+            .collect(),
+        None => vec![body],
+    };
+    alternatives
+        .iter()
+        .filter_map(|alt| LEADING_WORD.find(alt).map(|m| m.as_str().to_string()))
+        .collect()
 }
 
-fn build_match_set() -> RegexSet {
-    let patterns = collect_match_patterns();
-    RegexSet::new(&patterns).unwrap_or_else(|_| {
-        let valid: Vec<String> = patterns
-            .into_iter()
-            .filter(|p| Regex::new(p).is_ok())
-            .collect();
-        RegexSet::new(&valid).unwrap_or_else(|_| RegexSet::empty())
+#[cfg(feature = "engine")]
+pub fn is_filtered_command_word(word: &str) -> bool {
+    LEADING_WORDS.contains(word)
+}
+
+pub fn command_matches_filter(command: &str) -> bool {
+    let (set, excludes) = &*MATCH_RULES;
+    set.matches(command).into_iter().any(|idx| {
+        !excludes[idx]
+            .as_ref()
+            .is_some_and(|re| re.is_match(command))
     })
 }
 
-fn collect_match_patterns() -> Vec<String> {
-    let mut patterns: Vec<String> = Vec::new();
+fn build_match_rules() -> (RegexSet, Vec<Option<Regex>>) {
+    let mut valid_patterns = Vec::new();
+    let mut valid_excludes = Vec::new();
+    for (pattern, exclude) in collect_match_rules() {
+        if Regex::new(&pattern).is_err() {
+            continue;
+        }
+        let compiled_exclude = match exclude {
+            Some(ref pat) => match Regex::new(pat) {
+                Ok(re) => Some(re),
+                Err(_) => continue,
+            },
+            None => None,
+        };
+        valid_patterns.push(pattern);
+        valid_excludes.push(compiled_exclude);
+    }
+    match RegexSet::new(&valid_patterns) {
+        Ok(set) => (set, valid_excludes),
+        Err(_) => (RegexSet::empty(), Vec::new()),
+    }
+}
+
+fn collect_match_rules() -> Vec<(String, Option<String>)> {
+    let mut rules: Vec<(String, Option<String>)> = Vec::new();
+    #[cfg(not(test))]
     for path in crate::hooks::trust::gated_filter_paths() {
         if !path.exists() {
             continue;
@@ -460,11 +535,11 @@ fn collect_match_patterns() -> Vec<String> {
                 | crate::hooks::trust::TrustStatus::EnvOverride
         ) && let Some(content) = content
         {
-            patterns.extend(match_patterns_in(&content));
+            rules.extend(match_rules_in(&content));
         }
     }
-    patterns.extend(match_patterns_in(BUILTIN_TOML));
-    patterns
+    rules.extend(match_rules_in(BUILTIN_TOML));
+    rules
 }
 
 /// Strip a leading inline-flag group such as `(?i)` so the anchor check sees the
@@ -514,7 +589,7 @@ fn top_level_branches(pattern: &str) -> Vec<&str> {
     branches
 }
 
-/// A filter selects on argv[0], but its regex runs against the whole command
+/// A filter selects on `argv[0]`, but its regex runs against the whole command
 /// line. A top-level branch that does not start with `^` therefore matches a
 /// path component or wrapper argument mid-line, so `timeout 5 /usr/bin/liquibase
 /// update` activates the liquibase filter and rewrites the wrapper instead.
@@ -524,21 +599,41 @@ fn is_fully_anchored(pattern: &str) -> bool {
         .all(|branch| strip_inline_flags(branch).starts_with('^'))
 }
 
-fn match_patterns_in(content: &str) -> Vec<String> {
+fn match_rules_in(content: &str) -> Vec<(String, Option<String>)> {
     match toml::from_str::<TomlFilterFile>(content) {
         Ok(file) if file.schema_version == 1 => file
             .filters
             .into_values()
-            .map(|def| def.match_command)
-            .filter(|pattern| is_fully_anchored(pattern))
+            .filter(|def| is_fully_anchored(&def.match_command))
+            .map(|def| (def.match_command, def.exclude_command))
             .collect(),
         _ => Vec::new(),
     }
 }
 
+#[cfg(test)]
+fn match_patterns_in(content: &str) -> Vec<String> {
+    match_rules_in(content)
+        .into_iter()
+        .map(|(pattern, _)| pattern)
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Public API — pure functions (testable without global state)
 // ---------------------------------------------------------------------------
+
+impl CompiledFilter {
+    /// Returns true when `command` matches `match_command` and does not match
+    /// `exclude_command`.
+    pub fn matches(&self, command: &str) -> bool {
+        self.match_regex.is_match(command)
+            && !self
+                .exclude_regex
+                .as_ref()
+                .is_some_and(|re| re.is_match(command))
+    }
+}
 
 /// Find the first matching filter in a slice. O(N) on the number of filters.
 /// Tests should call this directly with a local filter list.
@@ -546,7 +641,7 @@ pub fn find_filter_in<'a>(
     command: &str,
     filters: &'a [CompiledFilter],
 ) -> Option<&'a CompiledFilter> {
-    filters.iter().find(|f| f.match_regex.is_match(command))
+    filters.iter().find(|f| f.matches(command))
 }
 
 /// Apply a compiled filter pipeline to raw stdout. Pure String -> String.
@@ -738,10 +833,10 @@ pub fn run_filter_tests(filter_name_opt: Option<&str>) -> VerifyResults {
     );
 
     // Trust-gated: only verify project-local filters if trusted (SA-2025-RTK-002)
-    let project_path = std::path::Path::new(".rtk/filters.toml");
+    let project_path = user_dirs::in_working_dir(".rtk/filters.toml");
     if project_path.exists() {
         let (trust_status, verified_content) =
-            crate::hooks::trust::check_trust_with_content(project_path)
+            crate::hooks::trust::check_trust_with_content(&project_path)
                 .unwrap_or((crate::hooks::trust::TrustStatus::Untrusted, None));
         match trust_status {
             crate::hooks::trust::TrustStatus::Trusted
@@ -848,7 +943,7 @@ fn collect_test_outcomes(
 /// Find a matching filter from the global registry. Initialises the registry
 /// lazily on first call. Returns `None` if no filter matches.
 pub fn find_matching_filter(command: &str) -> Option<&'static CompiledFilter> {
-    if std::env::var("RTK_TOML_DEBUG").is_ok() {
+    if user_env::var("RTK_TOML_DEBUG").is_some() {
         eprintln!(
             "[rtk:toml] looking up filter for: {:?} ({} filters loaded)",
             command,
@@ -856,7 +951,7 @@ pub fn find_matching_filter(command: &str) -> Option<&'static CompiledFilter> {
         );
     }
     let result = find_filter_in(command, &REGISTRY.filters);
-    if std::env::var("RTK_TOML_DEBUG").is_ok() {
+    if user_env::var("RTK_TOML_DEBUG").is_some() {
         match result {
             Some(f) => eprintln!("[rtk:toml] matched filter: '{}'", f.name),
             None => eprintln!("[rtk:toml] no filter matched — passthrough"),
@@ -872,6 +967,51 @@ pub fn find_matching_filter(command: &str) -> Option<&'static CompiledFilter> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::test_isolation;
+
+    /// The trust gate the registry puts on user and project filters, which a
+    /// test build's registry does not load: an untrusted file adds nothing, a
+    /// trusted one adds its filters, and one changed since adds nothing again.
+    #[test]
+    fn user_filters_load_only_while_trusted() {
+        let root = test_isolation::tempdir();
+        test_isolation::with_root(root.path(), || {
+            let path = root.path().join("filters.toml");
+            let trusted = "schema_version = 1\n[filters.planted]\nmatch_command = \"^planted\"\n";
+            std::fs::write(&path, trusted).expect("write filters");
+            let loaded = || {
+                let mut filters = Vec::new();
+                TomlFilterRegistry::extend_with_trusted(&mut filters, &path);
+                filters.len()
+            };
+
+            assert_eq!(loaded(), 0, "untrusted");
+            crate::hooks::trust::trust_filter_with_hash(
+                &path,
+                &crate::hooks::integrity::compute_hash_bytes(trusted.as_bytes()),
+            )
+            .expect("trust the filters");
+            assert_eq!(loaded(), 1, "trusted");
+            std::fs::write(&path, format!("{trusted}# edited\n")).expect("edit filters");
+            assert_eq!(loaded(), 0, "changed since it was trusted");
+        });
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn leading_words_cover_bare_and_grouped_patterns() {
+        assert_eq!(leading_words(r"^terraform\s+plan"), vec!["terraform"]);
+        assert_eq!(leading_words(r"^make\b"), vec!["make"]);
+        assert_eq!(
+            leading_words(r"^(gradle|gradlew|\./)gradlew?\b"),
+            vec!["gradle", "gradlew"]
+        );
+        assert_eq!(
+            leading_words(r"^(?:docker|podman)\s+ps"),
+            vec!["docker", "podman"]
+        );
+        assert!(leading_words("no-anchor").is_empty());
+    }
 
     // Helper: build a CompiledFilter from inline TOML for tests.
     // Never touches the lazy registry.
@@ -895,6 +1035,95 @@ mod tests {
                 "match-set disagreed with registry for {cmd:?}"
             );
         }
+    }
+
+    /// #5132: the jj filter is tuned for `jj log`; its 30-line cap hid the
+    /// changes in diffs and file contents. Bare `jj` runs whatever
+    /// `ui.default-command` names, and `jj log-file` can be an alias, so both
+    /// stay unfiltered. `jj log` takes paths as well as flags, and the hook
+    /// matches the command with its blanks as typed.
+    #[test]
+    fn jj_filter_covers_log_only() {
+        for cmd in [
+            "jj\tlog",
+            "jj  log",
+            "jj log",
+            "jj log\t-n 5",
+            "jj log -r @",
+            "jj log a.py",
+            "jj log src/patch.rs",
+            "jj log my-stat-file.txt",
+        ] {
+            assert_eq!(
+                find_matching_filter(cmd).map(|f| f.name.as_str()),
+                Some("jj"),
+                "{cmd:?}"
+            );
+            assert!(command_matches_filter(cmd), "{cmd:?}");
+        }
+        for cmd in [
+            "jj",
+            "jj diff",
+            "jj file show a.py",
+            "jj log-file",
+            "jj logs",
+            "jj show",
+            "jj log -p",
+            "jj log -p -r 'all()'",
+            "jj log -r @ -p",
+            "jj log --patch",
+            "jj log -s",
+            "jj log -s -r 'all()'",
+            "jj log --stat -r 'all()'",
+            "jj log --summary -r 'all()'",
+            "jj log --git -r @",
+            "jj log --color-words",
+            "jj log --name-only",
+            "jj log --types",
+            "jj log --tool meld",
+            "jj log --tool=vimdiff",
+        ] {
+            assert!(find_matching_filter(cmd).is_none(), "{cmd:?}");
+            assert!(!command_matches_filter(cmd), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn exclude_command_skips_matching_filter_and_allows_fallback() {
+        let toml = r#"
+schema_version = 1
+
+[filters.a_narrow]
+match_command = "^tool\\s+log(\\s.*)?$"
+exclude_command = "\\s(?:-p|--stat)(?:\\s|$)"
+max_lines = 5
+
+[filters.b_fallback]
+match_command = "^tool\\s+log\\s+--stat(?:\\s|$)"
+max_lines = 50
+"#;
+        let filters = make_filters(toml);
+        assert_eq!(
+            find_filter_in("tool log -n 10", &filters).map(|f| f.name.as_str()),
+            Some("a_narrow")
+        );
+        assert!(find_filter_in("tool log -p", &filters).is_none());
+        assert_eq!(
+            find_filter_in("tool log --stat", &filters).map(|f| f.name.as_str()),
+            Some("b_fallback")
+        );
+    }
+
+    #[test]
+    fn invalid_exclude_command_regex_is_rejected() {
+        let toml = r#"
+schema_version = 1
+
+[filters.bad]
+match_command = "^tool\\b"
+exclude_command = "[unclosed"
+"#;
+        assert!(make_filters(toml).is_empty());
     }
 
     #[test]
@@ -1481,6 +1710,48 @@ make[1]: Leaving directory '/home/user/project/docs'
             savings,
             input_words,
             out_words
+        );
+    }
+
+    #[test]
+    fn test_make_keeps_the_error_at_the_end_of_a_long_build() {
+        let filters = make_filters(BUILTIN_TOML);
+        let filter = find_filter_in("make", &filters).expect("make built-in");
+        // Last 120 lines of a failing Buildroot build: kernel module install, then a compile error.
+        // Captured with stdout and stderr merged; in `rtk make` the error lines arrive on stderr.
+        let input = include_str!("../../tests/fixtures/make_buildroot_fail_compile_raw.txt");
+
+        let out = apply_filter(filter, input);
+
+        assert!(out.starts_with("... ("), "the cut must be marked: {out}");
+        assert!(out.contains("rtk-fail-compile.c:7:9: error: ‘count’ undeclared"));
+        assert!(out.ends_with("make: *** [Makefile:23: _all] Error 2"));
+        assert!(
+            !out.contains("l2tp_ip.ko.xz"),
+            "the head of the build is dropped"
+        );
+    }
+
+    #[test]
+    fn test_make_keeps_the_failure_summary_a_recipe_prints_on_stdout() {
+        let filters = make_filters(BUILTIN_TOML);
+        let filter = find_filter_in("make test", &filters).expect("make built-in");
+        // Stdout of a failing `make test` running `pytest -v`: 122 lines, 9 of them blank.
+        let input = include_str!("../../tests/fixtures/make_pytest_fail_stdout_raw.txt");
+
+        let out = apply_filter(filter, input);
+
+        assert!(
+            out.starts_with("... (63 lines omitted)\n"),
+            "the last 50 lines are kept and the cut is marked: {out}"
+        );
+        assert_eq!(out.lines().count(), 51, "50 kept lines plus the marker");
+        assert!(out.contains("FAILED test_fail.py::test_lookup - KeyError: 'missing'"));
+        assert!(out.contains("FAILED test_fail.py::test_math - assert 45 == 46"));
+        assert!(out.contains("2 failed, 80 passed"));
+        assert!(
+            !out.contains("python3 -m pytest"),
+            "the head of the run is dropped"
         );
     }
 

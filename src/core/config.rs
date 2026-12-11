@@ -1,7 +1,9 @@
 //! Reads user settings from config.toml.
 
 use super::constants::{CONFIG_TOML, DEFAULT_HISTORY_DAYS, RTK_DATA_DIR};
-use anyhow::Result;
+use crate::core::user_dirs;
+use crate::core::user_env;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -34,8 +36,8 @@ pub struct Config {
 /// How much the agent is told about RTK by the instructions file `rtk init` writes.
 ///
 /// - `default`: output contract only. The agent never learns rtk exists.
-/// - `high`: adds what RTK is and its meta commands (`rtk gain`, `rtk proxy`, `RTK_DISABLED=1`).
-/// - `full`: adds "prefix every command with `rtk`". Required for agents without a command
+/// - `high`: adds what RTK is and its meta commands (`rtk gain`, `rtk bypass`, `RTK_DISABLED=1`).
+/// - `full`: adds "prefix external programs with `rtk`". Required for agents without a command
 ///   hook; those agents always receive `full` regardless of this setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -113,7 +115,7 @@ fn map_legacy_tee(
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct HooksConfig {
     /// Commands to exclude from auto-rewrite (e.g. ["curl", "playwright"]).
     /// Survives `rtk init -g` re-runs since config.toml is user-owned.
@@ -147,6 +149,20 @@ pub struct HooksConfig {
     /// Does not mute the "Hook outdated" upgrade prompt.
     #[serde(default)]
     pub suppress_hook_warning: bool,
+
+    /// Rewrite unambiguously-fish scripts (`if … end` blocks, `; and` chains)
+    /// to `rtk run --shell fish -c '<script>'` on Claude Code's own hook, so a
+    /// host that evaluates command strings with a POSIX layer does not fail on
+    /// fish-only syntax before RTK runs.
+    ///
+    /// Off by default, because the wrap changes what the host's own permission
+    /// check can see: the script arrives as one `rtk run` command, so a rule
+    /// RTK cannot read — `--settings`, `--disallowedTools`, managed settings,
+    /// or a project directory the agent has moved away from — no longer
+    /// matches the script's own commands. Every wrap is therefore emitted as
+    /// an explicit ask. See `src/hooks/README.md`.
+    #[serde(default)]
+    pub wrap_fish_scripts: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -172,6 +188,12 @@ pub struct DisplayConfig {
     pub colors: bool,
     pub emoji: bool,
     pub max_width: usize,
+    #[serde(default = "default_pro_hint")]
+    pub pro_hint: bool,
+}
+
+fn default_pro_hint() -> bool {
+    true
 }
 
 impl Default for DisplayConfig {
@@ -180,6 +202,7 @@ impl Default for DisplayConfig {
             colors: true,
             emoji: true,
             max_width: 120,
+            pro_hint: true,
         }
     }
 }
@@ -206,6 +229,9 @@ impl Default for FilterConfig {
     }
 }
 
+pub const TELEMETRY_CONSENT_VERSION: u32 = 2;
+const FIRST_TELEMETRY_CONSENT_VERSION: u32 = 1;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct TelemetryConfig {
     pub enabled: bool,
@@ -213,6 +239,28 @@ pub struct TelemetryConfig {
     pub consent_given: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consent_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent_version: Option<u32>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum ConsentQuestion {
+    NotNeeded,
+    First,
+    Again,
+}
+
+impl TelemetryConfig {
+    pub fn consent_question(&self) -> ConsentQuestion {
+        let answered = self
+            .consent_version
+            .unwrap_or(FIRST_TELEMETRY_CONSENT_VERSION);
+        match self.consent_given {
+            None => ConsentQuestion::First,
+            Some(true) if answered < TELEMETRY_CONSENT_VERSION => ConsentQuestion::Again,
+            Some(_) => ConsentQuestion::NotNeeded,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -275,9 +323,22 @@ pub fn hook_rewrite_params() -> (Vec<String>, Vec<String>) {
 /// same process run (e.g. `hooks::init::save_telemetry_consent`'s load-mutate-save),
 /// since those must always observe a fresh read. Only reach for this from a
 /// caller that never itself writes config.toml.
-pub(crate) fn cached_config() -> &'static Config {
-    static CACHE: std::sync::OnceLock<Config> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| Config::load().unwrap_or_default())
+///
+/// In a test build every call loads afresh from the calling test's own
+/// `user_dirs::config`: a process-wide cache would hold whichever test's
+/// configuration was read first, and hand it to all the others.
+pub(crate) fn cached_config() -> std::sync::Arc<Config> {
+    #[cfg(not(test))]
+    {
+        static CACHE: std::sync::OnceLock<std::sync::Arc<Config>> = std::sync::OnceLock::new();
+        CACHE
+            .get_or_init(|| std::sync::Arc::new(Config::load().unwrap_or_default()))
+            .clone()
+    }
+    #[cfg(test)]
+    {
+        std::sync::Arc::new(Config::load().unwrap_or_default())
+    }
 }
 
 /// Check if the missing-hook warning is suppressed via env var or config.
@@ -287,7 +348,7 @@ pub(crate) fn cached_config() -> &'static Config {
 /// force off, case-insensitive. Unset, empty, or unrecognised values fall
 /// through to `hooks.suppress_hook_warning` instead of vetoing it.
 pub fn hook_warning_suppressed() -> bool {
-    parse_suppress_hook_warning_env(std::env::var("RTK_SUPPRESS_HOOK_WARNING").ok().as_deref())
+    parse_suppress_hook_warning_env(user_env::var("RTK_SUPPRESS_HOOK_WARNING").as_deref())
         .unwrap_or_else(|| cached_config().hooks.suppress_hook_warning)
 }
 
@@ -419,16 +480,8 @@ fn apply_recall_mode(content: &str, mode: crate::core::retriever::RecoveryMode) 
                 .and_then(|i| i.as_value())
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
-            max_files: legacy
-                .get("max_files")
-                .and_then(|i| i.as_value())
-                .and_then(|v| v.as_integer())
-                .map(|n| n as usize),
-            max_file_size: legacy
-                .get("max_file_size")
-                .and_then(|i| i.as_value())
-                .and_then(|v| v.as_integer())
-                .map(|n| n as usize),
+            max_files: legacy_count(legacy, "max_files")?,
+            max_file_size: legacy_count(legacy, "max_file_size")?,
             directory: legacy
                 .get("directory")
                 .and_then(|i| i.as_value())
@@ -441,10 +494,10 @@ fn apply_recall_mode(content: &str, mode: crate::core::retriever::RecoveryMode) 
             .unwrap_or_default();
         let mapping = map_legacy_tee(&tee, true, &explicit_keys);
         if let Some(v) = mapping.tee_max_files {
-            doc["retriever"]["tee_max_files"] = toml_edit::value(v as i64);
+            doc["retriever"]["tee_max_files"] = toml_edit::value(toml_integer(v)?);
         }
         if let Some(v) = mapping.tee_max_file_size {
-            doc["retriever"]["tee_max_file_size"] = toml_edit::value(v as i64);
+            doc["retriever"]["tee_max_file_size"] = toml_edit::value(toml_integer(v)?);
         }
         if let Some(d) = mapping.tee_directory {
             doc["retriever"]["tee_directory"] = toml_edit::value(d.to_string_lossy().as_ref());
@@ -454,6 +507,22 @@ fn apply_recall_mode(content: &str, mode: crate::core::retriever::RecoveryMode) 
         }
     }
     Ok(doc.to_string())
+}
+
+fn legacy_count(legacy: &dyn toml_edit::TableLike, key: &str) -> Result<Option<usize>> {
+    legacy
+        .get(key)
+        .and_then(|i| i.as_value())
+        .and_then(|v| v.as_integer())
+        .map(|n| {
+            usize::try_from(n)
+                .with_context(|| format!("[tee].{key} must be a non-negative integer, got {n}"))
+        })
+        .transpose()
+}
+
+fn toml_integer(v: usize) -> Result<i64> {
+    i64::try_from(v).with_context(|| format!("{v} does not fit in a TOML integer"))
 }
 
 pub fn set_recall_mode(mode: crate::core::retriever::RecoveryMode) -> Result<PathBuf> {
@@ -483,8 +552,8 @@ pub fn show_recall_mode() -> Result<()> {
     if config.migrated_from_legacy_tee {
         println!("source: legacy [tee] section (auto-migrated at load)");
     }
-    if std::env::var("RTK_RECALL").ok().as_deref() == Some("0")
-        || std::env::var("RTK_TEE").ok().as_deref() == Some("0")
+    if user_env::var("RTK_RECALL").as_deref() == Some("0")
+        || user_env::var("RTK_TEE").as_deref() == Some("0")
     {
         println!("note: RTK_RECALL=0/RTK_TEE=0 is set — recovery disabled for this environment");
     }
@@ -493,8 +562,8 @@ pub fn show_recall_mode() -> Result<()> {
 }
 
 fn get_config_path() -> Result<PathBuf> {
-    let config_dir = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    Ok(config_dir.join(RTK_DATA_DIR).join(CONFIG_TOML))
+    let rtk_dir = user_dirs::config().unwrap_or_else(|| PathBuf::from(".").join(RTK_DATA_DIR));
+    Ok(rtk_dir.join(CONFIG_TOML))
 }
 
 pub fn show_config() -> Result<()> {
@@ -584,6 +653,30 @@ exclude_commands = ["curl", "gh"]
         assert!(config.hooks.exclude_commands.is_empty());
         assert!(!config.hooks.suppress_hook_warning);
         assert!(config.hooks.transparent_prefixes.is_empty());
+        assert!(!config.hooks.wrap_fish_scripts);
+    }
+
+    /// Opt-in: the wrap hands the script to the host as one `rtk run` command,
+    /// which its own permission check reads instead of the script's commands.
+    /// A config that does not name the field must not get that.
+    #[test]
+    fn test_hooks_config_wrap_fish_scripts_missing_defaults_false() {
+        let toml = r#"
+[hooks]
+exclude_commands = ["curl"]
+"#;
+        let config: Config = toml::from_str(toml).expect("valid toml");
+        assert!(!config.hooks.wrap_fish_scripts);
+    }
+
+    #[test]
+    fn test_hooks_config_wrap_fish_scripts_opt_in() {
+        let toml = r#"
+[hooks]
+wrap_fish_scripts = true
+"#;
+        let config: Config = toml::from_str(toml).expect("valid toml");
+        assert!(config.hooks.wrap_fish_scripts);
     }
 
     #[test]
@@ -706,6 +799,56 @@ enabled = true
         assert!(config.telemetry.enabled);
         assert!(config.telemetry.consent_given.is_none());
         assert!(config.telemetry.consent_date.is_none());
+        assert!(config.telemetry.consent_version.is_none());
+    }
+
+    fn telemetry_with(
+        consent_given: Option<bool>,
+        consent_version: Option<u32>,
+    ) -> TelemetryConfig {
+        TelemetryConfig {
+            consent_given,
+            consent_version,
+            ..TelemetryConfig::default()
+        }
+    }
+
+    #[test]
+    fn test_consent_is_asked_again_only_after_an_earlier_yes() {
+        for (given, version, question) in [
+            (None, None, ConsentQuestion::First),
+            (Some(true), None, ConsentQuestion::Again),
+            (Some(true), Some(1), ConsentQuestion::Again),
+            (
+                Some(true),
+                Some(TELEMETRY_CONSENT_VERSION),
+                ConsentQuestion::NotNeeded,
+            ),
+            (
+                Some(true),
+                Some(TELEMETRY_CONSENT_VERSION + 1),
+                ConsentQuestion::NotNeeded,
+            ),
+            (Some(false), None, ConsentQuestion::NotNeeded),
+            (Some(false), Some(1), ConsentQuestion::NotNeeded),
+        ] {
+            assert_eq!(
+                telemetry_with(given, version).consent_question(),
+                question,
+                "{given:?} {version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_consent_version_roundtrip() {
+        let toml = "[telemetry]\nenabled = true\nconsent_given = true\nconsent_version = 2\n";
+        let config: Config = toml::from_str(toml).expect("valid toml");
+        assert_eq!(config.telemetry.consent_version, Some(2));
+        let saved = toml::to_string(&config).expect("serializes");
+        assert!(saved.contains("consent_version = 2"), "{saved}");
+        let never_asked = toml::to_string(&Config::default()).expect("serializes");
+        assert!(!never_asked.contains("consent_version"), "{never_asked}");
     }
 
     #[test]
@@ -964,5 +1107,14 @@ enabled = false
             reparsed.retriever.tee_directory,
             Some(PathBuf::from("/custom/tee"))
         );
+    }
+
+    #[test]
+    fn test_apply_recall_mode_rejects_negative_legacy_count() {
+        use crate::core::retriever::RecoveryMode;
+        assert!(Config::from_toml("[tee]\nmax_files = -1\n").is_err());
+        let err = apply_recall_mode("[tee]\nmax_files = -1\n", RecoveryMode::Tee)
+            .expect_err("a negative count is rejected, as on load");
+        assert!(err.to_string().contains("[tee].max_files"), "{err}");
     }
 }
