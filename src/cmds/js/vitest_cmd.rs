@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -294,26 +295,21 @@ fn run_framework_test(
     cmd.args(&invocation.args);
 
     let result = exec_capture(&mut cmd).context(format!("Failed to run {}", framework))?;
-    let combined = result.combined();
-    let report = report_path
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .filter(|report| !report.trim().is_empty());
+    let report = report_path.and_then(read_report);
+    let stdout = without_report_notice(&result.stdout, report_path);
+    // The report is part of what the command produced: it is what the guard compares the
+    // summary against, what recovery tees and what the savings are counted from.
+    let raw = raw_output(&stdout, &result.stderr, report.as_deref());
 
     let filtered = format_test_output(
         framework,
         report.as_deref(),
-        &result.stdout,
-        &combined,
+        &stdout,
+        &raw,
         invocation.passthrough,
         verbose,
     );
     let tee_label = format!("{}_run", framework);
-    // The report is part of what the command produced: it is what the guard compares the
-    // summary against, what recovery tees and what the savings are counted from.
-    let raw = match &report {
-        Some(report) => format!("{}\n{}", combined.trim_end(), report),
-        None => combined,
-    };
 
     let rendered = render_test_output(&filtered, &raw, &tee_label, result.exit_code);
     let shown = crate::core::runner::emit_guarded(&rendered, None, &raw);
@@ -375,6 +371,44 @@ impl FormattedTestOutput {
     }
 }
 
+fn read_report(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let report = String::from_utf8_lossy(&bytes);
+    (!report.trim().is_empty()).then(|| report.into_owned())
+}
+
+/// `stdout` without the line vitest prints to say it wrote the report to rtk's temp file,
+/// which is gone by the time anyone could read it.
+fn without_report_notice<'a>(stdout: &'a str, report_path: Option<&Path>) -> Cow<'a, str> {
+    let Some(name) = report_path
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+    else {
+        return Cow::Borrowed(stdout);
+    };
+    if !stdout.contains(name) {
+        return Cow::Borrowed(stdout);
+    }
+    Cow::Owned(
+        stdout
+            .split_inclusive('\n')
+            .filter(|line| {
+                let line = line.trim_end();
+                !(line.starts_with("JSON report written to ") && line.ends_with(name))
+            })
+            .collect(),
+    )
+}
+
+fn raw_output(stdout: &str, stderr: &str, report: Option<&str>) -> String {
+    let combined = format!("{}{}", stdout, stderr);
+    match report {
+        Some(report) if combined.trim().is_empty() => report.to_string(),
+        Some(report) => format!("{}\n{}", combined.trim_end(), report),
+        None => combined,
+    }
+}
+
 fn has_explicit_vitest_reporter(args: &[String]) -> bool {
     args.iter()
         .any(|arg| arg == "--reporter" || arg.starts_with("--reporter="))
@@ -386,7 +420,7 @@ fn has_explicit_vitest_output_file(args: &[String]) -> bool {
     let tokens = arg_tokenizer::tokenize(args);
     arg_tokenizer::before_dashdash(&tokens).iter().any(|token| {
         token.kind == arg_tokenizer::TokenKind::Long
-            && (token.text == "outputFile" || token.text.starts_with("outputFile."))
+            && (token.text == "outputFile" || token.text == "outputFile.json")
     })
 }
 
@@ -708,6 +742,76 @@ Scope: all 6 workspace projects
                 effective.args
             );
         }
+    }
+
+    #[test]
+    fn test_vitest_effective_args_other_reporter_output_file_keeps_json_report_file() {
+        let report = Path::new("/tmp/rtk_vitest_report.json");
+        let effective = vitest_invocation(
+            &args(&["a.test.ts", "--outputFile.junit=junit.xml"]),
+            Some(report),
+        );
+
+        assert_eq!(
+            effective.args,
+            args(&[
+                "run",
+                "--reporter=json",
+                &format!("--outputFile.json={}", report.display()),
+                "a.test.ts",
+                "--outputFile.junit=junit.xml",
+            ])
+        );
+    }
+
+    #[test]
+    fn test_without_report_notice_drops_only_the_line_naming_rtks_report() {
+        let report = Path::new("/tmp/rtk_vitest_ab12.json");
+        let stdout = "> proj test\nJSON report written to /private/tmp/rtk_vitest_ab12.json\nJSON report written to /proj/results.json\n";
+
+        assert_eq!(
+            without_report_notice(stdout, Some(report)),
+            "> proj test\nJSON report written to /proj/results.json\n"
+        );
+        assert_eq!(
+            without_report_notice(
+                "JSON report written to C:/Users/a b/Temp/rtk_vitest_ab12.json\r\n",
+                Some(report)
+            ),
+            ""
+        );
+        assert_eq!(without_report_notice(stdout, None), stdout);
+    }
+
+    #[test]
+    fn test_raw_output_joins_report_to_what_the_command_printed() {
+        assert_eq!(raw_output("", "", Some("{}")), "{}");
+        assert_eq!(raw_output("out\n", "warn\n", Some("{}")), "out\nwarn\n{}");
+        assert_eq!(raw_output("out\n", "warn\n", None), "out\nwarn\n");
+    }
+
+    #[test]
+    fn test_read_report_keeps_a_report_that_is_not_valid_utf8() {
+        let file = tempfile::NamedTempFile::new().expect("temp file");
+        std::fs::write(file.path(), b"{\"name\": \"\xff\"}").expect("write report");
+
+        let report = read_report(file.path()).expect("report is read");
+
+        assert!(report.starts_with("{\"name\": \""), "{}", report);
+
+        std::fs::write(file.path(), b" \n").expect("write report");
+        assert_eq!(read_report(file.path()), None);
+    }
+
+    #[test]
+    fn test_vitest_unparseable_report_is_shown_not_dropped() {
+        let report = r#"{"numTotalTests": "3", "testResults": {}}"#;
+        let raw = raw_output("", "", Some(report));
+
+        let filtered = format_test_output("vitest", Some(report), "", &raw, false, 0);
+
+        assert!(filtered.is_parse_failure);
+        assert!(filtered.text.contains(report), "{}", filtered.text);
     }
 
     #[test]
