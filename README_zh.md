@@ -116,6 +116,7 @@ rtk gain        # 应显示 token 节省统计
 rtk init --global               # Claude Code（默认）
 rtk init --agent trae           # Trae（项目级）
 rtk init --global --agent trae  # Trae（全局）
+rtk init --global --agent zcode # ZCode（全局）
 
 # 2. 重启相应的 AI 工具，然后测试
 git status  # 自动重写为 rtk git status

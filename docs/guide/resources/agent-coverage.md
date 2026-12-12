@@ -25,6 +25,7 @@ Rows are grouped by what works — output compression first, then command rewrit
 | **Oh My Pi** | yes | yes | **yes** | yes | yes | yes |
 | **OpenCode** | yes | yes | **yes** ² | yes | — | — |
 | **Pi** | yes | yes | **yes** | yes | yes | — |
+| **ZCode** | yes | yes | **yes** | yes | yes | — |
 | **Cursor** | yes | yes | MCP only | yes | yes | — |
 | **Codex** | yes ⁵ | yes | — | yes | yes | yes |
 | **Copilot (VS Code)** | yes | yes | — | yes | yes | — |
@@ -38,9 +39,9 @@ Rows are grouped by what works — output compression first, then command rewrit
 | **Kimi Code** ⁸ | — | yes | — | — | yes | yes |
 | **Roo Code** | — | — | — | — | — | yes |
 
-**Command rewriting — turning `git status` into `rtk git status` — is allowed by 16 of 20; `rtk init` installs it on 14.** That is RTK's main mechanism, and it is where most of the savings come from.
+**Command rewriting — turning `git status` into `rtk git status` — is allowed by 17 of 21; `rtk init` installs it on 15.** That is RTK's main mechanism, and it is where most of the savings come from.
 
-**Compressing tool output after the fact is allowed by 8; `rtk init` installs it on 7.** Everywhere else the model reads the raw result, because the agent provides no way to replace it.
+**Compressing tool output after the fact is allowed by 9; `rtk init` installs it on 8.** Everywhere else the model reads the raw result, because the agent provides no way to replace it.
 
 ## Footnotes — where the detail matters
 

@@ -40,6 +40,7 @@ Agent runs "cargo test"
 | Oh My Pi (OMP) | TypeScript extension (`tool_call` event, shared with Pi) | Yes |
 | Hermes | Python plugin (`terminal` command mutation) | Yes |
 | Factory Droid | Rust binary (`PreToolUse`, matcher `Execute`) | Yes |
+| ZCode | Rust binary (`PreToolUse`, `rtk hook claude`, in `~/.zcode/cli/config.json`) | Yes |
 | Cline / Roo Code | Rules file (prompt-level) | N/A |
 | Windsurf | Rules file (prompt-level) | N/A |
 | Codex CLI | Rust binary (`PreToolUse`) | Yes |
@@ -54,7 +55,7 @@ See [Configuration](configuration.md#awareness-level).
 
 :::note[How much of a pipeline reaches your agent?]
 Command rewriting works on almost every agent here. Compressing tool *output*
-after the fact depends on whether the agent lets a hook replace it — eight do.
+after the fact depends on whether the agent lets a hook replace it — nine do.
 See [Agent Coverage](../resources/agent-coverage.md) for the per-agent table.
 :::
 
@@ -231,6 +232,23 @@ rtk init --uninstall --agent droid
 ```
 
 Removes only RTK's hook entry; other hooks and settings are untouched.
+
+### ZCode
+
+```bash
+rtk init -g --agent zcode    # user-scoped (~/.zcode/cli/config.json)
+rtk init --agent zcode       # project-scoped (.zcode/config.json, commit to share)
+```
+
+ZCode's PreToolUse hook protocol is identical to Claude Code's, so RTK registers the same native `rtk hook claude` command. The config lives in `~/.zcode/cli/config.json` (project: `.zcode/config.json`) under a top-level `hooks` object that must carry `"enabled": true` for config-file hooks to run — `rtk init` sets that gate and adds a `PreToolUse` entry with matcher `Bash`.
+
+Uninstall:
+
+```bash
+rtk init --uninstall --agent zcode
+```
+
+Removes only RTK's hook entry; `hooks.enabled`, other hooks and settings are untouched.
 
 ### Cline / Roo Code
 

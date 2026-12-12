@@ -92,7 +92,7 @@ This data directly drives our roadmap. For example, if telemetry shows that 40% 
 
 | Field | Example | Purpose |
 |-------|---------|---------|
-| `hook_type` | `claude` | Which AI agent has RTK installed, as a hook, a plugin or an instructions file (claude/gemini/codex/cursor/vibe/opencode/antigravity/droid/trae/hermes/pi/copilot/omp/windsurf/cline/kilocode/kimi/none, or `unknown` without a home directory), from each agent's own install probe. One value: the first agent found |
+| `hook_type` | `claude` | Which AI agent has RTK installed, as a hook, a plugin or an instructions file (claude/gemini/codex/cursor/vibe/opencode/antigravity/droid/trae/hermes/pi/copilot/omp/windsurf/cline/kilocode/kimi/zcode/none, or `unknown` without a home directory), from each agent's own install probe. One value: the first agent found |
 | `custom_toml_filters` | `1` | Number of custom filter files in use (`.rtk/filters.toml` and the global `filters.toml`), 0 to 2 — DSL adoption |
 
 ### Configuration (user maturity)

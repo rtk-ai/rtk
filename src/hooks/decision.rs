@@ -492,6 +492,9 @@ impl AgentPath {
             "antigravity" => Some(Self::InProcess(Host::Antigravity)),
             "cline" | "kilocode" | "kimi" | "windsurf" => Some(Self::RulesOnly),
             "claude" => Some(Self::ClaudeHook),
+            // ZCode's PreToolUse hook protocol is identical to Claude Code's,
+            // so its hook reads and judges exactly like `rtk hook claude`.
+            "zcode" => Some(Self::ClaudeHook),
             "copilot" => Some(Self::InProcess(Host::Claude)),
             "codex" => Some(Self::InProcess(Host::Codex)),
             "trae" => Some(Self::InProcess(Host::Trae)),
@@ -531,6 +534,7 @@ impl AgentPath {
         "trae",
         "vibe",
         "windsurf",
+        "zcode",
     ];
 
     /// The verdict this agent's hook judges `cmd` against.

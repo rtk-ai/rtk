@@ -30,6 +30,7 @@ fn doc_name(id: &str) -> &str {
         "trae" => "Trae",
         "pi" => "Pi",
         "hermes" => "Hermes",
+        "zcode" => "ZCode",
         other => other,
     }
 }

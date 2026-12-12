@@ -195,6 +195,11 @@ fn test_init_and_uninstall_cycle_for_all_global_agents() {
             &["-g", "--agent", "antigravity"],
             &["-g", "--agent", "antigravity", "--uninstall"],
         ),
+        (
+            "zcode-global",
+            &["-g", "--agent", "zcode"],
+            &["-g", "--agent", "zcode", "--uninstall"],
+        ),
     ];
 
     for (label, install_args, uninstall_args) in cases {
@@ -237,6 +242,11 @@ fn test_init_and_uninstall_cycle_for_all_project_scope_agents() {
             "omp-project",
             &["--agent", "omp", "--auto-patch"],
             &["--agent", "omp", "--uninstall"],
+        ),
+        (
+            "zcode-project",
+            &["--agent", "zcode"],
+            &["--agent", "zcode", "--uninstall"],
         ),
     ];
 
