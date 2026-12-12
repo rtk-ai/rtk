@@ -51,6 +51,10 @@ pub fn read_status() -> Option<serde_json::Value> {
     None
 }
 
+pub fn read_status_written_since(_since: std::time::SystemTime) -> Option<serde_json::Value> {
+    None
+}
+
 pub fn project_pipeline_path() -> PathBuf {
     crate::core::user_dirs::in_working_dir(".rtk").join(crate::core::constants::PIPELINE_TOML)
 }

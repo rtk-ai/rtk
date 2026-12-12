@@ -694,6 +694,7 @@ pub fn before_tool_decision(
                             rule,
                         };
                     }
+                    return ShellHookDecision::Rewrite;
                 }
                 Some("answer") => {
                     return match crate::core::task_cmd::answer_call(task, facts) {
@@ -884,6 +885,21 @@ pub fn read_status() -> Option<serde_json::Value> {
     serde_json::from_str(&text).ok()
 }
 
+pub fn read_status_written_since(since: std::time::SystemTime) -> Option<serde_json::Value> {
+    status_written_since_at(&status_path()?, since)
+}
+
+fn status_written_since_at(
+    path: &std::path::Path,
+    since: std::time::SystemTime,
+) -> Option<serde_json::Value> {
+    let written = std::fs::metadata(path).ok()?.modified().ok()?;
+    if written < since {
+        return None;
+    }
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
 /// Summary printed by `rtk trust` before asking to trust a project pipeline
 /// file: rules, control actions, and every directive's text verbatim.
 pub fn trust_summary(content: &str) -> Result<Vec<String>, String> {
@@ -979,6 +995,24 @@ pub fn trust_summary(content: &str) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_status_written_before_the_window_is_not_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pipeline-status.json");
+        std::fs::write(&path, r#"{"fell_back":true}"#).expect("write");
+        let hour = std::time::Duration::from_secs(3600);
+        let now = std::time::SystemTime::now();
+        assert_eq!(
+            status_written_since_at(&path, now - hour),
+            Some(serde_json::json!({"fell_back": true}))
+        );
+        assert_eq!(status_written_since_at(&path, now + hour), None);
+        assert_eq!(
+            status_written_since_at(&dir.path().join("absent.json"), now - hour),
+            None
+        );
+    }
+
     fn user_files(files: &[(&str, &str)]) -> (tempfile::TempDir, Vec<(Scope, PathBuf)>) {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = files
@@ -1060,6 +1094,52 @@ mod tests {
                 assert_eq!(message, "blocked by an rtk pipeline rule")
             }
             _ => panic!("expected a deny"),
+        }
+    }
+
+    fn swap_decision_for(task: &str) -> ShellHookDecision {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("pipeline.toml"),
+            format!(
+                "[upstream.u]\nprovider = \"anthropic\"\nmodel = \"m\"\n\n[task.t]\n{task}\n\n[[hook.before_tool.shell]]\nname = \"sw\"\nwhen = {{ command_matches = \"^./run\" }}\naction = \"route\"\ntask = \"t\"\nmode = \"swap\"\n"
+            ),
+        )
+        .expect("write");
+        let root = dir.path().to_str().expect("utf-8 path");
+        crate::core::user_env::with_vars(
+            &[
+                ("RTK_CONFIG_DIR", Some(root)),
+                ("XDG_DATA_HOME", Some(root)),
+                ("HOME", Some(root)),
+            ],
+            || before_shell_decision("./run.sh"),
+        )
+    }
+
+    #[test]
+    fn a_digest_task_with_an_upstream_swaps_the_command() {
+        match swap_decision_for("kind = \"digest\"\nupstream = \"u\"") {
+            ShellHookDecision::Swap { command, rule } => {
+                assert!(command.starts_with("rtk t --question "), "{command}");
+                assert!(command.ends_with("-- sh -c './run.sh'"), "{command}");
+                assert_eq!(rule, "sw");
+            }
+            _ => panic!("expected a swap"),
+        }
+    }
+
+    #[test]
+    fn a_task_that_cannot_run_the_command_leaves_it_alone() {
+        for task in [
+            "kind = \"summarize\"\nupstream = \"u\"",
+            "kind = \"generate\"\nupstream = \"u\"",
+            "kind = \"digest\"",
+        ] {
+            assert!(
+                matches!(swap_decision_for(task), ShellHookDecision::Rewrite),
+                "{task}"
+            );
         }
     }
 
