@@ -240,7 +240,7 @@ rtk init -g --agent zcode    # user-scoped (~/.zcode/cli/config.json)
 rtk init --agent zcode       # project-scoped (.zcode/config.json, commit to share)
 ```
 
-ZCode's PreToolUse hook protocol is identical to Claude Code's, so RTK registers the same native `rtk hook claude` command. The config lives in `~/.zcode/cli/config.json` (project: `.zcode/config.json`) under a top-level `hooks` object that must carry `"enabled": true` for config-file hooks to run — `rtk init` sets that gate and adds a `PreToolUse` entry with matcher `Bash`.
+ZCode's PreToolUse hook protocol is identical to Claude Code's, so RTK registers the same native `rtk hook claude` command. The config lives in `~/.zcode/cli/config.json` (project: `.zcode/config.json`) under a top-level `hooks` object that must carry `"enabled": true` for config-file hooks to run. ZCode's schema is strict about unknown keys, so event arrays live under `hooks.events` — `rtk init` sets the gate and adds a `PreToolUse` entry with matcher `Bash` at `hooks.events.PreToolUse`.
 
 Uninstall:
 

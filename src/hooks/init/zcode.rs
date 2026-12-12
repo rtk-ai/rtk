@@ -2,9 +2,12 @@
 //!
 //! ZCode is a Claude Code-compatible coding agent: its PreToolUse hook
 //! protocol is identical to Claude's, so the same hook command is registered —
-//! the only differences are where the config lives (`~/.zcode/cli/config.json`
-//! or `<project>/.zcode/config.json`) and the top-level `hooks.enabled` gate
-//! ZCode requires before it reads config-file hooks at all.
+//! the differences are where the config lives (`~/.zcode/cli/config.json` or
+//! `<project>/.zcode/config.json`), the top-level `hooks.enabled` gate ZCode
+//! requires before it reads config-file hooks at all, and the `hooks.events`
+//! wrapper: ZCode's config schema is strict about unknown keys under `hooks`,
+//! so event arrays must live under `hooks.events` — a flat `hooks.PreToolUse`
+//! would make ZCode silently discard the entire user config.
 
 use super::*;
 use crate::core::user_dirs;
@@ -20,9 +23,30 @@ fn resolve_zcode_dir() -> Result<PathBuf> {
         .context("Cannot determine ZCode config directory. Set $HOME.")
 }
 
-/// True when the RTK PreToolUse hook is already in a ZCode config.
-fn zcode_hook_already_present(root: &serde_json::Value) -> bool {
-    hook_already_present(root, PRE_TOOL_USE_KEY, ZCODE_HOOK_COMMAND)
+/// True when an array of PreToolUse matcher entries contains an RTK
+/// (Claude-protocol) hook command.
+fn pre_tool_use_has_rtk(entries: &[serde_json::Value]) -> bool {
+    entries
+        .iter()
+        .filter_map(|e| e.get("hooks").and_then(|h| h.as_array()))
+        .flatten()
+        .any(|hook| {
+            is_command_hook(hook, |cmd| {
+                cmd == ZCODE_HOOK_COMMAND
+                    || is_claude_hook_command(cmd)
+                    || is_legacy_rewrite_hook(cmd)
+            })
+        })
+}
+
+/// True when the RTK PreToolUse hook is in the correct `hooks.events`
+/// location.
+fn zcode_hook_installed(root: &serde_json::Value) -> bool {
+    root.get("hooks")
+        .and_then(|h| h.get("events"))
+        .and_then(|e| e.get(PRE_TOOL_USE_KEY))
+        .and_then(|p| p.as_array())
+        .is_some_and(|a| pre_tool_use_has_rtk(a))
 }
 
 /// Insert the RTK PreToolUse entry into a ZCode config, ensuring the
@@ -30,7 +54,7 @@ fn zcode_hook_already_present(root: &serde_json::Value) -> bool {
 fn patch_zcode_config(path: &Path, ctx: InitContext) -> Result<bool> {
     let mut root = read_json_file(path)?.unwrap_or_else(|| serde_json::json!({}));
 
-    if zcode_hook_already_present(&root) {
+    if zcode_hook_installed(&root) {
         return Ok(false);
     }
 
@@ -48,10 +72,12 @@ fn patch_zcode_config(path: &Path, ctx: InitContext) -> Result<bool> {
     Ok(true)
 }
 
-/// Ensure `hooks.enabled` and the RTK PreToolUse matcher entry. A no-op when
-/// the RTK hook is already anywhere in the PreToolUse array.
+/// Ensure `hooks.enabled` and the RTK PreToolUse matcher entry under
+/// `hooks.events`. Event arrays must live there — a flat `hooks.PreToolUse`
+/// is an unknown key in ZCode's strict config schema and would make ZCode
+/// silently discard the entire user config.
 fn insert_zcode_hook_entry(root: &mut serde_json::Value) -> Result<()> {
-    if zcode_hook_already_present(root) {
+    if zcode_hook_installed(root) {
         return Ok(());
     }
     let hooks = root
@@ -65,10 +91,14 @@ fn insert_zcode_hook_entry(root: &mut serde_json::Value) -> Result<()> {
     hooks.insert("enabled".into(), serde_json::json!(true));
 
     let pre_tool_use = hooks
+        .entry("events")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .context("ZCode config `hooks.events` is not an object")?
         .entry(PRE_TOOL_USE_KEY)
         .or_insert_with(|| serde_json::json!([]))
         .as_array_mut()
-        .context("ZCode config PreToolUse value is not an array")?;
+        .context("ZCode config hooks.events.PreToolUse value is not an array")?;
 
     // Reuse an existing Bash matcher group if one exists so we don't trample
     // user-supplied hooks on the same matcher.
@@ -169,11 +199,12 @@ fn remove_zcode_hook_from_file(path: &Path, ctx: InitContext) -> Result<bool> {
     Ok(true)
 }
 
-/// Remove RTK entries from a ZCode config's hooks object.
+/// Remove RTK entries from a ZCode config's hooks.events object.
 fn remove_zcode_hook_from_json(root: &mut serde_json::Value) -> bool {
     let Some(pre_tool_use) = root
         .get_mut("hooks")
-        .and_then(|h| h.get_mut(PRE_TOOL_USE_KEY))
+        .and_then(|h| h.get_mut("events"))
+        .and_then(|e| e.get_mut(PRE_TOOL_USE_KEY))
         .and_then(|p| p.as_array_mut())
     else {
         return false;
@@ -195,24 +226,30 @@ fn remove_zcode_hook_from_json(root: &mut serde_json::Value) -> bool {
     }
 
     // Drop matcher entries that lost all their hooks, and the PreToolUse key
-    // once empty. `hooks.enabled` and any sibling keys stay untouched.
+    // once empty. `hooks.enabled` and sibling keys stay untouched.
     let before = pre_tool_use.len();
     pre_tool_use.retain(|entry| {
         entry
             .get("hooks")
             .and_then(|h| h.as_array())
-            .map(|a| !a.is_empty())
-            .unwrap_or(true)
+            .is_none_or(|a| !a.is_empty())
     });
     if pre_tool_use.len() < before {
         modified = true;
     }
     if pre_tool_use.is_empty()
-        && let Some(hooks) = root
+        && let Some(events) = root
             .get_mut("hooks")
-            .and_then(|h| h.as_object_mut())
+            .and_then(|h| h.get_mut("events"))
+            .and_then(|e| e.as_object_mut())
     {
-        hooks.remove(PRE_TOOL_USE_KEY);
+        events.remove(PRE_TOOL_USE_KEY);
+        // Drop the events wrapper too when nothing else uses it.
+        if events.is_empty()
+            && let Some(hooks) = root.get_mut("hooks").and_then(|h| h.as_object_mut())
+        {
+            hooks.remove("events");
+        }
     }
 
     modified
@@ -270,7 +307,7 @@ pub fn is_configured() -> bool {
         fs::read_to_string(&path)
             .ok()
             .and_then(|content| from_json_str::<serde_json::Value>(&content).ok())
-            .is_some_and(|root| zcode_enabled(&root) && zcode_hook_already_present(&root))
+            .is_some_and(|root| zcode_enabled(&root) && zcode_hook_installed(&root))
     })
 }
 
@@ -292,7 +329,7 @@ mod tests {
         insert_zcode_hook_entry(&mut root).unwrap();
         assert_eq!(root["model"], "x");
         assert_eq!(root["hooks"]["enabled"], true);
-        let pre = root["hooks"]["PreToolUse"].as_array().unwrap();
+        let pre = root["hooks"]["events"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pre.len(), 1);
         assert_eq!(pre[0]["matcher"], CLAUDE_PRE_MATCHER);
         assert_eq!(pre[0]["hooks"][0]["command"], ZCODE_HOOK_COMMAND);
@@ -303,7 +340,7 @@ mod tests {
         let mut root = serde_json::json!({});
         insert_zcode_hook_entry(&mut root).unwrap();
         insert_zcode_hook_entry(&mut root).unwrap();
-        let pre = root["hooks"]["PreToolUse"].as_array().unwrap();
+        let pre = root["hooks"]["events"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pre.len(), 1, "install must not duplicate the entry");
         let hooks = pre[0]["hooks"].as_array().unwrap();
         assert_eq!(hooks.len(), 1);
@@ -314,14 +351,16 @@ mod tests {
         let mut root = serde_json::json!({
             "hooks": {
                 "enabled": true,
-                "PreToolUse": [{
-                    "matcher": "Bash",
-                    "hooks": [{ "type": "command", "command": "echo user-hook" }]
-                }]
+                "events": {
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [{ "type": "command", "command": "echo user-hook" }]
+                    }]
+                }
             }
         });
         insert_zcode_hook_entry(&mut root).unwrap();
-        let pre = root["hooks"]["PreToolUse"].as_array().unwrap();
+        let pre = root["hooks"]["events"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pre.len(), 1, "must not duplicate the matcher entry");
         let hooks = pre[0]["hooks"].as_array().unwrap();
         assert_eq!(hooks.len(), 2);
@@ -335,19 +374,21 @@ mod tests {
             "model": "custom",
             "hooks": {
                 "enabled": true,
-                "PreToolUse": [{
-                    "matcher": "Bash",
-                    "hooks": [
-                        { "type": "command", "command": "echo user-hook" },
-                        { "type": "command", "command": ZCODE_HOOK_COMMAND }
-                    ]
-                }]
+                "events": {
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [
+                            { "type": "command", "command": "echo user-hook" },
+                            { "type": "command", "command": ZCODE_HOOK_COMMAND }
+                        ]
+                    }]
+                }
             }
         });
         assert!(remove_zcode_hook_from_json(&mut root));
         assert_eq!(root["model"], "custom");
         assert_eq!(root["hooks"]["enabled"], true);
-        let hooks = root["hooks"]["PreToolUse"][0]["hooks"].as_array().unwrap();
+        let hooks = root["hooks"]["events"]["PreToolUse"][0]["hooks"].as_array().unwrap();
         assert_eq!(hooks.len(), 1);
         assert_eq!(hooks[0]["command"], "echo user-hook");
     }
@@ -357,14 +398,16 @@ mod tests {
         let mut root = serde_json::json!({
             "hooks": {
                 "enabled": true,
-                "PreToolUse": [{
-                    "matcher": "Bash",
-                    "hooks": [{ "type": "command", "command": ZCODE_HOOK_COMMAND }]
-                }]
+                "events": {
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [{ "type": "command", "command": ZCODE_HOOK_COMMAND }]
+                    }]
+                }
             }
         });
         assert!(remove_zcode_hook_from_json(&mut root));
-        assert!(root["hooks"].get("PreToolUse").is_none());
+        assert!(root["hooks"]["events"].get("PreToolUse").is_none());
         assert_eq!(root["hooks"]["enabled"], true);
     }
 
