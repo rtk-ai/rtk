@@ -492,3 +492,81 @@ fn binary_match_is_skipped_unless_text_requested() {
         "-a must show the binary content"
     );
 }
+
+// --- rg binary-file notices (#5482) ---
+
+/// One `path: binary file matches (...)` line from rg must not send the whole
+/// output to the verbatim passthrough: text matches stay grouped and the notice
+/// is kept.
+#[test]
+fn rg_binary_notice_keeps_text_matches_grouped() {
+    if !rg_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let long = "x".repeat(200);
+    let text: String = (0..100)
+        .map(|i| format!("line {i} needle {long}\n"))
+        .collect();
+    std::fs::write(dir.path().join("big.txt"), text).expect("write");
+    std::fs::write(dir.path().join("blob.bin"), b"\x00\x01needle\x00").expect("write");
+    let args = ["-uuu", "-n", "needle", dir.path().to_str().unwrap()];
+
+    let out = rtk().arg("rg").args(args).output().expect("rtk rg");
+    let raw = Command::new("rg")
+        .env("LC_ALL", "C")
+        .args(args)
+        .output()
+        .expect("rg");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    assert_eq!(out.status.code(), raw.status.code());
+    assert!(stdout.contains("matches in"), "not grouped:\n{stdout}");
+    assert!(
+        stdout.contains("blob.bin: binary file matches"),
+        "notice dropped:\n{stdout}"
+    );
+    assert!(
+        stdout.len() * 2 < raw.stdout.len(),
+        "{} bytes vs rg {}",
+        stdout.len(),
+        raw.stdout.len()
+    );
+}
+
+/// Uncapped output stays byte-identical to rg, notice included; a single named
+/// file prints the notice without its path, as rg does.
+#[test]
+fn rg_binary_notice_uncapped_matches_rg() {
+    if !rg_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("a.bin"), b"needle\x00x\n").expect("write");
+    std::fs::write(dir.path().join("t.txt"), "hello needle\n").expect("write");
+    let bin = dir.path().join("a.bin");
+    let txt = dir.path().join("t.txt");
+    for args in [
+        vec!["-n", "needle", bin.to_str().unwrap()],
+        vec![
+            "-j1",
+            "-n",
+            "needle",
+            txt.to_str().unwrap(),
+            bin.to_str().unwrap(),
+        ],
+    ] {
+        let out = rtk().arg("rg").args(&args).output().expect("rtk rg");
+        let raw = Command::new("rg")
+            .env("LC_ALL", "C")
+            .args(&args)
+            .output()
+            .expect("rg");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&raw.stdout),
+            "{args:?}"
+        );
+        assert_eq!(out.status.code(), raw.status.code(), "{args:?}");
+    }
+}
