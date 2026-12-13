@@ -16,7 +16,7 @@ use super::lexer::{
     redirect_has_file_target, resolve_word_text, shell_split, split_on_operators, tokenize,
     tokenize_with_newlines, words_and_spans,
 };
-use super::rules::{IGNORED_EXACT, IGNORED_PREFIXES, RULES, RtkRule};
+use super::rules::{IGNORED_EXACT, IGNORED_PREFIXES, LOCAL_WRAPPERS, RULES, RtkRule};
 use super::shell_wrapper::parse_shell_wrapper;
 
 const PHP_TOOL_NAMES: [&str; 6] = ["phpunit", "phpstan", "ecs", "pest", "paratest", "pint"];
@@ -174,31 +174,47 @@ struct GolangciRunParts<'a> {
 
 /// Classify a single (already-split) command.
 pub fn classify_command(cmd: &str) -> Classification {
+    prepare_command(cmd).map_or(Classification::Ignored, classify_prepared)
+}
+
+/// Keep the spelling used for rule matching, tool exclusions and rewriting in sync.
+fn prepare_command(cmd: &str) -> Option<&str> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
-        return Classification::Ignored;
+        return None;
     }
 
     // Check ignored
     for exact in IGNORED_EXACT {
         if trimmed == *exact {
-            return Classification::Ignored;
+            return None;
         }
     }
     for prefix in IGNORED_PREFIXES {
         if trimmed.starts_with(prefix) {
-            return Classification::Ignored;
+            return None;
         }
     }
 
     // Strip env prefixes (env VAR=val, VAR=val); sudo is left untouched (#146)
-    let cmd_clean = split_env_prefix(trimmed).1;
-    if cmd_clean.is_empty() {
-        return Classification::Ignored;
+    let cmd = split_env_prefix(trimmed).1;
+    if cmd.is_empty() {
+        return None;
     }
 
+    if let Some(local) = cmd.strip_prefix(".\\").or_else(|| cmd.strip_prefix("./"))
+        && LOCAL_WRAPPERS
+            .iter()
+            .any(|name| strip_word_prefix(local, name).is_some())
+    {
+        return Some(local);
+    }
+    Some(cmd)
+}
+
+fn classify_prepared(cmd_clean: &str) -> Classification {
     // Normalize absolute binary paths: /usr/bin/grep → grep (#485)
-    let cmd_normalized = strip_absolute_path(normalize_local_gradlew_bat(cmd_clean));
+    let cmd_normalized = strip_absolute_path(cmd_clean);
     // Strip git global options: git -C /tmp status → git status (#163)
     let cmd_normalized = strip_git_global_opts(&cmd_normalized);
     // Normalize PHP tool paths: vendor/bin/phpunit, bin/phpunit, or composer
@@ -561,18 +577,6 @@ fn parse_golangci_run_parts(cmd: &str) -> Option<GolangciRunParts<'_>> {
     }
 
     None
-}
-
-// The Windows runner invokes the batch file in the current directory.
-// Peeling a longer path would silently select a different wrapper.
-fn normalize_local_gradlew_bat(cmd: &str) -> &str {
-    if cfg!(windows)
-        && let Some(local) = cmd.strip_prefix(".\\").or_else(|| cmd.strip_prefix("./"))
-        && strip_word_prefix(local, "gradlew.bat").is_some()
-    {
-        return local;
-    }
-    cmd
 }
 
 /// Normalize absolute binary paths: `/usr/bin/grep -rn foo` → `grep -rn foo` (#485)
@@ -2259,13 +2263,13 @@ fn rewrite_segment_inner(
         }
     }
 
-    // Use classify_command for correct ignore/prefix handling
-    let rtk_equivalent = match classify_command(cmd_part) {
+    // Preserve the original spelling for path-specific exclusions.
+    let prepared = prepare_command(cmd_part)?;
+    let rtk_equivalent = match classify_prepared(prepared) {
         Classification::Supported { rtk_equivalent, .. } => {
-            let cmd_clean = split_env_prefix(cmd_part).1;
             if !excluded.is_empty()
-                && (is_excluded(cmd_clean, excluded)
-                    || is_excluded(&tool_form(cmd_clean, rtk_equivalent), excluded))
+                && (is_excluded(cmd_part, excluded)
+                    || is_excluded(&tool_form(prepared, rtk_equivalent), excluded))
             {
                 return None;
             }
@@ -2313,14 +2317,13 @@ fn rewrite_segment_inner(
 
     // The trailing redirect is the shell's, not the tool's: every rewrite of a
     // supported command re-attaches it here, once, exactly as typed.
-    rewrite_command_part(rule, cmd_part)
+    rewrite_command_part(rule, prepared)
         .map(|rewritten| format!("{}{}", rewritten, redirect_suffix))
 }
 
 /// Rewrite the command part of a segment (trailing redirects already split
 /// off) with `rule`, or `None` when this rule does not rewrite it.
 fn rewrite_command_part(rule: &RtkRule, cmd_part: &str) -> Option<String> {
-    let cmd_part = normalize_local_gradlew_bat(cmd_part);
     if rule.rtk_cmd == "rtk cargo"
         && cmd_part
             .strip_prefix("cargo")
@@ -2422,7 +2425,6 @@ fn php_tool_form(cmd: &str, rtk_cmd: &str) -> Option<String> {
 }
 
 fn tool_form(cmd_clean: &str, rtk_equivalent: &str) -> String {
-    let cmd_clean = normalize_local_gradlew_bat(cmd_clean);
     // Same normalization the rewrite path applies, so the exclusion sees the tool
     // whichever way it was spelled — including `php vendor/bin/phpunit`.
     let normalized = strip_absolute_path(
@@ -7450,22 +7452,36 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrite_local_gradlew_bat() {
-        for cmd in [r".\gradlew.bat test --info", "./gradlew.bat test --info"] {
-            assert_eq!(
-                rewrite_command_no_prefixes(cmd, &[]).as_deref(),
-                cfg!(windows).then_some("rtk gradlew test --info"),
-                "{cmd}"
-            );
+    fn test_rewrite_local_windows_wrappers() {
+        for (bare, expected) in [
+            ("gradlew.bat test --info", "rtk gradlew test --info"),
+            ("mvnw.cmd -q clean verify", "rtk mvn -q clean verify"),
+        ] {
+            for prefix in [".\\", "./"] {
+                let cmd = format!("{prefix}{bare}");
+                if cfg!(windows) {
+                    assert_eq!(classify_command(&cmd), classify_command(bare), "{cmd}");
+                }
+                assert_eq!(
+                    rewrite_command_no_prefixes(&cmd, &[]).as_deref(),
+                    cfg!(windows).then_some(expected),
+                    "{cmd}"
+                );
+            }
         }
     }
 
     #[test]
-    fn test_gradlew_bat_leaves_other_scripts_alone() {
+    fn test_local_wrappers_skip_other_paths_and_unsupported_commands() {
         for cmd in [
             r".\subdir\gradlew.bat test",
             "./subdir/gradlew.bat test",
             r".\gradlew.bat.bak test",
+            r"..\mvnw.cmd verify",
+            "./subdir/mvnw.cmd verify",
+            r".\mvnw.cmd.bak verify",
+            r".\mvnd.cmd test",
+            r".\mvnw.cmd clean",
         ] {
             assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
         }
@@ -8109,6 +8125,10 @@ mod tests {
             ("gradlew", "./gradlew assembleDebug"),
             ("gradlew.bat", r".\gradlew.bat test"),
             ("gradlew.bat", "./gradlew.bat test"),
+            ("mvnw.cmd", r".\mvnw.cmd verify"),
+            ("mvnw.cmd", "./mvnw.cmd verify"),
+            (r".\gradlew.bat", r".\gradlew.bat test"),
+            ("./mvnw.cmd", "./mvnw.cmd verify"),
             ("phpunit", "vendor/bin/phpunit tests/"),
             ("rspec", "bundle exec rspec"),
         ] {
