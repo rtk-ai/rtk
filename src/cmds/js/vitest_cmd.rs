@@ -222,7 +222,11 @@ fn vitest_invocation(args: &[String]) -> TestInvocation {
         effective.push("--reporter=json".to_string());
     }
 
-    for arg in args {
+    let tool_args = match args.split_first() {
+        Some((first, remaining)) if first == "run" => remaining,
+        _ => args,
+    };
+    for arg in tool_args {
         if should_skip_vitest_arg(arg) {
             continue;
         }
@@ -350,7 +354,7 @@ fn has_explicit_vitest_reporter(args: &[String]) -> bool {
 }
 
 fn should_skip_vitest_arg(arg: &str) -> bool {
-    arg == "run" || arg.starts_with("--json") || arg.starts_with("--watch")
+    arg.starts_with("--json") || arg.starts_with("--watch")
 }
 
 fn format_test_output(
@@ -626,6 +630,24 @@ Scope: all 6 workspace projects
         assert_eq!(
             effective.args,
             args(&["run", "--reporter=json", "constants.test.ts"])
+        );
+    }
+
+    #[test]
+    fn test_vitest_preserves_run_as_a_test_name_or_path() {
+        for input in [
+            &["-t", "run", "sample.test.ts"][..],
+            &["run", "-t", "run", "sample.test.ts"][..],
+        ] {
+            let invocation = vitest_invocation(&args(input));
+            assert_eq!(
+                invocation.args,
+                args(&["run", "--reporter=json", "-t", "run", "sample.test.ts"])
+            );
+        }
+        assert_eq!(
+            vitest_invocation(&args(&["sample.test.ts", "run"])).args,
+            args(&["run", "--reporter=json", "sample.test.ts", "run"])
         );
     }
 
