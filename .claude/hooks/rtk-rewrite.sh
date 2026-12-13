@@ -54,7 +54,7 @@ esac
 # (#4644).
 # Use "|| EXIT_CODE=$?" to capture non-zero exit codes without triggering set -e.
 EXIT_CODE=0
-REWRITTEN=$(RTK_REWRITE_HOST=claude rtk rewrite "$CMD" 2>/dev/null) || EXIT_CODE=$?
+REWRITTEN=$(RTK_REWRITE_HOST=claude rtk rewrite -- "$CMD" 2>/dev/null) || EXIT_CODE=$?
 
 case $EXIT_CODE in
   0)
