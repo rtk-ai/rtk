@@ -198,7 +198,7 @@ pub fn classify_command(cmd: &str) -> Classification {
     }
 
     // Normalize absolute binary paths: /usr/bin/grep → grep (#485)
-    let cmd_normalized = strip_absolute_path(cmd_clean);
+    let cmd_normalized = strip_absolute_path(normalize_local_gradlew_bat(cmd_clean));
     // Strip git global options: git -C /tmp status → git status (#163)
     let cmd_normalized = strip_git_global_opts(&cmd_normalized);
     // Normalize PHP tool paths: vendor/bin/phpunit, bin/phpunit, or composer
@@ -561,6 +561,18 @@ fn parse_golangci_run_parts(cmd: &str) -> Option<GolangciRunParts<'_>> {
     }
 
     None
+}
+
+// The Windows runner invokes the batch file in the current directory.
+// Peeling a longer path would silently select a different wrapper.
+fn normalize_local_gradlew_bat(cmd: &str) -> &str {
+    if cfg!(windows)
+        && let Some(local) = cmd.strip_prefix(".\\").or_else(|| cmd.strip_prefix("./"))
+        && strip_word_prefix(local, "gradlew.bat").is_some()
+    {
+        return local;
+    }
+    cmd
 }
 
 /// Normalize absolute binary paths: `/usr/bin/grep -rn foo` → `grep -rn foo` (#485)
@@ -2308,6 +2320,7 @@ fn rewrite_segment_inner(
 /// Rewrite the command part of a segment (trailing redirects already split
 /// off) with `rule`, or `None` when this rule does not rewrite it.
 fn rewrite_command_part(rule: &RtkRule, cmd_part: &str) -> Option<String> {
+    let cmd_part = normalize_local_gradlew_bat(cmd_part);
     if rule.rtk_cmd == "rtk cargo"
         && cmd_part
             .strip_prefix("cargo")
@@ -2409,6 +2422,7 @@ fn php_tool_form(cmd: &str, rtk_cmd: &str) -> Option<String> {
 }
 
 fn tool_form(cmd_clean: &str, rtk_equivalent: &str) -> String {
+    let cmd_clean = normalize_local_gradlew_bat(cmd_clean);
     // Same normalization the rewrite path applies, so the exclusion sees the tool
     // whichever way it was spelled — including `php vendor/bin/phpunit`.
     let normalized = strip_absolute_path(
@@ -7436,6 +7450,28 @@ mod tests {
     }
 
     #[test]
+    fn test_rewrite_local_gradlew_bat() {
+        for cmd in [r".\gradlew.bat test --info", "./gradlew.bat test --info"] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]).as_deref(),
+                cfg!(windows).then_some("rtk gradlew test --info"),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_gradlew_bat_leaves_other_scripts_alone() {
+        for cmd in [
+            r".\subdir\gradlew.bat test",
+            "./subdir/gradlew.bat test",
+            r".\gradlew.bat.bak test",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+    }
+
+    #[test]
     fn test_rewrite_gradle() {
         assert_eq!(
             rewrite_command_no_prefixes("gradle build", &[]),
@@ -8071,6 +8107,8 @@ mod tests {
             ("pytest", "python -m pytest tests/"),
             ("mypy", "python -m mypy ."),
             ("gradlew", "./gradlew assembleDebug"),
+            ("gradlew.bat", r".\gradlew.bat test"),
+            ("gradlew.bat", "./gradlew.bat test"),
             ("phpunit", "vendor/bin/phpunit tests/"),
             ("rspec", "bundle exec rspec"),
         ] {
