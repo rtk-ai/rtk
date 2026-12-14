@@ -305,6 +305,34 @@ All git subcommands are supported. Unrecognized commands are passed directly to 
 
 ---
 
+### `rtk git ls-tree` -- Paths grouped by directory
+
+```bash
+rtk git ls-tree -r --name-only HEAD
+```
+
+With `--name-only` or `--name-status`, consecutive paths sharing a directory fold
+onto one line, preserving Git's order:
+
+```text
+./ Cargo.toml README.md
+"my file.txt"
+src/cmds/ alpha.rs beta.rs gamma.rs
+src/ lib.rs main.rs
+```
+
+To rebuild Git's original paths, prepend the directory to each name on its line,
+treating `./` as an empty prefix: the path has no directory part in Git's output.
+A path containing spaces stands alone in double quotes. Git's C-quoted paths
+also stand alone, with their escapes preserved.
+
+The default mode/type/object listing, `-l`, `-z`, custom formats, unknown options,
+failed commands, and listings that would not shrink pass through unchanged.
+The hook leaves foldable commands unrewritten before consumers such as `head`,
+`tail`, and `cat`, including when Git global options precede `ls-tree`.
+
+---
+
 ### `rtk git status` -- Compact status
 
 ```bash
@@ -491,7 +519,7 @@ rtk git pull [args...]
 rtk git branch [args...]    # Supports -d, -D, -m, etc.
 ```
 
-Shows the current branch, local branches and remote branches compactly.
+Shows the current branch and the local branches. `-a` adds the remote branches, compacted, and `-r` lists only the remote branches.
 
 ---
 
@@ -1273,7 +1301,7 @@ rtk init -g --uninstall         # Uninstall
 Internal command used by the hooks. The exit code carries the permission decision, taken from Claude Code's permission rules applied to every command in a chain:
 
 - `0`: prints the rewritten command; allow rules cover every command, so the hook may allow it without asking
-- `1`: no output, no rewrite (no RTK equivalent, nothing to rewrite, a command excluded in config, a construct RTK does not rewrite such as `$(...)` or a file redirect, or a deny rule matched inside a shell wrapper's script); the command runs unchanged
+- `1`: no output, no rewrite (no RTK equivalent, nothing to rewrite, a command excluded in config, a construct RTK does not rewrite such as `$(...)` or a file redirect, a deny rule matched inside a shell wrapper's script, or an ask seen only once a line continuation is joined); the command runs unchanged
 - `2`: a deny matched (checked before anything else). With no output, a deny rule matched and the hook defers to the agent's own deny. With output, an rtk pipeline rule denied or routed the command, and the hook blocks it with that message
 - `3`: prints the rewritten command; an ask rule matched, or allow rules do not cover every command, including when there are no rules at all; the agent asks for confirmation
 
@@ -1300,7 +1328,7 @@ rtk verify
 | `git status/diff/log/add/commit/push/pull` | `rtk git ...` |
 | `gh pr/issue/run` | `rtk gh ...` |
 | `cargo test/build/clippy/check` | `rtk cargo ...` |
-| `cat/head/tail <file>` | `rtk read <file>` |
+| `cat/head <file>`, `tail -n <N> <file>` | `rtk read <file>` |
 | `rg/grep <pattern>` | `rtk grep <pattern>` |
 | `ast-grep run -p <pattern>` | `rtk ast-grep run -p <pattern>` |
 | `ls` | `rtk ls` |
@@ -1430,6 +1458,7 @@ retention_days = 30         # Entry retention
 [telemetry]
 enabled = false             # Anonymous telemetry (1 ping/day, requires consent)
 # consent_given = true      # Set automatically by `rtk init` or `rtk telemetry enable`
+# consent_version = 2       # Which consent question was answered; an older one is asked again by `rtk init`
 # consent_date = "..."      # Consent date (RFC 3339)
 
 [hooks]
@@ -1498,7 +1527,7 @@ field for manual editing is `[retriever] mode`.
 
 RTK can send one anonymous ping per day (23-hour interval) for usage statistics. Telemetry is opt-in and **disabled by default**; it requires explicit consent (GDPR Art. 6, 7). `rtk init` asks for consent with a `[y/N]` prompt.
 
-**Data sent:** device hash (SHA-256 of a random salt), version, OS, architecture, command count over 24h, top commands, bash output reduction percentage, recall counters per filter family (elisions/retrievals -- names taken from a closed allowlist, never a hash, path, argument or content).
+**Data sent:** device hash (SHA-256 of a random salt), version, OS, architecture, and aggregate counts: commands and estimated tokens saved, per-tool usage, recall counters per filter family, hook decisions, engine and pipeline savings, and LLM proxy usage per provider and model family. Every name comes from a closed list built into RTK, never a hash, path, argument or content. The full list of fields is in [docs/TELEMETRY.md](../TELEMETRY.md).
 
 **Data controller:** `RTK AI Labs`, contact@rtk-ai.app
 
