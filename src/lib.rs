@@ -1939,6 +1939,7 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
     }
 
     let lookup_cmd = fallback_filter_command(&args);
+    #[cfg(feature = "engine")]
     let task_filter_cmd = if args[0] == "terraform"
         && args
             .get(1)
