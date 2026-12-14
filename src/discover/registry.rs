@@ -7333,6 +7333,26 @@ mod tests {
     }
 
     #[test]
+    fn test_rewrite_npm_directory_flags_preserves_command() {
+        for command in [
+            "npm --prefix web run lint",
+            "npm --prefix=web run lint",
+            "npm -C web run lint",
+            "npm --prefix 'my project' run lint",
+            "npm --prefix web exec vitest -- --run",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &[]),
+                Some(format!("rtk {command}")),
+                "{command}",
+            );
+        }
+        for command in ["npm --prefix run", "npm --prefix= run lint", "npm -C run"] {
+            assert_eq!(rewrite_command_no_prefixes(command, &[]), None, "{command}");
+        }
+    }
+
+    #[test]
     fn test_rewrite_npm_bare_subcommand() {
         let commands = vec!["exec", "run", "run-script", "x"];
         for command in commands {
