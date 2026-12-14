@@ -1043,6 +1043,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             true,
             PatchMode::Auto,
             InitContext::default(),
@@ -1057,6 +1058,7 @@ mod tests {
     #[test]
     fn test_codex_mode_rejects_no_patch() {
         let err = run(
+            false,
             false,
             false,
             false,

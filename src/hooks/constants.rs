@@ -100,6 +100,13 @@ pub const OPENCODE_SUBDIR: &str = "opencode";
 pub const PLUGIN_SUBDIR: &str = "plugins";
 pub const OPENCODE_PLUGIN_FILE: &str = "rtk.ts";
 
+pub const OPENCLAW_DIR: &str = ".openclaw";
+pub const OPENCLAW_EXTENSIONS_SUBDIR: &str = "extensions";
+/// OpenClaw loads each extension from a directory named after its plugin id.
+pub const OPENCLAW_PLUGIN_DIR: &str = "rtk-rewrite";
+pub const OPENCLAW_PLUGIN_MANIFEST_FILE: &str = "openclaw.plugin.json";
+pub const OPENCLAW_PLUGIN_ENTRY_FILE: &str = "index.ts";
+
 pub const CURSOR_DIR: &str = ".cursor";
 /// The Trae tool name RTK's hook registers against.
 pub const TRAE_RUN_COMMAND_MATCHER: &str = "RunCommand";

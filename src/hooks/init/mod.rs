@@ -32,6 +32,7 @@ pub(crate) mod droid;
 pub(crate) mod gemini;
 pub(crate) mod hermes;
 pub(crate) mod instructions_agents;
+pub(crate) mod openclaw;
 pub(crate) mod opencode;
 pub(crate) mod pi;
 pub(crate) mod trae;
@@ -52,6 +53,7 @@ use cursor::{
 };
 use gemini::uninstall_gemini;
 use instructions_agents::{run_cline_mode, run_windsurf_mode};
+use openclaw::{remove_openclaw_plugin, run_openclaw_only_mode};
 use opencode::{
     opencode_plugin_path, remove_opencode_plugin, resolve_opencode_dir, run_opencode_only_mode,
 };
@@ -436,6 +438,7 @@ pub fn run(
     global: bool,
     install_claude: bool,
     install_opencode: bool,
+    install_openclaw: bool,
     install_cursor: bool,
     install_windsurf: bool,
     install_cline: bool,
@@ -450,6 +453,9 @@ pub fn run(
     if codex {
         if install_opencode {
             anyhow::bail!("--codex cannot be combined with --opencode");
+        }
+        if install_openclaw {
+            anyhow::bail!("--codex cannot be combined with --openclaw");
         }
         if claude_md {
             anyhow::bail!("--codex cannot be combined with --claude-md");
@@ -470,6 +476,10 @@ pub fn run(
             anyhow::bail!("OpenCode plugin is global-only. Use: rtk init -g --opencode");
         }
 
+        if install_openclaw && !global {
+            anyhow::bail!("OpenClaw plugin is global-only. Use: rtk init -g --openclaw");
+        }
+
         if install_cursor && !global {
             anyhow::bail!("Cursor hooks are global-only. Use: rtk init -g --agent cursor");
         }
@@ -480,7 +490,9 @@ pub fn run(
 
         // The OpenCode plugin is an independent target: install it before any
         // agent so a Claude/Cursor failure cannot leave it missing, and vice
-        // versa. Its error is reported after the agent's.
+        // versa. Its error is reported after the agent's. The OpenClaw plugin
+        // is independent in the same way.
+        let openclaw_result = install_openclaw.then(|| run_openclaw_only_mode(ctx));
         let opencode_result = install_opencode.then(|| run_opencode_only_mode(ctx));
         let opencode_plugin = opencode_result
             .as_ref()
@@ -520,6 +532,16 @@ pub fn run(
             }
             Ok(())
         })();
+
+        // An OpenClaw failure is reported with the agent's, not instead of it,
+        // mirroring the OpenCode handling below.
+        let agent_result = match (openclaw_result, agent_result) {
+            (Some(Err(openclaw_error)), Err(agent_error)) => Err(anyhow::anyhow!(
+                "OpenClaw install failed: {openclaw_error:#}\nAgent install failed: {agent_error:#}"
+            )),
+            (Some(Err(error)), Ok(())) => Err(error.context("OpenClaw install failed")),
+            (_, result) => result,
+        };
 
         match (opencode_result, agent_result) {
             (Some(Err(opencode_error)), Err(agent_error)) => {
@@ -1793,10 +1815,14 @@ pub fn uninstall_with_patch_mode(
         removed.push("settings.json: removed env.ANTHROPIC_BASE_URL (RTK proxy)".to_string());
     }
 
-    // 5. Remove OpenCode plugin
+    // 5. Remove OpenCode and OpenClaw plugins
     let opencode_removed = remove_opencode_plugin(ctx)?;
     for path in opencode_removed {
         removed.push(format!("OpenCode plugin: {}", path.display()));
+    }
+    let openclaw_removed = remove_openclaw_plugin(ctx)?;
+    for path in openclaw_removed {
+        removed.push(format!("OpenClaw plugin: {}", path.display()));
     }
 
     // 6. Remove Cursor hooks
@@ -2379,6 +2405,18 @@ fn show_claude_config() -> Result<()> {
             }
         }
         _ => println!("[--] OpenCode: config dir not found"),
+    }
+
+    // Check OpenClaw plugin
+    match openclaw::resolve_openclaw_plugin_dir() {
+        Ok(plugin_dir) => {
+            if openclaw::is_configured() {
+                println!("[ok] OpenClaw: plugin installed ({})", plugin_dir.display());
+            } else {
+                println!("[--] OpenClaw: plugin not found");
+            }
+        }
+        Err(_) => println!("[--] OpenClaw: home dir not found"),
     }
 
     // Check Cursor hooks

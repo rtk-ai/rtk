@@ -491,6 +491,10 @@ enum Commands {
         #[arg(long)]
         opencode: bool,
 
+        /// Install OpenClaw plugin (in addition to Claude Code)
+        #[arg(long)]
+        openclaw: bool,
+
         /// Initialize for Gemini CLI instead of Claude Code
         #[arg(long)]
         gemini: bool,
@@ -3035,6 +3039,7 @@ fn run_cli() -> Result<i32> {
         Commands::Init {
             global,
             opencode,
+            openclaw,
             gemini,
             agent,
             show,
@@ -3118,6 +3123,7 @@ fn run_cli() -> Result<i32> {
                 hooks::init::run_vibe_mode(global, hook_only, patch_mode, ctx)?;
             } else {
                 let install_opencode = opencode;
+                let install_openclaw = openclaw;
                 let install_cursor = agent == Some(AgentTarget::Cursor);
                 let install_windsurf = agent == Some(AgentTarget::Windsurf);
                 let install_cline = agent == Some(AgentTarget::Cline);
@@ -3131,6 +3137,7 @@ fn run_cli() -> Result<i32> {
                     global,
                     install_claude,
                     install_opencode,
+                    install_openclaw,
                     install_cursor,
                     install_windsurf,
                     install_cline,

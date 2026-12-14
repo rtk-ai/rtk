@@ -189,10 +189,10 @@ Removes only the current or known historical stock OMP extension. If the file ha
 ### OpenClaw
 
 ```bash
-openclaw plugins install ./openclaw
+rtk init --global --openclaw
 ```
 
-Plugin in the `openclaw/` directory. Uses the `before_tool_call` hook, delegates to `rtk rewrite`.
+Copies the plugin to `~/.openclaw/extensions/rtk-rewrite/` (`openclaw.plugin.json` + `index.ts`). Uses the `before_tool_call` hook, delegates to `rtk rewrite`. To install from a checkout of this repo instead, run `openclaw plugins install ./openclaw`. `rtk init --uninstall --global` removes the two files, and the `rtk-rewrite` directory with them when this cleanup emptied it.
 
 **Permissions.** RTK keeps the deny gate; OpenClaw owns approval. The plugin runs `rtk rewrite` with `RTK_REWRITE_HOST=openclaw`, which tells RTK that this host applies its own exec policy (`tools.exec.mode`, `security`, `ask`) to whatever the hook returns. RTK therefore does not prompt for a command that matched **no** rule, instead of raising a second approval derived from Claude Code's `settings.json` on a runtime that never opted into it ([#3908](https://github.com/rtk-ai/rtk/issues/3908)).
 

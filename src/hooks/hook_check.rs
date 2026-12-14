@@ -28,6 +28,7 @@ const AGENT_PROBES: &[AgentProbe] = &[
     ("cursor", super::init::cursor::is_configured),
     ("vibe", super::init::vibe::is_configured),
     ("opencode", super::init::opencode::is_configured),
+    ("openclaw", super::init::openclaw::is_configured),
     ("antigravity", super::init::antigravity::is_configured),
     ("droid", super::init::droid::is_configured),
     ("trae", super::init::trae::is_configured),

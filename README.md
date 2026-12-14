@@ -249,7 +249,7 @@ RTK supports 18 AI coding tools. With a **hook** or **plugin**, `rtk init` insta
 | **Factory Droid** | `rtk init -g --agent droid` | hook |
 | **Trae** | `rtk init --agent trae` (or `-g`) | hook |
 | **OpenCode** (1.18.29+) | `rtk init -g --opencode` | plugin |
-| **OpenClaw** | `openclaw plugins install ./openclaw` | plugin |
+| **OpenClaw** | `rtk init -g --openclaw` | plugin |
 | **Pi** / **Oh My Pi** | `rtk init -g --agent pi` / `--agent omp` | plugin |
 | **Hermes** | `rtk init --agent hermes` | plugin |
 | **Windsurf** | `rtk init -g --agent windsurf` | rules file |

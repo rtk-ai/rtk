@@ -48,6 +48,7 @@ rtk gain    # should now show token savings stats
    rtk init --global    # Claude Code
    rtk init --global --agent cursor    # Cursor
    rtk init --global --opencode  # OpenCode
+   rtk init --global --openclaw  # OpenClaw
    ```
 
 3. Restart your AI assistant.
