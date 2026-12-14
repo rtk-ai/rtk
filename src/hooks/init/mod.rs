@@ -1487,6 +1487,30 @@ fn read_consent_answer(
     }
 }
 
+fn print_consent_question(question: crate::core::config::ConsentQuestion) {
+    use crate::core::config::ConsentQuestion;
+
+    if question == ConsentQuestion::Again {
+        eprintln!("You enabled telemetry earlier. It now reports more usage counts,");
+        eprintln!("so RTK asks once more.");
+        eprintln!();
+    }
+    eprintln!("RTK collects anonymous usage metrics once per day to improve filters.");
+    eprintln!();
+    crate::core::telemetry_cmd::print_what_is_collected();
+    eprintln!("  Why:     prioritize filter development for the most-used commands");
+    eprintln!("  Who:     RTK AI Labs, contact@rtk-ai.app");
+    eprintln!("  Rights:  disable anytime with `rtk telemetry disable`,");
+    eprintln!("           request erasure with `rtk telemetry forget`");
+    eprintln!("  Details: https://github.com/rtk-ai/rtk/blob/master/docs/TELEMETRY.md");
+    eprintln!();
+    if question == ConsentQuestion::Again {
+        eprint!("Enable anonymous telemetry? [y/n] ");
+    } else {
+        eprint!("Enable anonymous telemetry? [y/N] ");
+    }
+}
+
 fn prompt_telemetry_consent() -> Result<()> {
     use std::io::{self, IsTerminal};
 
@@ -1524,25 +1548,7 @@ fn prompt_telemetry_consent() -> Result<()> {
             return Ok(());
         }
     };
-    if question == ConsentQuestion::Again {
-        eprintln!("You enabled telemetry earlier. It now reports more usage counts,");
-        eprintln!("so RTK asks once more.");
-        eprintln!();
-    }
-    eprintln!("RTK collects anonymous usage metrics once per day to improve filters.");
-    eprintln!();
-    crate::core::telemetry_cmd::print_what_is_collected();
-    eprintln!("  Why:     prioritize filter development for the most-used commands");
-    eprintln!("  Who:     RTK AI Labs, contact@rtk-ai.app");
-    eprintln!("  Rights:  disable anytime with `rtk telemetry disable`,");
-    eprintln!("           request erasure with `rtk telemetry forget`");
-    eprintln!("  Details: https://github.com/rtk-ai/rtk/blob/master/docs/TELEMETRY.md");
-    eprintln!();
-    if question == ConsentQuestion::Again {
-        eprint!("Enable anonymous telemetry? [y/n] ");
-    } else {
-        eprint!("Enable anonymous telemetry? [y/N] ");
-    }
+    print_consent_question(question);
 
     let Some(accepted) = read_consent_answer(&mut io::stdin().lock(), question)? else {
         eprintln!();
