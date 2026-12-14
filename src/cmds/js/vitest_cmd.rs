@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::sync::LazyLock;
 
+use crate::core::arg_tokenizer;
 use crate::core::stream::exec_capture;
 use crate::core::tracking;
 use crate::core::utils::{package_manager_exec, strip_ansi};
@@ -473,8 +474,10 @@ fn raw_output(stdout: &str, stderr: &str, report: Option<&str>) -> String {
 }
 
 fn has_explicit_vitest_reporter(args: &[String]) -> bool {
-    args.iter()
-        .any(|arg| arg == "--reporter" || arg.starts_with("--reporter="))
+    let tokens = arg_tokenizer::tokenize(args);
+    arg_tokenizer::before_dashdash(&tokens)
+        .iter()
+        .any(|token| token.kind == arg_tokenizer::TokenKind::Long && token.text == "reporter")
 }
 
 fn should_skip_vitest_arg(arg: &str) -> bool {
@@ -963,6 +966,31 @@ Scope: all 6 workspace projects
             effective.args,
             args(&["run", "constants.test.ts", "--reporter", "verbose"])
         );
+    }
+
+    #[test]
+    fn test_vitest_reporter_after_dashdash_is_a_filter_not_a_reporter() {
+        let effective = vitest_invocation(&args(&["tests", "--", "--reporter=verbose"]));
+
+        assert!(!effective.passthrough);
+        assert_eq!(
+            effective.args,
+            args(&[
+                "run",
+                "--reporter=json",
+                "tests",
+                "--",
+                "--reporter=verbose"
+            ])
+        );
+    }
+
+    #[test]
+    fn test_vitest_reporter_after_a_flag_is_still_a_reporter() {
+        let effective = vitest_invocation(&args(&["-t", "--reporter=verbose"]));
+
+        assert!(effective.passthrough);
+        assert_eq!(effective.args, args(&["run", "-t", "--reporter=verbose"]));
     }
 
     #[test]
