@@ -1067,7 +1067,7 @@ pub const RULES: &[RtkRule] = &[
         ..RtkRule::DEFAULT
     },
     RtkRule {
-        pattern: r"^terraform\s+plan(?:\s|$|[;|&()<>])",
+        pattern: r#"^terraform\s+(?:-chdir=(?:[^\s'"]+|'[^']+'|"[^"]+")\s+)?plan(?:\s|$|[;|&()<>])"#,
         rtk_cmd: "rtk terraform",
         pipeline_safety: PipelineSafety::ProducerOnly,
         rewrite_prefixes: &["terraform"],
