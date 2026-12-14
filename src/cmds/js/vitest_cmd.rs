@@ -108,7 +108,12 @@ fn extract_failures_from_json(json: &VitestJsonOutput) -> Vec<TestFailure> {
         let reported = failures.len();
         for test in &file.assertion_results {
             if test.status == "failed" {
-                let error_message = test.failure_messages.join("\n");
+                let error_message = test
+                    .failure_messages
+                    .iter()
+                    .map(|message| without_dependency_frames(message))
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 failures.push(TestFailure {
                     test_name: test.full_name.clone(),
                     file_path: file.name.clone(),
@@ -125,13 +130,42 @@ fn extract_failures_from_json(json: &VitestJsonOutput) -> Vec<TestFailure> {
             failures.push(TestFailure {
                 test_name: file.name.clone(),
                 file_path: file.name.clone(),
-                error_message: message.to_string(),
+                error_message: without_dependency_frames(message),
                 stack_trace: None,
             });
         }
     }
 
     failures
+}
+
+fn without_dependency_frames(message: &str) -> String {
+    let is_frame =
+        |line: &str| line.starts_with(char::is_whitespace) && line.trim_start().starts_with("at ");
+    let from_dependency = |line: &str| {
+        line.contains("node_modules")
+            || line.contains("node:internal")
+            || line.trim_end().ends_with("(<anonymous>)")
+    };
+    if !message
+        .lines()
+        .any(|line| is_frame(line) && from_dependency(line))
+    {
+        return message.to_string();
+    }
+    let mut keep_one_dependency_frame = !message
+        .lines()
+        .any(|line| is_frame(line) && !from_dependency(line));
+    message
+        .lines()
+        .filter(|line| {
+            if !(is_frame(line) && from_dependency(line)) {
+                return true;
+            }
+            std::mem::take(&mut keep_one_dependency_frame)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Tier 2: Extract test statistics using regex (degraded mode)
@@ -219,31 +253,11 @@ fn extract_failures_regex(output: &str) -> Vec<TestFailure> {
 }
 
 pub fn run_vitest(args: &[String], verbose: u8) -> Result<i32> {
-    let report_file = if asks_vitest_for_usage(args) {
-        None
-    } else {
-        tempfile::Builder::new()
-            .prefix("rtk_vitest_")
-            .suffix(".json")
-            .tempfile()
-            .map(tempfile::NamedTempFile::into_temp_path)
-            .ok()
-    };
-    run_framework_test(
-        vitest_invocation(args, report_file.as_deref()),
-        report_file.as_deref(),
-        verbose,
-    )
-}
-
-fn asks_vitest_for_usage(args: &[String]) -> bool {
-    let mut cmd = package_manager_exec("vitest");
-    cmd.args(vitest_invocation(args, None).args);
-    crate::core::runner::requests_help(&cmd)
+    run_framework_test(vitest_invocation(args), verbose)
 }
 
 pub fn run_jest(args: &[String], verbose: u8) -> Result<i32> {
-    run_framework_test(jest_invocation(args), None, verbose)
+    run_framework_test(jest_invocation(args), verbose)
 }
 
 /// What `rtk vitest` or `rtk jest` spawns: the tool, the arguments it gets,
@@ -254,15 +268,12 @@ struct TestInvocation {
     passthrough: bool,
 }
 
-fn vitest_invocation(args: &[String], report_path: Option<&Path>) -> TestInvocation {
+fn vitest_invocation(args: &[String]) -> TestInvocation {
     let passthrough = has_explicit_vitest_reporter(args);
     let mut effective = vec!["run".to_string()];
 
     if !passthrough {
         effective.push("--reporter=json".to_string());
-        if let Some(path) = report_path.filter(|_| !has_explicit_vitest_output_file(args)) {
-            effective.push(format!("--outputFile.json={}", path.display()));
-        }
     }
 
     for arg in args {
@@ -309,22 +320,21 @@ fn should_skip_jest_arg(arg: &str) -> bool {
     arg.starts_with("--json") || arg.starts_with("--reporter") || arg.starts_with("--watch")
 }
 
-fn run_framework_test(
-    invocation: TestInvocation,
-    report_path: Option<&Path>,
-    verbose: u8,
-) -> Result<i32> {
+fn run_framework_test(invocation: TestInvocation, verbose: u8) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
     let framework = invocation.framework;
     let mut cmd = package_manager_exec(framework);
     cmd.args(&invocation.args);
 
     let result = exec_capture(&mut cmd).context(format!("Failed to run {}", framework))?;
-    let report = report_path.and_then(read_report);
-    let stdout = without_report_notice(&result.stdout, report_path);
+    let (stdout, report) = if invocation.passthrough {
+        (Cow::Borrowed(result.stdout.as_str()), None)
+    } else {
+        report_named_in(&result.stdout)
+    };
     let raw = raw_output(&stdout, &result.stderr, report.as_deref());
 
-    let filtered = format_test_output(
+    let mut filtered = format_test_output(
         framework,
         report.as_deref(),
         &stdout,
@@ -332,6 +342,12 @@ fn run_framework_test(
         invocation.passthrough,
         verbose,
     );
+    if !invocation.passthrough
+        && !filtered.is_parse_failure
+        && let Some(coverage) = coverage_report(&stdout, &result.stderr)
+    {
+        filtered.text = format!("{}\n\n{}", filtered.text.trim_end(), coverage);
+    }
     let tee_label = format!("{}_run", framework);
 
     let rendered = render_test_output(&filtered, &raw, &tee_label, result.exit_code);
@@ -400,25 +416,52 @@ fn read_report(path: &Path) -> Option<String> {
     (!report.trim().is_empty()).then(|| report.into_owned())
 }
 
-fn without_report_notice<'a>(stdout: &'a str, report_path: Option<&Path>) -> Cow<'a, str> {
-    let Some(name) = report_path
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
+fn report_named_in(stdout: &str) -> (Cow<'_, str>, Option<String>) {
+    const NOTICE: &str = "JSON report written to ";
+    let Some(notice) = stdout
+        .lines()
+        .rev()
+        .map(|line| line.trim_end_matches('\r'))
+        .find(|line| line.starts_with(NOTICE))
     else {
-        return Cow::Borrowed(stdout);
+        return (Cow::Borrowed(stdout), None);
     };
-    if !stdout.contains(name) {
-        return Cow::Borrowed(stdout);
-    }
-    Cow::Owned(
-        stdout
-            .split_inclusive('\n')
-            .filter(|line| {
-                let line = line.trim_end();
-                !(line.starts_with("JSON report written to ") && line.ends_with(name))
-            })
-            .collect(),
-    )
+    let report = read_report(Path::new(&notice[NOTICE.len()..]))
+        .filter(|report| serde_json::from_str::<VitestJsonOutput>(report).is_ok());
+    let Some(report) = report else {
+        return (Cow::Borrowed(stdout), None);
+    };
+    let stdout = stdout
+        .split_inclusive('\n')
+        .filter(|line| line.trim_end_matches(['\r', '\n']) != notice)
+        .collect();
+    (Cow::Owned(stdout), Some(report))
+}
+
+fn coverage_report(stdout: &str, stderr: &str) -> Option<String> {
+    let stdout = strip_ansi(stdout);
+    let stderr = strip_ansi(stderr);
+    let table = stdout
+        .rfind("% Coverage report from ")
+        .map(|start| {
+            stdout[start..]
+                .lines()
+                .take_while(|line| !line.trim_start().starts_with('{'))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let threshold_errors = stderr
+        .lines()
+        .filter(|line| line.starts_with("ERROR: Coverage for "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let report = [table.trim(), threshold_errors.trim()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!report.is_empty()).then_some(report)
 }
 
 fn raw_output(stdout: &str, stderr: &str, report: Option<&str>) -> String {
@@ -431,16 +474,10 @@ fn raw_output(stdout: &str, stderr: &str, report: Option<&str>) -> String {
 }
 
 fn has_explicit_vitest_reporter(args: &[String]) -> bool {
-    args.iter()
-        .any(|arg| arg == "--reporter" || arg.starts_with("--reporter="))
-}
-
-fn has_explicit_vitest_output_file(args: &[String]) -> bool {
     let tokens = arg_tokenizer::tokenize(args);
-    arg_tokenizer::before_dashdash(&tokens).iter().any(|token| {
-        token.kind == arg_tokenizer::TokenKind::Long
-            && (token.text == "outputFile" || token.text == "outputFile.json")
-    })
+    arg_tokenizer::before_dashdash(&tokens)
+        .iter()
+        .any(|token| token.kind == arg_tokenizer::TokenKind::Long && token.text == "reporter")
 }
 
 fn should_skip_vitest_arg(arg: &str) -> bool {
@@ -546,7 +583,7 @@ mod tests {
 
     #[test]
     fn test_vitest_invocation_runs_vitest() {
-        let invocation = vitest_invocation(&args(&["src/a.test.ts"]), None);
+        let invocation = vitest_invocation(&args(&["src/a.test.ts"]));
 
         assert_eq!(invocation.framework, "vitest");
     }
@@ -715,99 +752,13 @@ Scope: all 6 workspace projects
 
     #[test]
     fn test_vitest_effective_args_inject_json_reporter_by_default() {
-        let effective = vitest_invocation(&args(&["run", "constants.test.ts", "--watch"]), None);
+        let effective = vitest_invocation(&args(&["run", "constants.test.ts", "--watch"]));
 
         assert!(!effective.passthrough);
         assert_eq!(
             effective.args,
             args(&["run", "--reporter=json", "constants.test.ts"])
         );
-    }
-
-    #[test]
-    fn test_vitest_effective_args_send_json_report_to_file() {
-        let report = Path::new("/tmp/rtk_vitest_report.json");
-        let effective = vitest_invocation(&args(&["run", "a.test.ts"]), Some(report));
-
-        assert!(!effective.passthrough);
-        assert_eq!(
-            effective.args,
-            args(&[
-                "run",
-                "--reporter=json",
-                &format!("--outputFile.json={}", report.display()),
-                "a.test.ts",
-            ])
-        );
-    }
-
-    #[test]
-    fn test_vitest_effective_args_keep_explicit_output_file() {
-        let report = Path::new("/tmp/rtk_vitest_report.json");
-        for user_args in [
-            args(&["a.test.ts", "--outputFile.json=out.json"]),
-            args(&["a.test.ts", "--outputFile", "out.json"]),
-            args(&["a.test.ts", "--outputFile=out.json"]),
-        ] {
-            let effective = vitest_invocation(&user_args, Some(report));
-            assert!(
-                !effective
-                    .args
-                    .iter()
-                    .any(|arg| arg.contains("rtk_vitest_report")),
-                "{:?}",
-                effective.args
-            );
-        }
-    }
-
-    #[test]
-    fn test_vitest_effective_args_other_reporter_output_file_keeps_json_report_file() {
-        let report = Path::new("/tmp/rtk_vitest_report.json");
-        let effective = vitest_invocation(
-            &args(&["a.test.ts", "--outputFile.junit=junit.xml"]),
-            Some(report),
-        );
-
-        assert_eq!(
-            effective.args,
-            args(&[
-                "run",
-                "--reporter=json",
-                &format!("--outputFile.json={}", report.display()),
-                "a.test.ts",
-                "--outputFile.junit=junit.xml",
-            ])
-        );
-    }
-
-    #[test]
-    fn test_usage_request_gets_no_report_file() {
-        for form in [&["--help"][..], &["--version"], &["-h"], &["run", "--help"]] {
-            assert!(asks_vitest_for_usage(&args(form)), "{form:?}");
-        }
-        for form in [&[][..], &["run"], &["-t", "help"], &["tests/help.test.ts"]] {
-            assert!(!asks_vitest_for_usage(&args(form)), "{form:?}");
-        }
-    }
-
-    #[test]
-    fn test_without_report_notice_drops_only_the_line_naming_rtks_report() {
-        let report = Path::new("/tmp/rtk_vitest_ab12.json");
-        let stdout = "> proj test\nJSON report written to /private/tmp/rtk_vitest_ab12.json\nJSON report written to /proj/results.json\n";
-
-        assert_eq!(
-            without_report_notice(stdout, Some(report)),
-            "> proj test\nJSON report written to /proj/results.json\n"
-        );
-        assert_eq!(
-            without_report_notice(
-                "JSON report written to C:/Users/a b/Temp/rtk_vitest_ab12.json\r\n",
-                Some(report)
-            ),
-            ""
-        );
-        assert_eq!(without_report_notice(stdout, None), stdout);
     }
 
     #[test]
@@ -830,15 +781,115 @@ Scope: all 6 workspace projects
         assert_eq!(read_report(file.path()), None);
     }
 
+    const MINIMAL_REPORT: &str = r#"{"numTotalTests": 1, "numPassedTests": 1, "numFailedTests": 0, "numPendingTests": 0, "testResults": []}"#;
+
     #[test]
-    fn test_vitest_unparseable_report_is_shown_not_dropped() {
-        let report = r#"{"numTotalTests": "3", "testResults": {}}"#;
-        let raw = raw_output("", "", Some(report));
+    fn test_report_named_in_stdout_is_read_and_its_notice_dropped() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let old = dir.path().join("old.json");
+        let results = dir.path().join("results.json");
+        std::fs::write(&old, "{}").expect("write old");
+        std::fs::write(&results, MINIMAL_REPORT).expect("write report");
+        let stdout = format!(
+            "> proj test\nJSON report written to {}\nJSON report written to {}\r\n",
+            old.display(),
+            results.display()
+        );
 
-        let filtered = format_test_output("vitest", Some(report), "", &raw, false, 0);
+        let (rest, report) = report_named_in(&stdout);
 
-        assert!(filtered.is_parse_failure);
-        assert!(filtered.text.contains(report), "{}", filtered.text);
+        assert_eq!(report.as_deref(), Some(MINIMAL_REPORT));
+        assert_eq!(
+            rest,
+            format!("> proj test\nJSON report written to {}\n", old.display())
+        );
+    }
+
+    #[test]
+    fn test_file_named_in_stdout_that_is_not_a_report_is_not_read() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "token=abc").expect("write file");
+        let missing = dir.path().join("missing.json");
+
+        for path in [&secret, &missing] {
+            let stdout = format!("JSON report written to {}\n", path.display());
+            let (rest, report) = report_named_in(&stdout);
+            assert_eq!(report, None);
+            assert_eq!(rest, stdout);
+        }
+        let (rest, report) = report_named_in(MINIMAL_REPORT);
+        assert_eq!(report, None);
+        assert_eq!(rest, MINIMAL_REPORT);
+    }
+
+    #[test]
+    fn test_coverage_report_keeps_vitest_table_and_threshold_errors_only() {
+        let table = " % Coverage report from v8\n----------|---------|\nFile      | % Stmts |\n----------|---------|\nAll files |      40 |\n----------|---------|";
+        let stdout = format!("{}\n{}\n", MINIMAL_REPORT, table);
+        let stderr = "some warning\nERROR: Coverage for lines (66.66%) does not meet global threshold (100%)\n";
+
+        assert_eq!(
+            coverage_report(&stdout, stderr).as_deref(),
+            Some(format!("{}\n\nERROR: Coverage for lines (66.66%) does not meet global threshold (100%)", table.trim()).as_str())
+        );
+        assert_eq!(
+            coverage_report(&format!("{}\n{}", table, MINIMAL_REPORT), "").as_deref(),
+            Some(table.trim())
+        );
+        assert_eq!(
+            coverage_report(&format!("{}{}", MINIMAL_REPORT, table), "").as_deref(),
+            Some(table.trim())
+        );
+        assert_eq!(coverage_report(MINIMAL_REPORT, "some warning\n"), None);
+    }
+
+    #[test]
+    fn test_failure_messages_drop_frames_from_dependencies() {
+        let message = "AssertionError: expected 1 to be 2\n    at /repo/tests/a.test.js:3:29\n    at file:///repo/node_modules/@vitest/runner/dist/index.js:302:11\n    at new Promise (<anonymous>)\n    at node:internal/process/task_queues:95:5\nat node_modules is mentioned in the message";
+
+        assert_eq!(
+            without_dependency_frames(message),
+            "AssertionError: expected 1 to be 2\n    at /repo/tests/a.test.js:3:29\nat node_modules is mentioned in the message"
+        );
+    }
+
+    #[test]
+    fn test_failure_message_without_dependency_frames_is_kept_as_is() {
+        let message = "TypeError: boom\n    at f (a.js:1:1)\n";
+
+        assert_eq!(without_dependency_frames(message), message);
+    }
+
+    #[test]
+    fn test_failure_thrown_inside_a_dependency_keeps_its_first_frame() {
+        let message = "TypeError: boom\n    at parse (/repo/node_modules/lib/index.js:1:1)\n    at run (/repo/node_modules/lib/run.js:2:2)";
+
+        assert_eq!(
+            without_dependency_frames(message),
+            "TypeError: boom\n    at parse (/repo/node_modules/lib/index.js:1:1)"
+        );
+    }
+
+    #[test]
+    fn test_jest_suite_that_fails_to_run_shows_its_error_without_dependency_frames() {
+        let report = r#"{"numTotalTests": 0, "numPassedTests": 0, "numFailedTests": 0, "numPendingTests": 0, "testResults": [{"name": "/repo/tests/l1.test.js", "status": "failed", "message": "  ● Test suite failed to run\n\n    Cannot find module 'missing' from 'tests/l1.test.js'\n\n      at Resolver._throwModNotFoundError (node_modules/jest-resolve/build/index.js:1031:11)\n      at Object.require (tests/l1.test.js:1:15)", "assertionResults": []}]}"#;
+
+        let filtered = format_test_output("jest", None, report, report, false, 0);
+
+        assert!(
+            filtered.text.contains("Cannot find module 'missing'"),
+            "{}",
+            filtered.text
+        );
+        assert!(
+            filtered
+                .text
+                .contains("at Object.require (tests/l1.test.js:1:15)"),
+            "{}",
+            filtered.text
+        );
+        assert!(!filtered.text.contains("node_modules"), "{}", filtered.text);
     }
 
     #[test]
@@ -892,8 +943,7 @@ Scope: all 6 workspace projects
 
     #[test]
     fn test_vitest_effective_args_preserve_explicit_reporter_equals() {
-        let effective =
-            vitest_invocation(&args(&["constants.test.ts", "--reporter=verbose"]), None);
+        let effective = vitest_invocation(&args(&["constants.test.ts", "--reporter=verbose"]));
 
         assert!(effective.passthrough);
         assert_eq!(
@@ -904,16 +954,43 @@ Scope: all 6 workspace projects
 
     #[test]
     fn test_vitest_effective_args_preserve_explicit_reporter_value() {
-        let effective = vitest_invocation(
-            &args(&["run", "constants.test.ts", "--reporter", "verbose"]),
-            None,
-        );
+        let effective = vitest_invocation(&args(&[
+            "run",
+            "constants.test.ts",
+            "--reporter",
+            "verbose",
+        ]));
 
         assert!(effective.passthrough);
         assert_eq!(
             effective.args,
             args(&["run", "constants.test.ts", "--reporter", "verbose"])
         );
+    }
+
+    #[test]
+    fn test_vitest_reporter_after_dashdash_is_a_filter_not_a_reporter() {
+        let effective = vitest_invocation(&args(&["tests", "--", "--reporter=verbose"]));
+
+        assert!(!effective.passthrough);
+        assert_eq!(
+            effective.args,
+            args(&[
+                "run",
+                "--reporter=json",
+                "tests",
+                "--",
+                "--reporter=verbose"
+            ])
+        );
+    }
+
+    #[test]
+    fn test_vitest_reporter_after_a_flag_is_still_a_reporter() {
+        let effective = vitest_invocation(&args(&["-t", "--reporter=verbose"]));
+
+        assert!(effective.passthrough);
+        assert_eq!(effective.args, args(&["run", "-t", "--reporter=verbose"]));
     }
 
     #[test]
