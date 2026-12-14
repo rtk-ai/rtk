@@ -268,7 +268,9 @@ fn classify_command_for(cmd: &str, purpose: ClassificationPurpose) -> Classifica
     // head/tail only reach `rtk read` through the line-range rewrite; any other
     // form (`tail -c`, `tail -f`, bare `tail FILE`, several files) runs natively,
     // so counting it as a Supported saving overstates what the hook delivers (#4781).
-    if cmd_clean.starts_with("head ") || cmd_clean.starts_with("tail ") {
+    if matches!(purpose, ClassificationPurpose::Analytics)
+        && (cmd_clean.starts_with("head ") || cmd_clean.starts_with("tail "))
+    {
         let (cmd_part, _) = strip_trailing_redirects(cmd_clean);
         if rewrite_line_range(cmd_part).is_none() {
             return Classification::Unsupported {

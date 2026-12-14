@@ -6,6 +6,49 @@ use tempfile::TempDir;
 
 mod common;
 
+#[cfg(unix)]
+#[test]
+fn absolute_head_tail_keep_precedence_over_custom_filters() {
+    let project = common::tempdir();
+    let filters = project.path().join(".rtk");
+    fs::create_dir(&filters).unwrap();
+    fs::write(
+        filters.join("filters.toml"),
+        r"schema_version = 1
+[filters.read_window]
+match_command = '^(head|tail)\s+-c\s'
+head_lines = 1
+[filters.control]
+match_command = '^local-read README\.md$'
+head_lines = 1
+",
+    )
+    .unwrap();
+
+    let rtk = || {
+        let mut cmd = common::rtk_command();
+        cmd.current_dir(project.path());
+        cmd
+    };
+    let trust = rtk().args(["trust", "--yes"]).output().unwrap();
+    assert!(trust.status.success(), "{trust:?}");
+
+    let control = rtk()
+        .args(["rewrite", "local-read README.md"])
+        .output()
+        .unwrap();
+    assert_eq!(control.stdout, b"rtk local-read README.md");
+
+    for cmd in [
+        "/usr/bin/tail -c 5 README.md",
+        "/usr/bin/head -c 5 README.md",
+    ] {
+        let output = rtk().args(["rewrite", cmd]).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{cmd}: {output:?}");
+        assert!(output.stdout.is_empty(), "{cmd}: {output:?}");
+    }
+}
+
 #[test]
 fn copilot_cli_rewrite_preserves_vscode_tool_input() {
     let temp = TempDir::new().unwrap();
