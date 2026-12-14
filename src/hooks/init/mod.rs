@@ -1443,14 +1443,20 @@ pub(super) fn prompt_user_consent(settings_path: &Path) -> Result<bool> {
 }
 
 pub fn save_telemetry_consent(accepted: bool) -> Result<()> {
-    let mut config = crate::core::config::Config::load().unwrap_or_default();
-    config.telemetry.consent_given = Some(accepted);
-    config.telemetry.enabled = accepted;
-    config.telemetry.consent_date = Some(chrono::Utc::now().to_rfc3339());
-    config.telemetry.consent_version = Some(crate::core::config::TELEMETRY_CONSENT_VERSION);
-    config
-        .save()
-        .context("Failed to save telemetry consent to config.toml")
+    let path = crate::core::config::config_path()?;
+    let failed = || format!("Failed to save telemetry consent to {}", path.display());
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(failed),
+    };
+    let date = chrono::Utc::now().to_rfc3339();
+    let updated = crate::core::config::apply_telemetry_consent(&content, accepted, &date)
+        .with_context(failed)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(failed)?;
+    }
+    fs::write(&path, updated).with_context(failed)
 }
 
 fn explicit_consent_answer(line: &str) -> Option<bool> {
@@ -1486,9 +1492,11 @@ fn prompt_telemetry_consent() -> Result<()> {
 
     use crate::core::config::ConsentQuestion;
 
-    let config = crate::core::config::Config::load().unwrap_or_default();
-    let question = config.telemetry.consent_question();
-    if question == ConsentQuestion::NotNeeded {
+    let loaded = crate::core::config::Config::load();
+    if loaded
+        .as_ref()
+        .is_ok_and(|config| config.telemetry.consent_question() == ConsentQuestion::NotNeeded)
+    {
         return Ok(());
     }
 
@@ -1508,6 +1516,14 @@ fn prompt_telemetry_consent() -> Result<()> {
 
     eprintln!();
     eprintln!("--- Telemetry ---");
+    let question = match loaded {
+        Ok(config) => config.telemetry.consent_question(),
+        Err(e) => {
+            eprintln!("  config.toml could not be read: {e:#}");
+            eprintln!("  Telemetry question skipped: fix the file, then run `rtk init` again.");
+            return Ok(());
+        }
+    };
     if question == ConsentQuestion::Again {
         eprintln!("You enabled telemetry earlier. It now reports more usage counts,");
         eprintln!("so RTK asks once more.");
@@ -3629,6 +3645,77 @@ level = "high"
                 refused.telemetry.consent_question(),
                 ConsentQuestion::NotNeeded
             );
+        });
+    }
+
+    #[test]
+    fn test_saved_consent_keeps_the_rest_of_the_user_config() {
+        use crate::core::config::{Config, ConsentQuestion, config_path};
+        use crate::core::test_isolation;
+
+        let tmp = test_isolation::tempdir();
+        test_isolation::with_root(tmp.path(), || {
+            let path = config_path().expect("config path");
+            fs::create_dir_all(path.parent().expect("parent")).expect("config dir");
+            let user = "# my rtk settings\n[display]\ncolors = false # no colours in CI logs\nemoji = true\nmax_width = 120\n\n[telemetry]\nenabled = true\nconsent_given = true\n";
+            fs::write(&path, user).expect("seed config");
+            let earlier = Config::load().expect("load the earlier consent");
+            assert_eq!(earlier.telemetry.consent_question(), ConsentQuestion::Again);
+
+            save_telemetry_consent(true).expect("save the consent");
+
+            let saved = fs::read_to_string(&path).expect("read config");
+            assert!(saved.starts_with(user), "{saved}");
+            assert!(!saved.contains("[tracking]"), "{saved}");
+            let agreed = Config::load().expect("load the saved config");
+            assert!(!agreed.display.colors);
+            assert_eq!(
+                agreed.telemetry.consent_question(),
+                ConsentQuestion::NotNeeded
+            );
+        });
+    }
+
+    #[test]
+    fn test_saved_consent_leaves_a_broken_config_untouched() {
+        use crate::core::config::config_path;
+        use crate::core::test_isolation;
+
+        let tmp = test_isolation::tempdir();
+        test_isolation::with_root(tmp.path(), || {
+            let path = config_path().expect("config path");
+            fs::create_dir_all(path.parent().expect("parent")).expect("config dir");
+            let broken = "# keep me\n[display]\ncolors = false\n[telemetry\nenabled = true\n";
+            fs::write(&path, broken).expect("seed config");
+
+            let err = save_telemetry_consent(false).expect_err("refused");
+
+            assert!(format!("{err:#}").contains("not valid TOML"), "{err:#}");
+            assert_eq!(fs::read_to_string(&path).expect("read config"), broken);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_saved_consent_respects_a_read_only_config() {
+        use crate::core::config::config_path;
+        use crate::core::test_isolation;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = test_isolation::tempdir();
+        test_isolation::with_root(tmp.path(), || {
+            let path = config_path().expect("config path");
+            fs::create_dir_all(path.parent().expect("parent")).expect("config dir");
+            let user = "# mine\n[telemetry]\nenabled = true\nconsent_given = true\n";
+            fs::write(&path, user).expect("seed config");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).expect("read-only");
+            if fs::OpenOptions::new().write(true).open(&path).is_ok() {
+                return;
+            }
+
+            assert!(save_telemetry_consent(false).is_err());
+
+            assert_eq!(fs::read_to_string(&path).expect("read config"), user);
         });
     }
 
