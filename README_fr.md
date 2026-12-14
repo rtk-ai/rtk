@@ -119,6 +119,7 @@ rtk init --global               # Claude Code (par defaut)
 # Suivre les instructions pour enregistrer dans ~/.claude/settings.json
 rtk init --agent trae           # Trae (projet)
 rtk init --global --agent trae  # Trae (global)
+rtk init --global --agent zcode # ZCode
 
 # 2. Redemarrer l'outil d'IA correspondant, puis tester
 git status  # Automatiquement reecrit en rtk git status

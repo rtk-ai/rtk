@@ -396,6 +396,23 @@ const AFTER_REPLACE_OUTPUT: EventCapability = EventCapability {
 /// `docs/guide/resources/agent-coverage.md` for the user-facing table.
 pub static HARNESSES: &[HarnessProfile] = &[
     HarnessProfile {
+        id: "zcode",
+        // ZCode's hook protocol is identical to Claude Code's.
+        events: &[BEFORE_REPLACE_INPUT, AFTER_REPLACE_OUTPUT],
+        tool_names: CLAUDE_TOOLS,
+        session_start: true,
+        directive_channels: &[Channel::AwarenessFile, Channel::SessionStart],
+        base_url_config: None,
+        wiring: Some(Wiring {
+            path: ".zcode/config.json",
+            format: ConfigFormat::ClaudeNested,
+            before_tool: Some("PreToolUse"),
+            after_tool: Some("PostToolUse"),
+            session_start: Some("SessionStart"),
+            matcher: MatcherStyle::AnchoredAlternation,
+        }),
+    },
+    HarnessProfile {
         id: "claude-code",
         events: &[
             BEFORE_REPLACE_INPUT,

@@ -94,6 +94,9 @@ pub const CURSOR_HOOK_COMMAND: &str = "rtk hook cursor";
 pub const DROID_HOOK_COMMAND: &str = "rtk hook droid";
 /// Native Rust hook command for Mistral Vibe.
 pub const VIBE_HOOK_COMMAND: &str = "rtk hook vibe";
+/// Native Rust hook command for ZCode. ZCode's PreToolUse hook protocol is
+/// identical to Claude Code's, so it reuses the Claude hook command.
+pub const ZCODE_HOOK_COMMAND: &str = CLAUDE_HOOK_COMMAND;
 
 pub const CONFIG_DIR: &str = ".config";
 pub const OPENCODE_SUBDIR: &str = "opencode";
@@ -145,6 +148,13 @@ pub const DROID_EXECUTE_MATCHER: &str = "Execute";
 /// Environment variable Droid uses to override its HOME directory (the
 /// `.factory` segment is appended to it): `$FACTORY_HOME_OVERRIDE/.factory`.
 pub const DROID_HOME_ENV: &str = "FACTORY_HOME_OVERRIDE";
+
+/// ZCode config directory under the home directory (`~/.zcode/cli`).
+pub const ZCODE_DIR: &str = ".zcode/cli";
+/// ZCode config file name.
+pub const ZCODE_CONFIG_JSON: &str = "config.json";
+/// ZCode project-local config directory (`<project>/.zcode`).
+pub const ZCODE_LOCAL_DIR: &str = ".zcode";
 
 pub const HERMES_DIR: &str = ".hermes";
 pub const HERMES_PLUGINS_SUBDIR: &str = "plugins";

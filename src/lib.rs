@@ -66,6 +66,8 @@ pub enum AgentTarget {
     Vibe,
     /// Oh My Pi (OMP)
     Omp,
+    /// ZCode (Claude Code-compatible agent)
+    Zcode,
 }
 
 #[cfg(feature = "engine")]
@@ -1300,6 +1302,9 @@ enum HookCommands {
     Antigravity,
     /// Process Mistral Vibe CLI pre_tool hook (reads JSON from stdin)
     Vibe,
+    /// Process ZCode PreToolUse hook (reads JSON from stdin; protocol identical
+    /// to Claude Code's)
+    Zcode,
     /// Answer for OpenCode's plugin: the rewrite as JSON, or `{}` when
     /// rewriting would change what OpenCode's own permission rules decide
     Opencode {
@@ -2389,6 +2394,9 @@ where
     } else if agent == Some(AgentTarget::Vibe) {
         hooks::init::uninstall_vibe(ctx)?;
         Ok(0)
+    } else if agent == Some(AgentTarget::Zcode) {
+        hooks::init::uninstall_zcode(ctx)?;
+        Ok(0)
     } else {
         let cursor = agent == Some(AgentTarget::Cursor);
         let pi = agent == Some(AgentTarget::Pi);
@@ -3116,6 +3124,8 @@ fn run_cli() -> Result<i32> {
                 hooks::init::run_droid_mode(global, ctx)?;
             } else if agent == Some(AgentTarget::Vibe) {
                 hooks::init::run_vibe_mode(global, hook_only, patch_mode, ctx)?;
+            } else if agent == Some(AgentTarget::Zcode) {
+                hooks::init::run_zcode_mode(global, ctx)?;
             } else {
                 let install_opencode = opencode;
                 let install_cursor = agent == Some(AgentTarget::Cursor);
@@ -3702,6 +3712,11 @@ fn run_cli() -> Result<i32> {
             }
             HookCommands::Vibe => {
                 hooks::hook_cmd::run_vibe()?;
+                0
+            }
+            HookCommands::Zcode => {
+                // ZCode's PreToolUse hook protocol is identical to Claude Code's.
+                hooks::hook_cmd::run_claude()?;
                 0
             }
             HookCommands::Opencode { agent, args } => {

@@ -116,6 +116,7 @@ rtk gain        # 토큰 절약 통계 표시되어야 함
 rtk init --global               # Claude Code (기본값)
 rtk init --agent trae           # Trae (프로젝트)
 rtk init --global --agent trae  # Trae (전역)
+rtk init --global --agent zcode # ZCode
 
 # 2. 해당 AI 도구를 재시작한 후 테스트
 git status  # 자동으로 rtk git status로 재작성

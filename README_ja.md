@@ -116,6 +116,7 @@ rtk gain        # トークン節約統計が表示されるはず
 rtk init --global               # Claude Code（デフォルト）
 rtk init --agent trae           # Trae（プロジェクト）
 rtk init --global --agent trae  # Trae（グローバル）
+rtk init --global --agent zcode # ZCode
 
 # 2. 対応する AI ツールを再起動してテスト
 git status  # 自動的に rtk git status に書き換え

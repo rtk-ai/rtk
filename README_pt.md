@@ -117,6 +117,7 @@ rtk gain        # Deve exibir estatísticas de economia
 rtk init --global               # Claude Code (padrão)
 rtk init --agent trae           # Trae (projeto)
 rtk init --global --agent trae  # Trae (global)
+rtk init --global --agent zcode # ZCode
 
 # 2. Reiniciar a ferramenta de IA correspondente, depois testar
 git status  # Reescrito automaticamente para rtk git status
