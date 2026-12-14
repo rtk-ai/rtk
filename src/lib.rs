@@ -204,15 +204,20 @@ enum Commands {
         level: core::filter::FilterLevel,
         /// Structural preview capped at N lines (keeps signatures and imports;
         /// not the first N lines — use --head-lines for that)
-        #[arg(short, long, conflicts_with_all = ["head_lines", "tail_lines"])]
+        #[arg(short, long, conflicts_with_all = ["head_lines", "tail_lines", "range"])]
         max_lines: Option<usize>,
         /// Keep only the first N lines (byte-exact at the default --level none
         /// with -n off; --level and -n still transform the window)
-        #[arg(long, conflicts_with_all = ["max_lines", "tail_lines"])]
+        #[arg(long, conflicts_with_all = ["max_lines", "tail_lines", "range"])]
         head_lines: Option<usize>,
         /// Keep only last N lines
-        #[arg(long, conflicts_with_all = ["max_lines", "head_lines"])]
+        #[arg(long, conflicts_with_all = ["max_lines", "head_lines", "range"])]
         tail_lines: Option<usize>,
+        /// Keep only lines A to B, 1-based and inclusive like `sed -n 'A,Bp'`;
+        /// `A,$` reads to the end, `A` reads one line. Byte-exact at the
+        /// default --level none with -n off; -n numbers from A
+        #[arg(long, value_name = "A,B", conflicts_with_all = ["max_lines", "head_lines", "tail_lines"])]
+        range: Option<read::LineRange>,
         /// Show line numbers
         #[arg(short = 'n', long)]
         line_numbers: bool,
@@ -2583,6 +2588,7 @@ fn run_cli() -> Result<i32> {
             max_lines,
             head_lines,
             tail_lines,
+            range,
             line_numbers,
         } => {
             let mut had_error = false;
@@ -2599,6 +2605,7 @@ fn run_cli() -> Result<i32> {
                         max_lines,
                         head_lines,
                         tail_lines,
+                        range,
                         line_numbers,
                         cli.verbose,
                     )
@@ -2609,6 +2616,7 @@ fn run_cli() -> Result<i32> {
                         max_lines,
                         head_lines,
                         tail_lines,
+                        range,
                         line_numbers,
                         cli.verbose,
                     )
@@ -5402,6 +5410,58 @@ mod tests {
                 assert_eq!(command, vec!["shadowenv", "exec", "--", "git", "status"]);
             }
             _ => panic!("Expected Hook Check command"),
+        }
+    }
+
+    #[test]
+    fn test_read_range_parses_sed_addresses() {
+        for (value, want) in [("3", "3"), ("2,5", "2,5"), ("7,$", "7,$"), ("4,4", "4")] {
+            let cli = Cli::try_parse_from(["rtk", "read", "f.txt", "--range", value])
+                .expect("range parses");
+            match cli.command {
+                Commands::Read { range, .. } => {
+                    assert_eq!(range.map(|r| r.to_string()).as_deref(), Some(want));
+                }
+                other => panic!("expected Read, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_read_range_rejects_invalid_lines_with_the_reason() {
+        for (value, reason) in [
+            ("0,3", "lines start at 1"),
+            ("0", "lines start at 1"),
+            ("5,2", "ends before it starts"),
+            ("1,+5", "is not a line number"),
+        ] {
+            let Err(error) = Cli::try_parse_from(["rtk", "read", "f.txt", "--range", value]) else {
+                panic!("invalid range {value} must not parse");
+            };
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+            assert!(error.to_string().contains(reason), "{value}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_read_range_conflicts_with_the_other_windows() {
+        for other in [
+            ["--head-lines", "2"],
+            ["--tail-lines", "2"],
+            ["--max-lines", "2"],
+        ] {
+            let Err(error) = Cli::try_parse_from(
+                ["rtk", "read", "f.txt", "--range", "1,3"]
+                    .into_iter()
+                    .chain(other),
+            ) else {
+                panic!("--range with {other:?} must not parse");
+            };
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{other:?}"
+            );
         }
     }
 

@@ -6,16 +6,67 @@ use crate::core::shell::quote_word;
 use crate::core::tracking::{self, estimate_tokens};
 use anyhow::{Context, Result};
 use std::borrow::Cow;
+use std::fmt;
 use std::fs;
 use std::io::{self, Read as IoRead, Write};
 use std::path::Path;
+use std::str::FromStr;
 
+/// Lines `first..=last` of the input, 1-based and inclusive like `sed -n 'A,Bp'`.
+/// `last` is `None` for `A,$` (to the end of the input).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineRange {
+    first: usize,
+    last: Option<usize>,
+}
+
+impl FromStr for LineRange {
+    type Err = String;
+
+    /// Accepts `A`, `A,B` and `A,$`, the line addresses `sed -n` prints with.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        // Digits only: `usize` also parses `+5`, and sed reads `A,+N` as "N lines after A".
+        let line = |text: &str| {
+            Some(text)
+                .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|text| text.parse::<usize>().ok())
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| format!("'{text}' is not a line number (lines start at 1)"))
+        };
+        let (first, last) = match value.split_once(',') {
+            None => {
+                let first = line(value)?;
+                (first, Some(first))
+            }
+            Some((first, "$")) => (line(first)?, None),
+            Some((first, last)) => (line(first)?, Some(line(last)?)),
+        };
+        if last.is_some_and(|last| last < first) {
+            return Err(format!("range ends before it starts: {value}"));
+        }
+        Ok(Self { first, last })
+    }
+}
+
+/// The `--range` spelling [`LineRange::from_str`] reads back.
+impl fmt::Display for LineRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.last {
+            Some(last) if last == self.first => write!(f, "{}", self.first),
+            Some(last) => write!(f, "{},{}", self.first, last),
+            None => write!(f, "{},$", self.first),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     file: &Path,
     level: FilterLevel,
     max_lines: Option<usize>,
     head_lines: Option<usize>,
     tail_lines: Option<usize>,
+    range: Option<LineRange>,
     line_numbers: bool,
     verbose: u8,
 ) -> Result<()> {
@@ -25,7 +76,8 @@ pub fn run(
     // `hook.before_tool.read` rules before printing. A deny/route rule prints
     // its message instead of the file — covering `cat big.java` too, since
     // the rewrite turns it into `rtk read big.java`.
-    let whole_file = max_lines.is_none() && head_lines.is_none() && tail_lines.is_none();
+    let whole_file =
+        max_lines.is_none() && head_lines.is_none() && tail_lines.is_none() && range.is_none();
     if let Some(decision) = crate::core::pipeline_config::before_read_decision(file, whole_file) {
         println!("{}", decision.message);
         use std::io::Write;
@@ -56,9 +108,17 @@ pub fn run(
         return Ok(());
     }
 
-    // Read file content
-    let bytes =
-        fs::read(file).with_context(|| format!("Failed to read file: {}", file.display()))?;
+    // A range is cut from the file's own lines before anything else, so line A is the file's
+    // line A whatever the filter level, and only lines up to B are ever read.
+    let bytes = match range {
+        Some(range) => fs::File::open(file)
+            .and_then(|mut handle| read_line_range(&mut handle, range))
+            .with_context(|| format!("Failed to read file: {}", file.display()))?,
+        None => {
+            fs::read(file).with_context(|| format!("Failed to read file: {}", file.display()))?
+        }
+    };
+    let first_line = range.map_or(1, |range| range.first);
     if let Some(window) = raw_byte_window(
         &bytes,
         level,
@@ -124,8 +184,8 @@ pub fn run(
 
     let (raw, rtk_output) = if line_numbers {
         (
-            format_with_line_numbers(&content),
-            format_with_line_numbers(&filtered),
+            number_lines_from(&content, first_line),
+            number_lines_from(&filtered, first_line),
         )
     } else {
         (content.clone(), filtered.clone())
@@ -148,6 +208,7 @@ pub fn run_stdin(
     max_lines: Option<usize>,
     head_lines: Option<usize>,
     tail_lines: Option<usize>,
+    range: Option<LineRange>,
     line_numbers: bool,
     verbose: u8,
 ) -> Result<()> {
@@ -158,11 +219,15 @@ pub fn run_stdin(
     }
 
     // Read from stdin
-    let mut bytes = Vec::new();
-    io::stdin()
-        .lock()
-        .read_to_end(&mut bytes)
-        .context("Failed to read from stdin")?;
+    let bytes = match range {
+        Some(range) => read_line_range(&mut io::stdin().lock(), range),
+        None => {
+            let mut bytes = Vec::new();
+            io::stdin().lock().read_to_end(&mut bytes).map(|_| bytes)
+        }
+    }
+    .context("Failed to read from stdin")?;
+    let first_line = range.map_or(1, |range| range.first);
     if let Some(window) = raw_byte_window(
         &bytes,
         level,
@@ -212,8 +277,8 @@ pub fn run_stdin(
 
     let (raw, rtk_output) = if line_numbers {
         (
-            format_with_line_numbers(&content),
-            format_with_line_numbers(&filtered),
+            number_lines_from(&content, first_line),
+            number_lines_from(&filtered, first_line),
         )
     } else {
         (content.clone(), filtered.clone())
@@ -238,11 +303,16 @@ pub(crate) fn cat_label(file: &Path) -> String {
 }
 
 fn format_with_line_numbers(content: &str) -> String {
+    number_lines_from(content, 1)
+}
+
+/// Numbers `content` starting at `first`, so a `--range` window keeps the file's line numbers.
+fn number_lines_from(content: &str, first: usize) -> String {
     let lines: Vec<&str> = content.lines().collect();
-    let width = lines.len().to_string().len();
+    let width = (first + lines.len().saturating_sub(1)).to_string().len();
     let mut out = String::new();
     for (i, line) in lines.iter().enumerate() {
-        out.push_str(&format!("{:>width$}\t{}\n", i + 1, line, width = width));
+        out.push_str(&format!("{:>width$}\t{}\n", first + i, line, width = width));
     }
     out
 }
@@ -331,30 +401,44 @@ const READ_CHUNK: usize = 8192;
 /// still needs the file whole -- `--tail-lines` inherently so -- and none of those is reachable
 /// from a `head` rewrite, which is what made this path the one that had to stop early.
 fn read_head_lines(file: &Path, n: usize) -> Result<Vec<u8>> {
-    let mut handle =
-        fs::File::open(file).with_context(|| format!("Failed to read file: {}", file.display()))?;
+    // `last: Some(0)` reads nothing, but the file is still opened, so a missing one still fails.
+    let range = LineRange {
+        first: 1,
+        last: Some(n),
+    };
+    fs::File::open(file)
+        .and_then(|mut handle| read_line_range(&mut handle, range))
+        .with_context(|| format!("Failed to read file: {}", file.display()))
+}
+
+/// Lines `range.first..=range.last` of `source`, byte for byte: what `sed -n 'A,Bp'` prints,
+/// CRLF endings and an unterminated last line included. Read in chunks and stopped at line
+/// B's newline, so a device node or a FIFO nobody closes still returns, and a large file is
+/// not read past the window. `A,$` reads to the end.
+fn read_line_range(source: &mut impl IoRead, range: LineRange) -> io::Result<Vec<u8>> {
+    let past_last = |line: usize| range.last.is_some_and(|last| line > last);
     let mut window = Vec::new();
     let mut chunk = [0u8; READ_CHUNK];
-    let mut seen = 0;
-    while seen < n {
-        let read = match handle.read(&mut chunk) {
+    // The line the next byte read belongs to.
+    let mut line = 1;
+    while !past_last(line) {
+        let read = match source.read(&mut chunk) {
             Ok(read) => read,
             // `fs::read`, which this replaces, retries this itself; a bare `read` does not,
             // and turning a signal into a failed read would lose the window entirely.
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Failed to read file: {}", file.display()));
-            }
+            Err(error) => return Err(error),
         };
         if read == 0 {
             break;
         }
         for &byte in &chunk[..read] {
-            window.push(byte);
+            if line >= range.first {
+                window.push(byte);
+            }
             if byte == b'\n' {
-                seen += 1;
-                if seen == n {
+                line += 1;
+                if past_last(line) {
                     break;
                 }
             }
@@ -538,6 +622,274 @@ mod tests {
         Ok(())
     }
 
+    fn range(value: &str) -> LineRange {
+        value.parse().expect("valid range")
+    }
+
+    /// What GNU `sed -n 'A,Bp'` prints, as a model the chunked reader is held to: each line
+    /// keeps its own ending, and an unterminated last line stays unterminated.
+    fn sed_print(content: &[u8], range: LineRange) -> Vec<u8> {
+        content
+            .split_inclusive(|&byte| byte == b'\n')
+            .enumerate()
+            .filter(|&(index, _)| {
+                let line = index + 1;
+                line >= range.first && range.last.is_none_or(|last| line <= last)
+            })
+            .flat_map(|(_, line)| line.iter().copied())
+            .collect()
+    }
+
+    #[test]
+    fn test_line_range_parses_sed_addresses() {
+        assert_eq!(
+            range("3"),
+            LineRange {
+                first: 3,
+                last: Some(3)
+            }
+        );
+        assert_eq!(
+            range("2,5"),
+            LineRange {
+                first: 2,
+                last: Some(5)
+            }
+        );
+        assert_eq!(
+            range("7,$"),
+            LineRange {
+                first: 7,
+                last: None
+            }
+        );
+        // sed reads leading zeros as decimal: `sed -n '05,010p'` prints lines 5 to 10.
+        assert_eq!(range("05,010"), range("5,10"));
+        assert_eq!(range("4,4"), range("4"));
+    }
+
+    #[test]
+    fn test_line_range_rejects_what_sed_would_not_print_as_a_plain_range() {
+        for value in [
+            "",
+            "0",
+            "0,3",
+            "3,0",
+            "3,2",
+            ",",
+            "3,",
+            ",3",
+            "$",
+            "$,3",
+            "+3",
+            "1,+5",
+            "1,~2",
+            " 1",
+            "1 ",
+            "1,2,3",
+            "a",
+            "1,$x",
+            "-1",
+            "99999999999999999999999",
+        ] {
+            assert!(
+                value.parse::<LineRange>().is_err(),
+                "{value:?} must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn test_line_range_errors_name_the_problem() {
+        let error = "0,3".parse::<LineRange>().unwrap_err();
+        assert!(error.contains("lines start at 1"), "{error}");
+        let error = "5,2".parse::<LineRange>().unwrap_err();
+        assert!(error.contains("ends before it starts"), "{error}");
+    }
+
+    #[test]
+    fn test_line_range_display_round_trips() {
+        for value in ["1", "3", "2,5", "7,$", "1,$"] {
+            assert_eq!(range(value).to_string(), value);
+            assert_eq!(range(&range(value).to_string()), range(value));
+        }
+        assert_eq!(range("4,4").to_string(), "4");
+    }
+
+    /// Every edge `sed -n` has an answer for: an unterminated last line, a range starting
+    /// past the end (empty), ending past the end, CRLF, an empty input, blank lines, `A,$`
+    /// and a single line. Inputs span several `READ_CHUNK`s, as in the head test above.
+    #[test]
+    fn test_read_line_range_matches_sed_print() -> io::Result<()> {
+        let long_line = "x".repeat(READ_CHUNK * 2);
+        let mut contents: Vec<String> = [
+            "",
+            "a",
+            "a\n",
+            "a\nb\nc\n",
+            "a\nb\nc",
+            "a\r\nb\r\nc\r\n",
+            "a\r\nb\r\nc",
+            "\n\n\n",
+            "a\nb\r\nc\n\nd",
+        ]
+        .iter()
+        .map(|c| (*c).to_string())
+        .collect();
+        contents.push(format!("{long_line}\n{long_line}\nend"));
+        contents.push(format!(
+            "{}\n{}\n",
+            "y".repeat(READ_CHUNK - 1),
+            "z".repeat(10)
+        ));
+        contents.push(format!(
+            "{}\r\n{}\r\n",
+            "w".repeat(READ_CHUNK - 1),
+            "v".repeat(10)
+        ));
+        contents.push((1..=4000).map(|i| format!("line {i}\n")).collect());
+
+        let ranges = [
+            "1",
+            "2",
+            "3",
+            "4",
+            "1,1",
+            "1,2",
+            "2,3",
+            "3,3",
+            "2,99",
+            "9,12",
+            "1,$",
+            "2,$",
+            "3,$",
+            "4,$",
+            "5,$",
+            "3999,4001",
+            "4000",
+            "4000,$",
+            "4001,$",
+        ];
+        for content in &contents {
+            for value in ranges {
+                let want = sed_print(content.as_bytes(), range(value));
+                let got = read_line_range(&mut content.as_bytes(), range(value))?;
+                assert_eq!(
+                    got,
+                    want,
+                    "content of {} bytes, range {value}",
+                    content.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_line_range_keeps_non_utf8_bytes() -> io::Result<()> {
+        let content: &[u8] = b"\xff\xfe\n\0x\r\nvalid\n\x80";
+        assert_eq!(
+            read_line_range(&mut &content[..], range("2,$"))?,
+            b"\0x\r\nvalid\n\x80"
+        );
+        assert_eq!(
+            read_line_range(&mut &content[..], range("1"))?,
+            b"\xff\xfe\n"
+        );
+        Ok(())
+    }
+
+    /// A source that never ends, and fails the test if it is read far past line B.
+    struct EndlessLines {
+        served: usize,
+    }
+
+    impl IoRead for EndlessLines {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(
+                self.served < 4 * READ_CHUNK,
+                "read on long after the last line of the range"
+            );
+            let line = b"line\n";
+            let n = buf.len() - buf.len() % line.len();
+            for chunk in buf[..n].chunks_mut(line.len()) {
+                chunk.copy_from_slice(line);
+            }
+            self.served += n;
+            Ok(n)
+        }
+    }
+
+    /// Like `head`, a bounded range stops once line B is read, so `/dev/urandom` or a FIFO
+    /// nobody closes still returns.
+    #[test]
+    fn test_read_line_range_stops_after_the_last_line() -> io::Result<()> {
+        let mut source = EndlessLines { served: 0 };
+        assert_eq!(read_line_range(&mut source, range("2,3"))?, b"line\nline\n");
+        let mut source = EndlessLines { served: 0 };
+        assert_eq!(
+            read_line_range(&mut source, range("2000,2001"))?,
+            b"line\nline\n"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_range_returns_from_an_endless_fifo() -> Result<()> {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("endless");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()?
+                .success(),
+            "mkfifo failed"
+        );
+        let writer_path = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            let Ok(mut handle) = fs::OpenOptions::new().write(true).open(&writer_path) else {
+                return;
+            };
+            while handle.write_all(b"line\n").is_ok() {}
+        });
+        let window =
+            fs::File::open(&fifo).and_then(|mut f| read_line_range(&mut f, range("3,4")))?;
+        assert_eq!(window, b"line\nline\n");
+        drop(writer);
+        Ok(())
+    }
+
+    #[test]
+    fn test_number_lines_from_keeps_the_file_line_numbers() {
+        assert_eq!(
+            number_lines_from("a\nb\n", 1),
+            format_with_line_numbers("a\nb\n")
+        );
+        assert_eq!(number_lines_from("x\ny\n", 9), " 9\tx\n10\ty\n");
+        assert_eq!(number_lines_from("x\n", 120), "120\tx\n");
+        assert_eq!(number_lines_from("", 5), "");
+    }
+
+    /// A range is cut before filtering, so a filter level and line numbers run on the window.
+    #[test]
+    fn test_run_range_with_filter_level_does_not_fail() -> Result<()> {
+        let mut file = NamedTempFile::with_suffix(".rs")?;
+        write!(file, "// a\nfn a() {{}}\n// b\nfn b() {{}}\n")?;
+        run(
+            file.path(),
+            FilterLevel::Minimal,
+            None,
+            None,
+            None,
+            Some(range("2,3")),
+            true,
+            0,
+        )?;
+        Ok(())
+    }
+
     #[test]
     fn test_read_rust_file() -> Result<()> {
         let mut file = NamedTempFile::with_suffix(".rs")?;
@@ -553,6 +905,7 @@ fn main() {{
         run(
             file.path(),
             FilterLevel::Minimal,
+            None,
             None,
             None,
             None,

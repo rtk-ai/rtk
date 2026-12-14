@@ -3,8 +3,10 @@
 // A tool's flag grammar lives with its filter, next to the `run` grammar defined as its superset,
 // so discover borrows golangci-lint's table from `cmds` rather than moving it into `core`.
 use crate::cmds::go::golangci_cmd;
+use crate::cmds::system::read::LineRange;
 use crate::cmds::system::search::{Engine, is_bare_file_list};
 use crate::core::arg_tokenizer::{self, Dialect, Grammar, TokenKind as ArgTokenKind};
+use crate::core::shell::quote_word;
 use crate::core::utils::composer_bin_dirs;
 use regex::{Regex, RegexSet};
 use std::path::Path;
@@ -165,6 +167,17 @@ static TAIL_LINES_EQ: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^tail\s+--lines=(\d+)\s+(\S+)$").unwrap());
 static TAIL_LINES_SPACE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^tail\s+--lines\s+(\d+)\s+(\S+)$").unwrap());
+// `sed` both reads and edits, so it is ignored as a whole (`IGNORED_PREFIXES`). The one shape
+// rewritten is the read-only print of a single line range from a single file: `-n`, one script
+// operand, one file operand, nothing else. `-i`, `-e`, `-f`, `-s`, more files, stdin, and any
+// other script stay with the native binary. Blanks only between words: a newline would start
+// another command.
+static SED_PRINT_RANGE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^sed[ \t]+-n[ \t]+(\S+)[ \t]+(\S+)$").unwrap());
+// `Ap`, `A,Bp` and `A,$p` once the shell's quoting is removed: one address or one numeric range,
+// then `p` and nothing after it. ASCII digits only, as sed reads them.
+static SED_LINE_ADDRESSES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([0-9]+(?:,(?:[0-9]+|\$))?)p$").unwrap());
 
 #[derive(Debug, Clone, Copy)]
 struct GolangciRunParts<'a> {
@@ -1648,6 +1661,48 @@ fn rewrite_line_range(cmd: &str) -> Option<String> {
     None
 }
 
+/// `sed -n 'A,Bp' FILE` → `rtk read FILE --range A,B`, whose unfiltered output is the same bytes.
+fn rewrite_sed_range(cmd: &str) -> Option<String> {
+    let caps = SED_PRINT_RANGE.captures(cmd)?;
+    let range = sed_print_range(caps.get(1)?.as_str())?;
+    let file = caps.get(2)?.as_str();
+    if !is_single_file_operand(file) {
+        return None;
+    }
+    Some(format!("rtk read {} --range {}", file, quote_word(&range)))
+}
+
+/// The `--range` value a `sed -n` script operand prints, or `None` when it does anything else.
+///
+/// The operand is raw shell source. `$` means sed's last line only inside single quotes or
+/// escaped as `\$`; anywhere else `$p` expands a shell variable, so the script is not what it
+/// reads as and stays native. Any other quoting or escaping fails the address pattern.
+///
+/// Addresses are read by the parser `rtk read --range` uses, so whatever it rejects is never
+/// emitted: line 0 (a sed error), a number too large to hold, or a range ending before it
+/// starts (where sed prints line A alone).
+fn sed_print_range(operand: &str) -> Option<String> {
+    let script = match operand
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+    {
+        Some(single_quoted) => single_quoted.to_string(),
+        None => {
+            let unquoted = operand
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+                .unwrap_or(operand);
+            if unquoted.replace("\\$", "").contains(['$', '\\']) {
+                return None;
+            }
+            unquoted.replace("\\$", "$")
+        }
+    };
+    let addresses = SED_LINE_ADDRESSES.captures(&script)?.get(1)?.as_str();
+    let range: LineRange = addresses.parse().ok()?;
+    Some(range.to_string())
+}
+
 /// Transparent wrappers that RULES can also match as a whole string, so an
 /// unfiltered inner command falls through instead of dropping the rewrite.
 const ROUTABLE_WRAPPER_PREFIXES: &[&str] = &["uv run"];
@@ -2235,6 +2290,15 @@ fn rewrite_segment_inner(
             return None;
         }
         return rewrite_line_range(cmd_part).map(|r| join_redirect_suffix(&r, redirect_suffix));
+    }
+
+    if context == RewriteContext::Normal && cmd_part.starts_with("sed ") {
+        // `sed` is ignored by `classify_command` below, so its one read-only shape is rewritten
+        // here, honouring exclude_commands the same way head/tail do.
+        if is_excluded(cmd_part, excluded) {
+            return None;
+        }
+        return rewrite_sed_range(cmd_part).map(|r| join_redirect_suffix(&r, redirect_suffix));
     }
 
     // Most cat flags (-v, -A, -e, -t, -s, -b, --show-all, etc.) have different
@@ -5822,6 +5886,206 @@ mod tests {
             rewrite_command_no_prefixes("tail --lines 7 a.log b.log", &[]),
             None
         );
+    }
+
+    // --- #4111: `sed -n` line-range prints rewrite to `rtk read --range` ---
+
+    #[test]
+    fn test_rewrite_sed_print_range_spellings() {
+        for (cmd, want) in [
+            (
+                "sed -n '10,20p' src/main.rs",
+                "rtk read src/main.rs --range 10,20",
+            ),
+            (
+                "sed -n 10,20p src/main.rs",
+                "rtk read src/main.rs --range 10,20",
+            ),
+            (
+                "sed -n \"10,20p\" src/main.rs",
+                "rtk read src/main.rs --range 10,20",
+            ),
+            (
+                "sed -n \"7p\" src/main.rs",
+                "rtk read src/main.rs --range 7",
+            ),
+            ("sed -n '7p' src/main.rs", "rtk read src/main.rs --range 7"),
+            ("sed -n 7p src/main.rs", "rtk read src/main.rs --range 7"),
+            (
+                "sed -n '5,$p' src/main.rs",
+                "rtk read src/main.rs --range '5,$'",
+            ),
+            // `\$` is sed's `$` once the shell has removed the backslash.
+            (
+                "sed -n 5,\\$p src/main.rs",
+                "rtk read src/main.rs --range '5,$'",
+            ),
+            (
+                "sed -n \"5,\\$p\" src/main.rs",
+                "rtk read src/main.rs --range '5,$'",
+            ),
+            // `A,A` is one line; leading zeros are decimal to sed.
+            ("sed -n '3,3p' a.txt", "rtk read a.txt --range 3"),
+            ("sed -n '05,010p' a.txt", "rtk read a.txt --range 5,10"),
+            (
+                "sed -n '1,2p' ~/notes/a.txt",
+                "rtk read ~/notes/a.txt --range 1,2",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(want.to_string()),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rewrite_sed_print_range_keeps_redirects_and_compounds() {
+        assert_eq!(
+            rewrite_command_no_prefixes("sed -n '1,5p' a.txt 2>/dev/null", &[]),
+            Some("rtk read a.txt --range 1,5 2>/dev/null".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("sed -n 3p a.txt>out", &[]),
+            Some("rtk read a.txt --range 3 >out".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("cd src && sed -n '1,5p' main.rs", &[]),
+            Some("cd src && rtk read main.rs --range 1,5".into())
+        );
+    }
+
+    /// Anything beyond a plain numeric range printed from one named file stays with sed:
+    /// in-place edits, other options, other commands or addresses, stdin, several files, and
+    /// operands whose meaning the shell decides at run time.
+    #[test]
+    fn test_rewrite_sed_other_shapes_stay_native() {
+        for cmd in [
+            // Edits and every other option, before or after the script.
+            "sed -i '1,5p' a.txt",
+            "sed -i -n '1,5p' a.txt",
+            "sed -n -i '1,5p' a.txt",
+            "sed -n '1,5p' -i a.txt",
+            "sed -n '1,5p' a.txt -i",
+            "sed -n -e '1,5p' a.txt",
+            "sed -ne '1,5p' a.txt",
+            "sed -n -f script.sed a.txt",
+            "sed -n -E '1,5p' a.txt",
+            "sed -n -r '1,5p' a.txt",
+            "sed -n -z '1,5p' a.txt",
+            "sed -n -s '1,5p' a.txt",
+            "sed -n -u '1,5p' a.txt",
+            "sed -n --posix '1,5p' a.txt",
+            "sed --quiet '1,5p' a.txt",
+            "sed -n -- '1,5p' a.txt",
+            "sed -n '1,5p' -- a.txt",
+            "sed -n '1,5p' -",
+            // Without -n every line is printed as well.
+            "sed '1,5p' a.txt",
+            "sed '1,5!d' a.txt",
+            // Other scripts.
+            "sed -n '1,5p;8p' a.txt",
+            "sed -n '1,5!p' a.txt",
+            "sed -n '1,5w out' a.txt",
+            "sed -n '1,5wout' a.txt",
+            "sed -n '/re/p' a.txt",
+            "sed -n '/a/,/b/p' a.txt",
+            "sed -n '1,/b/p' a.txt",
+            "sed -n '0~2p' a.txt",
+            "sed -n '1~2p' a.txt",
+            "sed -n '1,+3p' a.txt",
+            "sed -n '1,~4p' a.txt",
+            "sed -n '0,5p' a.txt",
+            "sed -n '$p' a.txt",
+            "sed -n '5,1p' a.txt",
+            "sed -n '1,5P' a.txt",
+            "sed -n '1,5p;q' a.txt",
+            "sed -n '5q' a.txt",
+            "sed -n 'p' a.txt",
+            "sed -n '1, 5p' a.txt",
+            "sed -n '1,5 p' a.txt",
+            "sed -n '١,٥p' a.txt",
+            "sed -n '99999999999999999999999p' a.txt",
+            // The shell expands `$p` outside single quotes, so the script is not what it reads.
+            "sed -n 1,$p a.txt",
+            "sed -n \"1,$p\" a.txt",
+            "sed -n $'1,5p' a.txt",
+            "sed -n \"$R\" a.txt",
+            "sed -n '1,'5p a.txt",
+            // No file, several files, or one operand that becomes several.
+            "sed -n '1,5p'",
+            "sed -n '1,5p' a.txt b.txt",
+            "sed -n '1,5p' *.txt",
+            "sed -n '1,5p' {a,b}.txt",
+            "sed -n '1,5p' $FILES",
+            "sed -n '1,5p' 'my file.txt'",
+            "sed -n '1,5p' \"a.txt\"",
+            "sed -n\n'1,5p' a.txt",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+    }
+
+    /// Only a plain `sed` in command position: a stage of a pipeline keeps the native binary,
+    /// the way head/tail do.
+    #[test]
+    fn test_rewrite_sed_in_a_pipeline_stays_native() {
+        for cmd in [
+            "cat a.txt | sed -n '1,5p'",
+            "sed -n '1,5p' a.txt | grep x",
+            "git log | sed -n 1,5p",
+        ] {
+            assert!(
+                !rewrite_command_no_prefixes(cmd, &[]).is_some_and(|r| r.contains("--range")),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rewrite_sed_honours_exclude_commands() {
+        let excluded = vec!["sed".to_string()];
+        assert_eq!(
+            rewrite_command_no_prefixes("sed -n '1,5p' a.txt", &excluded),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("LC_ALL=C sed -n '1,5p' a.txt", &excluded),
+            None
+        );
+        // Excluding head/tail/cat leaves the sed rewrite alone.
+        assert_eq!(
+            rewrite_command_no_prefixes(
+                "sed -n '1,5p' a.txt",
+                &["head".to_string(), "cat".to_string()]
+            ),
+            Some("rtk read a.txt --range 1,5".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_sed_rtk_disabled_stays_native() {
+        assert_eq!(
+            rewrite_command_no_prefixes("RTK_DISABLED=1 sed -n '1,5p' a.txt", &[]),
+            None
+        );
+    }
+
+    /// Every range the rewrite emits is one `rtk read --range` accepts and reads back the same.
+    #[test]
+    fn test_sed_print_range_emits_what_read_parses() {
+        for (operand, want) in [
+            ("'1p'", "1"),
+            ("'2,9p'", "2,9"),
+            ("'2,$p'", "2,$"),
+            ("2,\\$p", "2,$"),
+        ] {
+            let range = sed_print_range(operand).expect(operand);
+            assert_eq!(range, want);
+            let parsed: LineRange = range.parse().expect("read parses the rewrite's range");
+            assert_eq!(parsed.to_string(), want);
+        }
     }
 
     // --- New registry entries ---

@@ -255,3 +255,131 @@ fn rewritten_head_spellings_match_native_on_non_utf8_files() {
         assert_eq!(actual.stdout, native.stdout, "{command}");
     }
 }
+
+/// `sed -n` line-range prints rewrite to `rtk read --range` (#4111), whose
+/// output must be the bytes sed prints. bash runs both the original and the
+/// rewritten command, so the shell's reading of each quoted script operand is
+/// part of what is compared.
+#[cfg(unix)]
+#[test]
+fn rewritten_sed_ranges_match_native_sed() {
+    let Ok(version) = common::native_command("sed").arg("--version").output() else {
+        eprintln!("skipped: no sed on this host");
+        return;
+    };
+    // BSD sed may end an unterminated last line with a newline; GNU sed, which
+    // the rewrite is held to, prints the line as it is.
+    let gnu_sed =
+        version.status.success() && String::from_utf8_lossy(&version.stdout).contains("GNU");
+
+    let dir = tempfile::tempdir().expect("create test directory");
+    let claude_dir = dir.path().join(".claude");
+    fs::create_dir(&claude_dir).expect("create isolated Claude config directory");
+    let config_dir = dir.path().join("config");
+    fs::create_dir(&config_dir).expect("create isolated rtk config directory");
+    let fixtures: [(&str, &[u8]); 6] = [
+        ("five.txt", b"1\n2\n3\n4\n5\n"),
+        ("unterminated.txt", b"a\nb\nc"),
+        ("crlf.txt", b"a\r\nb\r\nc\r\n"),
+        ("empty.txt", b""),
+        ("blank.txt", b"\n\n\n"),
+        ("binary.log", b"\xff\xfe bad\n\0x\r\nline3\n\x80"),
+    ];
+    let scripts = [
+        "'2,3p'",
+        "2,3p",
+        "\"2p\"",
+        "'1p'",
+        "'3,3p'",
+        "'2,$p'",
+        "2,\\$p",
+        "\"2,\\$p\"",
+        "'9,12p'",
+        "'2,99p'",
+        "'3,$p'",
+        "'4,$p'",
+    ];
+    for (name, content) in fixtures {
+        fs::write(dir.path().join(name), content).expect("write fixture");
+        if !gnu_sed && !content.is_empty() && !content.ends_with(b"\n") {
+            continue;
+        }
+        for script in scripts {
+            let command = format!("sed -n {script} {name}");
+            let rewrite = common::rtk_command()
+                .current_dir(dir.path())
+                .env("CLAUDE_CONFIG_DIR", &claude_dir)
+                .env("XDG_CONFIG_HOME", &config_dir)
+                .args(["rewrite", &command])
+                .output()
+                .expect("rewrite sed command");
+            assert_eq!(rewrite.status.code(), Some(3), "{command}: {rewrite:?}");
+            let rewritten = String::from_utf8(rewrite.stdout).expect("UTF-8 command");
+            assert!(
+                rewritten.starts_with(&format!("rtk read {name} --range ")),
+                "{command} -> {rewritten}"
+            );
+
+            let native = common::native_command("bash")
+                .current_dir(dir.path())
+                .args(["-c", &command])
+                .output()
+                .expect("run native sed");
+            assert!(native.status.success(), "{command}: {native:?}");
+
+            // bash runs the rewritten line, and the rtk it starts inherits this
+            // isolated environment.
+            let mut via_rtk = std::process::Command::new("bash");
+            common::isolate_rtk(&mut via_rtk);
+            let actual = via_rtk
+                .current_dir(dir.path())
+                .env("RTK_BIN", common::rtk_command().get_program())
+                .args([
+                    "-c",
+                    &format!("rtk() {{ \"$RTK_BIN\" \"$@\"; }}\n{rewritten}"),
+                ])
+                .output()
+                .expect("run rewritten sed");
+            assert_eq!(
+                actual.status.code(),
+                native.status.code(),
+                "{command} -> {rewritten}"
+            );
+            assert_eq!(actual.stdout, native.stdout, "{command} -> {rewritten}");
+        }
+    }
+}
+
+#[test]
+fn read_range_reads_files_and_stdin_byte_for_byte() {
+    let dir = tempfile::tempdir().expect("create test directory");
+    let file = dir.path().join("binary.log");
+    let input = b"\xff\r\nvalid\n\0\xfe";
+    fs::write(&file, input).expect("write binary file");
+    for (range, expected) in [
+        ("1", b"\xff\r\n".as_slice()),
+        ("2,3", b"valid\n\0\xfe".as_slice()),
+        ("3,$", b"\0\xfe".as_slice()),
+        ("4,9", b"".as_slice()),
+    ] {
+        let from_file = common::rtk_command()
+            .arg("read")
+            .arg(&file)
+            .args(["--range", range])
+            .output()
+            .expect("run rtk read");
+        let from_stdin = read_stdin(input, &["--range", range]);
+        for output in [from_file, from_stdin] {
+            assert!(output.status.success(), "{range}: {:?}", output.stderr);
+            assert_eq!(output.stdout, expected, "{range}");
+        }
+    }
+}
+
+#[test]
+fn read_range_numbers_lines_from_the_first_line_of_the_range() {
+    let input = b"a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n";
+    let output = read_stdin(input, &["--range", "9,11", "--line-numbers"]);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(output.stdout, b" 9\ti\n10\tj\n11\tk\n");
+}

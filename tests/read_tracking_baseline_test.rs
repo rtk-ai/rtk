@@ -114,6 +114,8 @@ fn file_windows_book_the_window_on_both_sides() {
         &["--tail-lines", "3"],
         &["--max-lines", "3"],
         &["-n", "--tail-lines", "3"],
+        &["--range", "20,22"],
+        &["-n", "--range", "20,22"],
     ] {
         let home = home();
         let path = write(home.path(), "plain.txt", &text);
@@ -139,6 +141,8 @@ fn stdin_windows_book_the_window_on_both_sides() {
         &["--tail-lines", "3"][..],
         &["--max-lines", "3"],
         &["-n", "--tail-lines", "3"],
+        &["--range", "20,22"],
+        &["-n", "--range", "20,22"],
     ] {
         let home = home();
         let mut args = vec!["-"];
@@ -177,6 +181,34 @@ fn filtered_window_books_only_the_filter_saving() {
     assert!(
         row.input * 4 < whole,
         "the raw side is the window of the file, not the file: {row:?}, file {whole}"
+    );
+}
+
+/// A range is cut before the filter runs, so the raw side is the file's lines
+/// A to B and the saving is only what the filter removed from them.
+#[test]
+fn filtered_range_books_only_the_filter_saving() {
+    let text = commented_rust();
+    let whole = tokens(&text);
+    let home = home();
+    let path = write(home.path(), "commented.rs", &text);
+    let (stdout, row) = read(
+        home.path(),
+        &[&path, "--level", "minimal", "--range", "5,8"],
+        None,
+    );
+    assert_eq!(
+        stdout.trim_end(),
+        "let value_3 = compute_3();\nlet value_4 = compute_4();",
+        "the file's lines 5 to 8, comments stripped"
+    );
+    assert!(
+        row.input > row.output,
+        "the comments the filter removed from the range are a saving: {row:?}"
+    );
+    assert!(
+        row.input * 4 < whole,
+        "the raw side is the range, not the file: {row:?}, file {whole}"
     );
 }
 

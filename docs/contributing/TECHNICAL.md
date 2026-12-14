@@ -178,7 +178,9 @@ rewrite_segment(seg, excluded)                     [src/discover/registry.rs]
   |  Step 5 — Special cases (short-circuit before classification)
   |  head -N / -n N / --lines[= ]N / bare → rewrite_line_range() → "rtk read file --head-lines N"
   |  tail -N / -n N / --lines N → rewrite_line_range() → "rtk read file --tail-lines N"
+  |  sed -n 'A,Bp' / 'Ap' / 'A,$p' FILE → rewrite_sed_range() → "rtk read file --range A,B"
   |  head/tail with unsupported flag (-c, -f) → None (skip rewrite)
+  |  sed with any other option, script, or operand count → None (skip rewrite)
   |  cat with incompatible flag (-A, -v, -e) → None (skip rewrite)
   |
   |  Step 6 — classify_command(cmd_part) [see below]
