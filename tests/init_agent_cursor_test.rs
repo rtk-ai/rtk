@@ -107,8 +107,7 @@ fn explicit_claude_agent_dry_run_still_installs_claude() {
 #[test]
 fn agent_cursor_with_opencode_dry_run_installs_both_without_claude() {
     let home = tempfile::tempdir().unwrap();
-    // Dry-run reads `opencode --version`. An empty PATH keeps a developer
-    // binary — old, or hung — from changing what this preview asserts.
+    // Dry-run probes `opencode --version`; empty PATH ignores a host install.
     let bin = home.path().join("empty-bin");
     std::fs::create_dir_all(&bin).unwrap();
     let out = rtk(home.path())
