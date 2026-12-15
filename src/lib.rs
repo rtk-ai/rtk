@@ -2028,7 +2028,6 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
                     &combined_raw,
                     &shown,
                 );
-                core::tracking::record_parse_failure_silent(&tracked_command, &error_message, true);
 
                 Ok(exit_code)
             }
