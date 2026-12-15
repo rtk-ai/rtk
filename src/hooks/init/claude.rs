@@ -2240,7 +2240,15 @@ mod tests {
             )
             .unwrap();
 
-            assert!(!claude_dir.join(RTK_MD).exists(), "RTK.md must be removed");
+            assert!(
+                claude_dir.join(RTK_MD).exists(),
+                "RTK.md must be kept during uninstall"
+            );
+            assert!(
+                claude_dir.join(CLAUDE_MD).exists(),
+                "emptied CLAUDE.md must be kept during uninstall"
+            );
+            assert_eq!(fs::read_to_string(claude_dir.join(CLAUDE_MD)).unwrap(), "");
             let settings_content =
                 fs::read_to_string(claude_dir.join(SETTINGS_JSON)).unwrap_or_default();
             assert!(
