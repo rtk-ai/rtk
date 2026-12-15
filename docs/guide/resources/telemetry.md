@@ -7,7 +7,7 @@ sidebar:
 
 # Telemetry & Privacy
 
-Telemetry is **off by default**. RTK sends nothing until you give explicit consent, either at the `rtk init` prompt (`[y/N]`, default no) or with `rtk telemetry enable`. Once enabled, RTK sends anonymous, aggregate usage metrics at most once per day.
+Telemetry is **off by default**. RTK sends nothing until you give explicit consent, either at the `rtk init` question or with `rtk telemetry enable`. Once enabled, RTK sends anonymous, aggregate usage metrics at most once per day.
 
 ## Data Collector
 
@@ -161,7 +161,7 @@ RTK reads these numbers from the proxy's local database, read-only. The proxy it
 
 ## Consent
 
-Telemetry requires explicit opt-in consent (GDPR Art. 6, 7). Consent is requested during `rtk init` or via `rtk telemetry enable`. Without consent, no data is sent.
+Telemetry requires explicit opt-in consent (GDPR Art. 6, 7). Consent is requested by `rtk init` (project or `--global`, whichever agents you set up), as the last setup question, or via `rtk telemetry enable`. `rtk init` asks only when stdin is a terminal, never with `--dry-run` or `RTK_TELEMETRY_DISABLED=1`, and only while you have no answer. Without consent, no data is sent.
 
 If you agreed with an earlier version of RTK, when the ping held fewer fields, your choice still stands and covers the fields listed on this page. The next time you run `rtk init` in a terminal, it asks you once more; the answer you give then replaces the earlier one. That question needs an explicit `y` or `n`: pressing Enter alone does not change your choice.
 

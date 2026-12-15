@@ -163,7 +163,7 @@ This data directly drives our roadmap. For example, if telemetry shows that 40% 
 
 ## Consent
 
-Telemetry requires explicit opt-in consent (GDPR Art. 6, 7). Consent is requested during `rtk init` or via `rtk telemetry enable`. Without consent, no data is sent. Someone who agreed with an earlier version, when the ping held fewer fields, keeps that choice and it covers the fields listed here; the next `rtk init` run in a terminal asks once more (`consent_version` in `config.toml` records which question was answered), and that answer replaces the earlier one. That second question takes only an explicit `y` or `n`: Enter alone is asked again, and input that ends without an answer leaves the earlier choice in place. An answer changes only the `[telemetry]` keys of `config.toml`: the rest of the file, comments included, stays as written. A `config.toml` that is not valid TOML is never overwritten: `rtk telemetry enable` and `disable` stop with the parse error, `rtk telemetry forget` still deletes the local data and asks for erasure, and `rtk init` skips the question and says why, as it does for any `config.toml` rtk cannot load.
+Telemetry requires explicit opt-in consent (GDPR Art. 6, 7). Consent is requested by `rtk init`, as the last setup question, or via `rtk telemetry enable`. Without consent, no data is sent. Someone who agreed with an earlier version, when the ping held fewer fields, keeps that choice and it covers the fields listed here; the next `rtk init` run in a terminal asks once more (`consent_version` in `config.toml` records which question was answered), and that answer replaces the earlier one. That second question takes only an explicit `y` or `n`: Enter alone is asked again, and input that ends without an answer leaves the earlier choice in place. An answer changes only the `[telemetry]` keys of `config.toml`: the rest of the file, comments included, stays as written. A `config.toml` that is not valid TOML is never overwritten: `rtk telemetry enable` and `disable` stop with the parse error, `rtk telemetry forget` still deletes the local data and asks for erasure, and `rtk init` skips the question and says why, as it does for any `config.toml` rtk cannot load.
 
 ```bash
 rtk telemetry status     # Check current consent state
@@ -176,6 +176,8 @@ Environment variable override (blocks telemetry regardless of consent):
 ```bash
 export RTK_TELEMETRY_DISABLED=1
 ```
+
+This stops telemetry only. `rtk init -g` in a terminal, `rtk init --pipeline <name>` and `rtk pipeline add` of a pinned pipeline still download the list of reviewed pipelines from `https://www.rtk-ai.app/pipelines/index.json`, to offer pipelines and tell which ones rtk-ai reviewed. That request carries no device hash and no usage data; without a network, rtk uses the copy it saved last or the one it shipped with.
 
 ## Retention Policy
 
@@ -222,7 +224,7 @@ The telemetry implementation lives in `src/core/telemetry.rs`. Key design decisi
 - **Fire-and-forget**: errors are silently ignored, never shown to users
 - **Non-blocking**: runs in a `std::thread::spawn`, 2-second timeout
 - **No async**: consistent with RTK's single-threaded design
-- **Compile-time gating**: if `RTK_TELEMETRY_URL` is not set at build time, all telemetry code is dead — the binary makes zero network calls
+- **Compile-time gating**: if `RTK_TELEMETRY_URL` is not set at build time, all telemetry code is dead and sends nothing (the pipeline catalog `rtk init` downloads is not telemetry and is not gated by it)
 - **23-hour interval**: prevents clock-drift accumulation that a strict 24h interval would cause
 
 When adding new fields:
