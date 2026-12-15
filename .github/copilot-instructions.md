@@ -4,7 +4,7 @@
 
 ## Using rtk in this session
 
-**Always prefix commands with `rtk` when running shell commands** — this reduces token consumption for every operation you perform.
+**Prefix external commands with `rtk` when running shell commands** (do not prefix shell built-ins like `cd`) — this reduces token consumption for every operation you perform.
 
 ```bash
 # Instead of:              Use:
