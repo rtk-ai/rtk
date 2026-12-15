@@ -26,7 +26,40 @@ for cpu in qemu64 IvyBridge; do
   echo "Checking $(basename "$binary") on $cpu"
   timeout 60s "$qemu" -cpu "$cpu" "$binary" --version
   timeout 60s "$qemu" -cpu "$cpu" "$binary" --help > /dev/null
-  if [[ $(basename "$binary") != rtk-proxy ]]; then
+  if [[ $(basename "$binary") == rtk-proxy ]]; then
+    # Start the daemon and hit its HTTP status/stop paths. This opens the
+    # bundled SQLite usage store (including sqlite-vec dependencies) rather
+    # than stopping at Clap argument parsing.
+    bind="127.0.0.1:$((18080 + RANDOM % 10000))"
+    db="$work/proxy.db"
+    RTK_PROXY_DB="$db" RTK_PROXY_ICM_DB=off RTK_PROXY_CCR=false \
+      timeout 60s "$qemu" -cpu "$cpu" "$binary" start --bind "$bind" --db "$db" --icm-db off --ccr false --cache-align false --normalize false >"$work/proxy.log" 2>&1 &
+    proxy_pid=$!
+    cleanup_proxy() {
+      "$qemu" -cpu "$cpu" "$binary" stop --bind "$bind" >/dev/null 2>&1 || true
+      wait "$proxy_pid" 2>/dev/null || true
+    }
+    ready=false
+    for _ in $(seq 1 30); do
+      if "$qemu" -cpu "$cpu" "$binary" status --bind "$bind" >/dev/null 2>&1; then
+        ready=true
+        break
+      fi
+      if ! kill -0 "$proxy_pid" 2>/dev/null; then
+        cat "$work/proxy.log" >&2
+        break
+      fi
+      sleep 1
+    done
+    if [[ "$ready" != true ]]; then
+      cleanup_proxy
+      echo "rtk-proxy failed to become ready on $cpu" >&2
+      cat "$work/proxy.log" >&2
+      exit 1
+    fi
+    cleanup_proxy
+    [[ -s "$db" ]] || { echo "rtk-proxy did not create its SQLite usage DB" >&2; exit 1; }
+  else
     # Exercise allocation and the bundled SQLite path beyond early startup.
     timeout 60s "$qemu" -cpu "$cpu" "$binary" read "$work/input.txt" > "$work/output.txt"
     cmp "$work/input.txt" "$work/output.txt"
