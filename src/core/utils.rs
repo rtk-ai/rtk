@@ -12,9 +12,10 @@ use crate::core::user_env;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Compute `days` ago from now, clamped instead of panicking on overflow.
@@ -908,9 +909,110 @@ fn output_codepage() -> Option<u16> {
     })
 }
 
+/// Convert a POSIX-style drive path (`/d/RTK/a.txt`, `/D`, `/d`) to the native
+/// `D:/RTK/a.txt` form. Returns `None` for anything else (`/dev/null`,
+/// `/usr/bin`, `//server/share`, `D:/x`, relative paths). Pure string logic,
+/// so it is testable on every platform.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn posix_drive_to_native(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix('/')?;
+    let mut chars = rest.chars();
+    let drive = chars.next().filter(char::is_ascii_alphabetic)?;
+    match chars.next() {
+        None => Some(format!("{}:/", drive.to_ascii_uppercase())),
+        Some('/') => Some(format!(
+            "{}:/{}",
+            drive.to_ascii_uppercase(),
+            chars.as_str().trim_start_matches('/')
+        )),
+        _ => None,
+    }
+}
+
+/// On native Windows, map a POSIX drive path (`/d/x`, as passed by an MSYS/Git
+/// Bash shell without path conversion) to `D:/x` when the path as given does
+/// not exist but the converted one does. Elsewhere, and for any other path,
+/// returns the input unchanged.
+pub fn resolve_native_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    if matches!(path.try_exists(), Ok(false))
+        && let Some(native) = path.to_str().and_then(posix_drive_to_native)
+        && !matches!(Path::new(&native).try_exists(), Ok(false))
+    {
+        return Cow::Owned(PathBuf::from(native));
+    }
+    Cow::Borrowed(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_posix_drive_to_native_converts_drive_paths() {
+        assert_eq!(
+            posix_drive_to_native("/d/RTK/a.txt").as_deref(),
+            Some("D:/RTK/a.txt")
+        );
+        assert_eq!(posix_drive_to_native("/D/x").as_deref(), Some("D:/x"));
+        assert_eq!(posix_drive_to_native("/d").as_deref(), Some("D:/"));
+        assert_eq!(posix_drive_to_native("/d/").as_deref(), Some("D:/"));
+    }
+
+    #[test]
+    fn test_posix_drive_to_native_collapses_repeated_slashes() {
+        assert_eq!(posix_drive_to_native("/d//x").as_deref(), Some("D:/x"));
+        assert_eq!(posix_drive_to_native("/d///a/b").as_deref(), Some("D:/a/b"));
+    }
+
+    #[test]
+    fn test_posix_drive_to_native_rejects_other_shapes() {
+        for p in [
+            "/dev/null",
+            "/usr/bin",
+            "//server/share",
+            "D:/x",
+            r"D:\x",
+            "d/x",
+            "rel/a",
+            "",
+            "/",
+            "/1/x",
+        ] {
+            assert_eq!(posix_drive_to_native(p), None, "{p}");
+        }
+    }
+
+    #[test]
+    fn test_resolve_native_path_keeps_existing_path() {
+        let file = tempfile::NamedTempFile::new().expect("tempfile");
+        assert_eq!(resolve_native_path(file.path()).as_ref(), file.path());
+    }
+
+    #[test]
+    fn test_resolve_native_path_keeps_missing_path() {
+        let missing = Path::new("/nonexistent-rtk-xyz/a.txt");
+        assert_eq!(resolve_native_path(missing).as_ref(), missing);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_resolve_native_path_maps_posix_drive_path_that_only_exists_natively() {
+        let file = tempfile::NamedTempFile::new().expect("tempfile");
+        let native = file.path().to_str().expect("utf8").replace('\\', "/");
+        let (drive, rest) = native.split_once(':').expect("drive");
+        let posix = format!("/{}{}", drive.to_ascii_lowercase(), rest);
+        assert!(!Path::new(&posix).exists());
+        let resolved = resolve_native_path(Path::new(&posix));
+        assert!(resolved.exists());
+        assert_eq!(
+            resolved
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .replace('\\', "/"),
+            native.to_ascii_lowercase()
+        );
+    }
 
     #[test]
     fn test_touch_file_refreshes_existing_empty_marker() {
