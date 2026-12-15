@@ -1,0 +1,9 @@
+---------------------- ----------------------------------------------- ---------- ---------
+ Package                Name                                            Status     Version
+---------------------- ----------------------------------------------- ---------- ---------
+ Core                   Actions (action)                                Enabled    9.4.8
+ Core                   Automated Cron (automated_cron)                 Enabled    9.4.8
+ Web services           HTTP Basic Authentication (basic_auth)          Enabled    9.4.8
+ Other                  CKEditor 4 (contrib) (ckeditor)                 Enabled    1.0.1
+                        Local  Tools (local_tools)                      Enabled
+---------------------- ----------------------------------------------- ---------- ---------

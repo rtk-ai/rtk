@@ -635,6 +635,14 @@ pub const RULES: &[RtkRule] = &[
     },
     // PHP tooling
     RtkRule {
+        pattern: r"^ddev\s+drush\s+(?:pm:list|pm-list|pml)(?:\s|$|[;|&()<>])",
+        rtk_cmd: "rtk ddev",
+        rewrite_prefixes: &["ddev"],
+        category: "Build",
+        savings_pct: 45.0,
+        ..RtkRule::DEFAULT
+    },
+    RtkRule {
         pattern: r"^php\s+artisan(?:\s|$)",
         rtk_cmd: "rtk php",
         rewrite_prefixes: &["php"],

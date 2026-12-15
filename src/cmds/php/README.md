@@ -6,6 +6,7 @@
 
 - `php_cmd.rs` summarizes `php -l` syntax checks and routes `php artisan*` to specialized helpers
 - `artisan_cmd.rs` cleans Artisan output and applies runner-aware filtering for `php artisan test`
+- `ddev_cmd.rs` compacts the default Drush extension table from `ddev drush pm:list`, `pm-list`, and `pml`
 - `phpunit_cmd.rs` strips progress/header noise and keeps failure details + final summary
 - `phpstan_cmd.rs` injects JSON output by default and emits compact file/line error summaries
 - `ecs_cmd.rs` condenses EasyCodingStandard output while preserving file paths and error lines

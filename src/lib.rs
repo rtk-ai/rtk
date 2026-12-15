@@ -20,7 +20,8 @@ use cmds::js::{
 };
 use cmds::jvm::{gradlew_cmd, mvn_cmd};
 use cmds::php::{
-    ecs_cmd, paratest_cmd, pest_cmd, php_cmd, phpstan_cmd, phpt_cmd, phpunit_cmd, pint_cmd,
+    ddev_cmd, ecs_cmd, paratest_cmd, pest_cmd, php_cmd, phpstan_cmd, phpt_cmd, phpunit_cmd,
+    pint_cmd,
 };
 use cmds::python::{mypy_cmd, pip_cmd, pytest_cmd, ruff_cmd, sqlfluff_cmd, uv_cmd};
 use cmds::ruby::{rake_cmd, rspec_cmd, rubocop_cmd};
@@ -1895,10 +1896,20 @@ where
 fn run_fallback(parse_error: clap::Error) -> Result<i32> {
     use crate::core::utils::ChildArgExt;
 
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_argv: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let raw_args: Vec<String> = raw_argv
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     let Some(args) = fallback_command_args(&raw_args) else {
         parse_error.exit();
     };
+    let native_argv = &raw_argv[raw_argv.len() - args.len()..];
+    let Some(program) = native_argv[0].to_str() else {
+        parse_error.exit();
+    };
+    // Text-based routing needs UTF-8. Raw passthrough can forward the OS argv.
+    let text_args = native_argv[1..].iter().all(|arg| arg.to_str().is_some());
 
     // RTK meta-commands should never fall back to raw execution.
     // e.g. `rtk gain --badtypo` should show Clap's error, not try to run `gain` from $PATH.
@@ -1910,10 +1921,17 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
     // whose native arguments clap rejects. Keep meta diagnostics above the gate.
     hooks::integrity::runtime_check()?;
 
+    // DDEV's bare command can be rewritten even when a shell expansion yields
+    // non-UTF-8 argv. Keep that invocation on the native passthrough path.
+    if !text_args && program != "ddev" {
+        parse_error.exit();
+    }
+
     // Dynamic task subcommands: `rtk bulk-read ...` resolves from
     // the active pipeline before anything falls back to raw execution.
     #[cfg(feature = "engine")]
-    if !core::pipeline_config::is_reserved_command_name(&args[0])
+    if text_args
+        && !core::pipeline_config::is_reserved_command_name(&args[0])
         && !core::toml_filter::command_matches_filter(&args.join(" "))
         && core::task_cmd::resolve_task(&args[0]).is_some()
     {
@@ -1955,7 +1973,7 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let toml_match = if core::toml_filter::toml_disabled() {
+    let toml_match = if !text_args || core::toml_filter::toml_disabled() {
         None
     } else {
         core::toml_filter::find_matching_filter(&lookup_cmd)
@@ -2043,10 +2061,13 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
                 Ok(127)
             }
         }
+    } else if text_args && ddev_cmd::should_filter(&args) {
+        // Keep configured tasks and TOML filters ahead of the DDEV module-list filter.
+        ddev_cmd::run(&args[1..], &tracked_command, timer)
     } else {
-        // No TOML match: original passthrough behaviour (Stdio::inherit, streaming)
-        let status = core::utils::resolved_command(&args[0])
-            .child_args(&args[1..])
+        // No filter match: original passthrough behaviour (Stdio::inherit, streaming)
+        let status = core::utils::resolved_command(program)
+            .child_args(&native_argv[1..])
             .stdin(std::process::Stdio::inherit())
             .stdout(std::process::Stdio::inherit())
             .stderr(std::process::Stdio::inherit())
