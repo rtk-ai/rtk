@@ -46,4 +46,7 @@ pub const RTK_META_COMMANDS: &[&str] = &[
     // program called `err` instead of reporting the flag error (#4125 review).
     "err",
     "summary",
+    // There is no `read` binary, only the shell builtin (a wrapper script on
+    // macOS), so a rejected `rtk read -40 f` would run that and print nothing.
+    "read",
 ];
