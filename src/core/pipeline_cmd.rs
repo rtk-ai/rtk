@@ -1,5 +1,6 @@
 //! `rtk pipeline` and `rtk methods` command surface over the engine.
 
+use crate::core::http;
 use crate::core::pipeline_config::{self, LoadedPipeline};
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -186,7 +187,7 @@ pub fn run_validate() -> Result<i32> {
 pub fn print_hook_gaps() {
     for gap in crate::hooks::init::claude_hook_gaps() {
         println!(
-            "hook needed: {gap} — your pipeline has rules there; run `rtk init -g` so Claude Code sends those tool calls to rtk"
+            "hook needed: {gap} — your pipeline has rules there; run `rtk init -g`, or `rtk init` in the project whose pipeline has them, so Claude Code sends those tool calls to rtk"
         );
     }
 }
@@ -219,11 +220,8 @@ fn read_source(source: &str) -> Result<String> {
     if source.starts_with("http://") || source.starts_with("https://") {
         let url = gist_raw_url(source);
         // GET of a URL the user typed on the CLI; inbound content only.
-        // nosemgrep: ureq-outside-telemetry
-        return ureq::get(&url)
-            .call()
-            .context("fetch pipeline")?
-            .into_string()
+        let mut response = http::get(&url).context("fetch pipeline")?;
+        return http::read_text_lossy(&mut response, http::MAX_BODY)
             .context("read fetched pipeline");
     }
     std::fs::read_to_string(source).with_context(|| format!("read {source}"))
@@ -477,9 +475,8 @@ pub(crate) fn publish_gist(
     force: bool,
 ) -> Result<i32> {
     print_publish_warning();
-    if crate::core::pipeline_remote::interactive() {
-        if !crate::core::pipeline_remote::prompt("I understand — continue? [y/N] ")?
-            .eq_ignore_ascii_case("y")
+    if crate::core::ask::interactive() {
+        if !crate::core::ask::prompt("I understand — continue? [y/N] ")?.eq_ignore_ascii_case("y")
         {
             println!("not published");
             return Ok(1);
@@ -553,12 +550,122 @@ pub(crate) fn publish_gist(
     Ok(0)
 }
 
+pub(crate) enum Added {
+    Live,
+    Kept,
+    Code(i32),
+}
+
 pub fn run_add(
     source: &str,
     name_override: Option<&str>,
     force: bool,
     shadow: bool,
 ) -> Result<i32> {
+    Ok(
+        match add_pipeline(source, name_override, force, shadow, None)? {
+            Added::Live | Added::Kept => 0,
+            Added::Code(code) => code,
+        },
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstallDir {
+    User,
+    Project,
+}
+
+pub(crate) fn install_from_init(source: &str, into: InstallDir) -> Result<Added> {
+    add_pipeline(source, None, true, false, Some(into))
+}
+
+fn settle_project_file(dest: &std::path::Path, toml: &str) -> Result<()> {
+    let hash = crate::hooks::integrity::compute_hash_bytes(toml.as_bytes());
+    crate::hooks::trust::trust_filter_with_hash(dest, &hash)
+        .with_context(|| format!("trust {}", dest.display()))?;
+    crate::hooks::init::keep_project_pipelines_out_of_commits(dest);
+    Ok(())
+}
+
+fn kept_by_init(into: InstallDir, name: &str, toml: &str) -> Option<String> {
+    let (dir, init) = match into {
+        InstallDir::Project => (pipeline_config::project_pipelines_dir(), "rtk init"),
+        InstallDir::User => (pipeline_config::user_pipelines_dir()?, "rtk init -g"),
+    };
+    let dest = dir.join(format!("{name}.toml"));
+    if !dest.exists() {
+        return None;
+    }
+    let current = std::fs::read_to_string(&dest).ok();
+    if current.as_deref() == Some(toml) {
+        return None;
+    }
+    let keep = |why: String| {
+        format!(
+            "{} {why}, so rtk keeps it as it is; to use the reviewed {name}, move the file aside and run `{init}` again.",
+            dest.display()
+        )
+    };
+    let Some(text) = current else {
+        return Some(keep("could not be read".to_string()));
+    };
+    match installed_copy(&ledger_key_of(&dest, name), &text) {
+        Ok(true) => None,
+        Ok(false) => Some(keep("is not the copy rtk installed".to_string())),
+        Err(e) => {
+            let cause = e.root_cause().to_string();
+            let why = if e.to_string() == cause {
+                cause
+            } else {
+                format!("{e}: {cause}")
+            };
+            Some(keep(format!(
+                "could not be compared with the copy rtk installed ({why})"
+            )))
+        }
+    }
+}
+
+fn installed_copy(key: &str, text: &str) -> Result<bool> {
+    use crate::core::pipeline_remote::{
+        GithubSource, content_digest, fetch_github_pipeline, install_origin, parse_github_source,
+    };
+    let Some(origin) = install_origin(key) else {
+        return Ok(false);
+    };
+    if let Some(content) = origin.content {
+        return Ok(content == content_digest(text));
+    }
+    let (Some(sha), Some(src)) = (origin.sha, parse_github_source(&origin.source)) else {
+        anyhow::bail!("its install record names no commit");
+    };
+    let pinned = GithubSource {
+        reference: Some(sha.clone()),
+        ..src
+    };
+    let installed = fetch_github_pipeline(&pinned).with_context(|| {
+        format!(
+            "its commit {} of {} could not be read",
+            crate::core::pipeline_remote::short_sha(&sha),
+            origin.source
+        )
+    })?;
+    crate::core::pipeline_remote::record_installed_content(key, &installed.toml);
+    Ok(installed.toml == text)
+}
+
+fn ledger_key_of(dest: &std::path::Path, name: &str) -> String {
+    crate::core::pipeline_remote::ledger_key(dest).unwrap_or_else(|| name.to_string())
+}
+
+fn add_pipeline(
+    source: &str,
+    name_override: Option<&str>,
+    force: bool,
+    shadow: bool,
+    from_init: Option<InstallDir>,
+) -> Result<Added> {
     let (raw, pin) = match crate::core::pipeline_remote::parse_github_source(source) {
         Some(src) => {
             let fetched = crate::core::pipeline_remote::fetch_github_pipeline(&src)?;
@@ -611,7 +718,7 @@ pub fn run_add(
         );
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         warning_panel_err("Refused: api_key_command", &refs);
-        return Ok(1);
+        return Ok(Added::Code(1));
     }
     let loaded = pipeline_config::load_candidate(&toml, &name);
     print_diagnostics(&loaded);
@@ -634,7 +741,14 @@ pub fn run_add(
             );
         }
         eprintln!("not installed — fix the errors above");
-        return Ok(1);
+        return Ok(Added::Code(1));
+    }
+
+    if let Some(into) = from_init
+        && let Some(kept) = kept_by_init(into, &name, &toml)
+    {
+        println!("  {kept}");
+        return Ok(Added::Kept);
     }
 
     println!();
@@ -682,7 +796,10 @@ pub fn run_add(
         );
     }
     println!();
-    let dir = pipeline_config::user_pipelines_dir().context("no config directory")?;
+    let dir = match from_init {
+        Some(InstallDir::Project) => pipeline_config::project_pipelines_dir(),
+        _ => pipeline_config::user_pipelines_dir().context("no config directory")?,
+    };
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let dest = dir.join(format!("{name}.toml"));
     let existing = dest
@@ -692,16 +809,24 @@ pub fn run_add(
     if let Some(old) = &existing {
         if *old == toml {
             println!("`{name}` is already installed and identical — nothing to change");
-            if let Some((src, sha)) = &pin {
-                crate::core::pipeline_remote::record_install(&name, src, sha.as_deref());
+            if from_init == Some(InstallDir::Project) {
+                settle_project_file(&dest, &toml)?;
             }
-            return Ok(0);
+            if let Some((src, sha)) = &pin {
+                crate::core::pipeline_remote::record_install(
+                    &ledger_key_of(&dest, &name),
+                    src,
+                    sha.as_deref(),
+                    &toml,
+                );
+            }
+            return Ok(Added::Live);
         }
         let mut lines = vec![format!(
             "`{name}` is already installed — what you install REPLACES the live version."
         )];
         if let (Some(origin), Some((_, Some(new_sha)))) = (
-            crate::core::pipeline_remote::install_origin(&name),
+            crate::core::pipeline_remote::install_origin(&ledger_key_of(&dest, &name)),
             pin.as_ref().map(|(s, sha)| (s, sha.as_ref())),
         ) && let Some(old_sha) = &origin.sha
         {
@@ -729,7 +854,7 @@ pub fn run_add(
     match choose_install_mode(existing.is_some(), force, shadow)? {
         InstallMode::Quit => {
             println!("nothing installed");
-            return Ok(1);
+            return Ok(Added::Code(1));
         }
         InstallMode::Shadow => {
             let sdir = pipeline_config::shadow_pipelines_dir().context("no config directory")?;
@@ -738,7 +863,7 @@ pub fn run_add(
             std::fs::write(&sdest, &toml).with_context(|| format!("write {}", sdest.display()))?;
             pipeline_config::set_eval_candidate(Some(&name)).context("write eval state")?;
             if let Some((src, sha)) = &pin {
-                crate::core::pipeline_remote::record_install(&name, src, sha.as_deref());
+                crate::core::pipeline_remote::record_install(&name, src, sha.as_deref(), &toml);
             }
             println!("trying `{name}` silently — measured on your sessions, applied to nothing.");
             if existing.is_some() {
@@ -747,16 +872,25 @@ pub fn run_add(
             println!("  measure:   rtk pipeline eval {name}      (after a few sessions)");
             println!("  go live:   rtk pipeline promote {name}");
             println!("  discard:   rtk pipeline promote {name} --discard");
-            return Ok(0);
+            return Ok(Added::Code(0));
         }
         InstallMode::Live => {}
     }
-    std::fs::write(&dest, &toml).with_context(|| format!("write {}", dest.display()))?;
-    if let Some((src, sha)) = &pin {
-        crate::core::pipeline_remote::record_install(&name, src, sha.as_deref());
+    write_pipeline_file(&dest, &toml)?;
+    match &pin {
+        Some((src, sha)) => crate::core::pipeline_remote::record_install(
+            &ledger_key_of(&dest, &name),
+            src,
+            sha.as_deref(),
+            &toml,
+        ),
+        None => crate::core::pipeline_remote::forget_install(&ledger_key_of(&dest, &name)),
     }
 
     println!("installed: {}", dest.display());
+    if from_init == Some(InstallDir::Project) {
+        settle_project_file(&dest, &toml)?;
+    }
     print_auth_guidance(&loaded.resolved);
     let wants_proxy = loaded.resolved.extends.iter().any(|e| e == "rtk:proxy")
         || loaded
@@ -775,7 +909,7 @@ pub fn run_add(
         .keys()
         .any(|p| p.site == rtk_engine::pipeline::SiteKind::Hook && p.event == Event::AfterTool);
     let has_directives = loaded.resolved.directives.iter().any(|d| d.def.enabled);
-    if has_after_tool || has_directives {
+    if (has_after_tool || has_directives) && from_init.is_none() {
         let what = match (has_after_tool, has_directives) {
             (true, true) => "output compression and directives",
             (true, false) => "output compression",
@@ -786,7 +920,7 @@ pub fn run_add(
         );
     }
     println!("active now, merged with your other pipelines — see `rtk pipeline show`");
-    Ok(0)
+    Ok(Added::Live)
 }
 
 enum InstallMode {
@@ -802,7 +936,7 @@ fn choose_install_mode(updating: bool, force: bool, shadow: bool) -> Result<Inst
     if force {
         return Ok(InstallMode::Live);
     }
-    if !crate::core::pipeline_remote::interactive() {
+    if !crate::core::ask::interactive() {
         if updating {
             anyhow::bail!(
                 "refusing to replace an installed pipeline non-interactively — pass --force \
@@ -842,13 +976,11 @@ fn choose_install_mode(updating: bool, force: bool, shadow: bool) -> Result<Inst
             0,
         )
     };
-    Ok(
-        match crate::core::pipeline_remote::select_menu(items, default)? {
-            Some(0) => InstallMode::Live,
-            Some(1) => InstallMode::Shadow,
-            _ => InstallMode::Quit,
-        },
-    )
+    Ok(match crate::core::ask::select_menu(items, default)? {
+        Some(0) => InstallMode::Live,
+        Some(1) => InstallMode::Shadow,
+        _ => InstallMode::Quit,
+    })
 }
 
 /// `rtk pipeline promote <name>` — move a shadow install live (or discard
@@ -906,10 +1038,10 @@ pub fn run_promote(name: &str, discard: bool, force: bool) -> Result<i32> {
         ],
     );
     if !force {
-        if !crate::core::pipeline_remote::interactive() {
+        if !crate::core::ask::interactive() {
             anyhow::bail!("refusing to promote non-interactively — pass --force");
         }
-        if !crate::core::pipeline_remote::prompt("promote? [y/N] ")?.eq_ignore_ascii_case("y") {
+        if !crate::core::ask::prompt("promote? [y/N] ")?.eq_ignore_ascii_case("y") {
             println!("kept in shadow — nothing changed");
             return Ok(1);
         }
@@ -1663,8 +1795,18 @@ fn share_card(
 pub fn run_status() -> Result<i32> {
     match pipeline_config::read_status() {
         None => {
-            println!("pipeline: ok — no recorded load problems");
             let loaded = load_for_cli();
+            let healthy =
+                !loaded.fell_back && loaded.dropped.is_empty() && !has_errors(&loaded.diagnostics);
+            if healthy {
+                println!("pipeline: ok — no recorded load problems");
+            } else {
+                println!("pipeline: the current configuration does not load cleanly");
+                print_diagnostics(&loaded);
+                if loaded.fell_back {
+                    println!("hooks are running the built-in rtk:default until this is fixed");
+                }
+            }
             println!("active: {}", loaded.resolved.name);
             print_auth_guidance(&loaded.resolved);
             let has_proxy_rules = loaded
@@ -1680,7 +1822,7 @@ pub fn run_status() -> Result<i32> {
             if !has_proxy_rules {
                 println!("note: no proxy.request rules — a running daemon forwards unchanged");
             }
-            Ok(0)
+            Ok(if healthy { 0 } else { 1 })
         }
         Some(status) => {
             println!("pipeline: problems recorded at the last hook invocation");
@@ -1965,34 +2107,44 @@ pub fn run_explain_last() -> Result<i32> {
         );
         return Ok(1);
     };
-    println!("{}", crate::core::pipeline_log::render(entry));
+    for line in explain_last_lines(entry) {
+        println!("{line}");
+    }
+    Ok(0)
+}
+
+/// The lines `rtk pipeline explain --last` prints for one logged decision.
+fn explain_last_lines(entry: &crate::core::pipeline_log::LogEntry) -> Vec<String> {
+    let mut lines = vec![crate::core::pipeline_log::render(entry)];
     let position = format!("{}.{}.{}", entry.site, entry.event, entry.subject);
     match (&entry.action, entry.methods.is_empty()) {
-        (Some(action), _) => println!(
+        (Some(action), _) => lines.push(format!(
             "rule `{}` fired at {position} with action `{action}`",
             entry.rule
-        ),
+        )),
         (None, false) => {
-            println!(
+            lines.push(format!(
                 "rule `{}` fired at {position}; methods applied: [{}]",
                 entry.rule,
                 entry.methods.join(", ")
-            );
-            if let (Some(before), Some(after)) = (entry.tokens_before, entry.tokens_after) {
+            ));
+            if let Some(outcome) = &entry.outcome {
+                lines.push(format!("outcome: {outcome}"));
+            } else if let (Some(before), Some(after)) = (entry.tokens_before, entry.tokens_after) {
                 let savings = if before > 0 {
                     100.0 - (after as f64 / before as f64 * 100.0)
                 } else {
                     0.0
                 };
-                println!("tokens {before} -> {after} ({savings:.1}% saved)");
+                lines.push(format!("tokens {before} -> {after} ({savings:.1}% saved)"));
             }
         }
         _ => {}
     }
     if entry.shadow {
-        println!("shadow rule: recorded only, nothing was emitted");
+        lines.push("shadow rule: recorded only, nothing was emitted".to_string());
     }
-    Ok(0)
+    lines
 }
 
 pub fn run_bench(file: &std::path::Path) -> Result<i32> {
@@ -2160,12 +2312,205 @@ pub fn run_methods_list() -> Result<i32> {
     Ok(0)
 }
 
+fn write_pipeline_file(dest: &std::path::Path, toml: &str) -> Result<()> {
+    if replaceable_in_one_piece(dest) && crate::hooks::init::atomic_write(dest, toml).is_ok() {
+        return Ok(());
+    }
+    std::fs::write(dest, toml).with_context(|| format!("write {}", dest.display()))
+}
+
+fn replaceable_in_one_piece(path: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(meta) => meta.file_type().is_file() && single_link(&meta),
+    }
+}
+
+#[cfg(unix)]
+fn single_link(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() == 1
+}
+
+#[cfg(not(unix))]
+fn single_link(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_pipeline_file_is_written_where_its_links_lead() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("mine.toml");
+        let other = dir.path().join("other.toml");
+        std::fs::write(&file, "old").expect("seed");
+        std::fs::hard_link(&file, &other).expect("hard link");
+        super::write_pipeline_file(&file, "new").expect("write over a hard link");
+        assert_eq!(std::fs::read_to_string(&other).expect("other"), "new");
+        assert_eq!(std::fs::metadata(&file).expect("meta").nlink(), 2);
+
+        let target = dir.path().join("elsewhere.toml");
+        let link = dir.path().join("linked.toml");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        super::write_pipeline_file(&link, "through").expect("write through a dangling link");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("link")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&target).expect("target"), "through");
+
+        let plain = dir.path().join("plain.toml");
+        super::write_pipeline_file(&plain, "fresh").expect("new file");
+        super::write_pipeline_file(&plain, "again").expect("replace");
+        assert_eq!(std::fs::read_to_string(&plain).expect("plain"), "again");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipeline_file_in_a_read_only_folder_is_still_updated() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).expect("dir");
+        let file = locked.join("mine.toml");
+        std::fs::write(&file, "old").expect("seed");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+        let can_create = std::fs::write(locked.join("probe"), "").is_ok();
+        let result = super::write_pipeline_file(&file, "new");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod back");
+        if can_create {
+            return;
+        }
+        result.expect("write in place");
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "new");
+    }
+
+    #[test]
+    fn a_pipeline_init_installs_in_a_project_lands_there_trusted() {
+        use super::{Added, InstallDir, install_from_init};
+        use crate::core::test_isolation;
+        let project = test_isolation::tempdir();
+        let _entered = test_isolation::enter(project.path());
+        let source = project.path().join("source.toml");
+        std::fs::write(
+            &source,
+            "schema_version = 1\n[pipeline]\nname = \"project-only\"\nextends = \"rtk:posthook\"\n",
+        )
+        .expect("write source");
+        let added =
+            install_from_init(&source.to_string_lossy(), InstallDir::Project).expect("install");
+        assert!(matches!(added, Added::Live));
+        let dest = project
+            .path()
+            .join(".rtk")
+            .join("pipelines")
+            .join("project-only.toml");
+        assert!(dest.is_file());
+        assert_eq!(
+            crate::hooks::trust::check_trust(&dest).expect("trust"),
+            crate::hooks::trust::TrustStatus::Trusted
+        );
+        let user_copy = crate::core::pipeline_config::user_pipelines_dir()
+            .map(|dir| dir.join("project-only.toml"));
+        assert!(!user_copy.is_some_and(|p| p.exists()));
+    }
+
     use rtk_engine::pipeline::{
         BUILTIN_NAMES, Scope, SourceFile, ValidateCtx, builtin_text, has_errors, parse, resolve,
         validate,
     };
+
+    fn status_exit_code(pipeline_toml: Option<&str>) -> i32 {
+        let home = tempfile::tempdir().expect("scratch home");
+        let config_dir = home.path().join("config");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        if let Some(text) = pipeline_toml {
+            std::fs::write(config_dir.join("pipeline.toml"), text).expect("pipeline.toml");
+        }
+        let config_dir = config_dir.to_string_lossy().into_owned();
+        crate::core::test_isolation::with_root(home.path(), || {
+            crate::core::user_env::with_vars(
+                &[("RTK_CONFIG_DIR", Some(config_dir.as_str()))],
+                || {
+                    assert!(crate::core::pipeline_config::read_status().is_none());
+                    super::run_status().expect("rtk pipeline status")
+                },
+            )
+        })
+    }
+
+    #[test]
+    fn status_without_hook_history_checks_the_current_configuration() {
+        assert_eq!(status_exit_code(None), 0);
+        assert_eq!(
+            status_exit_code(Some(
+                "[pipeline]\nname = \"mine\"\nextends = \"rtk:default\"\n"
+            )),
+            0
+        );
+        assert_eq!(
+            status_exit_code(Some(
+                "[pipeline]\nname = \"mine\"\nextends = \"rtk:default\"\n\n\
+                 [task.claude]\nkind = \"summarize\"\n\n\
+                 [task.other]\nkind = \"summarize\"\n"
+            )),
+            1
+        );
+        assert_eq!(status_exit_code(Some("[pipeline\nname = ")), 1);
+    }
+
+    fn kept_as_is_entry() -> crate::core::pipeline_log::LogEntry {
+        crate::core::pipeline_log::LogEntry {
+            site: "hook".into(),
+            event: "after_tool".into(),
+            subject: "search".into(),
+            rule: "grep-group".into(),
+            methods: vec!["grep-group".into()],
+            tokens_before: Some(120),
+            tokens_after: Some(120),
+            outcome: Some("kept as is (no smaller result)".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn explain_last_prints_the_outcome_instead_of_tokens_when_kept_as_is() {
+        let lines = super::explain_last_lines(&kept_as_is_entry());
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "outcome: kept as is (no smaller result)"),
+            "{lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("tokens ")),
+            "a kept-as-is decision saved nothing: {lines:#?}"
+        );
+    }
+
+    #[test]
+    fn explain_last_prints_tokens_when_no_outcome_is_set() {
+        let entry = crate::core::pipeline_log::LogEntry {
+            tokens_after: Some(30),
+            outcome: None,
+            ..kept_as_is_entry()
+        };
+        let lines = super::explain_last_lines(&entry);
+        assert!(
+            lines.iter().any(|l| l == "tokens 120 -> 30 (75.0% saved)"),
+            "{lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("outcome:")),
+            "{lines:#?}"
+        );
+    }
 
     #[test]
     fn extract_toml_pulls_the_fenced_block_from_a_share_card() {
@@ -2196,6 +2541,7 @@ mod tests {
             saved_normalize: 350,
             saved_ingest_filter: 0,
             saved_pixel_compress: 0,
+            saved_rules: 0,
             cache_read: 4000,
             cache_created: 1000,
         };
