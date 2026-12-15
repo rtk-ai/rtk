@@ -32,8 +32,9 @@ for cpu in qemu64 IvyBridge; do
     # than stopping at Clap argument parsing.
     bind="127.0.0.1:$((18080 + RANDOM % 10000))"
     db="$work/proxy.db"
-    RTK_PROXY_DB="$db" RTK_PROXY_ICM_DB=off RTK_PROXY_CCR=false \
-      timeout 60s "$qemu" -cpu "$cpu" "$binary" start --bind "$bind" --db "$db" --icm-db off --ccr false --cache-align false --normalize false >"$work/proxy.log" 2>&1 &
+    icm_db="$work/proxy-memory.db"
+    RTK_PROXY_DB="$db" RTK_PROXY_ICM_DB="$icm_db" RTK_PROXY_CCR=false \
+      timeout 60s "$qemu" -cpu "$cpu" "$binary" start --bind "$bind" --db "$db" --icm-db "$icm_db" --ccr false --cache-align false --normalize false >"$work/proxy.log" 2>&1 &
     proxy_pid=$!
     cleanup_proxy() {
       "$qemu" -cpu "$cpu" "$binary" stop --bind "$bind" >/dev/null 2>&1 || true
@@ -59,6 +60,7 @@ for cpu in qemu64 IvyBridge; do
     fi
     cleanup_proxy
     [[ -s "$db" ]] || { echo "rtk-proxy did not create its SQLite usage DB" >&2; exit 1; }
+    [[ -s "$icm_db" ]] || { echo "rtk-proxy did not create its ICM SQLite DB" >&2; exit 1; }
   else
     # Exercise allocation and the bundled SQLite path beyond early startup.
     timeout 60s "$qemu" -cpu "$cpu" "$binary" read "$work/input.txt" > "$work/output.txt"
