@@ -36,6 +36,7 @@ jobs:
       # Rust's target baseline does not constrain C dependencies (mimalloc,
       # SQLite). Never inherit the runner C compiler's newer CPU baseline.
       CFLAGS_x86_64_unknown_linux_musl: "-march=x86-64 -mtune=generic"
+      CXXFLAGS_x86_64_unknown_linux_musl: "-march=x86-64 -mtune=generic"
     strategy:
       fail-fast: false
       matrix:
@@ -76,12 +77,12 @@ jobs:
       - name: Install musl tools
         if: matrix.musl
         run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
+          sudo apt-get -o APT::Architecture-Variants="" update
+          sudo apt-get -o APT::Architecture-Variants="" install -y musl-tools
 
       - name: Install baseline CPU emulator
         if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: sudo apt-get install -y qemu-user
+        run: sudo apt-get -o APT::Architecture-Variants="" install -y qemu-user
 
       - name: Install packaging tools
         if: matrix.musl
