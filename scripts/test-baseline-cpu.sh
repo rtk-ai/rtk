@@ -28,7 +28,7 @@ for cpu in qemu64 IvyBridge; do
   timeout 60s "$qemu" -cpu "$cpu" "$binary" --help > /dev/null
   if [[ $(basename "$binary") == rtk-proxy ]]; then
     # Start the daemon and hit its HTTP status/stop paths. This opens the
-    # bundled SQLite usage store (including sqlite-vec dependencies) rather
+    # bundled SQLite usage store and the separate ICM SQLite store rather
     # than stopping at Clap argument parsing.
     bind="127.0.0.1:$((18080 + RANDOM % 10000))"
     db="$work/proxy.db"
