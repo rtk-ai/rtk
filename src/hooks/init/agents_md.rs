@@ -19,7 +19,7 @@ pub(super) enum RtkBlockUpsert {
 ///
 /// Returns `(new_content, action)` describing what happened.
 /// The caller decides whether to write `new_content` based on `action`.
-fn upsert_rtk_block(content: &str, block: &str) -> (String, RtkBlockUpsert) {
+pub(super) fn upsert_rtk_block(content: &str, block: &str) -> (String, RtkBlockUpsert) {
     let start_marker = RTK_BLOCK_START;
     let end_marker = RTK_BLOCK_END;
 
