@@ -5,7 +5,7 @@ use super::*;
 use crate::core::user_dirs;
 use crate::hooks::constants::{
     CLAUDE_DIR, CLAUDE_HOOK_COMMAND, CURSOR_DIR, HOOKS_SUBDIR, POST_TOOL_USE_KEY, PRE_TOOL_USE_KEY,
-    REWRITE_HOOK_FILE, SESSION_START_KEY, SETTINGS_JSON,
+    REWRITE_HOOK_FILE, SESSION_START_KEY, SETTINGS_JSON, SETTINGS_LOCAL_JSON,
 };
 
 /// Legacy mode (--claude-md): inject the full RTK_INSTRUCTIONS block into CLAUDE.md.
@@ -168,11 +168,18 @@ pub(super) fn remove_hook_from_json(root: &mut serde_json::Value) -> bool {
 /// Claude Code request to a daemon that uninstall no longer starts (#4604). A
 /// base URL aimed anywhere else belongs to the user and is kept.
 pub(super) fn remove_proxy_env_from_json(root: &mut serde_json::Value) -> bool {
-    let rtk_url = format!("http://{}", crate::llm_proxy::DEFAULT_BIND);
+    let rtk_urls = [
+        format!("http://{}", crate::llm_proxy::DEFAULT_BIND),
+        format!("http://{}", crate::llm_proxy::daemon_bind()),
+    ];
     let Some(env) = root.get_mut("env").and_then(|e| e.as_object_mut()) else {
         return false;
     };
-    if env.get("ANTHROPIC_BASE_URL").and_then(|v| v.as_str()) != Some(rtk_url.as_str()) {
+    let ours = env
+        .get("ANTHROPIC_BASE_URL")
+        .and_then(|v| v.as_str())
+        .is_some_and(|url| rtk_urls.iter().any(|rtk| rtk == url));
+    if !ours {
         return false;
     }
     env.remove("ANTHROPIC_BASE_URL");
@@ -195,9 +202,19 @@ pub(super) struct SettingsRemoval {
 /// settings.json, reporting each separately so uninstall can say which.
 /// Backs up before modification.
 pub(super) fn remove_settings_entries(ctx: InitContext) -> Result<SettingsRemoval> {
+    remove_settings_entries_at(&resolve_claude_dir()?.join(SETTINGS_JSON), ctx)
+}
+
+pub(super) fn remove_settings_entries_at(
+    settings_path: &Path,
+    ctx: InitContext,
+) -> Result<SettingsRemoval> {
     let InitContext { verbose, .. } = ctx;
-    let claude_dir = resolve_claude_dir()?;
-    let settings_path = claude_dir.join(SETTINGS_JSON);
+    let settings_path = settings_path.to_path_buf();
+    let file = settings_path.file_name().map_or_else(
+        || SETTINGS_JSON.to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
 
     let Some(mut root) = read_json_file(&settings_path)? else {
         if verbose > 0 {
@@ -214,13 +231,13 @@ pub(super) fn remove_settings_entries(ctx: InitContext) -> Result<SettingsRemova
             &settings_path,
             &root,
             ctx,
-            "settings.json",
+            &file,
             &format!(
                 "[dry-run] would remove RTK hook entry from {}",
                 settings_path.display()
             ),
             true,
-            Written::Line("Removed RTK hook from settings.json".to_string()),
+            Written::Line(format!("Removed RTK hook from {file}")),
         )?;
     }
 
@@ -244,9 +261,7 @@ fn patch_settings_json_command(
     } = ctx;
     let settings_path = match scope {
         HookInstallScope::UserGlobal => resolve_claude_dir()?.join(SETTINGS_JSON),
-        HookInstallScope::ProjectExtra => {
-            crate::core::user_dirs::in_working_dir(".claude").join(SETTINGS_JSON)
-        }
+        HookInstallScope::ProjectLocal => project_local_settings(),
     };
 
     // Read or create settings.json
@@ -268,23 +283,10 @@ fn patch_settings_json_command(
     // Hook events follow the active pipeline. `rtk:default` uses
     // `hook.before_tool` only → exactly today's PreToolUse entry; enabling
     // `rtk:posthook` adds PostToolUse; removing it removes the entry again.
-    let mut events = required_claude_events_scoped(scope);
-    if scope == HookInstallScope::ProjectExtra {
-        // An event the global file already carries fires here too (Claude
-        // Code merges both files); registering it again would run the hook
-        // twice on every tool call.
-        if let Ok(dir) = resolve_claude_dir() {
-            let global = dir.join(SETTINGS_JSON);
-            if let Ok(content) = fs::read_to_string(&global)
-                && let Ok(global_root) =
-                    from_json_str::<serde_json::Value>(strip_leading_bom(&content))
-            {
-                events.retain(|(key, _)| !hook_already_present(&global_root, key, hook_command));
-            }
-        }
-        if events.is_empty() {
-            return Ok(PatchResult::AlreadyPresent);
-        }
+    let all_events = required_claude_events_scoped(scope);
+    let mut events = all_events.clone();
+    if scope == HookInstallScope::ProjectLocal {
+        events.retain(|(key, _)| !global_settings_run(key, hook_command));
     }
     let events = events;
     let missing: Vec<(&'static str, String)> = events
@@ -311,14 +313,18 @@ fn patch_settings_json_command(
     let unrequired: Vec<&str> = [PRE_TOOL_USE_KEY, POST_TOOL_USE_KEY]
         .into_iter()
         .filter(|event_key| {
-            !events.iter().any(|(k, _)| k == event_key)
+            !all_events.iter().any(|(k, _)| k == event_key)
                 && hook_already_present(&root, event_key, hook_command)
         })
         .collect();
     if !unrequired.is_empty() {
+        let uninstall = match scope {
+            HookInstallScope::UserGlobal => "rtk init -g --uninstall",
+            HookInstallScope::ProjectLocal => "rtk init --uninstall",
+        };
         println!(
             "  {}: {} no longer required by the pipeline — left unchanged \
-             (remove with `rtk init -g --uninstall`)",
+             (remove with `{uninstall}`)",
             settings_path.display(),
             unrequired.join(", ")
         );
@@ -340,7 +346,7 @@ fn patch_settings_json_command(
     // Handle mode (one consent prompt covers every event being registered)
     match mode {
         PatchMode::Skip => {
-            print_manual_instructions(hook_command, include_opencode);
+            print_manual_instructions(&settings_path, hook_command, include_opencode);
             return Ok(PatchResult::Skipped);
         }
         PatchMode::Ask => {
@@ -361,14 +367,12 @@ fn patch_settings_json_command(
                     );
                 }
                 if !prompt_user_consent(&settings_path)? {
-                    print_manual_instructions(hook_command, include_opencode);
+                    print_manual_instructions(&settings_path, hook_command, include_opencode);
                     return Ok(PatchResult::Declined);
                 }
             }
         }
-        PatchMode::Auto => {
-            // Proceed without prompting
-        }
+        PatchMode::Auto | PatchMode::Picked => {}
     }
 
     for (event_key, matcher) in &missing {
@@ -400,8 +404,8 @@ fn patch_settings_json_command(
     super::ensure_parent_dir(&settings_path)?;
     // Backup original
     if settings_path.exists() {
-        let backup_path = settings_path.with_extension("json.bak");
-        fs::copy(&settings_path, &backup_path)
+        let backup_path = backup_path_for(&settings_path);
+        replace_backup(&settings_path, &backup_path)
             .with_context(|| format!("Failed to backup to {}", backup_path.display()))?;
         if verbose > 0 {
             eprintln!("Backup: {}", backup_path.display());
@@ -412,11 +416,9 @@ fn patch_settings_json_command(
     atomic_write(&settings_path, &serialized)?;
 
     println!("\n  {}: hook added", settings_path.display());
-    if settings_path.with_extension("json.bak").exists() {
-        println!(
-            "  Backup: {}",
-            settings_path.with_extension("json.bak").display()
-        );
+    let backup_path = backup_path_for(&settings_path);
+    if backup_path.exists() {
+        println!("  Backup: {}", backup_path.display());
     }
     if include_opencode {
         println!("  Restart Claude Code and OpenCode. Test with: git status");
@@ -428,16 +430,19 @@ fn patch_settings_json_command(
 }
 
 /// Check if RTK hook is already present under the given event key.
-/// Which settings file a hook registration is tied to. Scope-matched on
-/// purpose: the user pipeline drives `~/.claude/settings.json`, a project
-/// pipeline drives only that project's own `.claude/settings.json` — a file
-/// in the current directory must never reshape configuration that outlives
-/// the directory (running `init -g` from a project that disables the rewrite
-/// must not delete the global hook).
+/// Which settings file a hook registration is tied to. `rtk init -g` writes
+/// `~/.claude/settings.json` from the user pipeline; a project `rtk init`
+/// writes the project's personal `.claude/settings.local.json` from the
+/// pipeline that runs there, with the same handler, which Claude Code runs
+/// once when both files carry it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HookInstallScope {
     UserGlobal,
-    ProjectExtra,
+    ProjectLocal,
+}
+
+pub(super) fn project_local_settings() -> PathBuf {
+    crate::core::user_dirs::in_working_dir(".claude").join(SETTINGS_LOCAL_JSON)
 }
 
 /// The Claude Code hook events the pipeline needs: one settings entry
@@ -451,7 +456,10 @@ pub(super) fn required_claude_events_scoped(
             PRE_TOOL_USE_KEY,
             crate::hooks::constants::CLAUDE_PRE_MATCHER.to_string(),
         )],
-        HookInstallScope::ProjectExtra => Vec::new(),
+        HookInstallScope::ProjectLocal => vec![(
+            PRE_TOOL_USE_KEY,
+            crate::hooks::constants::CLAUDE_PRE_MATCHER.to_string(),
+        )],
     }
 }
 
@@ -485,13 +493,7 @@ pub(super) fn required_claude_events_scoped(
         HookInstallScope::UserGlobal => {
             claude_events_of(&crate::core::pipeline_config::load_user_scope())
         }
-        HookInstallScope::ProjectExtra => {
-            let user = claude_events_of(&crate::core::pipeline_config::load_user_scope());
-            claude_events_of(&crate::core::pipeline_config::load())
-                .into_iter()
-                .filter(|(key, _)| !user.iter().any(|(u, _)| u == key))
-                .collect()
-        }
+        HookInstallScope::ProjectLocal => claude_events_of(&crate::core::pipeline_config::load()),
     }
 }
 
@@ -508,6 +510,9 @@ pub(super) fn refresh_hook_matcher(
     event_key: &str,
     matcher: &str,
 ) -> bool {
+    if matcher.is_empty() {
+        return false;
+    }
     let entries = match root
         .get_mut("hooks")
         .and_then(|h| h.get_mut(event_key))
@@ -537,16 +542,32 @@ pub(super) fn refresh_hook_matcher(
 }
 
 pub fn claude_hook_gaps() -> Vec<String> {
-    let Ok(dir) = resolve_claude_dir() else {
-        return Vec::new();
+    let read = |path: PathBuf| {
+        let content = fs::read_to_string(path).ok()?;
+        from_json_str::<serde_json::Value>(strip_leading_bom(&content)).ok()
     };
-    let Ok(content) = fs::read_to_string(dir.join(SETTINGS_JSON)) else {
-        return Vec::new();
+    let installed = |root: &serde_json::Value| {
+        [PRE_TOOL_USE_KEY, POST_TOOL_USE_KEY]
+            .iter()
+            .any(|key| hook_already_present(root, key, CLAUDE_HOOK_COMMAND))
     };
-    let Ok(root) = from_json_str::<serde_json::Value>(strip_leading_bom(&content)) else {
-        return Vec::new();
-    };
-    hook_gaps(&root, &required_claude_events())
+    let global = resolve_claude_dir()
+        .ok()
+        .and_then(|dir| read(dir.join(SETTINGS_JSON)))
+        .filter(installed);
+    let local = project_settings_with_hook().and_then(read);
+    let required = required_claude_events();
+    match (global, local) {
+        (Some(global), Some(local)) => {
+            let local = hook_gaps(&local, &required);
+            hook_gaps(&global, &required)
+                .into_iter()
+                .filter(|gap| local.contains(gap))
+                .collect()
+        }
+        (Some(root), None) | (None, Some(root)) => hook_gaps(&root, &required),
+        (None, None) => Vec::new(),
+    }
 }
 
 pub(super) fn hook_gaps(
@@ -645,15 +666,9 @@ pub(super) fn run_default_mode(
 ) -> Result<()> {
     let InitContext { dry_run, .. } = ctx;
     if !global {
-        // Local init: inject the awareness block into CLAUDE.md + generate
-        // project-local filters template. The legacy full-instruction block
-        // stays behind the explicit --claude-md opt-in.
         run_claude_md_mode_with(false, &rtk_block(&instructions_body(ctx.awareness)), ctx)?;
         generate_project_filters_template(ctx)?;
-        if !dry_run {
-            print_project_scope_footer();
-        }
-        return Ok(());
+        return install_project_hook(patch_mode, ctx);
     }
 
     let claude_dir = resolve_claude_dir()?;
@@ -672,29 +687,6 @@ pub(super) fn run_default_mode(
     // 3. Patch CLAUDE.md (add @RTK.md, migrate if needed)
     let migrated = patch_claude_md(&claude_md_path, ctx)?;
 
-    // 4. Print success message (skip in dry-run)
-    if !dry_run {
-        println!("\nRTK hook registered (global).\n");
-        println!("  Command:   {}", CLAUDE_HOOK_COMMAND);
-        println!(
-            "  RTK.md:    {} (awareness: {})",
-            rtk_md_path.display(),
-            ctx.awareness
-        );
-        if let Some(path) = opencode_plugin {
-            println!("  OpenCode:  {}", path.display());
-        }
-        println!("  CLAUDE.md: @RTK.md reference added");
-
-        if migrated {
-            println!("\n  [ok] Migrated: removed 137-line RTK block from CLAUDE.md");
-            println!(
-                "              replaced with @RTK.md (awareness: {})",
-                ctx.awareness
-            );
-        }
-    }
-
     // 5. Patch settings.json with binary command — global registration from
     // the user pipeline; a project pipeline's extra events go into the
     // project's own .claude/settings.json, tied to the directory they came from.
@@ -705,15 +697,6 @@ pub(super) fn run_default_mode(
         ctx,
         HookInstallScope::UserGlobal,
     )?;
-    if !global {
-        patch_settings_json_command(
-            CLAUDE_HOOK_COMMAND,
-            patch_mode,
-            false,
-            ctx,
-            HookInstallScope::ProjectExtra,
-        )?;
-    }
 
     // Report result
     if !dry_run {
@@ -736,6 +719,25 @@ pub(super) fn run_default_mode(
                 // Cannot happen outside dry_run
             }
         }
+        print_registration_header(patch_result, "global");
+        println!("  Command:   {}", CLAUDE_HOOK_COMMAND);
+        println!(
+            "  RTK.md:    {} (awareness: {})",
+            rtk_md_path.display(),
+            ctx.awareness
+        );
+        if let Some(path) = opencode_plugin {
+            println!("  OpenCode:  {}", path.display());
+        }
+        println!("  CLAUDE.md: @RTK.md reference added");
+
+        if migrated {
+            println!("\n  [ok] Migrated: removed 137-line RTK block from CLAUDE.md");
+            println!(
+                "              replaced with @RTK.md (awareness: {})",
+                ctx.awareness
+            );
+        }
     }
 
     // 6. Generate user-global filters template (~/.config/rtk/filters.toml)
@@ -748,11 +750,10 @@ pub(super) fn run_default_mode(
     ) {
         #[cfg(feature = "engine")]
         {
-            if let Err(e) = offer_proxy_onramp(&claude_dir.join(SETTINGS_JSON), patch_mode, ctx) {
+            if let Err(e) = DaemonTarget::claude(true)
+                .and_then(|target| offer_proxy_onramp(&target, patch_mode, ctx))
+            {
                 eprintln!("  [warn] proxy on-ramp skipped: {e}");
-            }
-            if let Err(e) = offer_delegation_onramp(patch_mode, ctx) {
-                eprintln!("  [warn] delegation on-ramp skipped: {e}");
             }
         }
     }
@@ -761,6 +762,101 @@ pub(super) fn run_default_mode(
         println!(); // Final newline
     }
 
+    Ok(())
+}
+
+fn global_settings_run(event_key: &str, hook_command: &str) -> bool {
+    let Ok(dir) = resolve_claude_dir() else {
+        return false;
+    };
+    fs::read_to_string(dir.join(SETTINGS_JSON))
+        .ok()
+        .and_then(|content| from_json_str::<serde_json::Value>(strip_leading_bom(&content)).ok())
+        .is_some_and(|root| hook_already_present(&root, event_key, hook_command))
+}
+
+fn install_project_hook(patch_mode: PatchMode, ctx: InitContext) -> Result<()> {
+    let mode = if patch_mode == PatchMode::Ask {
+        PatchMode::Auto
+    } else {
+        patch_mode
+    };
+    let settings = project_local_settings();
+    let required = required_claude_events_scoped(HookInstallScope::ProjectLocal);
+    let globally = !required.is_empty()
+        && required
+            .iter()
+            .all(|(key, _)| global_settings_run(key, CLAUDE_HOOK_COMMAND));
+    let result = if globally {
+        println!("  hooks:     registered globally");
+        PatchResult::AlreadyPresent
+    } else {
+        match patch_settings_json_command(
+            CLAUDE_HOOK_COMMAND,
+            mode,
+            false,
+            ctx,
+            HookInstallScope::ProjectLocal,
+        ) {
+            Ok(result) => result,
+            Err(e) => {
+                use colored::Colorize;
+                eprintln!(
+                    "{}",
+                    format!(
+                        "  [warn] {}: {e:#}. RTK did not add its hook there.",
+                        settings.display()
+                    )
+                    .yellow()
+                );
+                print_manual_instructions(&settings, CLAUDE_HOOK_COMMAND, false);
+                return Ok(());
+            }
+        }
+    };
+    if globally {
+        #[cfg(feature = "engine")]
+        if patch_mode == PatchMode::Picked {
+            if let Err(e) = DaemonTarget::claude(false)
+                .and_then(|target| offer_proxy_onramp(&target, patch_mode, ctx))
+            {
+                eprintln!("  [warn] proxy on-ramp skipped: {e}");
+            }
+            if !ctx.dry_run && super::project_setups::holds_rtk(&settings) {
+                super::project_setups::record_if_set_up(&settings);
+                super::personal::keep_out_of_commits(
+                    &settings,
+                    super::personal::CLAUDE_LOCAL_SETTINGS,
+                    false,
+                );
+            }
+        }
+        return Ok(());
+    }
+    if !ctx.dry_run {
+        super::project_setups::record_if_set_up(&settings);
+    }
+    if matches!(
+        result,
+        PatchResult::Patched | PatchResult::AlreadyPresent | PatchResult::WouldPatch
+    ) {
+        if result == PatchResult::AlreadyPresent {
+            println!("  {}: hook already present", settings.display());
+        }
+        super::personal::keep_out_of_commits(
+            &settings,
+            super::personal::CLAUDE_LOCAL_SETTINGS,
+            ctx.dry_run,
+        );
+    }
+    #[cfg(feature = "engine")]
+    if patch_mode == PatchMode::Picked
+        && matches!(result, PatchResult::Patched | PatchResult::AlreadyPresent)
+        && let Err(e) = DaemonTarget::claude(false)
+            .and_then(|target| offer_proxy_onramp(&target, patch_mode, ctx))
+    {
+        eprintln!("  [warn] proxy on-ramp skipped: {e}");
+    }
     Ok(())
 }
 
@@ -868,8 +964,8 @@ fn remove_legacy_settings_entries(ctx: InitContext) -> Result<()> {
     }
 
     // Backup before modifying
-    let backup_path = settings_path.with_extension("json.bak");
-    fs::copy(&settings_path, &backup_path)
+    let backup_path = backup_path_for(&settings_path);
+    replace_backup(&settings_path, &backup_path)
         .with_context(|| format!("Failed to backup to {}", backup_path.display()))?;
 
     let serialized =
@@ -900,24 +996,11 @@ pub(super) fn run_hook_only_mode(
 ) -> Result<()> {
     let InitContext { dry_run, .. } = ctx;
     if !global {
-        eprintln!("[warn] Warning: --hook-only only makes sense with --global");
-        eprintln!("    For local projects, use default mode or --claude-md");
-        return Ok(());
+        return install_project_hook(patch_mode, ctx);
     }
 
     // Migrate old hook script if present
     migrate_old_hook_script(ctx);
-
-    if !dry_run {
-        println!("\nRTK hook registered (hook-only mode).\n");
-        println!("  Command: {}", CLAUDE_HOOK_COMMAND);
-        if let Some(path) = opencode_plugin {
-            println!("  OpenCode: {}", path.display());
-        }
-        println!(
-            "  Note: No RTK.md created. Claude won't know about meta commands (gain, discover, bypass)."
-        );
-    }
 
     // Patch settings.json with binary command (scope-matched, as above).
     let patch_result = patch_settings_json_command(
@@ -927,15 +1010,6 @@ pub(super) fn run_hook_only_mode(
         ctx,
         HookInstallScope::UserGlobal,
     )?;
-    if !global {
-        patch_settings_json_command(
-            CLAUDE_HOOK_COMMAND,
-            patch_mode,
-            false,
-            ctx,
-            HookInstallScope::ProjectExtra,
-        )?;
-    }
 
     // Report result
     if !dry_run {
@@ -958,6 +1032,14 @@ pub(super) fn run_hook_only_mode(
                 // Cannot happen outside dry_run
             }
         }
+        print_registration_header(patch_result, "hook-only mode");
+        println!("  Command: {}", CLAUDE_HOOK_COMMAND);
+        if let Some(path) = opencode_plugin {
+            println!("  OpenCode: {}", path.display());
+        }
+        println!(
+            "  Note: No RTK.md created. Claude won't know about meta commands (gain, discover, bypass)."
+        );
     }
 
     if !dry_run {
@@ -965,6 +1047,25 @@ pub(super) fn run_hook_only_mode(
     }
 
     Ok(())
+}
+
+fn print_registration_header(result: PatchResult, scope: &str) {
+    let rewrite_registered = resolve_claude_dir()
+        .map(|dir| settings_have_binary_hook(&dir.join(SETTINGS_JSON)))
+        .unwrap_or(false);
+    if matches!(result, PatchResult::Patched | PatchResult::AlreadyPresent) {
+        println!("\nRTK hook registered ({scope}).\n");
+    } else if rewrite_registered {
+        println!(
+            "\nRTK hook registered ({scope}), without the hook events your pipeline adds: Claude Code sends those tool calls to rtk once they are in settings.json."
+        );
+        println!("  Add them as shown above, or run: rtk init -g --auto-patch\n");
+    } else {
+        println!(
+            "\nRTK hook NOT registered ({scope}): Claude Code rewrites no command until the hook is in settings.json."
+        );
+        println!("  Add it as shown above, or run: rtk init -g --auto-patch\n");
+    }
 }
 
 /// Detailed hook status for Claude Code (used by `rtk discover` and warning coordinator).
@@ -977,7 +1078,7 @@ pub fn hook_status() -> crate::hooks::hook_check::HookStatus {
     }
 
     // Check for new binary command in settings.json first
-    if binary_hook_registered(&claude_dir) {
+    if binary_hook_registered(&claude_dir) || project_hook_registered() {
         // If old script file still exists alongside new command, report Outdated
         // (migration not complete — user should run `rtk init -g` to clean up)
         let old_hook = claude_dir.join(HOOKS_SUBDIR).join(REWRITE_HOOK_FILE);
@@ -1004,10 +1105,35 @@ pub fn hook_status() -> crate::hooks::hook_check::HookStatus {
     }
 }
 
+pub fn is_configured() -> bool {
+    let Ok(claude_dir) = resolve_claude_dir() else {
+        return false;
+    };
+    binary_hook_registered(&claude_dir)
+        || claude_dir
+            .join(HOOKS_SUBDIR)
+            .join(REWRITE_HOOK_FILE)
+            .exists()
+}
+
 /// Check if the native binary command is registered in settings.json
 fn binary_hook_registered(claude_dir: &Path) -> bool {
-    let settings_path = claude_dir.join(SETTINGS_JSON);
-    let content = match fs::read_to_string(&settings_path) {
+    settings_have_binary_hook(&claude_dir.join(SETTINGS_JSON))
+}
+
+pub(super) fn project_hook_registered() -> bool {
+    project_settings_with_hook().is_some()
+}
+
+pub(super) fn project_settings_with_hook() -> Option<PathBuf> {
+    let dir = user_dirs::working_dir()?;
+    user_dirs::ancestors(&dir)
+        .map(|dir| dir.join(CLAUDE_DIR).join(SETTINGS_LOCAL_JSON))
+        .find(|path| settings_have_binary_hook(path))
+}
+
+fn settings_have_binary_hook(settings_path: &Path) -> bool {
+    let content = match fs::read_to_string(settings_path) {
         Ok(c) if !c.trim().is_empty() => c,
         _ => return false,
     };
@@ -1035,6 +1161,28 @@ fn binary_hook_registered(claude_dir: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::core::test_isolation;
+
+    #[test]
+    fn a_hook_in_a_parent_projects_personal_settings_counts_as_registered() {
+        let tmp = test_isolation::tempdir();
+        let project = tmp.path().join("proj");
+        let nested = project.join("src").join("deep");
+        std::fs::create_dir_all(&nested).expect("create nested dir");
+        let _entered = test_isolation::enter(&nested);
+        assert!(!project_hook_registered());
+        let claude = project.join(CLAUDE_DIR);
+        std::fs::create_dir_all(&claude).expect("create .claude");
+        std::fs::write(
+            claude.join(SETTINGS_LOCAL_JSON),
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook claude"}]}]}}"#,
+        )
+        .expect("write settings.local.json");
+        assert!(project_hook_registered());
+        assert_eq!(
+            project_settings_with_hook(),
+            Some(claude.join(SETTINGS_LOCAL_JSON))
+        );
+    }
 
     #[test]
     fn test_patch_claude_md_keeps_an_import_in_a_list_item() {
@@ -1642,6 +1790,20 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_takes_back_a_base_url_at_a_moved_daemon_and_keeps_others() {
+        crate::core::user_env::with_vars(&[("RTK_PROXY_BIND", Some("127.0.0.1:8580"))], || {
+            for (url, removed) in [
+                ("http://127.0.0.1:8580", true),
+                ("http://127.0.0.1:8080", true),
+                ("http://127.0.0.1:9999", false),
+            ] {
+                let mut root = serde_json::json!({ "env": { "ANTHROPIC_BASE_URL": url } });
+                assert_eq!(remove_proxy_env_from_json(&mut root), removed, "{url}");
+            }
+        });
+    }
+
+    #[test]
     fn test_uninstall_removes_rtk_proxy_base_url_without_hook() {
         // Choice 2 of the on-ramp (background service) writes the URL but no
         // SessionStart hook; the URL alone must still be taken back.
@@ -1797,6 +1959,40 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_settings_json_rewrites_replace_a_read_only_backup() {
+        let tmp = test_isolation::tempdir();
+        with_claude_dir_override(&tmp, |dir| {
+            let path = dir.join(SETTINGS_JSON);
+            let backup = path.with_extension("json.bak");
+            let legacy = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"/home/u/.claude/hooks/rtk-rewrite.sh"}]}]}}"#;
+            fs::write(&path, legacy).expect("seed settings.json");
+            if !seed_read_only(&backup, "older") {
+                return;
+            }
+
+            remove_legacy_settings_entries(InitContext::default())
+                .expect("remove the legacy entry");
+            assert_eq!(fs::read_to_string(&backup).expect("read backup"), legacy);
+
+            let cleaned = fs::read_to_string(&path).expect("read settings.json");
+            assert!(seed_read_only(&backup, "older"));
+            assert!(matches!(
+                patch_settings_json_command(
+                    CLAUDE_HOOK_COMMAND,
+                    PatchMode::Auto,
+                    false,
+                    InitContext::default(),
+                    HookInstallScope::UserGlobal,
+                )
+                .expect("add the hook"),
+                PatchResult::Patched
+            ));
+            assert_eq!(fs::read_to_string(&backup).expect("read backup"), cleaned);
+        });
+    }
+
     #[test]
     fn test_global_default_mode_creates_missing_claude_dir() {
         let tmp = test_isolation::tempdir();
@@ -1942,7 +2138,7 @@ mod tests {
     /// file already carries is not registered a second time.
     #[cfg(feature = "engine")]
     #[test]
-    fn project_posthook_registers_in_the_projects_own_settings() {
+    fn project_posthook_registers_in_the_projects_local_settings() {
         let tmp = test_isolation::tempdir();
         let project = tmp.path().join("proj");
         fs::create_dir_all(project.join(".rtk")).unwrap();
@@ -1970,7 +2166,7 @@ mod tests {
                         PatchMode::Auto,
                         false,
                         InitContext::default(),
-                        HookInstallScope::ProjectExtra,
+                        HookInstallScope::ProjectLocal,
                     )
                     .unwrap();
 
@@ -1988,7 +2184,7 @@ mod tests {
                         "a project-only event must not touch the global file"
                     );
 
-                    let proj_settings = project.join(".claude").join(SETTINGS_JSON);
+                    let proj_settings = project.join(".claude").join(SETTINGS_LOCAL_JSON);
                     let proj: serde_json::Value =
                         serde_json::from_str(&fs::read_to_string(&proj_settings).unwrap()).unwrap();
                     assert!(
@@ -1997,7 +2193,7 @@ mod tests {
                     );
                     assert!(
                         !hook_already_present(&proj, PRE_TOOL_USE_KEY, CLAUDE_HOOK_COMMAND),
-                        "an event the global file covers is not doubled (the hook would run twice)"
+                        "an event the global file already runs is not registered a second time"
                     );
                 },
             );
@@ -2740,7 +2936,7 @@ mod tests {
                 remove_settings_entries(InitContext::default()).expect("remove settings"),
                 SettingsRemoval {
                     hook: true,
-                    proxy_base_url: false,
+                    proxy_base_url: false
                 }
             );
 

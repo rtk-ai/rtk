@@ -40,7 +40,7 @@ Agent runs "cargo test"
 | Oh My Pi (OMP) | TypeScript extension (`tool_call` event, shared with Pi) | Yes |
 | Hermes | Python plugin (`terminal` command mutation) | Yes |
 | Factory Droid | Rust binary (`PreToolUse`, matcher `Execute`) | Yes |
-| Cline / Roo Code | Rules file (prompt-level) | N/A |
+| Cline | Rules file (prompt-level) | N/A |
 | Windsurf | Rules file (prompt-level) | N/A |
 | Codex CLI | Rust binary (`PreToolUse`) | Yes |
 | Kilo Code | Rules file (prompt-level) | N/A |
@@ -60,10 +60,27 @@ See [Agent Coverage](../resources/agent-coverage.md) for the per-agent table.
 
 ## Installation by agent
 
+Run `rtk init -g` (or `rtk init` for a project) in a terminal without naming an agent and RTK
+shows a menu of the agents that scope supports, with the ones it finds on this machine already
+ticked, or Claude Code when it finds none (space toggles, enter confirms). It then asks which
+[reviewed pipeline](https://www.rtk-ai.app/pipelines/) to run, and sets up each agent you picked.
+Every line below sets up one agent directly, with no menu, and leaves your pipeline as it is
+unless you add `--pipeline <name>`. With `-g` a pipeline applies to every project; without it,
+to the project you run `rtk init` in, on top of your global one (see
+[pipeline commands](../pipelines/commands.md#adopting-a-shared-pipeline)).
+
+Without a terminal, or in a CI job (pipes, `CI` set, `--auto-patch`, `--no-patch`, `--dry-run`),
+a bare `rtk init` sets up Claude Code, as it always has, and prints one line on stderr saying how to choose
+another agent. Add `--pipeline <name>` to pick a reviewed pipeline there too:
+
+```bash
+rtk init -g --agent claude --auto-patch --pipeline <name>    # a name from rtk-ai.app/pipelines
+```
+
 ### Claude Code
 
 ```bash
-rtk init --global    # installs hook + patches settings.json
+rtk init -g --agent claude    # installs hook + patches settings.json
 ```
 
 Restart Claude Code. Verify:
@@ -232,10 +249,11 @@ rtk init --uninstall --agent droid
 
 Removes only RTK's hook entry; other hooks and settings are untouched.
 
-### Cline / Roo Code
+### Cline
 
 ```bash
-rtk init --agent cline    # creates .clinerules in current project
+rtk init --agent cline              # creates .clinerules in current project
+rtk init --agent cline --uninstall  # removes the RTK instructions from .clinerules
 ```
 
 Cline reads `.clinerules` as custom instructions. RTK adds guidance telling Cline to prefer `rtk <cmd>` over raw commands.
@@ -243,8 +261,11 @@ Cline reads `.clinerules` as custom instructions. RTK adds guidance telling Clin
 ### Windsurf
 
 ```bash
-rtk init --global --agent windsurf    # creates .windsurfrules in current project
+rtk init --global --agent windsurf              # creates .windsurfrules in current project
+rtk init --global --agent windsurf --uninstall  # removes the RTK instructions from .windsurfrules
 ```
+
+For Cline, Windsurf and Kilo Code, uninstall removes exactly the instructions init wrote and deletes the file when nothing else is left in it. A file whose RTK text was edited is left alone, with a warning. Claude Code's setup is never touched.
 
 ### Codex CLI
 
@@ -259,11 +280,11 @@ Restart Codex after installation. Project-scoped hooks must be trusted when Code
 
 Project-scoped install writes `RTK.md` to the project root, a name RTK does not own there, so it marks the files it wrote. An `RTK.md` is RTK's when it carries that marker, when it opens with the heading RTK wrote before the marker existed, or when it is byte-for-byte one of the payloads RTK shipped in between: install replaces it and uninstall removes it. Any other `RTK.md` is yours — install moves it to `RTK.md.bak` (numbered if that name is taken) and says so, and uninstall keeps it and tells you where it is. In global scope `RTK.md` lives in `$CODEX_HOME` and is always RTK's.
 
-Project-scoped install also refuses, without writing anything, when `.codex/hooks.json` or the `hooks.json.bak` it would write beside it resolves outside the project through a symlink, since registering a hook there would run commands from a directory you never named. Uninstall leaves such a hook registered rather than reaching outside for it, and says so. Use the global scope, with `$CODEX_HOME` set if you want a different directory, to configure Codex outside the project.
+Project-scoped install also refuses, without writing anything, when `.codex/hooks.json` resolves outside the project through a symlink, since registering a hook there would run commands from a directory you never named. Uninstall leaves such a hook registered rather than reaching outside for it, and says so. A `hooks.json.bak` link is replaced by the backup rather than followed, so nothing is written through it. Use the global scope, with `$CODEX_HOME` set if you want a different directory, to configure Codex outside the project.
 
 `AGENTS.md` and `RTK.md` are not restricted this way, and git stores symlinks, so a repository you clone can ship either as a link pointing outside the clone.
 
-A symlinked `AGENTS.md` is followed and left in place: install appends its `@RTK.md` line to whatever the link names, wherever that is, and the file it rewrites ends up owned by you and readable only by you. That line is inert text, unlike `.codex/hooks.json`, which registers a hook that runs shell commands.
+A symlinked `AGENTS.md` is followed and left in place: install appends its `@RTK.md` line to whatever the link names, wherever that is, and the file it rewrites keeps who may read and write it, except that it becomes yours if someone else owned it. That line is inert text, unlike `.codex/hooks.json`, which registers a hook that runs shell commands.
 
 A symlinked `RTK.md` depends on what it points at. If the target is not one RTK wrote, the link itself is moved to `RTK.md.bak` and a fresh file takes its place, so nothing outside is touched. If the target is one RTK wrote — a shared or global `RTK.md`, say — install follows the link and rewrites that file in full.
 
@@ -272,7 +293,8 @@ If you install RTK into repositories you have not read, check what `AGENTS.md` a
 ### Kilo Code
 
 ```bash
-rtk init --agent kilocode    # creates .kilocode/rules/rtk-rules.md in current project
+rtk init --agent kilocode              # creates .kilocode/rules/rtk-rules.md in current project
+rtk init --agent kilocode --uninstall  # removes it
 ```
 
 Kilo Code reads `.kilocode/rules/` as custom instructions. RTK adds guidance telling Kilo Code to prefer `rtk <cmd>` over raw commands.
@@ -332,7 +354,7 @@ Building a harness of your own? A host can skip these hooks and call `rtk rewrit
 
 ## Windows support
 
-Since v0.37.2 the hooks for Claude Code, Cursor, Copilot, Codex, Trae, Factory Droid and Mistral Vibe are native binary commands (`rtk hook <agent>`), so auto-rewrite works on native Windows — no Unix shell, bash or jq required. `rtk init -g` installs the native hook on Windows exactly as on Linux and macOS, and adds it to Claude Code's `settings.json` once you answer `y` to the prompt (or pass `--auto-patch`).
+Since v0.37.2 the hooks for Claude Code, Cursor, Copilot, Codex, Trae, Factory Droid and Mistral Vibe are native binary commands (`rtk hook <agent>`), so auto-rewrite works on native Windows — no Unix shell, bash or jq required. `rtk init -g` installs the native hook on Windows exactly as on Linux and macOS, and adds it to Claude Code's `settings.json` once you answer Yes (or pass `--auto-patch`).
 
 The Gemini CLI hook is a small bash wrapper around `rtk hook gemini`, so it needs a bash available; [WSL](https://learn.microsoft.com/en-us/windows/wsl/install) behaves identically to Linux.
 
