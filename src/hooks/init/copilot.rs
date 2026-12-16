@@ -66,6 +66,297 @@ rtk bypass <cmd>      # Run raw (no filtering) but track usage
 <!-- /rtk-instructions -->
 "#;
 
+const COPILOT_FRONT_MATTER: &str = "---\napplyTo: \"**\"\n---\n";
+
+/// Returns `true` if `content` begins with a YAML front matter block (`---` ... `---`).
+fn has_yaml_front_matter(content: &str) -> bool {
+    let mut lines = content.trim_start_matches('\u{feff}').lines();
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if first.trim_end() != "---" {
+        return false;
+    }
+    lines.any(|line| line.trim_end() == "---")
+}
+
+/// Upsert the RTK Copilot instructions block, prepending `COPILOT_FRONT_MATTER`
+/// if the file does not already have YAML front matter.
+fn upsert_copilot_instructions(existing: &str) -> (String, RtkBlockUpsert) {
+    let (new_content, action) = upsert_rtk_block(existing, COPILOT_INSTRUCTIONS);
+    if action == RtkBlockUpsert::Malformed {
+        return (new_content, action);
+    }
+
+    if has_yaml_front_matter(&new_content) {
+        return (new_content, action);
+    }
+
+    let with_front_matter = format!("{COPILOT_FRONT_MATTER}{new_content}");
+    let final_action = match action {
+        RtkBlockUpsert::Unchanged => RtkBlockUpsert::Updated,
+        other => other,
+    };
+    (with_front_matter, final_action)
+}
+
+/// Idempotently write Copilot instructions with `applyTo: "**"` front matter.
+fn write_copilot_instructions(
+    path: &Path,
+    label: &str,
+    recovery_cmd: &str,
+    ctx: InitContext,
+) -> Result<RtkBlockUpsert> {
+    let InitContext { dry_run, .. } = ctx;
+
+    let existing = if path.exists() {
+        fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?
+    } else {
+        String::new()
+    };
+
+    let (new_content, action) = upsert_copilot_instructions(&existing);
+
+    match action {
+        RtkBlockUpsert::Added => {
+            if dry_run {
+                println!("[dry-run] would add {} to {}", label, path.display());
+            } else {
+                atomic_write(path, &new_content)
+                    .with_context(|| format!("Failed to write {}", path.display()))?;
+                println!("[ok] Added {} to {}", label, path.display());
+            }
+        }
+        RtkBlockUpsert::Updated => {
+            if dry_run {
+                println!("[dry-run] would update {} in {}", label, path.display());
+            } else {
+                atomic_write(path, &new_content)
+                    .with_context(|| format!("Failed to write {}", path.display()))?;
+                println!("[ok] Updated {} in {}", label, path.display());
+            }
+        }
+        RtkBlockUpsert::Unchanged => {
+            if !dry_run {
+                println!("[ok] {} already up to date in {}", label, path.display());
+            }
+        }
+        RtkBlockUpsert::Malformed => {
+            eprintln!(
+                "[warn] Found '{}' without closing marker in {}",
+                RTK_BLOCK_START,
+                path.display()
+            );
+            if let Some((line_num, _)) = existing
+                .lines()
+                .enumerate()
+                .find(|(_, line)| line.contains(RTK_BLOCK_START))
+            {
+                eprintln!("    Location: line {}", line_num + 1);
+            }
+            eprintln!("    Action: Manually remove the incomplete block, then re-run:");
+            eprintln!("            {recovery_cmd}");
+            anyhow::bail!(
+                "Refusing to modify malformed {} at {}",
+                label,
+                path.display()
+            );
+        }
+    }
+
+    Ok(action)
+}
+
+/// Strip orphaned RTK-generated front matter left behind after removing the RTK block.
+/// Preserves custom front matter or any remaining user content, and handles CRLF line endings.
+fn strip_empty_copilot_front_matter(content: &str) -> String {
+    let normalized = content.replace("\r\n", "\n");
+    if normalized.trim() == COPILOT_FRONT_MATTER.trim() {
+        String::new()
+    } else {
+        content.to_string()
+    }
+
+    #[test]
+    fn test_copilot_init_fresh_install_adds_front_matter() {
+        let temp = TempDir::new().unwrap();
+        run_copilot_at(temp.path(), InitContext::default()).unwrap();
+
+        let instructions_path = temp.path().join(".github").join("copilot-instructions.md");
+        let content = fs::read_to_string(&instructions_path).unwrap();
+        assert!(
+            content.starts_with(COPILOT_FRONT_MATTER),
+            "Project instructions must start with applyTo front matter. Got: {content}"
+        );
+    }
+
+    #[test]
+    fn test_copilot_global_install_adds_front_matter() {
+        let temp = TempDir::new().unwrap();
+        run_copilot_global_at(temp.path(), InitContext::default()).unwrap();
+
+        let instructions_path = temp.path().join(COPILOT_INSTRUCTIONS_FILE);
+        let content = fs::read_to_string(&instructions_path).unwrap();
+        assert!(
+            content.starts_with(COPILOT_FRONT_MATTER),
+            "Global instructions must start with applyTo front matter. Got: {content}"
+        );
+    }
+
+    #[test]
+    fn test_copilot_global_init_idempotent_repeats() {
+        let temp = TempDir::new().unwrap();
+        run_copilot_global_at(temp.path(), InitContext::default()).unwrap();
+        let instructions_path = temp.path().join(COPILOT_INSTRUCTIONS_FILE);
+        let after_first = fs::read_to_string(&instructions_path).unwrap();
+
+        run_copilot_global_at(temp.path(), InitContext::default()).unwrap();
+        let after_second = fs::read_to_string(&instructions_path).unwrap();
+
+        assert_eq!(after_first, after_second);
+        assert_eq!(after_first.matches("applyTo:").count(), 1);
+        assert_eq!(after_first.matches(RTK_BLOCK_START).count(), 1);
+    }
+
+    #[test]
+    fn test_copilot_init_preserves_custom_front_matter() {
+        let temp = TempDir::new().unwrap();
+        let github_dir = temp.path().join(".github");
+        fs::create_dir_all(&github_dir).unwrap();
+        let instructions_path = github_dir.join("copilot-instructions.md");
+        let custom = "---\napplyTo: \"**/*.rs\"\n---\n\n# Rust rules\n";
+        fs::write(&instructions_path, custom).unwrap();
+
+        run_copilot_at(temp.path(), InitContext::default()).unwrap();
+
+        let content = fs::read_to_string(&instructions_path).unwrap();
+        assert!(
+            content.starts_with("---\napplyTo: \"**/*.rs\"\n---"),
+            "Custom front matter must be preserved. Got: {content}"
+        );
+        assert_eq!(
+            content.matches("applyTo:").count(),
+            1,
+            "Must not prepend a duplicate front matter block. Got: {content}"
+        );
+        assert!(content.contains("# Rust rules"));
+        assert!(content.contains(RTK_BLOCK_START));
+    }
+
+    #[test]
+    fn test_copilot_init_upgrades_legacy_install_without_front_matter() {
+        let temp = TempDir::new().unwrap();
+        let github_dir = temp.path().join(".github");
+        fs::create_dir_all(&github_dir).unwrap();
+        let instructions_path = github_dir.join("copilot-instructions.md");
+
+        // Legacy install had the exact current v2 block but no YAML front matter.
+        fs::write(&instructions_path, COPILOT_INSTRUCTIONS).unwrap();
+
+        run_copilot_at(temp.path(), InitContext::default()).unwrap();
+
+        let content = fs::read_to_string(&instructions_path).unwrap();
+        assert!(
+            content.starts_with(COPILOT_FRONT_MATTER),
+            "Legacy install must be upgraded with applyTo front matter. Got: {content}"
+        );
+        assert_eq!(content.matches(RTK_BLOCK_START).count(), 1);
+    }
+
+    #[test]
+    fn test_copilot_init_and_uninstall_crlf_safe() {
+        let temp = TempDir::new().unwrap();
+        let github_dir = temp.path().join(".github");
+        fs::create_dir_all(&github_dir).unwrap();
+        let instructions_path = github_dir.join("copilot-instructions.md");
+
+        // Simulate a CRLF-formatted file with RTK front matter and block.
+        let crlf_content =
+            format!("{COPILOT_FRONT_MATTER}{COPILOT_INSTRUCTIONS}").replace("\n", "\r\n");
+        fs::write(&instructions_path, &crlf_content).unwrap();
+
+        // Re-running init should recognize the existing front matter without duplicating it.
+        run_copilot_at(temp.path(), InitContext::default()).unwrap();
+        let after_init = fs::read_to_string(&instructions_path).unwrap();
+        assert_eq!(after_init.matches("applyTo:").count(), 1);
+
+        // Write CRLF again and verify uninstall strips the orphaned CRLF front matter.
+        fs::write(&instructions_path, &crlf_content).unwrap();
+        uninstall_copilot_at(temp.path(), InitContext::default()).unwrap();
+        let after_uninstall = fs::read_to_string(&instructions_path).unwrap();
+        assert_eq!(
+            after_uninstall, "",
+            "Orphaned CRLF front matter must be stripped on uninstall"
+        );
+    }
+
+    #[test]
+    fn test_copilot_uninstall_strips_orphaned_front_matter() {
+        let temp = TempDir::new().unwrap();
+        run_copilot_at(temp.path(), InitContext::default()).unwrap();
+        uninstall_copilot_at(temp.path(), InitContext::default()).unwrap();
+
+        let instructions_path = temp.path().join(".github").join("copilot-instructions.md");
+        let after = fs::read_to_string(&instructions_path).unwrap();
+        assert_eq!(
+            after, "",
+            "Orphaned applyTo front matter must be stripped on project uninstall"
+        );
+
+        // Same for global uninstall
+        let global_temp = TempDir::new().unwrap();
+        run_copilot_global_at(global_temp.path(), InitContext::default()).unwrap();
+        uninstall_copilot_global_at(global_temp.path(), InitContext::default()).unwrap();
+
+        let global_instructions = global_temp.path().join(COPILOT_INSTRUCTIONS_FILE);
+        let global_after = fs::read_to_string(&global_instructions).unwrap();
+        assert_eq!(
+            global_after, "",
+            "Orphaned applyTo front matter must be stripped on global uninstall"
+        );
+    }
+
+    #[test]
+    fn test_copilot_uninstall_preserves_custom_front_matter_when_empty() {
+        let temp = TempDir::new().unwrap();
+        let github_dir = temp.path().join(".github");
+        fs::create_dir_all(&github_dir).unwrap();
+        let instructions_path = github_dir.join("copilot-instructions.md");
+        let custom = format!("---\napplyTo: \"**/*.ts\"\n---\n\n{COPILOT_INSTRUCTIONS}");
+        fs::write(&instructions_path, custom).unwrap();
+
+        uninstall_copilot_at(temp.path(), InitContext::default()).unwrap();
+
+        let after = fs::read_to_string(&instructions_path).unwrap();
+        assert!(
+            after.contains("applyTo: \"**/*.ts\""),
+            "Custom front matter must not be stripped on uninstall. Got: {after}"
+        );
+        assert!(!after.contains(RTK_BLOCK_START));
+    }
+
+    #[test]
+    fn test_copilot_dry_run_legacy_upgrade_does_not_write() {
+        let temp = TempDir::new().unwrap();
+        let github_dir = temp.path().join(".github");
+        fs::create_dir_all(&github_dir).unwrap();
+        let instructions_path = github_dir.join("copilot-instructions.md");
+        fs::write(&instructions_path, COPILOT_INSTRUCTIONS).unwrap();
+
+        let ctx = InitContext {
+            dry_run: true,
+            ..InitContext::default()
+        };
+        run_copilot_at(temp.path(), ctx).unwrap();
+
+        let after = fs::read_to_string(&instructions_path).unwrap();
+        assert_eq!(
+            after, COPILOT_INSTRUCTIONS,
+            "Dry-run must not write front matter during legacy upgrade"
+        );
+    }
+}
+
 /// Entry point for `rtk init --copilot`.
 ///
 /// Installs in the current working directory's `.github/` subdirectory.
@@ -91,9 +382,8 @@ fn run_copilot_at(base: &Path, ctx: InitContext) -> Result<()> {
     //    Done BEFORE writing the hook config so a malformed file aborts the install
     //    without leaving a stale hook on disk.
     let instructions_path = github_dir.join(COPILOT_INSTRUCTIONS_FILE);
-    write_rtk_block(
+    write_copilot_instructions(
         &instructions_path,
-        COPILOT_INSTRUCTIONS,
         "Copilot instructions",
         "rtk init --copilot",
         ctx,
@@ -173,6 +463,7 @@ fn uninstall_copilot_at(base: &Path, ctx: InitContext) -> Result<Vec<String>> {
         if content.contains(RTK_BLOCK_START) {
             let (cleaned, did_remove) = remove_rtk_block(&content);
             if did_remove {
+                let cleaned = strip_empty_copilot_front_matter(&cleaned);
                 if dry_run {
                     println!(
                         "[dry-run] would remove rtk-instructions block from {}",
@@ -231,9 +522,8 @@ fn run_copilot_global_at(copilot_dir: &Path, ctx: InitContext) -> Result<()> {
     }
 
     let instructions_path = copilot_dir.join(COPILOT_INSTRUCTIONS_FILE);
-    write_rtk_block(
+    write_copilot_instructions(
         &instructions_path,
-        COPILOT_INSTRUCTIONS,
         "Copilot user-level instructions",
         "rtk init --global --copilot",
         ctx,
@@ -253,8 +543,10 @@ fn run_copilot_global_at(copilot_dir: &Path, ctx: InitContext) -> Result<()> {
         println!("\nGitHub Copilot global integration installed (user-scoped).\n");
         println!("  Hook config:    {}", hook_path.display());
         println!("  Instructions:   {}", instructions_path.display());
-        println!("\n  Applies to all Copilot CLI sessions on this machine.");
-        println!("  Restart your Copilot CLI session to activate.\n");
+        println!(
+            "\n  Applies to all VS Code Copilot Chat and Copilot CLI sessions on this machine."
+        );
+        println!("  Restart your IDE or Copilot CLI session to activate.\n");
     }
 
     Ok(())
@@ -278,7 +570,7 @@ pub fn uninstall_copilot_global(ctx: InitContext) -> Result<()> {
             println!("  - {}", item);
         }
         if !dry_run {
-            println!("\nRestart your Copilot CLI session to apply changes.");
+            println!("\nRestart your IDE or Copilot CLI session to apply changes.");
         }
     }
 
@@ -314,6 +606,7 @@ fn uninstall_copilot_global_at(copilot_dir: &Path, ctx: InitContext) -> Result<V
         if content.contains(RTK_BLOCK_START) {
             let (cleaned, did_remove) = remove_rtk_block(&content);
             if did_remove {
+                let cleaned = strip_empty_copilot_front_matter(&cleaned);
                 if dry_run {
                     println!(
                         "[dry-run] would remove rtk-instructions block from {}",
@@ -861,6 +1154,185 @@ mod tests {
             !hook_path.exists(),
             "Hook config must not be written when the upsert aborts: {}",
             hook_path.display()
+        );
+    }
+
+    #[test]
+    fn test_copilot_init_fresh_install_adds_front_matter() {
+        let temp = TempDir::new().unwrap();
+        run_copilot_at(temp.path(), InitContext::default()).unwrap();
+
+        let instructions_path = temp.path().join(".github").join("copilot-instructions.md");
+        let content = fs::read_to_string(&instructions_path).unwrap();
+        assert!(
+            content.starts_with(COPILOT_FRONT_MATTER),
+            "Project instructions must start with applyTo front matter. Got: {content}"
+        );
+    }
+
+    #[test]
+    fn test_copilot_global_install_adds_front_matter() {
+        let temp = TempDir::new().unwrap();
+        run_copilot_global_at(temp.path(), InitContext::default()).unwrap();
+
+        let instructions_path = temp.path().join(COPILOT_INSTRUCTIONS_FILE);
+        let content = fs::read_to_string(&instructions_path).unwrap();
+        assert!(
+            content.starts_with(COPILOT_FRONT_MATTER),
+            "Global instructions must start with applyTo front matter. Got: {content}"
+        );
+    }
+
+    #[test]
+    fn test_copilot_global_init_idempotent_repeats() {
+        let temp = TempDir::new().unwrap();
+        run_copilot_global_at(temp.path(), InitContext::default()).unwrap();
+        let instructions_path = temp.path().join(COPILOT_INSTRUCTIONS_FILE);
+        let after_first = fs::read_to_string(&instructions_path).unwrap();
+
+        run_copilot_global_at(temp.path(), InitContext::default()).unwrap();
+        let after_second = fs::read_to_string(&instructions_path).unwrap();
+
+        assert_eq!(after_first, after_second);
+        assert_eq!(after_first.matches("applyTo:").count(), 1);
+        assert_eq!(after_first.matches(RTK_BLOCK_START).count(), 1);
+    }
+
+    #[test]
+    fn test_copilot_init_preserves_custom_front_matter() {
+        let temp = TempDir::new().unwrap();
+        let github_dir = temp.path().join(".github");
+        fs::create_dir_all(&github_dir).unwrap();
+        let instructions_path = github_dir.join("copilot-instructions.md");
+        let custom = "---\napplyTo: \"**/*.rs\"\n---\n\n# Rust rules\n";
+        fs::write(&instructions_path, custom).unwrap();
+
+        run_copilot_at(temp.path(), InitContext::default()).unwrap();
+
+        let content = fs::read_to_string(&instructions_path).unwrap();
+        assert!(
+            content.starts_with("---\napplyTo: \"**/*.rs\"\n---"),
+            "Custom front matter must be preserved. Got: {content}"
+        );
+        assert_eq!(
+            content.matches("applyTo:").count(),
+            1,
+            "Must not prepend a duplicate front matter block. Got: {content}"
+        );
+        assert!(content.contains("# Rust rules"));
+        assert!(content.contains(RTK_BLOCK_START));
+    }
+
+    #[test]
+    fn test_copilot_init_upgrades_legacy_install_without_front_matter() {
+        let temp = TempDir::new().unwrap();
+        let github_dir = temp.path().join(".github");
+        fs::create_dir_all(&github_dir).unwrap();
+        let instructions_path = github_dir.join("copilot-instructions.md");
+
+        // Legacy install had the exact current v2 block but no YAML front matter.
+        fs::write(&instructions_path, COPILOT_INSTRUCTIONS).unwrap();
+
+        run_copilot_at(temp.path(), InitContext::default()).unwrap();
+
+        let content = fs::read_to_string(&instructions_path).unwrap();
+        assert!(
+            content.starts_with(COPILOT_FRONT_MATTER),
+            "Legacy install must be upgraded with applyTo front matter. Got: {content}"
+        );
+        assert_eq!(content.matches(RTK_BLOCK_START).count(), 1);
+    }
+
+    #[test]
+    fn test_copilot_init_and_uninstall_crlf_safe() {
+        let temp = TempDir::new().unwrap();
+        let github_dir = temp.path().join(".github");
+        fs::create_dir_all(&github_dir).unwrap();
+        let instructions_path = github_dir.join("copilot-instructions.md");
+
+        // Simulate a CRLF-formatted file with RTK front matter and block.
+        let crlf_content =
+            format!("{COPILOT_FRONT_MATTER}{COPILOT_INSTRUCTIONS}").replace("\n", "\r\n");
+        fs::write(&instructions_path, &crlf_content).unwrap();
+
+        // Re-running init should recognize the existing front matter without duplicating it.
+        run_copilot_at(temp.path(), InitContext::default()).unwrap();
+        let after_init = fs::read_to_string(&instructions_path).unwrap();
+        assert_eq!(after_init.matches("applyTo:").count(), 1);
+
+        // Write CRLF again and verify uninstall strips the orphaned CRLF front matter.
+        fs::write(&instructions_path, &crlf_content).unwrap();
+        uninstall_copilot_at(temp.path(), InitContext::default()).unwrap();
+        let after_uninstall = fs::read_to_string(&instructions_path).unwrap();
+        assert_eq!(
+            after_uninstall, "",
+            "Orphaned CRLF front matter must be stripped on uninstall"
+        );
+    }
+
+    #[test]
+    fn test_copilot_uninstall_strips_orphaned_front_matter() {
+        let temp = TempDir::new().unwrap();
+        run_copilot_at(temp.path(), InitContext::default()).unwrap();
+        uninstall_copilot_at(temp.path(), InitContext::default()).unwrap();
+
+        let instructions_path = temp.path().join(".github").join("copilot-instructions.md");
+        let after = fs::read_to_string(&instructions_path).unwrap();
+        assert_eq!(
+            after, "",
+            "Orphaned applyTo front matter must be stripped on project uninstall"
+        );
+
+        // Same for global uninstall
+        let global_temp = TempDir::new().unwrap();
+        run_copilot_global_at(global_temp.path(), InitContext::default()).unwrap();
+        uninstall_copilot_global_at(global_temp.path(), InitContext::default()).unwrap();
+
+        let global_instructions = global_temp.path().join(COPILOT_INSTRUCTIONS_FILE);
+        let global_after = fs::read_to_string(&global_instructions).unwrap();
+        assert_eq!(
+            global_after, "",
+            "Orphaned applyTo front matter must be stripped on global uninstall"
+        );
+    }
+
+    #[test]
+    fn test_copilot_uninstall_preserves_custom_front_matter_when_empty() {
+        let temp = TempDir::new().unwrap();
+        let github_dir = temp.path().join(".github");
+        fs::create_dir_all(&github_dir).unwrap();
+        let instructions_path = github_dir.join("copilot-instructions.md");
+        let custom = format!("---\napplyTo: \"**/*.ts\"\n---\n\n{COPILOT_INSTRUCTIONS}");
+        fs::write(&instructions_path, custom).unwrap();
+
+        uninstall_copilot_at(temp.path(), InitContext::default()).unwrap();
+
+        let after = fs::read_to_string(&instructions_path).unwrap();
+        assert!(
+            after.contains("applyTo: \"**/*.ts\""),
+            "Custom front matter must not be stripped on uninstall. Got: {after}"
+        );
+        assert!(!after.contains(RTK_BLOCK_START));
+    }
+
+    #[test]
+    fn test_copilot_dry_run_legacy_upgrade_does_not_write() {
+        let temp = TempDir::new().unwrap();
+        let github_dir = temp.path().join(".github");
+        fs::create_dir_all(&github_dir).unwrap();
+        let instructions_path = github_dir.join("copilot-instructions.md");
+        fs::write(&instructions_path, COPILOT_INSTRUCTIONS).unwrap();
+
+        let ctx = InitContext {
+            dry_run: true,
+            ..InitContext::default()
+        };
+        run_copilot_at(temp.path(), ctx).unwrap();
+
+        let after = fs::read_to_string(&instructions_path).unwrap();
+        assert_eq!(
+            after, COPILOT_INSTRUCTIONS,
+            "Dry-run must not write front matter during legacy upgrade"
         );
     }
 }
