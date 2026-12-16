@@ -5,6 +5,55 @@ All notable changes to rtk (Rust Token Killer) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0](https://github.com/rtk-ai/rtk/compare/v1.3.0...v1.4.0) (2026-12-16)
+
+
+### Features
+
+* **init:** guided setup with agent and pipeline menus ([2219b26](https://github.com/rtk-ai/rtk/commit/2219b26bff37f728baf724666fd93a9fce0692d8))
+* **init:** guided setup with agent and pipeline menus ([1482898](https://github.com/rtk-ai/rtk/commit/148289892d074c70091e61ef4d0eb22ea6775e47))
+* **proxy:** store the time spent in the request pipeline ([1079d89](https://github.com/rtk-ai/rtk/commit/1079d89cb09a58003d7725c57e19c037b0b3cbd1))
+* **telemetry:** add engine, pipeline, hook and proxy counts to the opt-in ping ([98efb19](https://github.com/rtk-ai/rtk/commit/98efb195d3a9e302500aa1b17992a7591901b36a))
+* **telemetry:** add hook skip, parse failure and worker token counts to the opt-in ping ([17abe6b](https://github.com/rtk-ai/rtk/commit/17abe6b6f16a632d54aa4d8833130088d7bfcf83))
+* **telemetry:** ask for consent again at init now that the ping holds more counts ([de5cbac](https://github.com/rtk-ai/rtk/commit/de5cbacfad5485cd3a25d9fa358c757f6b9dc141))
+* **telemetry:** cap the engine and proxy rows so a ping has a known size ([3846eca](https://github.com/rtk-ai/rtk/commit/3846ecaebc63ae5d900f7deaa09da16006b6994c))
+* **telemetry:** name the agents rtk is set up for in the opt-in ping ([feb4d76](https://github.com/rtk-ai/rtk/commit/feb4d7692834ba8ba11a3496908679f68a4abaf3))
+* **telemetry:** send only public names in the opt-in ping and add usage counts ([771733e](https://github.com/rtk-ai/rtk/commit/771733e79b5c1b654554a9344cabd14c75f32db1))
+* **tracking:** record project_path on parse failures ([96c09ae](https://github.com/rtk-ai/rtk/commit/96c09ae6a5a7aa634de1b239321b738d58c45112))
+
+
+### Bug Fixes
+
+* **hook:** give a hook-owned ask its own reason on Claude Code ([c0b593a](https://github.com/rtk-ai/rtk/commit/c0b593a42fa71691cff55be46428e0335762e0e1))
+* **init:** keep an existing file's mode when rtk init rewrites it ([bec5b70](https://github.com/rtk-ai/rtk/commit/bec5b70bfd19d0bcafec08ee5b30a026958aec28))
+* **jest:** only drop run when it's the first arg ([7ed9902](https://github.com/rtk-ai/rtk/commit/7ed9902b0734f12bc6751473d86be65c7726e552))
+* **jj:** pass diff-bearing jj log flags through via exclude_command ([0d3f871](https://github.com/rtk-ai/rtk/commit/0d3f871ea20f72cd1902a0e940eb92f5386f113c))
+* **jj:** pass diff-bearing jj log flags through via exclude_command ([b05404a](https://github.com/rtk-ai/rtk/commit/b05404a6ba765d1273e1790e2ec056d53925a27c))
+* **log:** count and sample lines without a severity ([96d6ff3](https://github.com/rtk-ai/rtk/commit/96d6ff30772d5bb3a4fd2372f9c6eb6bbdf79815))
+* **pipeline:** report a configuration that does not load in pipeline status ([0b2392d](https://github.com/rtk-ai/rtk/commit/0b2392dace1dfe6dd3e6250b10ed16bea91af568))
+* **pipeline:** report a configuration that does not load in pipeline status ([7013f9f](https://github.com/rtk-ai/rtk/commit/7013f9fcf43d09ae22a19c54396cda8f1915e62f)), closes [#5214](https://github.com/rtk-ai/rtk/issues/5214)
+* **pipeline:** report rejected configuration in status ([15bbde2](https://github.com/rtk-ai/rtk/commit/15bbde24ccd73d2c823edafad5037915133fed47))
+* **proxy:** time the pipeline in microseconds and leave older rows untimed ([13b5d21](https://github.com/rtk-ai/rtk/commit/13b5d2163f9a01651573cf3c97347c7978c45694))
+* **proxy:** trust the system root store for upstream TLS ([5e58f10](https://github.com/rtk-ai/rtk/commit/5e58f1089cdc940282c3276096c1cd133efd9ebb))
+* **search:** fall back to passthrough when grep rejects parse flags ([#5192](https://github.com/rtk-ai/rtk/issues/5192)) ([2402a0d](https://github.com/rtk-ai/rtk/commit/2402a0deba20e64112d89c23531eb17de9009d09))
+* **telemetry:** change only the telemetry keys when saving a consent answer ([1be9130](https://github.com/rtk-ai/rtk/commit/1be91307ff5a0fccce157c96609f60cc02793e3e))
+* **telemetry:** change only the telemetry keys when saving a consent answer ([ce110fc](https://github.com/rtk-ai/rtk/commit/ce110fc3144d3c9fa417f2d68c5a238bc9845fa5))
+* **telemetry:** count a meta command run that ends in an error ([b7a46d2](https://github.com/rtk-ai/rtk/commit/b7a46d29f0fb5cf063593bf2df06a32a57fe064f))
+* **telemetry:** count gain, discover, learn, verify and init runs ([9a41287](https://github.com/rtk-ai/rtk/commit/9a4128745e57481948c9312387e8d10fbfdb6e6b))
+* **telemetry:** count the filter files rtk loads ([b54c919](https://github.com/rtk-ai/rtk/commit/b54c9190296b8b7e30edb769ff89801a0426cc3b))
+* **telemetry:** detect the installed agent from its real hook ([904f150](https://github.com/rtk-ai/rtk/commit/904f150a00b87d7727101aa44a933b8a5f8bb148))
+* **telemetry:** report only public tool names ([7b11d8e](https://github.com/rtk-ai/rtk/commit/7b11d8e0867f85dc0523ba181f4b7130a8b9d579))
+* **telemetry:** report unreadable sources as null and drop stale or untimed data ([7b417a8](https://github.com/rtk-ai/rtk/commit/7b417a8ff2e07716b07023bbdc42c7f926896a9b))
+* **telemetry:** take only an explicit answer to the repeated consent question ([168dddb](https://github.com/rtk-ai/rtk/commit/168dddb318a19f64c1f5a7278303f238f1223005))
+* **telemetry:** tell a withheld rewrite from a missing filter and name the tool behind a fallback ([2952715](https://github.com/rtk-ai/rtk/commit/2952715f6599ed279ed10fbd759f038b4dd97864))
+* **vitest:** create no report file for a help or version request ([103719c](https://github.com/rtk-ai/rtk/commit/103719cf7a9721bc5f1770c527f9c63eb70c1d9b))
+* **vitest:** detect the user's reporter with the argument tokenizer ([73432cb](https://github.com/rtk-ai/rtk/commit/73432cb2a1e0fea053c4c2b16c35a289fa6d7887))
+* **vitest:** keep the user's report file, coverage table and readable stacks ([1586105](https://github.com/rtk-ai/rtk/commit/158610508c1b47a0918d1fbe9a579b5bb94b7c0b))
+* **vitest:** keep the user's report file, coverage table and readable stacks ([130a034](https://github.com/rtk-ai/rtk/commit/130a034434444eeecc88d045ca387fd2b4692587))
+* **vitest:** read the JSON report from a file so vitest 5 is parsed ([b524733](https://github.com/rtk-ai/rtk/commit/b52473392ef188b86386c35cbb19ea15d17125b9))
+* **vitest:** show a report that cannot be parsed and keep the temp file with other reporters' output files ([bbf09f7](https://github.com/rtk-ai/rtk/commit/bbf09f7be1832385240c7e40571feaf914a0e90c))
+* **vitest:** show the error of a test file that fails to load ([572c2d1](https://github.com/rtk-ai/rtk/commit/572c2d1eb644ae66447286f9d3e06a70e604e7df))
+
 ## [1.3.0](https://github.com/rtk-ai/rtk/compare/v1.2.1...v1.3.0) (2026-11-30)
 
 
