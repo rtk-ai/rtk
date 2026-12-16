@@ -28,10 +28,10 @@
 
 <p align="center">
   <a href="#install--forget">Install</a> &bull;
-  <a href="https://www.rtk-ai.app/pipelines/">Pipelines</a> &bull;
-  <a href="https://www.rtk-ai.app/docs/">Docs</a> &bull;
-  <a href="https://www.rtk-ai.app">Website</a> &bull;
-  <a href="https://pro.rtk-ai.app">RTK Pro</a> &bull;
+  <a href="https://www.rtk-ai.app/pipelines/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=header-pipelines">Pipelines</a> &bull;
+  <a href="https://www.rtk-ai.app/docs/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=header-docs">Docs</a> &bull;
+  <a href="https://www.rtk-ai.app?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=header-website">Website</a> &bull;
+  <a href="https://pro.rtk-ai.app?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=header-pro">RTK Pro</a> &bull;
   <a href="https://discord.gg/RySmvNF5kF">Discord</a>
 </p>
 
@@ -52,9 +52,9 @@ Test runs, diffs, logs and builds are compressed before your agent reads them. 1
 
 **② Go further with pipelines, as far as you take it.**
 Hand heavy reads to a cheaper model, compress more than bash, clean the API traffic without breaking the prompt cache. One agent-agnostic file: start from a built-in, install one someone shared, or write and share your own.
-The community built the bash compressor 85k developers starred. Now it is building pipelines: the best one listed today cuts total cost by 20.2% in its [author's benchmark](https://www.rtk-ai.app/pipelines/).
+The community built the bash compressor 85k developers starred. Now it is building pipelines: the best one listed today cuts total cost by 20.2% in its [author's benchmark](https://www.rtk-ai.app/pipelines/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=intro-pipelines-benchmark).
 
-**Agents across the whole company?** [RTK Pro](https://pro.rtk-ai.app) is the control layer for every AI agent: one gateway for every AI call, costs, secrets and personal data, policies, team catalog, audit. [Discover RTK Pro ↓](#agents-across-the-whole-company-know-what-they-cost-what-they-touch-and-who-ran-what)
+**Agents across the whole company?** [RTK Pro](https://pro.rtk-ai.app?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=intro-pro) is the control layer for every AI agent: one gateway for every AI call, costs, secrets and personal data, policies, team catalog, audit. [Discover RTK Pro ↓](#agents-across-the-whole-company-know-what-they-cost-what-they-touch-and-who-ran-what)
 
 <p align="center">
   <img src=".github/assets/demo.gif" alt="A real terminal session, sped up. rtk init -g registers the hook. claude -p is asked to run the test suite and answers that 3 of 281 tests fail, naming each one with its assertion. rtk gain then shows 2 commands, 3.4K tokens saved, 93.3%: rtk cargo test at 94.2% and rtk ls at 82.3%.">
@@ -97,7 +97,7 @@ Restart your agent. That's it: when it runs `git status`, RTK runs `rtk git stat
 
 > Another project named "rtk" exists on crates.io. Check you have this one: `rtk gain` must show the savings dashboard, not "command not found".
 >
-> Cargo, pre-built binaries, native Windows, WSL and uninstall: **[Installation guide](https://www.rtk-ai.app/docs/getting-started/installation/)** · per-agent setup and `--dry-run`: **[Quick Start](https://www.rtk-ai.app/docs/getting-started/quick-start/)**
+> Cargo, pre-built binaries, native Windows, WSL and uninstall: **[Installation guide](https://www.rtk-ai.app/docs/getting-started/installation/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=install-guide)** · per-agent setup and `--dry-run`: **[Quick Start](https://www.rtk-ai.app/docs/getting-started/quick-start/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=install-quick-start)**
 
 <br>
 
@@ -122,7 +122,7 @@ rtk session                     # Show RTK adoption across recent sessions
 
 After a week of data, `rtk gain` ends with one line about RTK Pro, at most once a day and only on a terminal. `pro_hint = false` under `[display]` in `config.toml` turns it off.
 
-> Full explanation: [How RTK Savings Work](docs/guide/resources/savings-explained.md) · attribution, the live dashboard and export formats: **[Token Savings Analytics](https://www.rtk-ai.app/docs/analytics/gain/)**
+> Full explanation: [How RTK Savings Work](docs/guide/resources/savings-explained.md) · attribution, the live dashboard and export formats: **[Token Savings Analytics](https://www.rtk-ai.app/docs/analytics/gain/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=savings-analytics)**
 
 <br>
 
@@ -143,7 +143,7 @@ The part 85k developers starred. Built by 200+ contributors, written against rea
 | `ruff check` / `eslint` / `cargo clippy` | Grouped by rule and file |
 | `docker ps` / `kubectl` | Essential fields only |
 
-100+ commands across Git, GitHub CLI, Cargo/Rust, JavaScript (npm, pnpm, vitest, jest, tsc, Next.js, Angular, Playwright, Prisma), Python (ruff, pytest, mypy, pip), Go (go test, golangci-lint), Ruby, .NET, JVM (Gradle, Maven), PHP, Docker, Kubernetes, AWS, Terraform, and the file/search builtins. Every command and its filter: **[What RTK Optimizes](https://www.rtk-ai.app/docs/resources/what-rtk-covers/)**
+100+ commands across Git, GitHub CLI, Cargo/Rust, JavaScript (npm, pnpm, vitest, jest, tsc, Next.js, Angular, Playwright, Prisma), Python (ruff, pytest, mypy, pip), Go (go test, golangci-lint), Ruby, .NET, JVM (Gradle, Maven), PHP, Docker, Kubernetes, AWS, Terraform, and the file/search builtins. Every command and its filter: **[What RTK Optimizes](https://www.rtk-ai.app/docs/resources/what-rtk-covers/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=commands-coverage)**
 
 **Three promises**
 
@@ -177,15 +177,15 @@ Out of the box, RTK compresses command output and stops there. A pipeline is how
 - **Clean the API traffic** your agent re-sends every turn, with the prompt cache kept intact (through the optional proxy, below).
 - **Make the agent write less**: terse prose, with code, paths, commands and errors kept in full (every agent).
 
-Each of these is a built-in pipeline, one line to turn on. **[rtk-ai.app/pipelines](https://www.rtk-ai.app/pipelines/)** lists them next to the pipelines the community shares, each with what it saved and how that was measured. Installing one is a single command:
+Each of these is a built-in pipeline, one line to turn on. **[rtk-ai.app/pipelines](https://www.rtk-ai.app/pipelines/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pipelines-catalog)** lists them next to the pipelines the community shares, each with what it saved and how that was measured. Installing one is a single command:
 
 ```bash
 rtk pipeline add github:user/repo        # check and install a shared pipeline
 ```
 
-A pipeline can rewrite commands and send content to the models it declares, so read its file before you install it. Written once, a pipeline works in every agent RTK supports, as far as that agent's hooks allow: **[Agent Coverage](https://www.rtk-ai.app/docs/resources/agent-coverage/)** shows what runs where.
+A pipeline can rewrite commands and send content to the models it declares, so read its file before you install it. Written once, a pipeline works in every agent RTK supports, as far as that agent's hooks allow: **[Agent Coverage](https://www.rtk-ai.app/docs/resources/agent-coverage/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pipelines-agent-coverage)** shows what runs where.
 
-> Start here: **[Pipelines](https://www.rtk-ai.app/docs/pipelines/overview/)** · the built-ins, explained: **[Reference Pipelines](https://www.rtk-ai.app/docs/pipelines/reference-pipelines/)** · write and share your own: **[Writing a Pipeline](https://www.rtk-ai.app/docs/pipelines/writing-pipelines/)**, **[Pipeline Commands](https://www.rtk-ai.app/docs/pipelines/commands/)**
+> Start here: **[Pipelines](https://www.rtk-ai.app/docs/pipelines/overview/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pipelines-overview)** · the built-ins, explained: **[Reference Pipelines](https://www.rtk-ai.app/docs/pipelines/reference-pipelines/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pipelines-reference)** · write and share your own: **[Writing a Pipeline](https://www.rtk-ai.app/docs/pipelines/writing-pipelines/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pipelines-writing)**, **[Pipeline Commands](https://www.rtk-ai.app/docs/pipelines/commands/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pipelines-commands)**
 
 ### RTK Proxy (optional)
 
@@ -199,7 +199,7 @@ rtk gain                # savings, command filtering and proxy side by side
 
 Separate binary, separate licence (BUSL-1.1), its own `rtk-proxy-<target>` archive: `rtk` never links it, and `rtk init -g` downloads the one of your rtk's version, checksum-verified, when you answer Yes to the daemon. Not the same thing as `rtk bypass`, which runs one local command unfiltered.
 
-> Setup and subcommands: **[RTK Proxy](https://www.rtk-ai.app/docs/proxy/overview/)** · what it compresses: **[What the Proxy Compresses](https://www.rtk-ai.app/docs/proxy/compression/)** · settings and endpoints: **[Proxy Configuration](https://www.rtk-ai.app/docs/proxy/configuration/)**
+> Setup and subcommands: **[RTK Proxy](https://www.rtk-ai.app/docs/proxy/overview/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=proxy-overview)** · what it compresses: **[What the Proxy Compresses](https://www.rtk-ai.app/docs/proxy/compression/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=proxy-compression)** · settings and endpoints: **[Proxy Configuration](https://www.rtk-ai.app/docs/proxy/configuration/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=proxy-configuration)**
 
 <br>
 
@@ -209,11 +209,11 @@ Separate binary, separate licence (BUSL-1.1), its own `rtk-proxy-<target>` archi
 
 ## Agents across the whole company? Know what they cost, what they touch, and who ran what.
 
-<a href="https://pro.rtk-ai.app">
+<a href="https://pro.rtk-ai.app?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-banner">
   <img src=".github/assets/rtk-pro.png" alt="RTK Pro: scale AI agents, stay in control. The control layer for every AI agent in your company. Gateway: every AI call in one place, whichever provider; spend by team, person and model; budgets that warn, then stop. Shield: secrets and personal data masked before any model sees them. Policies: risky commands stopped before they run. Team catalog: skills, MCP servers and pipelines, assigned per team and project. Audit: who did what, and whether it was allowed, every action on record. Runs on each developer's machine, never a secret value leaves it, the CLI stays free and open source.">
 </a>
 
-RTK runs on each developer's machine. **[RTK Pro](https://pro.rtk-ai.app)** connects them into one control layer for the whole company:
+RTK runs on each developer's machine. **[RTK Pro](https://pro.rtk-ai.app?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-section)** connects them into one control layer for the whole company:
 
 - **Gateway.** Every AI call goes through one place, whichever provider each team uses.
 - **Cost control.** Spend by team, person and model. Waste found and removed. Budgets that warn, then stop.
@@ -227,7 +227,7 @@ Nothing changes for the developer. No secret value ever leaves the machine. The 
 | **Just you?** | **Your team, or the whole company?** |
 |---|---|
 | The **Dev** plan: guardrails and analytics for one developer. Your own dashboard of spend per project and per model, the Shield and policies on your machine, nothing to administer. | **Teams**, **Business** and **Enterprise**: the full control layer for every developer, with SSO and the audit log, scaled across the organisation, up to on-premise deployment and a custom SLA. |
-| [Plans and what each includes →](https://pro.rtk-ai.app/pricing) | [See what it is worth for your team →](https://pro.rtk-ai.app/pricing) · [Talk to us →](https://pro.rtk-ai.app/contact) |
+| [Plans and what each includes →](https://pro.rtk-ai.app/pricing?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-plans) | [See what it is worth for your team →](https://pro.rtk-ai.app/pricing?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-pricing) · [Talk to us →](https://pro.rtk-ai.app/contact?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-contact) |
 
 <br>
 
@@ -261,32 +261,32 @@ In a terminal, `rtk init -g` shows a menu of the agents it can set up for your u
 | **Google Antigravity** | `rtk init --agent antigravity` (or `-g`) | rules file |
 | **Kimi AI** | `rtk init --agent kimi` | rules file |
 
-Per-agent setup, what each hook API allows, override controls: **[Supported Agents](https://www.rtk-ai.app/docs/getting-started/supported-agents/)** · **[Agent Coverage](https://www.rtk-ai.app/docs/resources/agent-coverage/)**
+Per-agent setup, what each hook API allows, override controls: **[Supported Agents](https://www.rtk-ai.app/docs/getting-started/supported-agents/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=agents-supported)** · **[Agent Coverage](https://www.rtk-ai.app/docs/resources/agent-coverage/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=agents-coverage)**
 
 <br>
 
 ## Documentation
 
-**[rtk-ai.app/docs](https://www.rtk-ai.app/docs/)** is the full user guide.
+**[rtk-ai.app/docs](https://www.rtk-ai.app/docs/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-index)** is the full user guide.
 
 | | |
 |---|---|
-| [Installation](https://www.rtk-ai.app/docs/getting-started/installation/) | every install method, Windows, WSL, uninstall |
-| [Quick Start](https://www.rtk-ai.app/docs/getting-started/quick-start/) | per-agent init, `--dry-run`, first savings |
-| [Supported Agents](https://www.rtk-ai.app/docs/getting-started/supported-agents/) | setup detail, override controls, degradation |
-| [Agent Coverage](https://www.rtk-ai.app/docs/resources/agent-coverage/) | what each agent's hook API lets RTK do |
-| [What RTK Optimizes](https://www.rtk-ai.app/docs/resources/what-rtk-covers/) | every command and its filter |
-| [Configuration](https://www.rtk-ai.app/docs/getting-started/configuration/) | `config.toml`, env vars, recall recovery |
-| [Token Savings Analytics](https://www.rtk-ai.app/docs/analytics/gain/) | `rtk gain` in full |
-| [Pipelines](https://www.rtk-ai.app/docs/pipelines/overview/) | the engine: `pipeline.toml`, rules, judges, tasks, sharing |
-| [RTK Proxy](https://www.rtk-ai.app/docs/proxy/overview/) | the daemon: setup, what it compresses, settings |
-| [Editions and Licensing](https://www.rtk-ai.app/docs/resources/editions/) | what each download contains |
-| [Telemetry & Privacy](https://www.rtk-ai.app/docs/resources/telemetry/) | what is collected, how to opt in, your GDPR rights |
-| [Troubleshooting](https://www.rtk-ai.app/docs/resources/troubleshooting/) | common issues, prompt-cache questions |
+| [Installation](https://www.rtk-ai.app/docs/getting-started/installation/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-installation) | every install method, Windows, WSL, uninstall |
+| [Quick Start](https://www.rtk-ai.app/docs/getting-started/quick-start/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-quick-start) | per-agent init, `--dry-run`, first savings |
+| [Supported Agents](https://www.rtk-ai.app/docs/getting-started/supported-agents/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-supported-agents) | setup detail, override controls, degradation |
+| [Agent Coverage](https://www.rtk-ai.app/docs/resources/agent-coverage/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-agent-coverage) | what each agent's hook API lets RTK do |
+| [What RTK Optimizes](https://www.rtk-ai.app/docs/resources/what-rtk-covers/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-what-rtk-optimizes) | every command and its filter |
+| [Configuration](https://www.rtk-ai.app/docs/getting-started/configuration/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-configuration) | `config.toml`, env vars, recall recovery |
+| [Token Savings Analytics](https://www.rtk-ai.app/docs/analytics/gain/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-savings-analytics) | `rtk gain` in full |
+| [Pipelines](https://www.rtk-ai.app/docs/pipelines/overview/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-pipelines) | the engine: `pipeline.toml`, rules, judges, tasks, sharing |
+| [RTK Proxy](https://www.rtk-ai.app/docs/proxy/overview/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-proxy) | the daemon: setup, what it compresses, settings |
+| [Editions and Licensing](https://www.rtk-ai.app/docs/resources/editions/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-editions) | what each download contains |
+| [Telemetry & Privacy](https://www.rtk-ai.app/docs/resources/telemetry/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-telemetry) | what is collected, how to opt in, your GDPR rights |
+| [Troubleshooting](https://www.rtk-ai.app/docs/resources/troubleshooting/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-troubleshooting) | common issues, prompt-cache questions |
 
 Repository references: [engine/README.md](engine/README.md) · [proxy/README.md](proxy/README.md) · [ARCHITECTURE.md](docs/contributing/ARCHITECTURE.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
 
-RTK collects **no command content and no file contents**. Telemetry is anonymous and **off by default** — it sends nothing until you opt in with explicit consent (GDPR Art. 6 & 7) via `rtk telemetry enable`, and documented in [Telemetry & Privacy](https://www.rtk-ai.app/docs/resources/telemetry/).
+RTK collects **no command content and no file contents**. Telemetry is anonymous and **off by default** — it sends nothing until you opt in with explicit consent (GDPR Art. 6 & 7) via `rtk telemetry enable`, and documented in [Telemetry & Privacy](https://www.rtk-ai.app/docs/resources/telemetry/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=privacy-telemetry).
 
 <br>
 
@@ -341,7 +341,7 @@ The `rtk` CLI is **Apache-2.0** — see [LICENSE](LICENSE). It links one compone
 
 </details>
 
-> What the Apache-2.0 edition omits and where the licence boundary falls: **[Editions and Licensing](https://www.rtk-ai.app/docs/resources/editions/)**
+> What the Apache-2.0 edition omits and where the licence boundary falls: **[Editions and Licensing](https://www.rtk-ai.app/docs/resources/editions/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=license-editions)**
 
 <br>
 

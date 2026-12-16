@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://www.rtk-ai.app">ウェブサイト</a> &bull;
+  <a href="https://www.rtk-ai.app?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=header-website">ウェブサイト</a> &bull;
   <a href="#インストール">インストール</a> &bull;
   <a href="docs/guide/resources/troubleshooting.md">トラブルシューティング</a> &bull;
   <a href="docs/contributing/ARCHITECTURE.md">アーキテクチャ</a> &bull;

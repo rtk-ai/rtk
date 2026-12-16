@@ -34,7 +34,7 @@ It is a **local daemon**: one background process on your machine, driven by the
 
 ## User documentation
 
-Setup, what the daemon compresses, its settings and endpoints live in the user guide, [`docs/guide/proxy/`](../docs/guide/proxy/overview.md), published at [rtk-ai.app/docs](https://www.rtk-ai.app/docs/proxy/overview/):
+Setup, what the daemon compresses, its settings and endpoints live in the user guide, [`docs/guide/proxy/`](../docs/guide/proxy/overview.md), published at [rtk-ai.app/docs](https://www.rtk-ai.app/docs/proxy/overview/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=proxy-docs):
 
 | Page | Covers |
 |---|---|
