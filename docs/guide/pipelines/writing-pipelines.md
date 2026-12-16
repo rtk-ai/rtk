@@ -63,7 +63,7 @@ A minimal file uses one or two of these.
 
 ### `[dependency.<name>]`
 
-A local service the pipeline's upstream needs, such as a decision model on this computer. Only `rtk init` installs it, after a yes in a terminal (the answer defaults to No); with no terminal it only says how to install it. Nothing at tool-call time installs, starts or stops it: when it is not running, an upstream that calls it fails and the rules that need it stay off.
+A local service the pipeline's upstream needs, such as a decision model on this computer. Only `rtk init` installs it, after a yes in a terminal (the answer defaults to Yes); with no terminal it only says how to install it. Nothing at tool-call time installs, starts or stops it: when it is not running, an upstream that calls it fails and the rules that need it stay off.
 
 | Key | Value |
 |---|---|

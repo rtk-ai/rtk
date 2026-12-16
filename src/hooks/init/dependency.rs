@@ -105,7 +105,7 @@ pub(super) fn offer(pipeline: &str, file: &Path, offer: Offer) -> Result<()> {
             &format!("{pipeline} uses a local service"),
             &refs,
         );
-        let accepted = crate::core::ask::confirm(
+        let accepted = crate::core::ask::confirm_yes(
             &format!("  Install {name}?"),
             "install it and run it as a user service",
             "the pipeline runs without it",

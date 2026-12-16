@@ -693,14 +693,58 @@ pub fn manual_command(dir: &Path, def: &DependencyDef) -> String {
     let node = find_node(0)
         .map(|(n, _)| n)
         .unwrap_or_else(|| PathBuf::from("node"));
-    let env: Vec<String> = def.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let args = program_args(dir, def, &node);
-    let mut parts = Vec::new();
-    if !env.is_empty() {
-        parts.push(env.join(" "));
+    if cfg!(windows) {
+        powershell_command(dir, &def.env, &args)
+    } else {
+        sh_command(dir, &def.env, &args)
     }
-    parts.push(args.join(" "));
-    format!("cd {} && {}", dir.display(), parts.join(" "))
+}
+
+fn plain_word(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_@%+:,./-".contains(c))
+}
+
+fn sh_quote(text: &str) -> String {
+    if plain_word(text) {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+fn sh_command(dir: &Path, env: &BTreeMap<String, String>, args: &[String]) -> String {
+    let mut parts: Vec<String> = env
+        .iter()
+        .map(|(k, v)| format!("{k}={}", sh_quote(v)))
+        .collect();
+    parts.extend(args.iter().map(|a| sh_quote(a)));
+    format!(
+        "cd {} && {}",
+        sh_quote(&dir.to_string_lossy()),
+        parts.join(" ")
+    )
+}
+
+fn powershell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+fn powershell_command(dir: &Path, env: &BTreeMap<String, String>, args: &[String]) -> String {
+    let mut parts = vec![format!(
+        "Set-Location -LiteralPath {}",
+        powershell_quote(&dir.to_string_lossy())
+    )];
+    parts.extend(
+        env.iter()
+            .map(|(k, v)| format!("$env:{k} = {}", powershell_quote(v))),
+    );
+    let call: Vec<String> = args.iter().map(|a| powershell_quote(a)).collect();
+    parts.push(format!("& {}", call.join(" ")));
+    parts.join("; ")
 }
 
 fn register(name: &str, dir: &Path, def: &DependencyDef, node: &Path) -> Result<Service> {
@@ -805,11 +849,14 @@ fn launchd_plist(
 }
 
 fn systemd_quote(text: &str) -> String {
+    systemd_env_quote(&text.replace('$', "$$"))
+}
+
+fn systemd_env_quote(text: &str) -> String {
     let escaped = text
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('%', "%%")
-        .replace('$', "$$")
         .replace('\n', " ");
     format!("\"{escaped}\"")
 }
@@ -828,7 +875,7 @@ fn systemd_unit(
     let exec: Vec<String> = args.iter().map(|a| systemd_quote(a)).collect();
     let env: String = env
         .iter()
-        .map(|(k, v)| format!("Environment={}\n", systemd_quote(&format!("{k}={v}"))))
+        .map(|(k, v)| format!("Environment={}\n", systemd_env_quote(&format!("{k}={v}"))))
         .collect();
     format!(
         "[Unit]\nDescription=rtk pipeline dependency {name}\n\n[Service]\nExecStart={}\nWorkingDirectory={}\n{env}StandardOutput=append:{}\nStandardError=append:{}\nRestart=on-failure\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n",
@@ -1071,17 +1118,20 @@ mod tests {
     #[test]
     fn service_files_quote_what_the_recipe_controls() {
         let args = vec!["/n o/node".to_string(), "a\"b%c$d".to_string()];
-        let env = vec![("K".to_string(), "<v&>".to_string())];
+        let env = vec![("K".to_string(), "<v&$x%y>".to_string())];
         let plist = launchd_plist("app.x", &args, &env, Path::new("/d"), Path::new("/d/log"));
         assert!(plist.contains("<string>a&quot;b%c$d</string>"), "{plist}");
-        assert!(plist.contains("<string>&lt;v&amp;&gt;</string>"), "{plist}");
+        assert!(
+            plist.contains("<string>&lt;v&amp;$x%y&gt;</string>"),
+            "{plist}"
+        );
         assert!(plist.contains("<key>SuccessfulExit</key>"), "{plist}");
         let unit = systemd_unit("x", &args, &env, Path::new("/d"), Path::new("/d/log"));
         assert!(
             unit.contains("ExecStart=\"/n o/node\" \"a\\\"b%%c$$d\""),
             "{unit}"
         );
-        assert!(unit.contains("Environment=\"K=<v&>\""), "{unit}");
+        assert!(unit.contains("Environment=\"K=<v&$x%%y>\""), "{unit}");
         let unit = systemd_unit(
             "x",
             &args,
@@ -1093,6 +1143,68 @@ mod tests {
         assert!(
             unit.contains("\nStandardOutput=append:/h o/5%%/d/log\n"),
             "{unit}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_manual_command_runs_as_printed_from_a_folder_with_spaces_and_quotes() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let dir = tmp.path().join("it's my $HOME dir");
+        std::fs::create_dir_all(&dir).expect("install dir");
+        let env = BTreeMap::from([("LAYA_MSG".to_string(), "a b'c $HOME".to_string())]);
+        let args = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf '%s|%s' \"$PWD\" \"$LAYA_MSG\"".to_string(),
+        ];
+        let line = sh_command(&dir, &env, &args);
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&line)
+            .env_clear()
+            .output()
+            .expect("run sh");
+        assert!(out.status.success(), "{line}");
+        let pwd = std::fs::canonicalize(&dir).expect("canonical dir");
+        let printed = String::from_utf8_lossy(&out.stdout);
+        let (printed_dir, msg) = printed.split_once('|').expect("two fields");
+        assert_eq!(
+            std::fs::canonicalize(printed_dir).expect("printed dir"),
+            pwd,
+            "{line}"
+        );
+        assert_eq!(msg, "a b'c $HOME", "{line}");
+    }
+
+    #[test]
+    fn the_manual_command_keeps_plain_paths_readable() {
+        let args = vec![
+            "/usr/bin/node".to_string(),
+            "/home/u/rtk/laya/server.mjs".to_string(),
+        ];
+        assert_eq!(
+            sh_command(Path::new("/home/u/rtk/laya"), &BTreeMap::new(), &args),
+            "cd /home/u/rtk/laya && /usr/bin/node /home/u/rtk/laya/server.mjs"
+        );
+        assert_eq!(sh_quote("a=b"), "'a=b'");
+        assert_eq!(sh_quote(""), "''");
+    }
+
+    #[test]
+    fn the_windows_manual_command_is_powershell() {
+        let env = BTreeMap::from([("K".to_string(), "it's $x".to_string())]);
+        let args = vec![
+            r"C:\Program Files\nodejs\node.exe".to_string(),
+            r"C:\Users\Jo Ann\AppData\Local\rtk\laya\server.mjs".to_string(),
+        ];
+        assert_eq!(
+            powershell_command(
+                Path::new(r"C:\Users\Jo Ann\AppData\Local\rtk\laya"),
+                &env,
+                &args
+            ),
+            r"Set-Location -LiteralPath 'C:\Users\Jo Ann\AppData\Local\rtk\laya'; $env:K = 'it''s $x'; & 'C:\Program Files\nodejs\node.exe' 'C:\Users\Jo Ann\AppData\Local\rtk\laya\server.mjs'"
         );
     }
 
