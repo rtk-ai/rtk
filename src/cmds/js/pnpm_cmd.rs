@@ -12,7 +12,8 @@ use std::ffi::OsString;
 
 use crate::parser::{
     Dependency, DependencyState, FormatMode, OutputParser, ParseResult, TokenFormatter,
-    emit_degradation_warning, emit_passthrough_warning, truncate_passthrough,
+    emit_degradation_warning, emit_passthrough_warning, passthrough_truncated,
+    truncate_passthrough,
 };
 
 const MAX_LISTING: usize = CAP_LIST;
@@ -437,6 +438,10 @@ fn run_list(depth: usize, args: &[String], verbose: u8) -> Result<i32> {
         // combined stdout+stderr this arm recovered from, and record it as
         // a failure — not token savings — instead of feeding it into the
         // savings timer.
+        let hint = passthrough_truncated(&combined)
+            .then(|| crate::core::tee::force_tee_hint(&combined, "pnpm list"))
+            .flatten();
+        let filtered = crate::core::runner::with_hint(&filtered, hint.as_deref());
         let shown = never_worse(&combined, &filtered);
         println!("{}", shown);
         tracking::record_parse_failure_silent(
@@ -510,6 +515,10 @@ fn run_outdated(args: &[String], verbose: u8) -> Result<i32> {
     } else {
         filtered.clone()
     };
+    let hint = (tier == 3 && passthrough_truncated(&combined))
+        .then(|| crate::core::tee::force_tee_hint(&combined, "pnpm outdated"))
+        .flatten();
+    let display = crate::core::runner::with_hint(&display, hint.as_deref());
     let shown = never_worse(&combined, &display);
     println!("{}", shown);
 
@@ -1109,5 +1118,19 @@ mod tests {
         };
 
         assert_eq!(display, "All packages up-to-date");
+    }
+
+    #[test]
+    fn test_pnpm_passthrough_truncation_keeps_recovery_hint() {
+        let max_chars = crate::core::config::limits().passthrough_max_chars;
+        let combined = "x".repeat(max_chars + 500);
+        let filtered = truncate_passthrough(&combined);
+        let hint = "[full output: rtk recall deadbeef]";
+        let filtered = crate::core::runner::with_hint(&filtered, Some(hint));
+        let shown = never_worse(&combined, &filtered);
+
+        assert!(passthrough_truncated(&combined));
+        assert!(shown.contains("[RTK:PASSTHROUGH]"));
+        assert!(shown.contains(hint), "recovery hint lost: got {shown}");
     }
 }
