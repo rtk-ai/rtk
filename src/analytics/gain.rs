@@ -1011,31 +1011,12 @@ pub fn run(
             eprintln!();
         }
 
-        if let Some(status) = crate::core::pipeline_config::read_status() {
-            let fell_back = status
-                .get("fell_back")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let issues = status
-                .get("diagnostics")
-                .and_then(|d| d.as_array())
-                .map(|d| d.len())
-                .unwrap_or(0);
-            if fell_back || issues > 0 {
-                let detail = if fell_back {
-                    "using the built-in default"
-                } else {
-                    "loaded with warnings"
-                };
-                eprintln!(
-                    "{}",
-                    format!(
-                        "[rtk] pipeline.toml: {issues} issue(s), {detail} — run `rtk verify` or fix the file"
-                    )
-                    .yellow()
-                );
-                eprintln!();
-            }
+        if let Some(warning) = crate::core::pipeline_config::read_status()
+            .as_ref()
+            .and_then(pipeline_status_warning)
+        {
+            eprintln!("{}", warning.yellow());
+            eprintln!();
         }
 
         if !summary.by_command.is_empty() {
@@ -1864,6 +1845,32 @@ fn export_csv(
     Ok(())
 }
 
+/// The banner for problems the last hook recorded in `pipeline.toml`, or None
+/// when it loaded cleanly. It points at `rtk pipeline validate`, which prints
+/// the diagnostics; `rtk verify` does not read the pipeline.
+fn pipeline_status_warning(status: &serde_json::Value) -> Option<String> {
+    let fell_back = status
+        .get("fell_back")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let issues = status
+        .get("diagnostics")
+        .and_then(|d| d.as_array())
+        .map(|d| d.len())
+        .unwrap_or(0);
+    if !fell_back && issues == 0 {
+        return None;
+    }
+    let detail = if fell_back {
+        "using the built-in default"
+    } else {
+        "loaded with warnings"
+    };
+    Some(format!(
+        "[rtk] pipeline.toml: {issues} issue(s), {detail} — run `rtk pipeline validate` or fix the file"
+    ))
+}
+
 /// Lightweight scan of recent Claude Code sessions for RTK_DISABLED= overuse.
 /// Returns a warning string if bypass rate exceeds 10%, None otherwise.
 /// Silently returns None on any error (missing dirs, permission issues, etc.).
@@ -2086,6 +2093,37 @@ fn print_pro_hint_if_due(tracker: &Tracker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The banner names the command that shows the recorded diagnostics.
+    #[test]
+    fn test_pipeline_status_warning_points_at_pipeline_validate() {
+        for (status, expected) in [
+            (
+                serde_json::json!({"fell_back": false, "diagnostics": [{}, {}]}),
+                Some("2 issue(s), loaded with warnings"),
+            ),
+            (
+                serde_json::json!({"fell_back": true, "diagnostics": [{}]}),
+                Some("1 issue(s), using the built-in default"),
+            ),
+            (
+                serde_json::json!({"fell_back": true, "diagnostics": []}),
+                Some("0 issue(s), using the built-in default"),
+            ),
+            (
+                serde_json::json!({"fell_back": false, "diagnostics": []}),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                pipeline_status_warning(&status),
+                expected.map(|summary| format!(
+                    "[rtk] pipeline.toml: {summary} — run `rtk pipeline validate` or fix the file"
+                )),
+                "{status}"
+            );
+        }
+    }
 
     #[cfg(windows)]
     #[test]
