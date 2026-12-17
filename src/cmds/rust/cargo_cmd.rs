@@ -1416,12 +1416,15 @@ fn filter_cargo_clippy(output: &str) -> String {
     let mut current_block: Vec<String> = Vec::new();
 
     for line in output.lines() {
+        // Cargo may emit ANSI colour codes (CARGO_TERM_COLOR=always); strip them before
+        // the prefix checks so error:/warning: lines are still recognised (#5447, as #5178 did for cargo install).
+        let plain = crate::core::utils::strip_ansi(line);
         // Skip compilation progress lines
-        if line.trim_start().starts_with("Compiling")
-            || line.trim_start().starts_with("Checking")
-            || line.trim_start().starts_with("Downloading")
-            || line.trim_start().starts_with("Downloaded")
-            || line.trim_start().starts_with("Finished")
+        if plain.trim_start().starts_with("Compiling")
+            || plain.trim_start().starts_with("Checking")
+            || plain.trim_start().starts_with("Downloading")
+            || plain.trim_start().starts_with("Downloaded")
+            || plain.trim_start().starts_with("Finished")
         {
             if in_error && !current_block.is_empty() {
                 error_blocks.push(current_block.clone());
@@ -1432,15 +1435,15 @@ fn filter_cargo_clippy(output: &str) -> String {
         }
 
         // Skip noise: summary counts and abort lines
-        if (line.contains("generated") && line.contains("warning"))
-            || line.contains("aborting due to")
-            || line.contains("could not compile")
+        if (plain.contains("generated") && plain.contains("warning"))
+            || plain.contains("aborting due to")
+            || plain.contains("could not compile")
         {
             continue;
         }
 
-        let is_error_line = line.starts_with("error:") || line.starts_with("error[");
-        let is_warning_line = line.starts_with("warning:") || line.starts_with("warning[");
+        let is_error_line = plain.starts_with("error:") || plain.starts_with("error[");
+        let is_warning_line = plain.starts_with("warning:") || plain.starts_with("warning[");
 
         if is_error_line || is_warning_line {
             // Flush any in-progress error block before starting a new diagnostic
@@ -1453,17 +1456,17 @@ fn filter_cargo_clippy(output: &str) -> String {
             if is_error_line {
                 error_count += 1;
                 in_error = true;
-                current_block.push(line.to_string());
+                current_block.push(plain.to_string());
             } else {
                 warning_count += 1;
             }
 
             // Extract rule/error-code from brackets for warning grouping
-            current_rule = if let Some(bracket_start) = line.rfind('[') {
-                if let Some(bracket_end) = line.rfind(']') {
-                    line[bracket_start + 1..bracket_end].to_string()
+            current_rule = if let Some(bracket_start) = plain.rfind('[') {
+                if let Some(bracket_end) = plain.rfind(']') {
+                    plain[bracket_start + 1..bracket_end].to_string()
                 } else {
-                    line.to_string()
+                    plain.to_string()
                 }
             } else {
                 let prefix = if is_error_line {
@@ -1471,10 +1474,10 @@ fn filter_cargo_clippy(output: &str) -> String {
                 } else {
                     "warning: "
                 };
-                line.strip_prefix(prefix).unwrap_or(line).to_string()
+                plain.strip_prefix(prefix).unwrap_or(&plain).to_string()
             };
-        } else if line.trim_start().starts_with("--> ") {
-            let location = line.trim_start().trim_start_matches("--> ").to_string();
+        } else if plain.trim_start().starts_with("--> ") {
+            let location = plain.trim_start().trim_start_matches("--> ").to_string();
             if !current_rule.is_empty() {
                 by_rule
                     .entry(current_rule.clone())
@@ -1482,10 +1485,10 @@ fn filter_cargo_clippy(output: &str) -> String {
                     .push(location);
             }
             if in_error {
-                current_block.push(line.to_string());
+                current_block.push(plain.to_string());
             }
         } else if in_error {
-            if line.trim().is_empty() {
+            if plain.trim().is_empty() {
                 // Blank line terminates the error block
                 if !current_block.is_empty() {
                     error_blocks.push(current_block.clone());
@@ -1494,7 +1497,7 @@ fn filter_cargo_clippy(output: &str) -> String {
                 in_error = false;
             } else if current_block.len() < 15 {
                 // Collect code-context lines (|, ^, = note:, help:, etc.)
-                current_block.push(line.to_string());
+                current_block.push(plain.to_string());
             }
         }
     }
@@ -2077,6 +2080,32 @@ warning: `rtk` (bin) generated 2 warnings
         assert!(result.contains("0 errors, 2 warnings"));
         assert!(result.contains("unused_variables"));
         assert!(result.contains("clippy::too_many_arguments"));
+    }
+
+    #[test]
+    fn test_filter_cargo_clippy_strips_ansi_color() {
+        // CARGO_TERM_COLOR=always wraps each level in ANSI codes; the report must match the no-colour run (#5447).
+        let output = "    Checking rtk v0.5.0\n\x1b[1m\x1b[93mwarning\x1b[0m\x1b[1m\x1b[97m: unneeded `return` statement [clippy::needless_return]\n  --> src/main.rs:2:5\n\x1b[1m\x1b[93mwarning\x1b[0m\x1b[1m\x1b[97m: `rtk` (bin) generated 1 warning\n    Finished dev [unoptimized + debuginfo] target(s) in 1.53s\n";
+        let result = filter_cargo_clippy(output);
+        assert!(result.contains("0 errors, 1 warnings"), "got: {}", result);
+        assert!(
+            result.contains("clippy::needless_return"),
+            "got: {}",
+            result
+        );
+    }
+
+    #[test]
+    fn test_filter_cargo_clippy_strips_ansi_color_error() {
+        // A failing run with colour must be counted, not reported as "No issues found" (#5447).
+        let output = "    Checking rtk v0.5.0\n\x1b[1m\x1b[31merror\x1b[0m\x1b[1m\x1b[97m[E0308]: mismatched types\n  --> src/main.rs:10:5\nerror: aborting due to 1 previous error\n";
+        let result = filter_cargo_clippy(output);
+        assert!(result.contains("1 errors, 0 warnings"), "got: {}", result);
+        assert!(
+            result.contains("error[E0308]: mismatched types"),
+            "got: {}",
+            result
+        );
     }
 
     #[test]
