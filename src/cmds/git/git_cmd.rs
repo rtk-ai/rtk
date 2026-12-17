@@ -1560,6 +1560,7 @@ const LOG_ENTRY_START: char = '\u{1}';
 /// of a symmetric difference (`>` when there is one side only), `=` for a commit whose patch
 /// the other side has too and `^` for one outside the range.
 const OPENING_MARKS: [char; 4] = ['<', '>', '=', '^'];
+#[cfg(test)]
 const DEFAULT_LOG_LIMIT_ARG: &str = "-10";
 /// The limit the filtered path allows a user-chosen format, which is counted in lines: a
 /// compact shape fits many more commits in the same reading budget.
@@ -1591,10 +1592,10 @@ fn cap_notice(limit: usize, unit: &str) -> String {
 /// positionals ("fatal: -10 option must come before non-option arguments") and a pathspec needs
 /// no boundary to be one. Only the limit is injected -- `--no-merges` would gut `--cc`/`-c`,
 /// whose entire purpose is the merge diff.
-fn raw_log_passthrough_args(args: &[String], capped: bool) -> Vec<OsString> {
+fn raw_log_passthrough_args(args: &[String], capped: bool, limit: usize) -> Vec<OsString> {
     let mut out = vec![OsString::from("log")];
     if capped {
-        out.push(OsString::from(DEFAULT_LOG_LIMIT_ARG));
+        out.push(OsString::from(format!("-{limit}")));
     }
     out.extend(args.iter().map(OsString::from));
     out
@@ -2424,9 +2425,17 @@ fn run_log(
     let tracked = with_args("git log", &display_args(args));
     let tokens = tokenize_log_args(args);
 
-    if tokens.iter().any(|t| log_wants_raw_shape(t, &tokens)) {
+    let has_format_flag = chosen_log_format(&tokens).is_some();
+    let custom_nul_format = has_format_flag && tokens.iter().any(|token| token.is(&NUL_TERMINATED));
+
+    if custom_nul_format || tokens.iter().any(|t| log_wants_raw_shape(t, &tokens)) {
         let capped = raw_log_is_capped(&tokens);
-        let passthrough_args = raw_log_passthrough_args(args, capped);
+        let limit = if custom_nul_format {
+            COMPACT_LOG_LIMIT
+        } else {
+            DEFAULT_LOG_LIMIT
+        };
+        let passthrough_args = raw_log_passthrough_args(args, capped, limit);
         if !capped {
             return run_passthrough(&passthrough_args, global_args, verbose);
         }
@@ -2468,9 +2477,9 @@ fn run_log(
         // exit code alone reads it as a walk that ran.
         if !refused_by_git(result.exit_code)
             && !asks_for_usage(&tokens)
-            && walk_exceeds_limit(global_args, args, &tokens, DEFAULT_LOG_LIMIT) == Some(true)
+            && walk_exceeds_limit(global_args, args, &tokens, limit) == Some(true)
         {
-            eprintln!("{}", cap_notice(DEFAULT_LOG_LIMIT, "commits"));
+            eprintln!("{}", cap_notice(limit, "commits"));
         }
         if !result.success() {
             return Ok(result.exit_code);
@@ -2479,9 +2488,6 @@ fn run_log(
     }
 
     let timer = tracking::TimedExecution::start();
-
-    // Check if user provided format flags
-    let has_format_flag = chosen_log_format(&tokens).is_some();
 
     // Check if user provided limit flag (-N, -n N, --max-count=N, --max-count N)
     let has_limit_flag = has_limit_flag(&tokens);
@@ -7434,7 +7440,7 @@ A  added.rs
             let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
             let tokens = tokenize_log_args(&owned);
             assert!(requests_raw_log_output(&owned), "{args:?} must route raw");
-            raw_log_passthrough_args(&owned, raw_log_is_capped(&tokens))
+            raw_log_passthrough_args(&owned, raw_log_is_capped(&tokens), DEFAULT_LOG_LIMIT)
                 .iter()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
@@ -7518,7 +7524,7 @@ A  added.rs
         let built = |args: &[&str]| {
             let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
             let tokens = tokenize_log_args(&owned);
-            raw_log_passthrough_args(&owned, raw_log_is_capped(&tokens))
+            raw_log_passthrough_args(&owned, raw_log_is_capped(&tokens), DEFAULT_LOG_LIMIT)
                 .iter()
                 .any(|a| a == DEFAULT_LOG_LIMIT_ARG)
         };
