@@ -844,14 +844,17 @@ fn process_shell(
     if (filtered_stdout == stdout && filtered_stderr == stderr) || shadow {
         if let Some(applied) = &applied_stdout {
             if shadow {
-                attribute(applied, &raw_combined, &filtered_stdout);
+                // Count both streams on the "after" side, same as the emitting path.
+                // Otherwise any unfiltered stderr is reported as saved tokens.
+                let filtered_combined = combine_streams(&filtered_stdout, &filtered_stderr);
+                attribute(applied, &raw_combined, &filtered_combined);
                 queue_log(
                     Subject::Shell,
                     Some(command),
                     "",
                     applied,
                     estimate_tokens(&raw_combined),
-                    estimate_tokens(&filtered_stdout),
+                    estimate_tokens(&filtered_combined),
                     None,
                 );
             } else {
@@ -2122,7 +2125,7 @@ mod tests {
             .expect("fixture has stdout");
         let stderr = event["tool_response"]["stderr"].as_str().unwrap_or("");
         let raw = combine_streams(stdout, stderr);
-        let filtered = run_selected(
+        let filtered_stdout = run_selected(
             &pipeline,
             Subject::Shell,
             "Bash",
@@ -2134,9 +2137,81 @@ mod tests {
         )
         .expect("term chain applies")
         .text;
+        let filtered_stderr = if stderr.is_empty() {
+            String::new()
+        } else {
+            run_selected(
+                &pipeline,
+                Subject::Shell,
+                "Bash",
+                ContentFormat::Term,
+                "",
+                stderr,
+                0,
+                Some(false),
+            )
+            .map(|a| a.text)
+            .unwrap_or_else(|| stderr.to_string())
+        };
+        let filtered = combine_streams(&filtered_stdout, &filtered_stderr);
         assert_eq!(entry.tokens_before, Some(estimate_tokens(&raw)));
         assert_eq!(entry.tokens_after, Some(estimate_tokens(&filtered)));
         assert!(entry.tokens_after < entry.tokens_before, "{entry:?}");
+    }
+
+    #[test]
+    fn test_shadow_shell_tokens_after_includes_stderr() {
+        let pipeline = pipeline_from(
+            "[pipeline]\nextends = \"rtk:posthook\"\n[override.term-default]\nshadow = true\n",
+        );
+        let stdout = "ok\n".repeat(80);
+        let stderr = (0..50)
+            .map(|i| format!("warning: unused variable x{i}\n"))
+            .collect::<String>();
+        let mut event = bash_event("make build", &stdout);
+        event["tool_response"]["stderr"] = json!(stderr);
+        let (output, entries) = run_logged_with(&event, &test_config(), &pipeline, true);
+        assert!(output.is_none(), "a shadow rule emits nothing");
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let entry = &entries[0];
+        assert!(entry.shadow);
+
+        let filtered_stdout = run_selected(
+            &pipeline,
+            Subject::Shell,
+            "Bash",
+            ContentFormat::Term,
+            "make build",
+            &stdout,
+            0,
+            Some(false),
+        )
+        .expect("term chain applies")
+        .text;
+        let filtered_stderr = run_selected(
+            &pipeline,
+            Subject::Shell,
+            "Bash",
+            ContentFormat::Term,
+            "make build",
+            &stderr,
+            0,
+            Some(false),
+        )
+        .map(|a| a.text)
+        .unwrap_or(stderr.clone());
+        let raw = combine_streams(&stdout, &stderr);
+        let filtered = combine_streams(&filtered_stdout, &filtered_stderr);
+        assert_eq!(entry.tokens_before, Some(estimate_tokens(&raw)));
+        assert_eq!(
+            entry.tokens_after,
+            Some(estimate_tokens(&filtered)),
+            "shadow tokens_after must include stderr, not just filtered stdout"
+        );
+        assert!(
+            entry.tokens_after > Some(estimate_tokens(&filtered_stdout)),
+            "stderr must contribute to tokens_after so it is not counted as savings: {entry:?}"
+        );
     }
 
     #[test]
