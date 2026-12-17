@@ -602,24 +602,53 @@ pub fn resolve_binary(name: &str) -> Result<PathBuf> {
     which::which(name).context(format!("Binary '{}' not found on PATH", name))
 }
 
-/// Create a `Command` with PATHEXT-aware binary resolution.
-///
-/// Drop-in replacement for `Command::new(name)` that works on Windows
-/// with `.CMD`/`.BAT`/`.PS1` wrappers.
-///
-/// Falls back to `Command::new(name)` if resolution fails, so native
-/// commands (git, cargo) still work even if `which` can't find them.
-///
-/// # Arguments
-/// * `name` - Binary name (e.g., "vitest", "eslint")
-///
-/// # Returns
-/// A `Command` configured with the resolved binary path.
-///
-/// In a test build a `git` command comes isolated as
-/// `test_isolation::isolate_git_config` does it, so a test that runs rtk's own
-/// git in-process neither obeys the developer's configuration nor an exported
-/// `GIT_DIR` or `GIT_INDEX_FILE` — which git sets inside a pre-commit hook.
+/// Runs `command` and returns the first line it prints, within `timeout` in
+/// all: the run and the read. A program still running at the deadline is
+/// killed, and a process it started that keeps the output open is not waited
+/// for. Returns `None` on a failure, a non-zero exit, an empty first line or
+/// the deadline.
+pub fn first_line_within(mut command: Command, timeout: std::time::Duration) -> Option<String> {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    use std::time::Instant;
+    let deadline = Instant::now() + timeout;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let read = std::io::BufReader::new(stdout).read_line(&mut line);
+        let _ = sender.send(read.map(|_| line));
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(2))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let line = receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?
+        .ok()?;
+    let line = line.trim();
+    (!line.is_empty()).then(|| line.to_string())
+}
+
 pub fn resolved_command(name: &str) -> Command {
     #[allow(unused_mut)]
     let mut cmd = match resolve_binary(name) {
@@ -910,6 +939,31 @@ fn output_codepage() -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(unix)]
+    #[test]
+    fn first_line_within_does_not_wait_for_a_process_left_holding_the_output() {
+        let started = std::time::Instant::now();
+        // nosemgrep: interpreter-execution
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo 'rtk 9.9.9'; sleep 5 &"]);
+        assert_eq!(
+            first_line_within(command, std::time::Duration::from_secs(2)).as_deref(),
+            Some("rtk 9.9.9")
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let started = std::time::Instant::now();
+        // nosemgrep: interpreter-execution
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 5"]);
+        assert_eq!(
+            first_line_within(command, std::time::Duration::from_millis(300)),
+            None
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
     use super::*;
 
     #[test]
