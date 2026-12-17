@@ -1037,6 +1037,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn builtin_command_names_do_not_match_longer_executable_names() {
+        let filters = make_filters(BUILTIN_TOML);
+        for name in [
+            "ansible-playbook",
+            "basedpyright",
+            "biome",
+            "du",
+            "fail2ban-client",
+            "g++",
+            "gcc",
+            "gcloud",
+            "hadolint",
+            "helm",
+            "iptables",
+            "jira",
+            "jq",
+            "just",
+            "make",
+            "markdownlint",
+            "nx",
+            "oxlint",
+            "ping",
+            "pre-commit",
+            "rsync",
+            "shellcheck",
+            "skopeo",
+            "sops",
+            "stat",
+            "task",
+            "turbo",
+            "ty",
+            "xcodebuild",
+            "yadm",
+            "yamllint",
+        ] {
+            for command in [format!("{name}-wrapper --help"), format!("{name}.md")] {
+                assert!(find_filter_in(&command, &filters).is_none(), "{command:?}");
+            }
+            for command in [
+                name.to_owned(),
+                format!("{name} --help"),
+                format!("{name}.exe --help"),
+                format!("{name}.EXE --help"),
+                format!("{name}.cmd --help"),
+                format!("{name}.bat --help"),
+                format!("{name}|cat"),
+            ] {
+                assert!(find_filter_in(&command, &filters).is_some(), "{command:?}");
+            }
+        }
+        assert!(find_filter_in("pnpm nx-wrapper build", &filters).is_none());
+        assert!(find_filter_in("pnpm nx build", &filters).is_some());
+    }
+
     /// #5132: the jj filter is tuned for `jj log`; its 30-line cap hid the
     /// changes in diffs and file contents. Bare `jj` runs whatever
     /// `ui.default-command` names, and `jj log-file` can be an alias, so both
