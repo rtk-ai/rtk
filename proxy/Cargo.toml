@@ -84,9 +84,9 @@ http-body-util = "0.1"
 tempfile = "3"
 temp-env = "0.3"
 
-# `proxy/` is its own workspace root, so the root crate's `[profile.release]`
+# `proxy/` is its own workspace root, so the root crate's `[profile.release]`, same as root
 # does not reach it: without this the daemon shipped with 16 codegen units, no
-# LTO and a symbol table (21.7 MB; 15.3 MB with this profile). NOT
+# LTO and a symbol table. NOT
 # `panic = "abort"`: tower-http's CatchPanicLayer (server.rs) turns a handler
 # panic into a 500 and needs unwinding.
 [profile.release]
