@@ -1396,6 +1396,7 @@ enum GitCommands {
     /// Stash management (list, show, pop, apply, drop)
     Stash {
         /// Subcommand: list, show, pop, apply, drop, push
+        #[arg(allow_hyphen_values = true)]
         subcommand: Option<String>,
         /// Additional arguments
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1458,11 +1459,18 @@ enum DockerCommands {
     Ps {
         #[arg(short = 'a', long)]
         all: bool,
+        /// Extra docker ps arguments (--format, --filter, ...)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// List images
     Images,
     /// Show container logs (deduplicated)
-    Logs { container: String },
+    Logs {
+        /// docker logs arguments (flags and the container name)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Docker Compose commands with compact output
     Compose {
         #[command(subcommand)]
@@ -2032,7 +2040,8 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
                     &combined_raw,
                     &shown,
                 );
-                core::tracking::record_parse_failure_silent(&tracked_command, &error_message, true);
+                // A TOML filter is a supported path, not a parse failure: the
+                // command row above already records what ran and what it saved.
 
                 Ok(exit_code)
             }
@@ -2937,19 +2946,23 @@ fn run_cli() -> Result<i32> {
         },
 
         Commands::Docker { command } => match command {
-            DockerCommands::Ps { all } => {
-                let cmd = if all {
-                    container::ContainerCmd::DockerPsAll
+            DockerCommands::Ps { all, args } => {
+                if !args.is_empty() {
+                    container::docker_ps_forward(&args, all, cli.verbose)?
                 } else {
-                    container::ContainerCmd::DockerPs
-                };
-                container::run(cmd, &[], cli.verbose)?
+                    let cmd = if all {
+                        container::ContainerCmd::DockerPsAll
+                    } else {
+                        container::ContainerCmd::DockerPs
+                    };
+                    container::run(cmd, &[], cli.verbose)?
+                }
             }
             DockerCommands::Images => {
                 container::run(container::ContainerCmd::DockerImages, &[], cli.verbose)?
             }
-            DockerCommands::Logs { container: c } => {
-                container::run(container::ContainerCmd::DockerLogs, &[c], cli.verbose)?
+            DockerCommands::Logs { args } => {
+                container::run(container::ContainerCmd::DockerLogs, &args, cli.verbose)?
             }
             DockerCommands::Compose { command: compose } => match compose {
                 ComposeCommands::Ps { all } => container::run_compose_ps(all, cli.verbose)?,
@@ -5902,6 +5915,53 @@ mod tests {
                 Commands::Ng { args } => assert_eq!(args, flags),
                 _ => panic!("expected Angular command"),
             }
+        }
+    }
+
+    #[test]
+    fn git_stash_quiet_flag_is_not_a_cli_error() {
+        // `git stash -q` used to fail clap parsing, so rtk fell back to running
+        // the raw command and booked an unparsed run. The flag belongs to the
+        // stash region, not to rtk's own CLI.
+        let cli = Cli::try_parse_from(["rtk", "git", "stash", "-q"]).expect("git stash -q parses");
+        match cli.command {
+            Commands::Git {
+                command: GitCommands::Stash { subcommand, args },
+                ..
+            } => {
+                let region: Vec<String> = subcommand.into_iter().chain(args).collect();
+                assert_eq!(region, ["-q"]);
+            }
+            _ => panic!("expected git stash"),
+        }
+    }
+
+    #[test]
+    fn docker_ps_format_and_logs_tail_are_not_cli_errors() {
+        let cli =
+            Cli::try_parse_from(["rtk", "docker", "ps", "--format", "{{.Names}}\t{{.Status}}"])
+                .expect("docker ps --format parses");
+        match cli.command {
+            Commands::Docker {
+                command: DockerCommands::Ps { all, args },
+            } => {
+                assert!(!all);
+                let got: Vec<&str> = args.iter().map(String::as_str).collect();
+                assert_eq!(got, ["--format", "{{.Names}}\t{{.Status}}"]);
+            }
+            _ => panic!("expected docker ps"),
+        }
+
+        let cli = Cli::try_parse_from(["rtk", "docker", "logs", "--tail", "3", "redis"])
+            .expect("docker logs --tail parses");
+        match cli.command {
+            Commands::Docker {
+                command: DockerCommands::Logs { args },
+            } => {
+                let got: Vec<&str> = args.iter().map(String::as_str).collect();
+                assert_eq!(got, ["--tail", "3", "redis"]);
+            }
+            _ => panic!("expected docker logs"),
         }
     }
 
