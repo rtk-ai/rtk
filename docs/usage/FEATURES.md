@@ -131,6 +131,7 @@ rtk read - [options]          # Read from stdin
 | `--max-lines` | `-m` | unlimited | Structural preview capped at N lines (signatures and imports, not the first N) |
 | `--head-lines` | | unlimited | Keep only the first N lines, byte-exact |
 | `--tail-lines` | | unlimited | Keep only the last N lines, byte-exact |
+| `--range` | | whole file | Keep only lines `A,B` (1-based, inclusive), `A,$` or `A`, byte-exact like `sed -n 'A,Bp'`; `-n` numbers from A |
 | `--line-numbers` | `-n` | no | Show line numbers |
 
 **Filtering levels:**
