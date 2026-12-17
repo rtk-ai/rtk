@@ -659,7 +659,10 @@ rtk err cargo build
 rtk cargo test [args...]
 ```
 
-Shows only failures. Supports all `cargo test` arguments.
+Shows only failures. Supports all `cargo test` arguments. A failed run whose tests printed their
+panic inline (`--nocapture`) or whose test binary died before a failure block is shown as cargo
+printed it, stdout on stdout and stderr on stderr; there is no failure block to compress
+faithfully.
 
 ---
 
