@@ -457,9 +457,34 @@ fn unparsed_signal(stdout: &str) -> usize {
         .lines()
         .filter(|line| {
             let trimmed = line.trim();
-            !trimmed.is_empty() && trimmed != "--" && parse_match_line(line).is_none()
+            !trimmed.is_empty()
+                && trimmed != "--"
+                && parse_match_line(line).is_none()
+                && parse_binary_notice(line).is_none()
         })
         .count()
+}
+
+/// rg's line for a binary file that matches (`-uuu`, `--binary`, or a path named
+/// directly): `path: binary file matches (found "\0" byte around offset N)`. It has no
+/// NUL, so without this one such line sent the whole output to the verbatim
+/// passthrough (#5482). Returns `(path, message)`.
+fn parse_binary_notice(line: &str) -> Option<(&str, &str)> {
+    static BINARY_NOTICE_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(.+): (binary file matches \(.*\))$").unwrap());
+
+    let caps = BINARY_NOTICE_RE.captures(line)?;
+    Some((caps.get(1)?.as_str(), caps.get(2)?.as_str()))
+}
+
+/// The notice as rg prints it: the path only when it would show one.
+fn format_binary_notice(line: &str, show_file: bool) -> Option<String> {
+    let (file, message) = parse_binary_notice(line)?;
+    Some(if show_file {
+        format!("{file}: {message}\n")
+    } else {
+        format!("{message}\n")
+    })
 }
 
 fn is_unsupported_parse_flag_stderr(stderr: &str) -> bool {
@@ -994,7 +1019,9 @@ pub fn run(
     // Faithful baseline: exactly what the real command prints, full content.
     let mut plain = String::new();
     for line in raw_output.lines() {
-        let Some(output) = format_match_line(line, show_file, show_line) else {
+        let Some(output) = format_match_line(line, show_file, show_line)
+            .or_else(|| format_binary_notice(line, show_file))
+        else {
             if line == "--" {
                 plain.push_str("--\n");
             }
@@ -1066,6 +1093,23 @@ pub fn run(
         }
     }
 
+    // Binary notices come after the text matches and share their cap.
+    let matches_capped = shown < total_matches;
+    let mut notices: Vec<String> = raw_output
+        .lines()
+        .filter_map(|line| format_binary_notice(line, show_file))
+        .collect();
+    notices.sort();
+    for notice in notices {
+        if shown >= max_results {
+            skipped_files += 1;
+            skipped_block.push_str(&notice);
+            continue;
+        }
+        body.push_str(&notice);
+        shown += 1;
+    }
+
     if skipped_files > 0 {
         let hint = crate::core::tee::force_tee_tail_hint(&skipped_block, "grep_skipped", 1)
             .map(|h| format!(" {}", h))
@@ -1075,7 +1119,7 @@ pub fn run(
 
     // Switch to the grouped form only when capping actually shrank the output;
     // otherwise emit the faithful baseline, so RTK never exceeds the real command.
-    let capped = shown < total_matches || skipped_files > 0;
+    let capped = matches_capped || skipped_files > 0;
     let rtk_output = if capped {
         format!(
             "{} matches in {} files:\n\n{}",
@@ -2559,6 +2603,14 @@ mod tests {
         // rg emits "Binary file foo matches" for binary files; no NUL → counted.
         let stdout = "Binary file foo matches\n";
         assert_eq!(unparsed_signal(stdout), 1);
+    }
+
+    #[test]
+    fn test_unparsed_signal_rg_binary_notice_not_counted() {
+        // rg's own wording is kept as a notice, so it must not force passthrough (#5482).
+        let stdout =
+            "a.txt\x001:hi\nblob.bin: binary file matches (found \"\\0\" byte around offset 4)\n";
+        assert_eq!(unparsed_signal(stdout), 0);
     }
 
     #[test]
