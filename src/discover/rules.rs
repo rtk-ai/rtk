@@ -1144,6 +1144,37 @@ pub const RULES: &[RtkRule] = &[
         savings_pct: 65.0,
         ..RtkRule::DEFAULT
     },
+    // Flutter & Dart
+    RtkRule {
+        pattern: r"^flutter(?:\s+(?:-[d]\s+\S+|--(?:device-id|local-engine(?:-src-path|-host)?|local-web-sdk|packages)(?:=\S+|\s+\S+)|--(?:no-)?(?:color|version-check)|--(?:enable|disable|suppress)-analytics))*\s+(test|analyze|build|pub\s+(?:get|upgrade|add|remove|run\s+build_runner\s+build))(?:\s|$|[;|&()<>])",
+        rtk_cmd: "rtk flutter",
+        pipeline_safety: PipelineSafety::ProducerOnly,
+        rewrite_prefixes: &["flutter"],
+        category: "Flutter",
+        savings_pct: 85.0,
+        subcmd_savings: &[
+            ("test", 90.0),
+            ("analyze", 90.0),
+            ("pub", 85.0),
+            ("build", 80.0),
+        ],
+        ..RtkRule::DEFAULT
+    },
+    RtkRule {
+        pattern: r"^dart(?:\s+(?:-D\s+\S+|--(?:define|packages)(?:=\S+|\s+\S+)|--(?:enable|disable|suppress)-analytics))*\s+(test|analyze|pub\s+(?:get|upgrade|add|remove)|run\s+build_runner\s+build)(?:\s|$|[;|&()<>])",
+        rtk_cmd: "rtk dart",
+        pipeline_safety: PipelineSafety::ProducerOnly,
+        rewrite_prefixes: &["dart"],
+        category: "Flutter",
+        savings_pct: 85.0,
+        subcmd_savings: &[
+            ("test", 90.0),
+            ("analyze", 90.0),
+            ("pub", 85.0),
+            ("run", 90.0),
+        ],
+        ..RtkRule::DEFAULT
+    },
 ];
 
 pub const IGNORED_PREFIXES: &[&str] = &[

@@ -1,0 +1,41 @@
+00:00 +0: loading /workspace/app/test/financial_rounding_test.dart
+00:00 +0: /workspace/app/test/financial_rounding_test.dart: FinancialRounding equal split 100,000 VND among 3 assigns remainder to payer
+00:00 +1: /workspace/app/test/financial_rounding_test.dart: FinancialRounding weighted split USD cents 10000 with 3333/3333/3334 weights
+00:00 +2: /workspace/app/test/financial_rounding_test.dart: FinancialRounding weighted split breaks ties deterministically by memberId
+00:00 +3: /workspace/app/test/financial_rounding_test.dart: FinancialRounding simplifyDebts reduces transitive debt graph with zero loss
+00:00 +4: /workspace/app/test/financial_rounding_test.dart: FinancialRounding throws on non-positive amount or empty members
+00:00 +5: /workspace/app/test/financial_rounding_test.dart: SupportedCurrency formats VND and USD integer subunits accurately
+00:00 +6: /workspace/app/test/financial_rounding_test.dart: SupportedCurrency converts foreign currency to base VND using integer math
+00:00 +7: /workspace/app/test/financial_rounding_test.dart: SupportedCurrency converts base VND to foreign currencies without inflation (P0-03)
+00:00 +8: /workspace/app/test/financial_rounding_test.dart: VietQrGenerator (EMVCo + CRC-16 + ISO/IEC 18004 QR Matrix) generates valid EMVCo payload with dynamic TLV lengths and CRC-16
+00:00 +9: /workspace/app/test/financial_rounding_test.dart: VietQrGenerator (EMVCo + CRC-16 + ISO/IEC 18004 QR Matrix) encodes EMVCo payload into valid >=21x21 ISO QR matrix with 3 finder patterns
+00:00 +10: /workspace/app/test/financial_rounding_test.dart: VietQrGenerator (EMVCo + CRC-16 + ISO/IEC 18004 QR Matrix) generateEmvco strips internal whitespace in bankBin and accountNo
+00:00 +11: /workspace/app/test/sync_dispatcher_test.dart: no-ops cleanly when baseUrl or authToken is empty (offline virtual mode)
+00:01 +12: /workspace/app/test/widget_test.dart: Opens directly to Home in Vietnamese base locale
+00:01 +13: /workspace/app/test/widget_test.dart: Opens directly to Home in Vietnamese base locale
+00:01 +14: /workspace/app/test/widget_test.dart: Opens directly to Home in Vietnamese base locale
+00:01 +15: /workspace/app/test/widget_test.dart: Opens directly to Home in Vietnamese base locale
+00:01 +16: /workspace/app/test/widget_test.dart: Opens directly to Home in Vietnamese base locale
+00:02 +17: /workspace/app/test/widget_test.dart: Navigates across Stitch bottom dock tabs and opens Group with 5 members & 6 bills
+00:03 +18: /workspace/app/test/widget_test.dart: Scan Receipt 2-stage workflow: Camera Viewfinder to Smart Alcohol Split
+00:05 +19: /workspace/app/test/widget_test.dart: SQLite persistence: clean group creation, line-item recalculation, and settlements reduce net balance to zero
+00:05 +20: /workspace/app/test/widget_test.dart: Group Export & VietQR Summary sheet displays VietQR matrix and copies summary
+00:05 +21: /workspace/app/test/widget_test.dart: CRUD for virtual members and expenses: rename and delete in SQLite
+00:05 +22: /workspace/app/test/widget_test.dart: AppSettings persistence in SQLite stores theme, locale, currency, and VietQR profile
+00:05 +23: /workspace/app/test/widget_test.dart: Settled transfers stay in ĐÃ THANH TOÁN category and long-press opens Redo dropdown
+00:06 +24: /workspace/app/test/widget_test.dart: GroupDetail groups receipts by date with filter and tapping transfer opens PeerDebtBreakdownScreen
+00:06 +25: /workspace/app/test/widget_test.dart: Deleted receipts move to ĐÃ XÓA category dimmed and tap or swipe-left restores them
+00:07 +26: /workspace/app/test/widget_test.dart: GroupDetail dock pill stays anchored at bottom when keyboard opens for Add Member
+00:07 +27: /workspace/app/test/widget_test.dart: GroupDetail tap member capsule edits name and long press shows x to delete
+00:07 +28: /workspace/app/test/widget_test.dart: ReceiptDetail supports tap to edit, swipe left to ĐÃ XÓA, and x to confirm delete
+00:08 +29: /workspace/app/test/widget_test.dart: AddExpenseScreen has no overflow on narrow width, uses settings currency, and supports item drinkers split
+00:09 +30: /workspace/app/test/widget_test.dart: DebtSimplifierCard supports swipe right to settle and x button or swipe left to undo
+00:09 +31: /workspace/app/test/widget_test.dart: GroupDetail Manage Group sheet renames, toggles simplifyDebts, and deletes group in SQLite
+00:10 +32: /workspace/app/test/widget_test.dart: GroupsScreen long press on group card opens edit and delete menu
+00:11 +33: /workspace/app/test/widget_test.dart: CreateGroupScreen suggests past group members and blocks duplicate names inline (trim/lowercase)
+00:11 +34: /workspace/app/test/widget_test.dart: GroupDetailScreen blocks duplicate member names inline on add and rename (trim/lowercase)
+00:11 +35: /workspace/app/test/widget_test.dart: Standardized AddExpense & LineItemEditor: group modal, categories, l10n date, empty image skeleton, min price 1000 & keyboard unfocus
+00:12 +36: /workspace/app/test/widget_test.dart: KeyboardInsetPadding isolates viewInsets so static child has zero rebuilds when keyboard animates
+00:12 +37: /workspace/app/test/widget_test.dart: ExpenseSplitSection: inline underlined money auto-switches to EXACT, PERCENT & SHARES support +/- & typing, and row height stays constant
+00:13 +38: /workspace/app/test/widget_test.dart: ReceiptDetailScreen uses standardized ExpenseSplitSection with inline underlined exact, percent/shares steppers, constant height, and SQLite persistence
+00:14 +39: All tests passed!

@@ -1,0 +1,418 @@
+Analyzing mobile...                                                     
+
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:30:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:31:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:32:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:33:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:34:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:35:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:36:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:37:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:38:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:39:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:40:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:41:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:42:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:43:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:44:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:45:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:46:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:47:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:48:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:49:9 - undefined_class
+  error - Invalid constant value - lib\core\theme\app_colors.dart:53:13 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:53:13 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:54:22 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:54:22 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:55:19 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:55:19 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:56:23 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:56:23 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:57:27 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:57:27 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:58:30 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:58:30 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:59:17 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:59:17 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:60:19 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:60:19 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:61:15 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:61:15 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:62:18 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:62:18 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:63:14 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:63:14 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:64:15 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:64:15 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:65:22 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:65:22 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:66:15 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:66:15 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:67:22 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:67:22 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:68:15 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:68:15 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:69:20 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:69:20 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:70:25 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:70:25 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:71:19 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:71:19 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:72:21 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:72:21 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:77:13 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:77:13 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:78:22 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:78:22 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:79:19 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:79:19 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:80:23 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:80:23 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:81:27 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:81:27 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:82:30 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:82:30 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:83:17 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:83:17 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:84:19 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:84:19 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:85:15 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:85:15 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:86:18 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:86:18 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:87:14 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:87:14 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:88:15 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:88:15 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:89:22 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:89:22 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:90:15 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:90:15 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:91:22 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:91:22 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:92:15 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:92:15 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:93:20 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:93:20 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:94:25 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:94:25 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:95:19 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:95:19 - undefined_method
+  error - Invalid constant value - lib\core\theme\app_colors.dart:96:21 - invalid_constant
+  error - The method 'Color' isn't defined for the type 'AppColors'. Try correcting the name to the name of an existing method, or defining a method named
+         'Color' - lib\core\theme\app_colors.dart:96:21 - undefined_method
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:101:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:102:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:103:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:104:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:105:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:106:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:107:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:108:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:109:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:110:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:111:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:112:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:113:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:114:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:115:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:116:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:117:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:118:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:119:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\theme\app_colors.dart:120:5 - undefined_class
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:151:15 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:152:24 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:153:21 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:155:11 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:157:11 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:158:32 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:163:19 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:164:21 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:165:17 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:166:20 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:167:16 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:168:17 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:169:24 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:170:17 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:171:24 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:172:17 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:173:22 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:174:27 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:179:21 -
+         undefined_identifier
+  error - Undefined name 'Color'. Try correcting the name to one that is defined, or defining the name - lib\core\theme\app_colors.dart:180:23 -
+         undefined_identifier
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\core\widgets\kinetic_widgets.dart:42:9 - undefined_class
+  error - Undefined name 'ImageFilter'. Try correcting the name to one that is defined, or defining the name - lib\core\widgets\kinetic_widgets.dart:632:19 -
+         undefined_identifier
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\activity\activity_screen.dart:651:11 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\activity\activity_screen.dart:652:11 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\activity\activity_screen.dart:653:11 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\balances\balances_screen.dart:841:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\balances\balances_screen.dart:842:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\balances\balances_screen.dart:843:9 - undefined_class
+  error - Undefined class 'Canvas'. Try changing the name to the name of an existing class, or creating a class with the name 'Canvas' -
+         lib\features\balances\balances_screen.dart:847:14 - undefined_class
+  error - The method 'Path' isn't defined for the type '_NordicVelocityPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Path' - lib\features\balances\balances_screen.dart:851:18 - undefined_method
+  error - Undefined name 'Path'. Try correcting the name to one that is defined, or defining the name - lib\features\balances\balances_screen.dart:898:22 -
+         undefined_identifier
+  error - The method 'Paint' isn't defined for the type '_NordicVelocityPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\balances\balances_screen.dart:903:23 - undefined_method
+  error - The method 'Paint' isn't defined for the type '_NordicVelocityPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\balances\balances_screen.dart:913:25 - undefined_method
+  error - Undefined name 'PaintingStyle'. Try correcting the name to one that is defined, or defining the name -
+         lib\features\balances\balances_screen.dart:914:17 - undefined_identifier
+  error - Undefined name 'StrokeCap'. Try correcting the name to one that is defined, or defining the name - lib\features\balances\balances_screen.dart:916:21
+         - undefined_identifier
+  error - The method 'Paint' isn't defined for the type '_NordicVelocityPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\balances\balances_screen.dart:934:7 - undefined_method
+  error - The method 'Paint' isn't defined for the type '_NordicVelocityPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\balances\balances_screen.dart:939:7 - undefined_method
+  error - Undefined name 'PaintingStyle'. Try correcting the name to one that is defined, or defining the name -
+         lib\features\balances\balances_screen.dart:941:19 - undefined_identifier
+  error - The method 'Paint' isn't defined for the type '_NordicVelocityPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\balances\balances_screen.dart:947:7 - undefined_method
+  error - Undefined class 'Canvas'. Try changing the name to the name of an existing class, or creating a class with the name 'Canvas' -
+         lib\features\balances\widgets\debt_simplifier_card.dart:1560:14 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\balances\widgets\debt_simplifier_card.dart:1591:13 - undefined_class
+  error - The method 'Paint' isn't defined for the type 'DebtTopologyGraphPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\balances\widgets\debt_simplifier_card.dart:1642:15 - undefined_method
+  error - Undefined name 'StrokeCap'. Try correcting the name to one that is defined, or defining the name -
+         lib\features\balances\widgets\debt_simplifier_card.dart:1645:31 - undefined_identifier
+  error - The method 'Paint' isn't defined for the type 'DebtTopologyGraphPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\balances\widgets\debt_simplifier_card.dart:1654:15 - undefined_method
+  error - The method 'Paint' isn't defined for the type 'DebtTopologyGraphPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\balances\widgets\debt_simplifier_card.dart:1664:15 - undefined_method
+  error - The method 'Paint' isn't defined for the type 'DebtTopologyGraphPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\balances\widgets\debt_simplifier_card.dart:1691:13 - undefined_method
+  error - The method 'Paint' isn't defined for the type 'DebtTopologyGraphPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\balances\widgets\debt_simplifier_card.dart:1756:11 - undefined_method
+  error - The method 'Paint' isn't defined for the type 'DebtTopologyGraphPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\balances\widgets\debt_simplifier_card.dart:1761:11 - undefined_method
+  error - Undefined name 'PaintingStyle'. Try correcting the name to one that is defined, or defining the name -
+         lib\features\balances\widgets\debt_simplifier_card.dart:1763:23 - undefined_identifier
+  error - The method 'Paint' isn't defined for the type 'DebtTopologyGraphPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\balances\widgets\debt_simplifier_card.dart:1775:9 - undefined_method
+  error - The method 'Paint' isn't defined for the type 'DebtTopologyGraphPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\balances\widgets\debt_simplifier_card.dart:1783:11 - undefined_method
+  error - Undefined name 'PaintingStyle'. Try correcting the name to one that is defined, or defining the name -
+         lib\features\balances\widgets\debt_simplifier_card.dart:1785:23 - undefined_identifier
+  error - Undefined class 'Canvas'. Try changing the name to the name of an existing class, or creating a class with the name 'Canvas' -
+         lib\features\balances\widgets\debt_simplifier_card.dart:1827:5 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\balances\widgets\debt_simplifier_card.dart:1830:14 - undefined_class
+  error - The method 'Paint' isn't defined for the type 'DebtTopologyGraphPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\balances\widgets\debt_simplifier_card.dart:1854:7 - undefined_method
+  error - The method 'Paint' isn't defined for the type 'DebtTopologyGraphPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\balances\widgets\debt_simplifier_card.dart:1861:7 - undefined_method
+  error - Undefined name 'PaintingStyle'. Try correcting the name to one that is defined, or defining the name -
+         lib\features\balances\widgets\debt_simplifier_card.dart:1865:19 - undefined_identifier
+  error - Undefined class 'Canvas'. Try changing the name to the name of an existing class, or creating a class with the name 'Canvas' -
+         lib\features\balances\widgets\debt_simplifier_card.dart:1874:23 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\balances\widgets\debt_simplifier_card.dart:1874:62 - undefined_class
+  error - The method 'Path' isn't defined for the type 'DebtTopologyGraphPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Path' - lib\features\balances\widgets\debt_simplifier_card.dart:1877:18 - undefined_method
+  error - The method 'Paint' isn't defined for the type 'DebtTopologyGraphPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\balances\widgets\debt_simplifier_card.dart:1888:27 - undefined_method
+  error - Undefined class 'Canvas'. Try changing the name to the name of an existing class, or creating a class with the name 'Canvas' -
+         lib\features\balances\widgets\debt_simplifier_card.dart:1892:5 - undefined_class
+  error - Undefined class 'Paint'. Try changing the name to the name of an existing class, or creating a class with the name 'Paint' -
+         lib\features\balances\widgets\debt_simplifier_card.dart:1895:5 - undefined_class
+  error - Undefined class 'Canvas'. Try changing the name to the name of an existing class, or creating a class with the name 'Canvas' -
+         lib\features\balances\widgets\debt_simplifier_card.dart:1918:5 - undefined_class
+  error - Undefined name 'Clip'. Try correcting the name to one that is defined, or defining the name - lib\features\groups\create_group_screen.dart:220:39 -
+         undefined_identifier
+  error - Undefined name 'Clip'. Try correcting the name to one that is defined, or defining the name - lib\features\groups\group_detail_screen.dart:382:41 -
+         undefined_identifier
+  error - Undefined class 'Canvas'. Try changing the name to the name of an existing class, or creating a class with the name 'Canvas' -
+         lib\features\groups\group_detail_screen.dart:1944:14 - undefined_class
+  error - The method 'Paint' isn't defined for the type '_VietQrMatrixPainter'. Try correcting the name to the name of an existing method, or defining a
+         method named 'Paint' - lib\features\groups\group_detail_screen.dart:1954:19 - undefined_method
+  error - Undefined name 'PaintingStyle'. Try correcting the name to one that is defined, or defining the name -
+         lib\features\groups\group_detail_screen.dart:1956:17 - undefined_identifier
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\groups\groups_screen.dart:726:11 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\groups\groups_screen.dart:727:11 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\groups\groups_screen.dart:728:11 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\groups\home_screen.dart:1121:9 - undefined_class
+  error - Undefined class 'Canvas'. Try changing the name to the name of an existing class, or creating a class with the name 'Canvas' -
+         lib\features\groups\home_screen.dart:1125:14 - undefined_class
+  error - The method 'Path' isn't defined for the type '_DashedRectPainter'. Try correcting the name to the name of an existing method, or defining a method
+         named 'Path' - lib\features\groups\home_screen.dart:1130:18 - undefined_method
+  error - The method 'Paint' isn't defined for the type '_DashedRectPainter'. Try correcting the name to the name of an existing method, or defining a method
+         named 'Paint' - lib\features\groups\home_screen.dart:1131:19 - undefined_method
+  error - Undefined name 'PaintingStyle'. Try correcting the name to one that is defined, or defining the name - lib\features\groups\home_screen.dart:1133:17
+         - undefined_identifier
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\groups\home_screen.dart:1165:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\groups\home_screen.dart:1166:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\groups\home_screen.dart:1167:9 - undefined_class
+  error - Undefined class 'Canvas'. Try changing the name to the name of an existing class, or creating a class with the name 'Canvas' -
+         lib\features\groups\home_screen.dart:1171:14 - undefined_class
+  error - The method 'Path' isn't defined for the type '_DashboardVelocityCurvePainter'. Try correcting the name to the name of an existing method, or
+         defining a method named 'Path' - lib\features\groups\home_screen.dart:1178:18 - undefined_method
+  error - Undefined name 'Path'. Try correcting the name to one that is defined, or defining the name - lib\features\groups\home_screen.dart:1192:22 -
+         undefined_identifier
+  error - The method 'Paint' isn't defined for the type '_DashboardVelocityCurvePainter'. Try correcting the name to the name of an existing method, or
+         defining a method named 'Paint' - lib\features\groups\home_screen.dart:1197:23 - undefined_method
+  error - The method 'Paint' isn't defined for the type '_DashboardVelocityCurvePainter'. Try correcting the name to the name of an existing method, or
+         defining a method named 'Paint' - lib\features\groups\home_screen.dart:1208:25 - undefined_method
+  error - Undefined name 'PaintingStyle'. Try correcting the name to one that is defined, or defining the name - lib\features\groups\home_screen.dart:1209:17
+         - undefined_identifier
+  error - Undefined name 'StrokeCap'. Try correcting the name to one that is defined, or defining the name - lib\features\groups\home_screen.dart:1211:21 -
+         undefined_identifier
+  error - The method 'Paint' isn't defined for the type '_DashboardVelocityCurvePainter'. Try correcting the name to the name of an existing method, or
+         defining a method named 'Paint' - lib\features\groups\home_screen.dart:1226:35 - undefined_method
+  error - The method 'Paint' isn't defined for the type '_DashboardVelocityCurvePainter'. Try correcting the name to the name of an existing method, or
+         defining a method named 'Paint' - lib\features\groups\home_screen.dart:1230:7 - undefined_method
+  error - Undefined name 'PaintingStyle'. Try correcting the name to one that is defined, or defining the name - lib\features\groups\home_screen.dart:1232:19
+         - undefined_identifier
+  error - The method 'Paint' isn't defined for the type '_DashboardVelocityCurvePainter'. Try correcting the name to the name of an existing method, or
+         defining a method named 'Paint' - lib\features\groups\home_screen.dart:1238:35 - undefined_method
+  error - Undefined name 'Clip'. Try correcting the name to one that is defined, or defining the name - lib\features\ocr\receipt_story_deck.dart:48:27 -
+         undefined_identifier
+  error - Undefined name 'Clip'. Try correcting the name to one that is defined, or defining the name - lib\features\ocr\receipt_story_deck.dart:734:29 -
+         undefined_identifier
+  error - Undefined name 'Clip'. Try correcting the name to one that is defined, or defining the name - lib\features\ocr\receipt_story_deck.dart:753:27 -
+         undefined_identifier
+  error - Undefined name 'Clip'. Try correcting the name to one that is defined, or defining the name - lib\features\ocr\scan_receipt_screen.dart:1980:45 -
+         undefined_identifier
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\ocr\scan_receipt_screen.dart:3154:9 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         lib\features\ocr\scan_receipt_screen.dart:3155:9 - undefined_class
+  error - Undefined class 'Canvas'. Try changing the name to the name of an existing class, or creating a class with the name 'Canvas' -
+         lib\features\ocr\scan_receipt_screen.dart:3158:14 - undefined_class
+  error - The method 'Paint' isn't defined for the type '_ShutterRingPainter'. Try correcting the name to the name of an existing method, or defining a method
+         named 'Paint' - lib\features\ocr\scan_receipt_screen.dart:3165:7 - undefined_method
+  error - Undefined name 'PaintingStyle'. Try correcting the name to one that is defined, or defining the name -
+         lib\features\ocr\scan_receipt_screen.dart:3167:19 - undefined_identifier
+  error - The method 'Paint' isn't defined for the type '_ShutterRingPainter'. Try correcting the name to the name of an existing method, or defining a method
+         named 'Paint' - lib\features\ocr\scan_receipt_screen.dart:3176:7 - undefined_method
+  error - Undefined name 'PaintingStyle'. Try correcting the name to one that is defined, or defining the name -
+         lib\features\ocr\scan_receipt_screen.dart:3178:19 - undefined_identifier
+  error - Undefined name 'StrokeCap'. Try correcting the name to one that is defined, or defining the name - lib\features\ocr\scan_receipt_screen.dart:3179:23
+         - undefined_identifier
+  error - Undefined name 'Clip'. Try correcting the name to one that is defined, or defining the name - lib\features\profile\profile_screen.dart:234:39 -
+         undefined_identifier
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         test\a11y_guidelines_test.dart:28:27 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         test\a11y_guidelines_test.dart:36:23 - undefined_class
+  error - Undefined class 'Color'. Try changing the name to the name of an existing class, or creating a class with the name 'Color' -
+         test\a11y_guidelines_test.dart:36:33 - undefined_class
+
+227 issues found. (ran in 4.7s)

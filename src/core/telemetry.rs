@@ -149,8 +149,8 @@ const PUBLIC_WORD_NAMES: &str = "
     deploy describe destroy dev doc dynamodb ec2 edit eks error errors exec failed failures fetch
     files fmt freeze generate get hidden i iam images inspect install issue issues lambda list
     lock login logs ls-tree merge mod mr mrs network nextest outdated output package patch
-    pipelines plan pm pr preview prod prs publish pull push rds rebase refresh release remote
-    render repo require reset restart restore revert rmi rollout rules run-script s3 s3api scale
+    pipelines plan pm pr preview prod prs pub publish pull push rds rebase refresh release remote
+    render repo require reset restart restore revert rmi rollout rules run-script runner s3 s3api scale
     search secretsmanager show skipped sns sqs ssm start stash status stop sts switch sync system
     tag template testOnly theme tool traceback uninstall up update upgrade validate venv vet
     volume worktree x xfail
@@ -2441,6 +2441,10 @@ mod tests {
             "compose-ps",
             "ctest-failed",
             "curl",
+            "dart-analyze-issues",
+            "dart-build-runner",
+            "dart-pub",
+            "dart-test-failures",
             "docker-images",
             "docker-ps",
             "docker-ps-a",
@@ -2448,6 +2452,10 @@ mod tests {
             "eslint-files",
             "find",
             "find-hidden",
+            "flutter-analyze-issues",
+            "flutter-build",
+            "flutter-pub-get",
+            "flutter-test-failures",
             "gh-issues",
             "gh-prs",
             "git-log",
