@@ -562,7 +562,7 @@ pub const RULES: &[RtkRule] = &[
         ..RtkRule::DEFAULT
     },
     RtkRule {
-        pattern: r"^go\s+(test|build|vet)(?:\s|$|[;|&()<>])",
+        pattern: r"^go\s+(?:--?C(?:\s+\S+|=\S+)\s+)?(test|build|vet)(?:\s|$|[;|&()<>])",
         rtk_cmd: "rtk go",
         pipeline_safety: PipelineSafety::ProducerOnly,
         rewrite_prefixes: &["go"],
