@@ -535,8 +535,16 @@ impl Store {
         let ts = ts.to_string();
         let _ = tokio::task::spawn_blocking(move || {
             let c = conn.lock().expect("store mutex");
+            // One transaction for the whole batch: outside one, each INSERT is
+            // its own commit and pays its own disk sync (about 4 ms each on an
+            // ordinary SSD), and this runs on the request path. A request
+            // re-sends every block it has already logged, so most rows are
+            // `OR IGNORE` no-ops and the commit is then free.
+            let Ok(tx) = c.unchecked_transaction() else {
+                return;
+            };
             for r in rows {
-                let _ = c.execute(
+                let _ = tx.execute(
                     "INSERT OR IGNORE INTO ccr_decisions
                        (session, block_id, ts, agent, tool, field, normalisers, shape,
                         decided_by, strategy, elided_ranges, tokens_before, tokens_after,
@@ -562,6 +570,7 @@ impl Store {
                     ],
                 );
             }
+            let _ = tx.commit();
         })
         .await;
     }
@@ -919,5 +928,54 @@ mod tests {
             .query_row("SELECT pipeline FROM usage_records", [], |r| r.get(0))
             .unwrap();
         assert_eq!(pipe.as_deref(), Some("my-pipe"));
+    }
+
+    fn decision(session: &str, block: &str) -> DecisionRow {
+        DecisionRow {
+            session: session.into(),
+            block_id: block.into(),
+            tool: Some("Bash".into()),
+            field: None,
+            normalisers: String::new(),
+            shape: "text".into(),
+            decided_by: "rule".into(),
+            strategy: "headtail".into(),
+            elided_ranges: "10-90".into(),
+            tokens_before: 900,
+            tokens_after: 120,
+            f_indent_sd: 0,
+            f_prefix_rep: 0,
+            f_unique_ratio: 100,
+        }
+    }
+
+    #[tokio::test]
+    async fn record_decisions_batches_rows_and_keeps_one_per_block() {
+        let s = Store::open(":memory:").unwrap();
+        // A resent history repeats blocks it has already logged: those must stay
+        // one row each, and every new block must still land, in one batch.
+        s.record_decisions(
+            "claude",
+            "t0",
+            vec![decision("s1", "a"), decision("s1", "b")],
+        )
+        .await;
+        s.record_decisions(
+            "claude",
+            "t1",
+            vec![
+                decision("s1", "a"),
+                decision("s1", "b"),
+                decision("s1", "c"),
+            ],
+        )
+        .await;
+        let n: i64 = s
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM ccr_decisions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 3);
     }
 }

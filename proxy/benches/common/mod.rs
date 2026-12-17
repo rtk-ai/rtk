@@ -135,7 +135,7 @@ pub fn runtime() -> tokio::runtime::Runtime {
 /// The daemon's default posture: CCR armed, cache-align and normalize on,
 /// ingest filter off, usage and cache stores in memory.
 pub fn default_config() -> rtk_proxy::config::Config {
-    rtk_proxy::config::Config {
+    let mut config = rtk_proxy::config::Config {
         bind: "127.0.0.1:0".into(),
         anthropic_upstream: "https://api.anthropic.com".into(),
         openai_upstream: "https://api.openai.com".into(),
@@ -151,7 +151,16 @@ pub fn default_config() -> rtk_proxy::config::Config {
         icm_ttl_secs: 0,
         upstream_timeout_secs: 0,
         upstream_retries: 0,
+    };
+    // The daemon keeps both SQLite files on disk, where every commit pays a disk
+    // sync that `:memory:` hides. `BENCH_DB_DIR=<empty dir>` measures that cost.
+    // Use a fresh directory per run: entries left by an earlier run would turn
+    // "new block" writes into no-op duplicates.
+    if let Some(dir) = std::env::var("BENCH_DB_DIR").ok().filter(|d| !d.is_empty()) {
+        config.db = format!("{dir}/usage.db");
+        config.icm_db = format!("{dir}/icm.db");
     }
+    config
 }
 
 /// Serialized request bytes, as they arrive off the wire.

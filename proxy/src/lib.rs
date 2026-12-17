@@ -219,7 +219,7 @@ impl AppState {
             path => match memory::IcmMemory::open(path) {
                 Ok(m) => {
                     tracing::info!(icm_db = path, "icm memory store open");
-                    Some(m)
+                    Some(m.with_ttl(config.icm_ttl_secs))
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, icm_db = path, "icm memory store disabled (open failed)");
