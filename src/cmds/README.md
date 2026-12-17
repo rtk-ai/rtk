@@ -62,7 +62,7 @@ The shared wrappers in [`core/runner.rs`](../core/runner.rs) encapsulate the exe
 
 ### Filter modes
 
-All execution goes through `core::stream::run_streaming()` with one of four `FilterMode` variants. The runner entry points (`run_filtered`, `run_streamed`, `run_passthrough`) select the appropriate mode automatically — module authors don't interact with `FilterMode` directly.
+All execution goes through `core::stream::run_streaming()` with one of four `FilterMode` variants. The runner entry points (`run_filtered`, `run_filtered_with_exit`, `run_streamed`, `run_passthrough`) select the appropriate mode automatically — module authors don't interact with `FilterMode` directly.
 
 | FilterMode | How it works | Used by |
 |------------|-------------|---------|
@@ -167,7 +167,7 @@ impl BlockHandler for MyHandler {
 }
 ```
 
-See `cmds/rust/cargo_cmd.rs::CargoBuildHandler` and `cmds/js/tsc_cmd.rs::TscHandler` for production examples.
+See `cmds/rust/cargo_cmd.rs::CargoBuildHandler` and `cmds/rust/cargo_cmd.rs::CargoTestHandler` for production examples.
 
 **Level 3: `StreamFilter` trait** — full line-by-line control
 
