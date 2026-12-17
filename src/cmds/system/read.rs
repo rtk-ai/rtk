@@ -79,12 +79,8 @@ pub fn run(
     let content = String::from_utf8(bytes)
         .with_context(|| format!("Failed to decode file: {}", file.display()))?;
 
-    // Detect language from extension
-    let lang = file
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(Language::from_extension)
-        .unwrap_or(Language::Unknown);
+    // Detect language from the extension, or from a `#!` line without one
+    let lang = Language::detect(file.extension().and_then(|e| e.to_str()), &content);
 
     if verbose > 1 {
         eprintln!("Detected language: {:?}", lang);
@@ -181,8 +177,8 @@ pub fn run_stdin(
     }
     let content = String::from_utf8(bytes).context("Failed to decode stdin")?;
 
-    // No file extension, so use Unknown language
-    let lang = Language::Unknown;
+    // No file extension, so only a `#!` line can name the language
+    let lang = Language::detect(None, &content);
 
     if verbose > 1 {
         eprintln!("Language: {:?} (stdin has no extension)", lang);
