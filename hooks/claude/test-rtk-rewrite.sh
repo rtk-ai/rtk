@@ -139,7 +139,7 @@ test_rewrite "env + git log" \
 
 test_rewrite "multi env + vitest" \
   "NODE_ENV=test CI=1 npx vitest" \
-  "NODE_ENV=test CI=1 rtk vitest"
+  "NODE_ENV=test CI=1 rtk npx vitest run"
 
 test_rewrite "env + ls" \
   "LANG=C ls -la" \
@@ -289,7 +289,7 @@ test_rewrite "vitest --reporter" \
 
 test_rewrite "npx vitest" \
   "npx vitest" \
-  "rtk vitest"
+  "rtk npx vitest run"
 
 test_rewrite "pnpm vitest --coverage" \
   "pnpm vitest --coverage" \
