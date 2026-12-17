@@ -174,6 +174,15 @@ struct GolangciRunParts<'a> {
 
 /// Classify a single (already-split) command.
 pub fn classify_command(cmd: &str) -> Classification {
+    classify_command_for(cmd, ClassificationPurpose::Analytics)
+}
+
+enum ClassificationPurpose {
+    Analytics,
+    Rewrite,
+}
+
+fn classify_command_for(cmd: &str, purpose: ClassificationPurpose) -> Classification {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return Classification::Ignored;
@@ -246,10 +255,39 @@ pub fn classify_command(cmd: &str) -> Classification {
         }
     }
 
+    // head/tail only reach `rtk read` through the line-range rewrite; any other
+    // form (`tail -c`, `tail -f`, bare `tail FILE`, several files) runs natively,
+    // so counting it as a Supported saving overstates what the hook delivers (#4781).
+    if matches!(purpose, ClassificationPurpose::Analytics)
+        && (cmd_clean.starts_with("head ") || cmd_clean.starts_with("tail "))
+    {
+        let (cmd_part, _) = strip_trailing_redirects(cmd_clean);
+        if rewrite_line_range(cmd_part).is_none() {
+            return Classification::Unsupported {
+                base_command: cmd_clean
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("tail")
+                    .to_string(),
+            };
+        }
+    }
+
     // Fast check with RegexSet — take the last (most specific) match
     let matches: Vec<usize> = REGEX_SET.matches(cmd_clean).into_iter().collect();
     if let Some(&idx) = matches.last() {
         let rule = &RULES[idx];
+
+        // The read rule matches tabs, but the rewrite needs a space after head/tail.
+        // Keep the hook's rule match so it does not fall back to a TOML filter.
+        if matches!(purpose, ClassificationPurpose::Analytics)
+            && rule.rtk_cmd == "rtk read"
+            && let Some((base_command @ ("head" | "tail"), _)) = cmd_clean.split_once('\t')
+        {
+            return Classification::Unsupported {
+                base_command: base_command.to_string(),
+            };
+        }
 
         // Extract subcommand for savings override and status detection
         let (savings, status) = if let Some(caps) = COMPILED[idx].captures(cmd_clean) {
@@ -2247,8 +2285,8 @@ fn rewrite_segment_inner(
         }
     }
 
-    // Use classify_command for correct ignore/prefix handling
-    let rtk_equivalent = match classify_command(cmd_part) {
+    // Stay on the built-in rule path for commands classified only for rewriting.
+    let rtk_equivalent = match classify_command_for(cmd_part, ClassificationPurpose::Rewrite) {
         Classification::Supported { rtk_equivalent, .. } => {
             let cmd_clean = split_env_prefix(cmd_part).1;
             if !excluded.is_empty()
@@ -3481,6 +3519,57 @@ mod tests {
                 panic!("{} should NOT be classified as Supported", cmd)
             }
             // Unsupported or Ignored is fine
+        }
+    }
+
+    #[test]
+    fn test_classify_head_tail_without_rewrite_not_supported() {
+        // The hook only rewrites the line-range forms of head/tail. Every other
+        // form runs natively, so reporting it as a missed `rtk read` saving
+        // overstates what `rtk discover` can deliver (#4781).
+        let native_only = [
+            "tail -c 500 README.md",
+            "tail --bytes=500 README.md",
+            "head -c 500 README.md",
+            "tail -f app.log",
+            "tail README.md",
+            "tail -n 5 a.log b.log",
+            "tail\t-c 500 README.md",
+            "head\t-n 5 README.md",
+            "LANG=C tail\t-n 5 README.md",
+        ];
+        for cmd in &native_only {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+            if let Classification::Supported { .. } = classify_command(cmd) {
+                panic!(
+                    "{} is not rewritten, so it should NOT be classified as Supported",
+                    cmd
+                )
+            }
+        }
+
+        assert!(matches!(
+            classify_command_for("tail\t-c 500 README.md", ClassificationPurpose::Rewrite),
+            Classification::Supported {
+                rtk_equivalent: "rtk read",
+                ..
+            }
+        ));
+
+        let rewritten = [
+            "tail -n 20 README.md",
+            "tail -20 README.md",
+            "head README.md",
+            "head -n 5 README.md 2>&1",
+            "head -n\t5 README.md",
+        ];
+        for cmd in &rewritten {
+            assert!(rewrite_command_no_prefixes(cmd, &[]).is_some(), "{cmd}");
+            assert!(
+                matches!(classify_command(cmd), Classification::Supported { .. }),
+                "{} is rewritten, so it should be classified as Supported",
+                cmd
+            );
         }
     }
 
