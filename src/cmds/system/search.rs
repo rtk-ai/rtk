@@ -1137,6 +1137,13 @@ fn is_format_flag_token(engine: Engine, token: &Token<'_>) -> bool {
     token.is_one_of(engine.file_lists()) || token.is_one_of(engine.shapes())
 }
 
+/// Ripgrep file lists are path records, including when another flag requests NUL separators.
+pub(crate) fn rg_requests_file_list(args: &[String]) -> bool {
+    tokenize_search_args(args, Engine::Rg)
+        .iter()
+        .any(|token| token.is_one_of(RG_FILE_LISTS))
+}
+
 /// True when the command's only shape flag is a file list -- `-l`/`--files-with-matches`,
 /// `--files-without-match` (with grep's `-L`), or rg's `--files` -- so every stdout line is one
 /// plain path and [`fold_path_prefix`] applies. Any other shape flag changes the line
