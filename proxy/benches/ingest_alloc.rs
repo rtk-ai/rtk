@@ -8,11 +8,14 @@
 //! exchange. Everything the test builds BEFORE the profiled call (the request
 //! body) is outside the window, so the numbers are the filter's own cost.
 //!
-//! This file is its own test binary, so the allocator override affects no other
-//! test. dhat records a backtrace per allocation, so wall-clock time is NOT
-//! measured here; see `ingest_time.rs`.
+//! This file is its own bench binary, so the allocator override affects nothing
+//! else. dhat records a backtrace per allocation, so wall-clock time is NOT
+//! measured here; see `ingest_filter.rs`.
 //!
-//!   cargo test --release --test ingest_alloc -- --nocapture
+//!   cargo bench --bench ingest_alloc
+//!
+//! `harness = false`: this is a plain `main` that prints the table and exits
+//! non-zero if a guard below is violated, so `cargo bench` doubles as the check.
 
 mod common;
 
@@ -64,8 +67,7 @@ fn workload(tag: &str, turns: usize, big_every: usize) -> (Heap, Heap) {
     (cold, warm)
 }
 
-#[test]
-fn ingest_filter_heap_profile() {
+fn main() {
     println!("\n== ingest_filter heap, 60 exchanges, Balanced (1500 tok / 60 head / 20 tail) ==");
 
     let (cold, warm) = workload("noop", 60, 0);

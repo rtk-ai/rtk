@@ -1,5 +1,5 @@
 //! Shared workload builders for the ingest-filter profile tests.
-//! Each test binary uses a different subset, hence the allow.
+//! Each bench binary uses a different subset, hence the allow.
 #![allow(dead_code)]
 
 use rtk_proxy::model::{InterceptedRequest, Provider};
