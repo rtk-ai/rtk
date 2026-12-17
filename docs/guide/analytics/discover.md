@@ -40,6 +40,11 @@ If commands appear in the missed list after installing RTK, it usually means the
 
 `rtk session` shows RTK adoption across recent Claude Code sessions: how many shell commands ran through RTK vs. raw.
 
+Explicit RTK commands and recorded hook decisions count as observed usage. For calls without a
+recorded decision, the report uses the current hook settings. A `~` before a session percentage
+marks an estimate, and the summary gives the number of commands counted this way. The unfiltered
+`rtk bypass` and `rtk proxy` commands do not count toward adoption.
+
 ```bash
 rtk session
 ```
