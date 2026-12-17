@@ -1,4 +1,4 @@
-//! Token counting via a real BPE tokenizer (`o200k_base`, through `bpe-openai`).
+//! Token counting via a real BPE tokenizer (`o200k_base`).
 //!
 //! Used to size transform decisions (ingest filter, CCR thresholds) by
 //! **tokens** rather than raw byte length. Anthropic's tokenizer is not public,
@@ -11,12 +11,61 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Mutex;
 
-/// The BPE is prebuilt and embedded (no network, no table construction at
-/// start-up). It is the same `o200k_base` vocabulary and pre-tokenization
-/// pattern as OpenAI's tiktoken, so counts are identical (see the parity tests
-/// below), at roughly twice the speed and with a much smaller start-up cost.
-fn bpe() -> &'static bpe_openai::Tokenizer {
-    bpe_openai::o200k_base()
+/// The `o200k_base` encoder behind [`count`] and [`elide_to_tokens`].
+///
+/// Two interchangeable backends with IDENTICAL counts (the `fast-tokenizer`
+/// parity tests enforce it), chosen at build time because they trade binary
+/// size for speed:
+///
+/// * default: `tiktoken-rs`. About 3.6 MB of vocabulary in the binary, a
+///   ~114 ms table build on first use, ~20 MB/s.
+/// * `--features fast-tokenizer`: `bpe-openai`. About 2.5x faster on text it
+///   has not seen, but it embeds a 32 MB prebuilt dictionary, which makes the
+///   release `rtk-proxy` binary about 28 MB larger.
+#[cfg(not(feature = "fast-tokenizer"))]
+mod backend {
+    use once_cell::sync::Lazy;
+    use tiktoken_rs::CoreBPE;
+
+    /// Built once (embedded vocab, no network). `None` if it failed to load,
+    /// in which case callers fall back to a bytes/4 estimate.
+    static BPE: Lazy<Option<CoreBPE>> = Lazy::new(|| tiktoken_rs::o200k_base().ok());
+
+    pub fn count(text: &str) -> usize {
+        match BPE.as_ref() {
+            Some(b) => b.encode_ordinary(text).len(),
+            None => text.len().div_ceil(4),
+        }
+    }
+
+    pub fn encode(text: &str) -> Option<Vec<u32>> {
+        Some(BPE.as_ref()?.encode_ordinary(text))
+    }
+
+    pub fn decode(tokens: &[u32]) -> String {
+        BPE.as_ref()
+            .and_then(|b| b.decode(tokens).ok())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(feature = "fast-tokenizer")]
+mod backend {
+    fn bpe() -> &'static bpe_openai::Tokenizer {
+        bpe_openai::o200k_base()
+    }
+
+    pub fn count(text: &str) -> usize {
+        bpe().count(text)
+    }
+
+    pub fn encode(text: &str) -> Option<Vec<u32>> {
+        Some(bpe().encode(text))
+    }
+
+    pub fn decode(tokens: &[u32]) -> String {
+        bpe().decode(tokens).unwrap_or_default()
+    }
 }
 
 /// Texts shorter than this are tokenized directly: hashing them for a cache
@@ -81,7 +130,11 @@ pub(crate) fn content_hash(text: &str) -> u64 {
     HASH_STATE.hash_one(text)
 }
 
-/// Count the tokens in `text`.
+fn encode_len(text: &str) -> usize {
+    backend::count(text)
+}
+
+/// Count the tokens in `text` (≈ bytes/4 fallback if the tokenizer is absent).
 ///
 /// Repeat counts of the same text are served from a bounded content-hash
 /// cache. Callers that only need to know whether a text reaches a floor should
@@ -89,13 +142,13 @@ pub(crate) fn content_hash(text: &str) -> u64 {
 /// text whose byte length already decides the answer.
 pub fn count(text: &str) -> usize {
     if text.len() < CACHE_MIN_BYTES {
-        return bpe().count(text);
+        return encode_len(text);
     }
     let key = (text.len(), content_hash(text));
     if let Some(n) = CACHE.get(&key) {
         return n;
     }
-    let n = bpe().count(text); // tokenize WITHOUT holding the lock
+    let n = encode_len(text); // tokenize WITHOUT holding the lock
     CACHE.put(key, n);
     n
 }
@@ -125,17 +178,37 @@ pub fn count_over(text: &str, limit: usize) -> Option<usize> {
 /// saved) when already within budget.
 pub fn elide_to_tokens(text: &str, max_tokens: usize) -> (String, usize) {
     let max_tokens = max_tokens.max(16);
-    let bpe = bpe();
-    let toks = bpe.encode(text);
+    let Some(toks) = backend::encode(text) else {
+        return byte_fallback(text, max_tokens.saturating_mul(4));
+    };
     if toks.len() <= max_tokens {
         return (text.to_string(), 0);
     }
     let keep = (max_tokens / 2).max(1);
-    let head = bpe.decode(&toks[..keep]).unwrap_or_default();
-    let tail = bpe.decode(&toks[toks.len() - keep..]).unwrap_or_default();
+    let head = backend::decode(&toks[..keep]);
+    let tail = backend::decode(&toks[toks.len() - keep..]);
     let elided = toks.len().saturating_sub(2 * keep);
     let out = format!("{head}\n…[rtk-proxy elided ~{elided} tokens]…\n{tail}");
     let saved = toks.len().saturating_sub(count(&out));
+    (out, saved)
+}
+
+/// Byte-based head+tail elision, used only if the BPE failed to load.
+fn byte_fallback(text: &str, max_bytes: usize) -> (String, usize) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), 0);
+    }
+    let keep = max_bytes / 2;
+    let mut head = keep.min(text.len());
+    while head > 0 && !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len().saturating_sub(keep);
+    while tail < text.len() && !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    let out = format!("{}\n…[rtk-proxy elided]…\n{}", &text[..head], &text[tail..]);
+    let saved = text.len().saturating_sub(out.len());
     (out, saved)
 }
 
@@ -143,236 +216,244 @@ pub fn elide_to_tokens(text: &str, max_tokens: usize) -> (String, usize) {
 mod tests {
     use super::*;
 
-    // ---- parity with tiktoken (the previous backend) -----------------------
-    //
-    // Thresholds, floors and the saved-token stats all key off these counts, so
-    // the backend swap is only safe if the counts are IDENTICAL, not close.
+    /// Parity with the default backend: only meaningful (and only compiled)
+    /// when the fast backend is selected, since with the default backend the
+    /// comparison would be tiktoken against itself.
+    #[cfg(feature = "fast-tokenizer")]
+    mod parity {
+        use super::*;
 
-    fn tiktoken() -> &'static tiktoken_rs::CoreBPE {
-        static T: Lazy<tiktoken_rs::CoreBPE> =
-            Lazy::new(|| tiktoken_rs::o200k_base().expect("o200k_base"));
-        &T
-    }
+        // ---- parity with tiktoken (the previous backend) -----------------------
+        //
+        // Thresholds, floors and the saved-token stats all key off these counts, so
+        // the backend swap is only safe if the counts are IDENTICAL, not close.
 
-    fn assert_parity(label: &str, text: &str) {
-        let want = tiktoken().encode_ordinary(text).len();
-        assert_eq!(bpe().count(text), want, "uncached count differs: {label}");
-        assert_eq!(count(text), want, "count() differs: {label}");
-    }
-
-    /// Deterministic pseudo-random text over an alphabet that stresses the
-    /// pre-tokenizer: ASCII, digits, punctuation, whitespace kinds, CJK, accents,
-    /// combining marks, emoji and ZWJ sequences.
-    fn fuzz_text(seed: u64, len: usize) -> String {
-        const PIECES: &[&str] = &[
-            "a",
-            "e",
-            "the",
-            "fn",
-            "Self",
-            "x1",
-            "42",
-            "3.14",
-            "1,000",
-            "'s",
-            "'re",
-            "n't",
-            " ",
-            "  ",
-            "\t",
-            "\n",
-            "\r\n",
-            "\n\n\n",
-            "    ",
-            ".",
-            ",",
-            ";",
-            "{",
-            "}",
-            "(",
-            ")",
-            "<",
-            ">",
-            "=>",
-            "::",
-            "//",
-            "/*",
-            "\"",
-            "'",
-            "\\",
-            "_",
-            "-",
-            "--",
-            "é",
-            "e\u{301}",
-            "ß",
-            "日本語",
-            "中",
-            "한국어",
-            "Привет",
-            "مرحبا",
-            "😀",
-            "👨\u{200d}👩\u{200d}👧",
-            "🇫🇷",
-            "\u{a0}",
-            "\u{200b}",
-            "\u{feff}",
-            "\0",
-            "\u{7f}",
-            "ǅ",
-            "Ⅷ",
-            "²",
-            "ﬁ",
-        ];
-        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        let mut out = String::new();
-        while out.len() < len {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            out.push_str(PIECES[(x % PIECES.len() as u64) as usize]);
+        fn tiktoken() -> &'static tiktoken_rs::CoreBPE {
+            static T: Lazy<tiktoken_rs::CoreBPE> =
+                Lazy::new(|| tiktoken_rs::o200k_base().expect("o200k_base"));
+            &T
         }
-        out
-    }
 
-    #[test]
-    fn counts_match_tiktoken_on_edge_cases() {
-        let long_a = "a".repeat(20_000);
-        let spaces = " ".repeat(5_000);
-        let digits = "1234567890".repeat(500);
-        let cases: Vec<(&str, &str)> = vec![
-            ("empty", ""),
-            ("space", " "),
-            ("newline", "\n"),
-            ("crlf", "a\r\nb\r\n\r\n"),
-            ("combining", "e\u{301}e\u{301}\u{301} cafe\u{301}"),
-            ("precomposed", "café naïve façade"),
-            ("zwj family", "👨\u{200d}👩\u{200d}👧\u{200d}👦 end"),
-            ("flags", "🇫🇷🇯🇵🇺🇸"),
-            ("cjk", "日本語のテキスト、中文文本，한국어 텍스트"),
-            ("rtl", "مرحبا بالعالم שלום עולם"),
-            ("contractions", "don't We're they'll I'm it's"),
-            ("numbers", "1,000,000.50 -3.14e10 0xDEADBEEF"),
-            ("nul and del", "a\0b\u{7f}c"),
-            ("bom", "\u{feff}hello"),
-            (
-                "code",
-                "fn main() { let v: Vec<u8> = Vec::new(); println!(\"{:?}\", v); }",
-            ),
-            ("json", r#"{"a":[1,2,{"b":null}],"c":"d\n\"e\""}"#),
-            ("long run", long_a.as_str()),
-            ("spaces", spaces.as_str()),
-            ("digits", digits.as_str()),
-        ];
-        for (label, text) in cases {
-            assert_parity(label, text);
+        fn assert_parity(label: &str, text: &str) {
+            let want = tiktoken().encode_ordinary(text).len();
+            assert_eq!(encode_len(text), want, "uncached count differs: {label}");
+            assert_eq!(count(text), want, "count() differs: {label}");
         }
-    }
 
-    #[test]
-    fn counts_match_tiktoken_on_generated_text() {
-        for seed in 1..=300u64 {
-            let len = [1, 7, 64, 300, 1_500, 6_000][(seed % 6) as usize];
-            assert_parity(
-                &format!("fuzz seed={seed} len={len}"),
-                &fuzz_text(seed, len),
-            );
+        /// Deterministic pseudo-random text over an alphabet that stresses the
+        /// pre-tokenizer: ASCII, digits, punctuation, whitespace kinds, CJK, accents,
+        /// combining marks, emoji and ZWJ sequences.
+        fn fuzz_text(seed: u64, len: usize) -> String {
+            const PIECES: &[&str] = &[
+                "a",
+                "e",
+                "the",
+                "fn",
+                "Self",
+                "x1",
+                "42",
+                "3.14",
+                "1,000",
+                "'s",
+                "'re",
+                "n't",
+                " ",
+                "  ",
+                "\t",
+                "\n",
+                "\r\n",
+                "\n\n\n",
+                "    ",
+                ".",
+                ",",
+                ";",
+                "{",
+                "}",
+                "(",
+                ")",
+                "<",
+                ">",
+                "=>",
+                "::",
+                "//",
+                "/*",
+                "\"",
+                "'",
+                "\\",
+                "_",
+                "-",
+                "--",
+                "é",
+                "e\u{301}",
+                "ß",
+                "日本語",
+                "中",
+                "한국어",
+                "Привет",
+                "مرحبا",
+                "😀",
+                "👨\u{200d}👩\u{200d}👧",
+                "🇫🇷",
+                "\u{a0}",
+                "\u{200b}",
+                "\u{feff}",
+                "\0",
+                "\u{7f}",
+                "ǅ",
+                "Ⅷ",
+                "²",
+                "ﬁ",
+            ];
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut out = String::new();
+            while out.len() < len {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                out.push_str(PIECES[(x % PIECES.len() as u64) as usize]);
+            }
+            out
         }
-    }
 
-    /// Real text: this repository's sources, docs and captured command-output
-    /// fixtures (capped per directory so a debug build stays quick).
-    #[test]
-    fn counts_match_tiktoken_on_repository_files() {
-        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            let Ok(rd) = std::fs::read_dir(dir) else {
-                return;
-            };
-            let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
-            entries.sort();
-            for p in entries {
-                if p.is_dir() {
-                    if !matches!(
-                        p.file_name().and_then(|n| n.to_str()),
-                        Some("target" | ".git")
-                    ) {
-                        walk(&p, out);
-                    }
-                } else {
-                    out.push(p);
-                }
+        #[test]
+        fn counts_match_tiktoken_on_edge_cases() {
+            let long_a = "a".repeat(20_000);
+            let spaces = " ".repeat(5_000);
+            let digits = "1234567890".repeat(500);
+            let cases: Vec<(&str, &str)> = vec![
+                ("empty", ""),
+                ("space", " "),
+                ("newline", "\n"),
+                ("crlf", "a\r\nb\r\n\r\n"),
+                ("combining", "e\u{301}e\u{301}\u{301} cafe\u{301}"),
+                ("precomposed", "café naïve façade"),
+                ("zwj family", "👨\u{200d}👩\u{200d}👧\u{200d}👦 end"),
+                ("flags", "🇫🇷🇯🇵🇺🇸"),
+                ("cjk", "日本語のテキスト、中文文本，한국어 텍스트"),
+                ("rtl", "مرحبا بالعالم שלום עולם"),
+                ("contractions", "don't We're they'll I'm it's"),
+                ("numbers", "1,000,000.50 -3.14e10 0xDEADBEEF"),
+                ("nul and del", "a\0b\u{7f}c"),
+                ("bom", "\u{feff}hello"),
+                (
+                    "code",
+                    "fn main() { let v: Vec<u8> = Vec::new(); println!(\"{:?}\", v); }",
+                ),
+                ("json", r#"{"a":[1,2,{"b":null}],"c":"d\n\"e\""}"#),
+                ("long run", long_a.as_str()),
+                ("spaces", spaces.as_str()),
+                ("digits", digits.as_str()),
+            ];
+            for (label, text) in cases {
+                assert_parity(label, text);
             }
         }
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        // Each directory gets its own byte budget, so the Rust sources cannot
-        // use it all up before the captured command output (the text shaped
-        // least like code) is reached.
-        let mut checked = 0usize;
-        for d in [
-            "src",
-            "../src",
-            "../tests/fixtures",
-            "../docs",
-            "../engine/src",
-        ] {
-            let mut files = Vec::new();
-            walk(&root.join(d), &mut files);
-            let (mut n, mut bytes) = (0usize, 0usize);
-            for f in files {
-                if bytes > 600_000 {
-                    break;
-                }
-                let Ok(text) = std::fs::read_to_string(&f) else {
-                    continue;
+
+        #[test]
+        fn counts_match_tiktoken_on_generated_text() {
+            for seed in 1..=300u64 {
+                let len = [1, 7, 64, 300, 1_500, 6_000][(seed % 6) as usize];
+                assert_parity(
+                    &format!("fuzz seed={seed} len={len}"),
+                    &fuzz_text(seed, len),
+                );
+            }
+        }
+
+        /// Real text: this repository's sources, docs and captured command-output
+        /// fixtures (capped per directory so a debug build stays quick).
+        #[test]
+        fn counts_match_tiktoken_on_repository_files() {
+            fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+                let Ok(rd) = std::fs::read_dir(dir) else {
+                    return;
                 };
-                if text.is_empty() || text.len() > 200_000 {
-                    continue;
+                let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+                entries.sort();
+                for p in entries {
+                    if p.is_dir() {
+                        if !matches!(
+                            p.file_name().and_then(|n| n.to_str()),
+                            Some("target" | ".git")
+                        ) {
+                            walk(&p, out);
+                        }
+                    } else {
+                        out.push(p);
+                    }
                 }
-                assert_parity(&f.display().to_string(), &text);
-                n += 1;
-                bytes += text.len();
+            }
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            // Each directory gets its own byte budget, so the Rust sources cannot
+            // use it all up before the captured command output (the text shaped
+            // least like code) is reached.
+            let mut checked = 0usize;
+            for d in [
+                "src",
+                "../src",
+                "../tests/fixtures",
+                "../docs",
+                "../engine/src",
+            ] {
+                let mut files = Vec::new();
+                walk(&root.join(d), &mut files);
+                let (mut n, mut bytes) = (0usize, 0usize);
+                for f in files {
+                    if bytes > 600_000 {
+                        break;
+                    }
+                    let Ok(text) = std::fs::read_to_string(&f) else {
+                        continue;
+                    };
+                    if text.is_empty() || text.len() > 200_000 {
+                        continue;
+                    }
+                    assert_parity(&f.display().to_string(), &text);
+                    n += 1;
+                    bytes += text.len();
+                }
+                assert!(
+                    n > 0,
+                    "no checkable files under {d}: the corpus lost a directory"
+                );
+                checked += n;
             }
             assert!(
-                n > 0,
-                "no checkable files under {d}: the corpus lost a directory"
+                checked > 20,
+                "corpus too small to mean anything: {checked} files"
             );
-            checked += n;
         }
-        assert!(
-            checked > 20,
-            "corpus too small to mean anything: {checked} files"
-        );
-    }
 
-    #[test]
-    fn elide_matches_the_tiktoken_reference() {
-        // Reference: the previous implementation, on tiktoken.
-        fn reference(text: &str, max_tokens: usize) -> (String, usize) {
-            let max_tokens = max_tokens.max(16);
-            let toks = tiktoken().encode_ordinary(text);
-            if toks.len() <= max_tokens {
-                return (text.to_string(), 0);
+        #[test]
+        fn elide_matches_the_tiktoken_reference() {
+            // Reference: the previous implementation, on tiktoken.
+            fn reference(text: &str, max_tokens: usize) -> (String, usize) {
+                let max_tokens = max_tokens.max(16);
+                let toks = tiktoken().encode_ordinary(text);
+                if toks.len() <= max_tokens {
+                    return (text.to_string(), 0);
+                }
+                let keep = (max_tokens / 2).max(1);
+                let head = tiktoken().decode(&toks[..keep]).unwrap_or_default();
+                let tail = tiktoken()
+                    .decode(&toks[toks.len() - keep..])
+                    .unwrap_or_default();
+                let elided = toks.len().saturating_sub(2 * keep);
+                let out = format!("{head}\n…[rtk-proxy elided ~{elided} tokens]…\n{tail}");
+                let saved = toks
+                    .len()
+                    .saturating_sub(tiktoken().encode_ordinary(&out).len());
+                (out, saved)
             }
-            let keep = (max_tokens / 2).max(1);
-            let head = tiktoken().decode(&toks[..keep]).unwrap_or_default();
-            let tail = tiktoken()
-                .decode(&toks[toks.len() - keep..])
-                .unwrap_or_default();
-            let elided = toks.len().saturating_sub(2 * keep);
-            let out = format!("{head}\n…[rtk-proxy elided ~{elided} tokens]…\n{tail}");
-            let saved = toks
-                .len()
-                .saturating_sub(tiktoken().encode_ordinary(&out).len());
-            (out, saved)
-        }
-        for seed in 1..=60u64 {
-            let text = fuzz_text(seed, 4_000);
-            for max in [16, 50, 333, 1_000] {
-                assert_eq!(
-                    elide_to_tokens(&text, max),
-                    reference(&text, max),
-                    "seed={seed} max={max}"
-                );
+            for seed in 1..=60u64 {
+                let text = fuzz_text(seed, 4_000);
+                for max in [16, 50, 333, 1_000] {
+                    assert_eq!(
+                        elide_to_tokens(&text, max),
+                        reference(&text, max),
+                        "seed={seed} max={max}"
+                    );
+                }
             }
         }
     }
@@ -394,7 +475,7 @@ mod tests {
     fn cache_returns_the_uncached_count() {
         let t = big("exact");
         assert!(t.len() >= CACHE_MIN_BYTES);
-        let truth = bpe().count(&t);
+        let truth = encode_len(&t);
         assert_eq!(count(&t), truth, "miss");
         assert_eq!(count(&t), truth, "hit");
     }
@@ -424,8 +505,8 @@ mod tests {
     fn different_text_of_equal_length_is_not_confused() {
         let (a, b) = (big("aaaa"), big("bbbb"));
         assert_eq!(a.len(), b.len());
-        assert_eq!(count(&a), bpe().count(&a));
-        assert_eq!(count(&b), bpe().count(&b));
+        assert_eq!(count(&a), encode_len(&a));
+        assert_eq!(count(&b), encode_len(&b));
     }
 
     #[test]
@@ -433,7 +514,7 @@ mod tests {
         let long = big("gate");
         let wide = "é".repeat(300);
         for t in ["", "x", "hello world", long.as_str(), wide.as_str()] {
-            let n = bpe().count(t);
+            let n = encode_len(t);
             for limit in [0, 1, n.saturating_sub(1), n, n + 1, t.len(), t.len() + 1] {
                 let over = (n > limit).then_some(n);
                 let least = (n >= limit).then_some(n);

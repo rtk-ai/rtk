@@ -23,6 +23,12 @@ readme = "README.md"
 # channel for this crate. It ships as a binary alongside `rtk`.
 publish = false
 
+[features]
+default = []
+# Count tokens with `bpe-openai` instead of `tiktoken-rs`: identical counts, faster on
+# text the proxy has not seen, +28 MB release binary. Off by default.
+fast-tokenizer = ["dep:bpe-openai"]
+
 [lib]
 name = "rtk_proxy"
 path = "src/lib.rs"
@@ -34,8 +40,10 @@ path = "src/main.rs"
 [dependencies]
 rtk-engine = { path = "../engine" }
 once_cell = "1"
-# Prebuilt o200k_base encoder (MIT). Counts match tiktoken-rs; see tokenizer.rs tests.
-bpe-openai = "0.3"
+tiktoken-rs = "0.12.0"
+# Optional prebuilt o200k_base encoder (MIT): ~2.5x faster on unseen text, but embeds a
+# 32 MB dictionary (release binary +28 MB). See the `fast-tokenizer` feature.
+bpe-openai = { version = "0.3", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 base64 = "0.22.1"
@@ -102,8 +110,6 @@ tempfile = "3"
 temp-env = "0.3"
 # Counting/peak heap profiler for benches/ingest_alloc.rs (testing mode only).
 dhat = "0.3"
-# Reference implementation for the count-parity tests in src/tokenizer.rs only.
-tiktoken-rs = "0.12.0"
 # Timing benches (benches/). Stats-only features: no plotters/rayon. Same version
 # as [workspace.dependencies] in the root Cargo.toml, which this workspace cannot inherit.
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
