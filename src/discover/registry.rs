@@ -7333,6 +7333,24 @@ mod tests {
     }
 
     #[test]
+    fn test_rewrite_terraform_directory_flag() {
+        for cmd in [
+            "terraform -chdir=infra plan",
+            "terraform -chdir='my infra' plan -no-color",
+            "terraform -chdir=infra plan | head -40",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(format!("rtk {cmd}")),
+                "{cmd}"
+            );
+        }
+        for cmd in ["terraform -chdir= plan", "terraform -chdir=infra apply"] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+    }
+
+    #[test]
     fn test_rewrite_npm_bare_subcommand() {
         let commands = vec!["exec", "run", "run-script", "x"];
         for command in commands {
