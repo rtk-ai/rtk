@@ -52,7 +52,7 @@ rtk acts as a proxy between an LLM (Claude Code, Gemini CLI, etc.) and system co
 
 ### Fallback mechanism
 
-If rtk does not recognize a subcommand, it runs the raw command (passthrough) and records the event in the tracking database. This makes rtk **always safe** to use -- no command is ever blocked.
+If rtk does not recognize a subcommand, it runs the external program directly (passthrough) and records the event in the tracking database. Note that shell built-ins (such as `cd`) are not external executables and cannot be prefixed with `rtk`.
 
 ---
 
@@ -1572,4 +1572,4 @@ No personal data, no command content and no file path is transmitted. Server ret
 
 ## Coverage
 
-RTK covers the 9 categories above, with automatic passthrough for unrecognized subcommands, so it is always safe to use as a prefix.
+RTK covers the 9 categories above, with automatic passthrough for unrecognized external commands (excluding shell built-ins such as `cd`).
