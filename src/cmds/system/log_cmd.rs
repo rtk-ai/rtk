@@ -170,12 +170,7 @@ fn analyze_logs(content: &str) -> String {
                 .map(|s| s.as_str())
                 .unwrap_or(normalized);
 
-            let truncated = if original.len() > 100 {
-                let t: String = original.chars().take(97).collect();
-                format!("{}...", t)
-            } else {
-                original.to_string()
-            };
+            let truncated = truncate(original, 100);
 
             if **count > 1 {
                 result.push(format!("   [×{}] {}", count, truncated));
@@ -212,12 +207,7 @@ fn analyze_logs(content: &str) -> String {
                 .map(|s| s.as_str())
                 .unwrap_or(normalized);
 
-            let truncated = if original.len() > 100 {
-                let t: String = original.chars().take(97).collect();
-                format!("{}...", t)
-            } else {
-                original.to_string()
-            };
+            let truncated = truncate(original, 100);
 
             if **count > 1 {
                 result.push(format!("   [×{}] {}", count, truncated));
@@ -283,6 +273,20 @@ mod tests {
         let result = run_stdin_str(&format!("{at_limit}\n{over_limit}\n"));
         let expected = format!("      {at_limit}\n      {}...\n", "界".repeat(97));
         assert!(result.ends_with(&expected), "{result}");
+    }
+
+    #[test]
+    fn severity_examples_truncate_by_character_count() {
+        for severity in ["ERROR", "WARN"] {
+            let prefix = format!("{severity} ");
+            let at_limit = format!("{prefix}{}", "界".repeat(100 - prefix.len()));
+            let over_limit = format!("{at_limit}界");
+            let expected = format!("{prefix}{}...", "界".repeat(97 - prefix.len()));
+            for (line, shown) in [(&at_limit, &at_limit), (&over_limit, &expected)] {
+                let result = run_stdin_str(line);
+                assert!(result.lines().any(|row| row.trim() == shown), "{result}");
+            }
+        }
     }
 
     #[test]
