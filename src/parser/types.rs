@@ -8,6 +8,8 @@ pub struct TestResult {
     pub total: usize,
     pub passed: usize,
     pub failed: usize,
+    #[serde(default)]
+    pub flaky: usize,
     pub skipped: usize,
     pub duration_ms: Option<u64>,
     pub failures: Vec<TestFailure>,
