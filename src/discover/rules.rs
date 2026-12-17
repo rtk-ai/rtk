@@ -1146,6 +1146,14 @@ pub const RULES: &[RtkRule] = &[
     },
 ];
 
+/// Wrappers whose runner selects the same script in the working directory
+/// when invoked by its bare name. Only a current-directory prefix can be peeled.
+pub(super) const LOCAL_WRAPPERS: &[&str] = if cfg!(windows) {
+    &["gradlew.bat", "mvnw.cmd"]
+} else {
+    &[]
+};
+
 pub const IGNORED_PREFIXES: &[&str] = &[
     "cd ",
     "cd\t",
