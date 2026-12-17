@@ -244,6 +244,24 @@ pub fn unusable(def: &DependencyDef) -> Option<String> {
 }
 
 pub fn key_envs(def: &DependencyDef, upstreams: &BTreeMap<String, UpstreamDef>) -> Vec<String> {
+    let mut keys = loopback_key_envs(def, upstreams);
+    keys.retain(|key| !agent_secret(&key.to_ascii_uppercase()));
+    keys
+}
+
+pub fn agent_key_envs(
+    def: &DependencyDef,
+    upstreams: &BTreeMap<String, UpstreamDef>,
+) -> Vec<String> {
+    let mut keys = loopback_key_envs(def, upstreams);
+    keys.retain(|key| agent_secret(&key.to_ascii_uppercase()));
+    keys
+}
+
+fn loopback_key_envs(
+    def: &DependencyDef,
+    upstreams: &BTreeMap<String, UpstreamDef>,
+) -> Vec<String> {
     let Some(listen) = def.listen.as_deref().map(loopback) else {
         return Vec::new();
     };
@@ -1066,6 +1084,19 @@ mod tests {
         assert_eq!(key_envs(&dep, &upstreams), ["RTK_LAYA_TOKEN"]);
         dep.listen = Some("127.0.0.1:41734".to_string());
         assert!(key_envs(&dep, &upstreams).is_empty());
+    }
+
+    #[test]
+    fn an_agent_credential_is_never_handed_to_a_local_service() {
+        let (mut dep, upstreams) = recipe(
+            "[pipeline]\nname = \"t\"\n\n[upstream.judge]\nprovider = \"laya\"\nmodel = \"laya\"\nbase_url = \"http://127.0.0.1:41733/v1/systemone\"\napi_key_env = \"ANTHROPIC_API_KEY\"\n\n[upstream.second]\nprovider = \"laya\"\nmodel = \"laya\"\nbase_url = \"http://localhost:41733/v1/systemone\"\napi_key_env = \"RTK_LAYA_TOKEN\"\n\n[upstream.third]\nprovider = \"laya\"\nmodel = \"laya\"\nbase_url = \"http://localhost:41733/v1/systemone\"\napi_key_env = \"GH_TOKEN\"\n",
+        );
+        dep.listen = Some("127.0.0.1:41733".to_string());
+        assert_eq!(key_envs(&dep, &upstreams), ["RTK_LAYA_TOKEN"]);
+        assert_eq!(
+            agent_key_envs(&dep, &upstreams),
+            ["ANTHROPIC_API_KEY", "GH_TOKEN"]
+        );
     }
 
     #[test]

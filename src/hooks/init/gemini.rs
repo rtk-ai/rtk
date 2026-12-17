@@ -256,16 +256,50 @@ fn patch_gemini_settings(
 
 /// Remove Gemini artifacts during uninstall
 pub(super) fn uninstall_gemini(ctx: InitContext) -> Result<Vec<String>> {
+    match resolve_gemini_dir() {
+        Ok(gemini_dir) => uninstall_gemini_in(&gemini_dir, ctx),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+fn uninstall_gemini_in(gemini_dir: &Path, ctx: InitContext) -> Result<Vec<String>> {
     let InitContext {
         verbose, dry_run, ..
     } = ctx;
     let mut removed = Vec::new();
-    let gemini_dir = match resolve_gemini_dir() {
-        Ok(d) => d,
-        Err(_) => return Ok(removed),
-    };
 
-    // Remove hook
+    let settings_path = gemini_dir.join(SETTINGS_JSON);
+    if settings_path.exists() {
+        let content = fs::read_to_string(&settings_path)
+            .with_context(|| format!("Failed to read {}", settings_path.display()))?;
+        if let Ok(mut settings) = from_json_str::<serde_json::Value>(&content) {
+            let bt_pointer = format!("/hooks/{}", BEFORE_TOOL_KEY);
+            if let Some(arr) = settings
+                .pointer_mut(&bt_pointer)
+                .and_then(|v| v.as_array_mut())
+            {
+                let before = arr.len();
+                arr.retain(|h| {
+                    !h.pointer("/hooks/0/command")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|c| c.contains("rtk"))
+                });
+                if arr.len() < before {
+                    if dry_run {
+                        println!(
+                            "[dry-run] would remove RTK hook from Gemini settings.json: {}",
+                            settings_path.display()
+                        );
+                    } else {
+                        let new_content = serde_json::to_string_pretty(&settings)?;
+                        write_settings(&settings_path, &new_content)?;
+                    }
+                    removed.push("Gemini settings.json: removed RTK hook entry".to_string());
+                }
+            }
+        }
+    }
+
     let hook_path = gemini_dir.join(HOOKS_SUBDIR).join(GEMINI_HOOK_FILE);
     if hook_path.exists() {
         if dry_run {
@@ -294,43 +328,18 @@ pub(super) fn uninstall_gemini(ctx: InitContext) -> Result<Vec<String>> {
         removed.push(format!("GEMINI.md: {}", gemini_md.display()));
     }
 
-    // Remove hook from settings.json
-    let settings_path = gemini_dir.join(SETTINGS_JSON);
-    if settings_path.exists() {
-        let content = fs::read_to_string(&settings_path)?;
-        if let Ok(mut settings) = from_json_str::<serde_json::Value>(&content) {
-            let bt_pointer = format!("/hooks/{}", BEFORE_TOOL_KEY);
-            if let Some(arr) = settings
-                .pointer_mut(&bt_pointer)
-                .and_then(|v| v.as_array_mut())
-            {
-                let before = arr.len();
-                arr.retain(|h| {
-                    !h.pointer("/hooks/0/command")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|c| c.contains("rtk"))
-                });
-                if arr.len() < before {
-                    if dry_run {
-                        println!(
-                            "[dry-run] would remove RTK hook from Gemini settings.json: {}",
-                            settings_path.display()
-                        );
-                    } else {
-                        let new_content = serde_json::to_string_pretty(&settings)?;
-                        fs::write(&settings_path, new_content)?;
-                    }
-                    removed.push("Gemini settings.json: removed RTK hook entry".to_string());
-                }
-            }
-        }
-    }
-
     if verbose > 0 && !removed.is_empty() {
         eprintln!("Gemini artifacts removed");
     }
 
     Ok(removed)
+}
+
+fn write_settings(path: &Path, content: &str) -> Result<()> {
+    match fs::write(path, content) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => atomic_write(path, content),
+        result => result.with_context(|| format!("Failed to write {}", path.display())),
+    }
 }
 
 /// Returns true if Gemini CLI RTK hook is configured in settings.json.
@@ -393,6 +402,74 @@ mod tests {
             0o640,
             "patch must keep settings.json's mode"
         );
+    }
+
+    #[cfg(unix)]
+    fn seed_installed(gemini_dir: &Path, settings_mode: u32) -> Option<(PathBuf, PathBuf)> {
+        fs::create_dir_all(gemini_dir.join(HOOKS_SUBDIR)).expect("create hooks dir");
+        let hook = gemini_dir.join(HOOKS_SUBDIR).join(GEMINI_HOOK_FILE);
+        fs::write(&hook, "#!/bin/sh\n").expect("seed hook script");
+        let settings_path = gemini_dir.join(SETTINGS_JSON);
+        let settings = serde_json::json!({
+            "theme": "GitHub",
+            "hooks": { BEFORE_TOOL_KEY: [
+                { "matcher": "run_shell_command", "hooks": [{ "type": "command", "command": hook.display().to_string() }] },
+                { "matcher": "other", "hooks": [{ "type": "command", "command": "/usr/local/bin/mine" }] }
+            ]}
+        });
+        let body = serde_json::to_string_pretty(&settings).expect("serialize settings");
+        seed_with_mode(&settings_path, body.as_bytes(), settings_mode)
+            .then_some((hook, settings_path))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_uninstall_gemini_edits_a_read_only_settings_file() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let gemini_dir = tmp.path().join(".gemini");
+        let Some((hook, settings_path)) = seed_installed(&gemini_dir, 0o444) else {
+            return;
+        };
+
+        uninstall_gemini_in(&gemini_dir, InitContext::default()).expect("uninstall");
+
+        let content = fs::read_to_string(&settings_path).expect("read settings.json");
+        assert!(!content.contains(GEMINI_HOOK_FILE), "{content}");
+        assert!(content.contains("/usr/local/bin/mine"), "{content}");
+        assert!(content.contains("GitHub"), "{content}");
+        assert_eq!(mode_of(&settings_path), 0o444);
+        assert!(!hook.exists(), "the hook script is removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_uninstall_gemini_keeps_the_hook_script_when_settings_cannot_be_written() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("create temp dir");
+        let gemini_dir = tmp.path().join(".gemini");
+        let Some((hook, settings_path)) = seed_installed(&gemini_dir, 0o444) else {
+            return;
+        };
+        fs::set_permissions(&gemini_dir, fs::Permissions::from_mode(0o555)).expect("lock dir");
+        let writable = fs::OpenOptions::new()
+            .write(true)
+            .open(&settings_path)
+            .is_ok();
+
+        let result = uninstall_gemini_in(&gemini_dir, InitContext::default());
+        fs::set_permissions(&gemini_dir, fs::Permissions::from_mode(0o755)).expect("unlock dir");
+        if writable {
+            return;
+        }
+
+        assert!(result.is_err(), "the write failure is reported");
+        assert!(
+            hook.exists(),
+            "the hook script stays while settings.json still runs it"
+        );
+        let content = fs::read_to_string(&settings_path).expect("read settings.json");
+        assert!(content.contains(GEMINI_HOOK_FILE), "{content}");
     }
 
     #[cfg(unix)]
