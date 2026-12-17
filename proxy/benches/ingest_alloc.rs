@@ -36,9 +36,9 @@ fn profile(f: &IngestFilterTransform, body: serde_json::Value) -> Heap {
 /// (cold, warm) for one workload.
 fn workload(tag: &str, turns: usize, big_every: usize) -> (Heap, Heap) {
     let f = filter();
-    let mut h = history(tag, turns, big_every);
+    let mut h = history("Read", tag, turns, big_every);
     let cold = profile(&f, body(&h));
-    h.extend(exchange(tag, turns, 30)); // next turn: same history + one more exchange
+    h.extend(exchange("Read", tag, turns, 30)); // next turn: same history + one more exchange
     let warm = profile(&f, body(&h));
     (cold, warm)
 }

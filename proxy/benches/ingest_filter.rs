@@ -27,7 +27,7 @@ fn ingest_filter(c: &mut Criterion) {
             b.iter_batched_ref(
                 || {
                     let tag = format!("{name}-cold-{}", unique());
-                    request(body(&history(&tag, 60, big_every)))
+                    request(body(&history("Read", &tag, 60, big_every)))
                 },
                 |req| rt.block_on(f.on_request(black_box(req))),
                 BatchSize::LargeInput,
@@ -35,14 +35,14 @@ fn ingest_filter(c: &mut Criterion) {
         });
 
         let tag = format!("{name}-warm");
-        let base = history(&tag, 60, big_every);
+        let base = history("Read", &tag, 60, big_every);
         rt.block_on(f.on_request(&mut request(body(&base))))
             .expect("prime");
         g.bench_function(format!("{name}/warm"), |b| {
             b.iter_batched_ref(
                 || {
                     let mut h = base.clone();
-                    h.extend(exchange(&tag, 1000 + unique(), 30));
+                    h.extend(exchange("Read", &tag, 1000 + unique(), 30));
                     request(body(&h))
                 },
                 |req| rt.block_on(f.on_request(black_box(req))),

@@ -11,25 +11,30 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use rtk_proxy::AppState;
 use rtk_proxy::forward::apply;
 use rtk_proxy::model::Provider;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-
-static UNIQUE: AtomicUsize = AtomicUsize::new(0);
 
 fn request_path(c: &mut Criterion) {
     let rt = runtime();
     let st = rt.block_on(async { AppState::new(default_config()) });
     let headers = HeaderMap::new();
+    // Prove the workload exercises CCR before timing it: `apply` returns the body
+    // unchanged on any failure, which would time a pass-through.
+    {
+        let probe = wire(&history("Bash", &format!("probe-{}", unique()), 60, 4));
+        let len = probe.len();
+        let applied = rt.block_on(apply(
+            &st,
+            Provider::Anthropic,
+            "/v1/messages",
+            &headers,
+            probe,
+        ));
+        assert_ccr_compressed(&applied, len, "request_path workload");
+    }
     let mut g = c.benchmark_group("forward_apply");
 
     g.bench_function("cold", |b| {
         b.iter_batched(
-            || {
-                wire(&history(
-                    &format!("c{}", UNIQUE.fetch_add(1, Relaxed)),
-                    60,
-                    4,
-                ))
-            },
+            || wire(&history("Bash", &format!("cold-{}", unique()), 60, 4)),
             |bytes| {
                 rt.block_on(apply(
                     &st,
@@ -43,7 +48,7 @@ fn request_path(c: &mut Criterion) {
         )
     });
 
-    let base = history("w", 60, 4);
+    let base = history("Bash", "w", 60, 4);
     rt.block_on(apply(
         &st,
         Provider::Anthropic,
@@ -55,7 +60,7 @@ fn request_path(c: &mut Criterion) {
         b.iter_batched(
             || {
                 let mut h = base.clone();
-                h.extend(exchange("w", 1000 + UNIQUE.fetch_add(1, Relaxed), 30));
+                h.extend(exchange("Bash", "w", 1000 + unique(), 30));
                 wire(&h)
             },
             |bytes| {

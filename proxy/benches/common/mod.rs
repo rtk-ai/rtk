@@ -25,27 +25,50 @@ pub fn code(seed: &str, n: usize) -> String {
         .join("\n")
 }
 
-/// One user/assistant exchange: a `Read` call and its `tool_result`.
-pub fn exchange(tag: &str, turn: usize, lines: usize) -> [serde_json::Value; 2] {
+/// One user/assistant exchange: a `tool` call and its `tool_result`.
+///
+/// The tool name is not cosmetic. CCR sets its own floor per tool, and for
+/// `Read` output the floor is `usize::MAX` (file reads are never compressed), so
+/// a `Read` workload sends the request path past CCR's compress, store and render
+/// work entirely. The ingest-filter benches do not care which tool it was; the
+/// request-path ones must use a tool CCR compresses, e.g. `Bash`.
+pub fn exchange(tool: &str, tag: &str, turn: usize, lines: usize) -> [serde_json::Value; 2] {
     let id = format!("toolu_{tag}_{turn}");
+    let input = match tool {
+        "Bash" => serde_json::json!({ "command": format!("cat /src/{tag}/{turn}.rs") }),
+        _ => serde_json::json!({ "file_path": format!("/src/{tag}/{turn}.rs") }),
+    };
     [
         serde_json::json!({ "role": "assistant", "content": [
-            { "type": "tool_use", "id": id, "name": "Read",
-              "input": { "file_path": format!("/src/{tag}/{turn}.rs") } } ] }),
+            { "type": "tool_use", "id": id, "name": tool, "input": input } ] }),
         serde_json::json!({ "role": "user", "content": [
             { "type": "tool_result", "tool_use_id": id,
               "content": code(&format!("{tag}-{turn}"), lines) } ] }),
     ]
 }
 
-/// `turns` exchanges; every `big_every`-th one is oversize (0 = none).
-pub fn history(tag: &str, turns: usize, big_every: usize) -> Vec<serde_json::Value> {
+/// `turns` exchanges of `tool`; every `big_every`-th one is oversize (0 = none).
+pub fn history(tool: &str, tag: &str, turns: usize, big_every: usize) -> Vec<serde_json::Value> {
     (0..turns)
         .flat_map(|t| {
             let big = big_every != 0 && t % big_every == 0;
-            exchange(tag, t, if big { 400 } else { 30 })
+            exchange(tool, tag, t, if big { 400 } else { 30 })
         })
         .collect()
+}
+
+/// Fail loudly if CCR did not compress this request. `apply` returns the
+/// original body untouched on any failure, so without this a workload that
+/// bypasses CCR measures a pass-through and looks like a fast pipeline.
+pub fn assert_ccr_compressed(a: &rtk_proxy::forward::Applied, input_len: usize, what: &str) {
+    assert!(a.ccr_active, "{what}: CCR did not run");
+    assert!(a.tokens_saved > 0, "{what}: CCR saved no tokens");
+    assert!(
+        a.body.len() < input_len,
+        "{what}: body did not shrink ({} -> {} bytes)",
+        input_len,
+        a.body.len()
+    );
 }
 
 pub fn body(messages: &[serde_json::Value]) -> serde_json::Value {
