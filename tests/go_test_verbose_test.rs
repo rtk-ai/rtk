@@ -1,8 +1,10 @@
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::process::{Command, Output};
+use std::process::Output;
 
 const STDOUT: &str = "=== RUN   TestPass\n    pass_test.go:4: PASS_MARKER\n--- PASS: TestPass (0.00s)\nPASS\nok\texample.com/probe\t0.001s\n";
 const STDERR: &str = "test stderr marker\n";
@@ -13,7 +15,7 @@ struct GoShim {
 
 impl GoShim {
     fn new() -> Self {
-        let dir = tempfile::tempdir().expect("temporary directory");
+        let dir = common::tempdir();
         let shim = dir.path().join("go");
         fs::write(
             &shim,
@@ -42,13 +44,11 @@ exit "${RTK_TEST_EXIT:-0}"
         paths.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
         ));
-        Command::new(env!("CARGO_BIN_EXE_rtk"))
+        common::rtk_command()
             .args(["go", "test"])
             .args(args)
             .current_dir(self.dir.path())
             .env("PATH", std::env::join_paths(paths).expect("shim PATH"))
-            .env("RTK_DB_PATH", self.dir.path().join("tracking.db"))
-            .env("RTK_RECALL", "0")
             .env("RTK_TEST_ARGV", self.dir.path().join("argv"))
             .env("RTK_TEST_EXIT", exit_code.to_string())
             .output()
