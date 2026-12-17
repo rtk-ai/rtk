@@ -83,6 +83,8 @@ tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tempfile = "3"
 temp-env = "0.3"
+# Counting/peak heap profiler for tests/ingest_alloc.rs (testing mode only).
+dhat = "0.3"
 
 # `proxy/` is its own workspace root, so the root crate's `[profile.release]`, same as root
 # does not reach it: without this the daemon shipped with 16 codegen units, no

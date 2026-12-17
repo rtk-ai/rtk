@@ -7,18 +7,102 @@
 //! in the stats still come from the provider's `usage` field.
 
 use once_cell::sync::Lazy;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tiktoken_rs::CoreBPE;
 
 /// The BPE is built once (embedded vocab, no network). `None` if it failed to
 /// load, in which case callers fall back to a bytes/4 estimate.
 static BPE: Lazy<Option<CoreBPE>> = Lazy::new(|| tiktoken_rs::o200k_base().ok());
 
-/// Count the tokens in `text` (≈ bytes/4 fallback if the tokenizer is absent).
-pub fn count(text: &str) -> usize {
+/// Texts shorter than this are tokenized directly: hashing them for a cache
+/// lookup would cost about as much as tokenizing them.
+const CACHE_MIN_BYTES: usize = 256;
+
+/// Upper bound on cached entries (~40 bytes each, so a few MiB at most). When
+/// full the cache is cleared rather than evicted entry-by-entry: the working
+/// set is "the blocks of the conversation(s) currently in flight", which
+/// refills within one request.
+const CACHE_MAX_ENTRIES: usize = 65_536;
+
+/// `(byte length, 64-bit content hash)` -> token count.
+///
+/// Claude Code resends the whole history on every turn, so the same large
+/// `tool_result` blocks are counted again on each request by the ingest filter
+/// and CCR. BPE runs at ~20 MB/s while hashing runs at GB/s, so remembering
+/// the answer turns every repeat count into a hash. A count is a pure
+/// function of the text, so a hit can never change a decision.
+static COUNT_CACHE: Lazy<Mutex<HashMap<(usize, u64), usize>>> = Lazy::new(Mutex::default);
+
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// `(cache hits, tokenizer runs)` since process start. For tests and metrics.
+pub fn cache_stats() -> (u64, u64) {
+    (HITS.load(Relaxed), MISSES.load(Relaxed))
+}
+
+fn content_key(text: &str) -> (usize, u64) {
+    let mut h = DefaultHasher::new(); // SipHash with fixed keys: deterministic
+    text.hash(&mut h);
+    (text.len(), h.finish())
+}
+
+fn encode_len(text: &str) -> usize {
     match BPE.as_ref() {
         Some(b) => b.encode_ordinary(text).len(),
         None => text.len().div_ceil(4),
     }
+}
+
+/// Count the tokens in `text` (≈ bytes/4 fallback if the tokenizer is absent).
+///
+/// Repeat counts of the same text are served from a bounded content-hash
+/// cache. Callers that only need to know whether a text reaches a floor should
+/// use [`at_least`] / [`exceeds`], which skip the tokenizer for any text whose
+/// byte length already decides the answer.
+pub fn count(text: &str) -> usize {
+    if text.len() < CACHE_MIN_BYTES {
+        return encode_len(text);
+    }
+    let key = content_key(text);
+    let cached = COUNT_CACHE.lock().ok().and_then(|c| c.get(&key).copied());
+    if let Some(n) = cached {
+        HITS.fetch_add(1, Relaxed);
+        return n;
+    }
+    MISSES.fetch_add(1, Relaxed);
+    let n = encode_len(text); // tokenize WITHOUT holding the lock
+    if let Ok(mut c) = COUNT_CACHE.lock() {
+        if c.len() >= CACHE_MAX_ENTRIES {
+            c.clear();
+        }
+        c.insert(key, n);
+    }
+    n
+}
+
+/// `Some(count(text))` when it is at least `floor`, else `None`, without
+/// tokenizing when the length decides it.
+///
+/// A token is at least one byte, so `text.len() < floor` means fewer than
+/// `floor` tokens. That is the common case for the small blocks that dominate
+/// a history, and it costs nothing. Returning the count lets the caller reuse
+/// it instead of counting the same text a second time.
+pub fn count_at_least(text: &str, floor: usize) -> Option<usize> {
+    if text.len() < floor {
+        return None;
+    }
+    Some(count(text)).filter(|&n| n >= floor)
+}
+
+/// `Some(count(text))` when it is strictly more than `limit`, else `None`.
+/// Same length shortcut as [`count_at_least`].
+pub fn count_over(text: &str, limit: usize) -> Option<usize> {
+    count_at_least(text, limit.saturating_add(1))
 }
 
 /// Head+tail elide `text` so it fits in about `max_tokens`, splitting on token
@@ -70,6 +154,66 @@ mod tests {
         // "hello world" is ~2 tokens, far fewer than its 11 bytes.
         let n = count("hello world");
         assert!((1..6).contains(&n), "unexpected token count {n}");
+    }
+
+    fn big(seed: &str) -> String {
+        (0..80)
+            .map(|i| format!("fn {seed}_{i}() {{ work({i}); }}\n"))
+            .collect()
+    }
+
+    #[test]
+    fn cache_returns_the_uncached_count() {
+        let t = big("exact");
+        assert!(t.len() >= CACHE_MIN_BYTES);
+        let truth = encode_len(&t);
+        assert_eq!(count(&t), truth, "miss");
+        assert_eq!(count(&t), truth, "hit");
+    }
+
+    #[test]
+    fn repeat_counts_are_cache_hits() {
+        let t = big("repeat");
+        count(&t);
+        let (h0, _) = cache_stats();
+        for _ in 0..5 {
+            count(&t);
+        }
+        // Other tests share the process counters, so only a lower bound holds.
+        assert!(cache_stats().0 - h0 >= 5);
+    }
+
+    #[test]
+    fn different_text_of_equal_length_is_not_confused() {
+        let (a, b) = (big("aaaa"), big("bbbb"));
+        assert_eq!(a.len(), b.len());
+        assert_eq!(count(&a), encode_len(&a));
+        assert_eq!(count(&b), encode_len(&b));
+    }
+
+    #[test]
+    fn length_gates_agree_with_a_real_count() {
+        let long = big("gate");
+        let wide = "é".repeat(300);
+        for t in ["", "x", "hello world", long.as_str(), wide.as_str()] {
+            let n = encode_len(t);
+            for limit in [0, 1, n.saturating_sub(1), n, n + 1, t.len(), t.len() + 1] {
+                let over = (n > limit).then_some(n);
+                let least = (n >= limit).then_some(n);
+                assert_eq!(
+                    count_over(t, limit),
+                    over,
+                    "over {limit}, {} bytes",
+                    t.len()
+                );
+                assert_eq!(
+                    count_at_least(t, limit),
+                    least,
+                    "at_least {limit}, {} bytes",
+                    t.len()
+                );
+            }
+        }
     }
 
     #[test]
