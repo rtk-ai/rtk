@@ -68,9 +68,10 @@ rows of both sets recorded in the current directory or any directory below it.
   `emitted_bytes` counts bytes the stdout writer accepted, and `output_tokens`
   estimates tokens from those bytes. A failed lookup records no emission.
   A write failure records only bytes accepted before the error, if any.
-- Hash references don't identify a specific capture. Their
-  `source_invocation_id` and `source_capture_id` are null.
-  `unattributed_recall_events` counts the events with no `source_invocation_id`.
+- A `c_...` reference records the exact `source_capture_id` and the
+  `source_invocation_id` of the process that saved it, when available. The recall
+  process has its own `invoking_id`. Both source fields are null for legacy hash
+  reads. `unattributed_recall_events` counts events with no `source_invocation_id`.
 
 `initial_input_tokens`, `initial_output_tokens` and `commands_without_invocation_id`
 (command rows with a null `invocation_id`) use the same headline cap as
