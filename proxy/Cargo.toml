@@ -85,6 +85,14 @@ harness = false
 name = "ingest_alloc"
 harness = false
 
+[[bench]]
+name = "request_path"
+harness = false
+
+[[bench]]
+name = "request_path_alloc"
+harness = false
+
 [dev-dependencies]
 wiremock = "0.6"
 tower = { version = "0.5", features = ["util"] }

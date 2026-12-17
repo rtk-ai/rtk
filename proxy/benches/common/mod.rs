@@ -108,3 +108,30 @@ pub fn runtime() -> tokio::runtime::Runtime {
         .build()
         .expect("runtime")
 }
+
+/// The daemon's default posture: CCR armed, cache-align and normalize on,
+/// ingest filter off, usage and cache stores in memory.
+pub fn default_config() -> rtk_proxy::config::Config {
+    rtk_proxy::config::Config {
+        bind: "127.0.0.1:0".into(),
+        anthropic_upstream: "https://api.anthropic.com".into(),
+        openai_upstream: "https://api.openai.com".into(),
+        ccr: true,
+        cache_align: true,
+        normalize: true,
+        engine_methods: false,
+        compression: "off".into(),
+        pixel_compress: Default::default(),
+        relay_borrowing: true,
+        db: ":memory:".into(),
+        icm_db: ":memory:".into(),
+        icm_ttl_secs: 0,
+        upstream_timeout_secs: 0,
+        upstream_retries: 0,
+    }
+}
+
+/// Serialized request bytes, as they arrive off the wire.
+pub fn wire(messages: &[serde_json::Value]) -> axum::body::Bytes {
+    axum::body::Bytes::from(serde_json::to_vec(&body(messages)).expect("serialize"))
+}
