@@ -147,6 +147,14 @@ listing into `head`, `tail`, or `cat`.
 | `terraform plan` | Planned changes summary, resource diffs condensed |
 | `nix search` | One line per package; first 20 shown, the rest counted (a lower bound when nix fails or the output nears 10 MiB) with a recall hint; stderr forwarded (whole on failure or when short); a search with `--json`, `-v`/`--verbose`, `--debug`, `--debugger`, `--log-format` or `--trace-function-calls`, and other `nix` commands, pass through |
 
+## Linux video devices
+
+| Command | What changes |
+|---------|--------------|
+| `v4l2-ctl --list-formats-ext` | Shortens discrete size and interval labels while keeping format, resolution, interval, and frame rate values. Works with a device selector such as `-d /dev/video1`. |
+
+The hook rewrites direct invocations. Commands wrapped by `timeout`, commands in pipelines, and queries followed by `&` use native output.
+
 ## Global flags
 
 These flags apply to all RTK commands and must come before the subcommand:

@@ -1,0 +1,13 @@
+[filters.v4l2-ctl-list-formats-ext]
+description = "Shorten discrete size and interval records in v4l2-ctl --list-formats-ext"
+# Keep the query and device selector in sync with discover/rules.rs.
+match_command = '^v4l2-ctl[ \t]+(?:(?:-d[ \t]*|--device(?:[ \t]+|=))\S+[ \t]+--list-formats-ext|--list-formats-ext(?:[ \t]+(?:-d[ \t]*|--device(?:[ \t]+|=))\S+)?)$'
+replace = [
+  { pattern = '^(\t\tSize: )Discrete ([0-9]+x[0-9]+)$', replacement = '${1}$2' },
+  { pattern = '^(\t\t\tInterval: )Discrete ([0-9]+\.[0-9]+s \([0-9]+\.[0-9]+ fps\))$', replacement = '${1}$2' },
+]
+
+[[tests.v4l2-ctl-list-formats-ext]]
+name = "retain interval bounds and unfamiliar lines"
+input = "ioctl: VIDIOC_ENUM_FMT\n\tType: Video Capture\n\n\t[0]: 'YUYV' (YUYV 4:2:2)\n\t\tSize: Stepwise 320x240 - 1920x1080 with step 2/2\n\t\t\tInterval: Continuous 0.033s - 0.200s (5.000-30.000 fps)\n\t\t\tInterval: Stepwise 0.033s - 0.200s with step 0.001s (5.000-30.000 fps)\n\t\tSize: Discrete 640x480 (driver extension)"
+expected = "ioctl: VIDIOC_ENUM_FMT\n\tType: Video Capture\n\n\t[0]: 'YUYV' (YUYV 4:2:2)\n\t\tSize: Stepwise 320x240 - 1920x1080 with step 2/2\n\t\t\tInterval: Continuous 0.033s - 0.200s (5.000-30.000 fps)\n\t\t\tInterval: Stepwise 0.033s - 0.200s with step 0.001s (5.000-30.000 fps)\n\t\tSize: Discrete 640x480 (driver extension)"
