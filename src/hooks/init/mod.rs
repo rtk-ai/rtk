@@ -2140,20 +2140,19 @@ pub fn uninstall_with_patch_mode(
     }
 
     let claude_dir = resolve_claude_dir()?;
-    let mut removed = Vec::new();
 
-    // Also uninstall Gemini artifacts if --gemini or always (clean everything)
+    // A global uninstall cleans up every agent RTK configured, Gemini
+    // included. --gemini narrows the command to Gemini alone.
+    let gemini_removed = uninstall_gemini(ctx)?;
     if gemini {
-        let gemini_removed = uninstall_gemini(ctx)?;
-        removed.extend(gemini_removed);
-        if !removed.is_empty() {
+        if !gemini_removed.is_empty() {
             let header = if dry_run {
                 "[dry-run] would uninstall RTK (Gemini):"
             } else {
                 "RTK uninstalled (Gemini):"
             };
             println!("{}", header);
-            for item in &removed {
+            for item in &gemini_removed {
                 println!("  - {}", item);
             }
             if !dry_run {
@@ -2167,6 +2166,8 @@ pub fn uninstall_with_patch_mode(
         }
         return Ok(0);
     }
+
+    let mut removed = gemini_removed;
 
     // 1. Remove legacy hook file (if exists from old installation)
     let hook_path = claude_dir.join(HOOKS_SUBDIR).join(REWRITE_HOOK_FILE);
@@ -4907,6 +4908,44 @@ level = "high"
         assert!(cleaned.contains("## Other Notes"));
         assert!(cleaned.contains("Keep this."));
         assert!(!cleaned.contains(RTK_BLOCK_START));
+    }
+
+    #[test]
+    fn test_global_uninstall_removes_gemini_artifacts_without_gemini_flag() {
+        let tmp = test_isolation::tempdir();
+        test_isolation::with_root(tmp.path(), || {
+            super::gemini::run_gemini(true, false, PatchMode::Auto, InitContext::default())
+                .expect("install Gemini support");
+
+            let gemini_dir = tmp.path().join(".gemini");
+            let hook = gemini_dir
+                .join("hooks")
+                .join(crate::hooks::constants::GEMINI_HOOK_FILE);
+            assert!(hook.exists(), "Gemini hook must be installed first");
+            assert!(gemini_dir.join("GEMINI.md").exists());
+
+            uninstall(
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                InitContext::default(),
+            )
+            .expect("uninstall RTK");
+
+            assert!(!hook.exists(), "Gemini hook must be removed");
+            assert!(
+                !gemini_dir.join("GEMINI.md").exists(),
+                "GEMINI.md must be removed"
+            );
+            let settings = fs::read_to_string(gemini_dir.join("settings.json")).unwrap_or_default();
+            assert!(
+                !settings.contains("rtk"),
+                "Gemini settings must no longer reference RTK: {settings}"
+            );
+        });
     }
 
     #[test]
