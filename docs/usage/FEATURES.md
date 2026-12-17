@@ -1259,10 +1259,10 @@ Claude Code "git status"
 settings.json -> PreToolUse hook
     |
     v
-rtk-rewrite.sh (bash)
+rtk hook claude (native binary command, no shell or jq)
     |
     v
-rtk rewrite "git status"  ->  "rtk git status"
+rewrite registry: "git status"  ->  "rtk git status"
     |
     v
 Claude Code runs "rtk git status"
@@ -1273,7 +1273,7 @@ Filtered output returned to Claude
 
 **Key points:**
 - Claude never sees the rewrite -- it simply receives optimized output
-- The hook is a lightweight delegator that calls `rtk rewrite`
+- The hook runs the same rewrite registry as `rtk rewrite`, in-process
 - Commands already prefixed with `rtk` pass through unchanged
 - Heredocs (`<<`) are not modified
 - Unrecognized commands pass through unchanged
@@ -1281,20 +1281,26 @@ Filtered output returned to Claude
 ### Installation
 
 ```bash
-rtk init -g                     # Recommended install (hook + RTK.md)
-rtk init -g --auto-patch        # Non-interactive (CI/CD)
+rtk init -g                     # Recommended install: a terminal shows a menu of agents and pipelines
+rtk init -g --agent claude      # Claude Code directly, no agent menu
+rtk init -g --auto-patch        # Non-interactive (CI/CD); with no --agent it sets up Claude Code
+rtk init -g --pipeline <name>   # Also install a reviewed pipeline (names at rtk-ai.app/pipelines) for every project
+rtk init                        # This project: hook in .claude/settings.local.json, pipeline menu for this project
+rtk init --pipeline <name>      # A reviewed pipeline for this project only, on top of your global one
 rtk init -g --hook-only         # Hook only, without RTK.md
 rtk init --show                 # Check the installation
 rtk init -g --uninstall         # Uninstall
+rtk init --uninstall            # Uninstall from this project
 ```
 
 ### Installed files
 
 | File | Description |
 |------|-------------|
-| `~/.claude/hooks/rtk-rewrite.sh` | Hook script (delegates to `rtk rewrite`) |
+| `~/.claude/settings.json` | `rtk hook claude` on PreToolUse; on PostToolUse too when the active pipeline compresses tool output; on SessionStart when you let init restart the RTK daemon with each session (backup in `settings.json.bak`) |
 | `~/.claude/RTK.md` | Minimal instructions for the LLM |
-| `~/.claude/settings.json` | PreToolUse hook registration |
+| `~/.claude/CLAUDE.md` | `@RTK.md` reference |
+| `.claude/settings.local.json` (project `rtk init`) | The same hook, for this project only, in Claude Code's personal settings file; its backup goes to `backups/` in RTK's data folder rather than into the project, so nothing new shows up in `git status` |
 
 ### `rtk rewrite` -- Command rewriting
 
@@ -1458,6 +1464,7 @@ retention_days = 30         # Entry retention
 [telemetry]
 enabled = false             # Anonymous telemetry (1 ping/day, requires consent)
 # consent_given = true      # Set automatically by `rtk init` or `rtk telemetry enable`
+# consent_version = 2       # Which consent question was answered; an older one is asked again by `rtk init`
 # consent_date = "..."      # Consent date (RFC 3339)
 
 [hooks]
@@ -1524,9 +1531,9 @@ field for manual editing is `[retriever] mode`.
 
 ## Telemetry
 
-RTK can send one anonymous ping per day (23-hour interval) for usage statistics. Telemetry is opt-in and **disabled by default**; it requires explicit consent (GDPR Art. 6, 7). `rtk init` asks for consent with a `[y/N]` prompt.
+RTK can send one anonymous ping per day (23-hour interval) for usage statistics. It requires explicit consent (GDPR Art. 6, 7): `rtk init` asks for consent; nothing is sent unless you answer Yes, and `rtk telemetry disable` stops it anytime.
 
-**Data sent:** device hash (SHA-256 of a random salt), version, OS, architecture, command count over 24h, top commands, bash output reduction percentage, recall counters per filter family (elisions/retrievals -- names taken from a closed allowlist, never a hash, path, argument or content).
+**Data sent:** device hash (SHA-256 of a random salt), version, OS, architecture, and aggregate counts: commands and estimated tokens saved, per-tool usage, recall counters per filter family, hook decisions, engine and pipeline savings, and LLM proxy usage per provider and model family. Every name comes from a closed list built into RTK, never a hash, path, argument or content. The full list of fields is in [docs/TELEMETRY.md](../TELEMETRY.md).
 
 **Data controller:** `RTK AI Labs`, contact@rtk-ai.app
 
