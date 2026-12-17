@@ -185,12 +185,13 @@ struct Truncated {
 /// truncating. `None` copies nothing — on a resent history that is almost
 /// every block, so this is the path that has to be free.
 fn truncate(text: &str, th: Thresholds) -> Option<Truncated> {
-    // Length gate first (a token is at least one byte), then the idempotency
-    // guard: never re-truncate our own output.
-    let before = crate::tokenizer::count_over(text, th.max_tokens)?;
-    if text.contains(TRUNC_MARKER_TAG) {
+    // Cheapest checks first: the length gate (a token is at least one byte),
+    // then the idempotency guard (never re-truncate our own output). Only
+    // after both is the text worth hashing and, on a first sight, tokenizing.
+    if text.len() <= th.max_tokens || text.contains(TRUNC_MARKER_TAG) {
         return None;
     }
+    let before = crate::tokenizer::count_over(text, th.max_tokens)?;
     // Locate the cut points by byte offset instead of collecting every line
     // into a Vec. `head_end` is just past the `head`-th newline; `tail_start`
     // is just past the `tail`-th newline counted from the end.
@@ -230,7 +231,8 @@ fn truncate(text: &str, th: Thresholds) -> Option<Truncated> {
 /// Which mode the filter runs in for a single request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// Level-based: size truncation + exact dedup of `tool_result` blocks.
+    /// Level-based: size truncation of `tool_result` / `tool_use` blocks. A
+    /// level mode never dedups (see `Filter::process`).
     LevelFilter(Thresholds),
     /// Dedup-only: NEVER truncate; remove exact byte-identical repeats of an
     /// earlier large block (tool_result, tool_use input value, OR plain text).
@@ -254,13 +256,6 @@ struct Filter {
 }
 
 impl Filter {
-    fn hash(s: &str) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        s.hash(&mut h);
-        h.finish()
-    }
-
     /// Size filter shared by every level-mode block kind. `None` leaves the
     /// block untouched; otherwise the shortened text, with the saving booked.
     fn shrink(&mut self, text: &str, th: Thresholds) -> Option<String> {
@@ -292,7 +287,7 @@ impl Filter {
     /// could point at two different originals).
     fn dedup_decision(&mut self, text: &str, origin: Option<&str>) -> Option<String> {
         let marker = dedup_marker(text, origin);
-        let content_hash = Self::hash(text);
+        let content_hash = crate::tokenizer::content_hash(text);
         match self.seen.get(&marker) {
             Some(&first_hash) if first_hash == content_hash => {
                 // Exact repeat of the earlier block with this identifier → dedup.
@@ -599,10 +594,20 @@ pub struct IngestFilterTransform {
 
 impl IngestFilterTransform {
     pub fn new(level: SharedCompression, dedup_only: SharedFlag) -> Self {
+        Self::with_guard(level, dedup_only, ContextGuard::from_env())
+    }
+
+    /// [`Self::new`] with an explicit context guard instead of the one the
+    /// environment describes, for callers that must not depend on it (benches).
+    pub fn with_guard(
+        level: SharedCompression,
+        dedup_only: SharedFlag,
+        guard: ContextGuard,
+    ) -> Self {
         Self {
             level,
             dedup_only,
-            guard: ContextGuard::from_env(),
+            guard,
         }
     }
 
@@ -843,9 +848,9 @@ mod tests {
     }
 
     #[test]
-    fn level_mode_does_not_build_the_call_map() {
-        // Behavioural guard for the skipped pre-pass: level mode truncates the
-        // same with or without origin labels, since only dedup reads them.
+    fn level_mode_truncates_without_origin_labels() {
+        // Level mode never reads the origin labels (only dedup markers do),
+        // which is why `on_request` skips building the call map there.
         let msgs = vec![
             tu_msg("t1", "Read", serde_json::json!({ "file_path": "/a.rs" })),
             tr_msg("t1", serde_json::json!(lines(5000))),

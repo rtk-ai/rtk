@@ -8,10 +8,8 @@
 
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tiktoken_rs::CoreBPE;
 
 /// The BPE is built once (embedded vocab, no network). `None` if it failed to
@@ -22,33 +20,62 @@ static BPE: Lazy<Option<CoreBPE>> = Lazy::new(|| tiktoken_rs::o200k_base().ok())
 /// lookup would cost about as much as tokenizing them.
 const CACHE_MIN_BYTES: usize = 256;
 
-/// Upper bound on cached entries (~40 bytes each, so a few MiB at most). When
-/// full the cache is cleared rather than evicted entry-by-entry: the working
-/// set is "the blocks of the conversation(s) currently in flight", which
-/// refills within one request.
+/// Upper bound on cached entries (~40 bytes each, so a few MiB at most).
 const CACHE_MAX_ENTRIES: usize = 65_536;
 
-/// `(byte length, 64-bit content hash)` -> token count.
+/// Bounded `(byte length, 64-bit content hash)` -> token count map.
 ///
 /// Claude Code resends the whole history on every turn, so the same large
 /// `tool_result` blocks are counted again on each request by the ingest filter
 /// and CCR. BPE runs at ~20 MB/s while hashing runs at GB/s, so remembering
 /// the answer turns every repeat count into a hash. A count is a pure
-/// function of the text, so a hit can never change a decision.
-static COUNT_CACHE: Lazy<Mutex<HashMap<(usize, u64), usize>>> = Lazy::new(Mutex::default);
-
-static HITS: AtomicU64 = AtomicU64::new(0);
-static MISSES: AtomicU64 = AtomicU64::new(0);
-
-/// `(cache hits, tokenizer runs)` since process start. For tests and metrics.
-pub fn cache_stats() -> (u64, u64) {
-    (HITS.load(Relaxed), MISSES.load(Relaxed))
+/// function of the text, so a hit cannot change a decision, with one caveat:
+/// the key is a 64-bit hash plus the length and content is not compared, so a
+/// collision (about 2^-64 per pair of equal-length texts) would give one block
+/// another block's count. The hash is keyed per process (see [`content_hash`]),
+/// so nobody can craft a collision offline.
+///
+/// When full the map is cleared rather than evicted entry by entry: the
+/// working set is "the blocks of the conversation(s) in flight", which refills
+/// within one request.
+struct CountCache {
+    map: Mutex<HashMap<(usize, u64), usize>>,
+    cap: usize,
 }
 
-fn content_key(text: &str) -> (usize, u64) {
-    let mut h = DefaultHasher::new(); // SipHash with fixed keys: deterministic
-    text.hash(&mut h);
-    (text.len(), h.finish())
+impl CountCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: Mutex::default(),
+            cap,
+        }
+    }
+
+    fn get(&self, key: &(usize, u64)) -> Option<usize> {
+        self.map.lock().ok()?.get(key).copied()
+    }
+
+    fn put(&self, key: (usize, u64), n: usize) {
+        if let Ok(mut m) = self.map.lock() {
+            if m.len() >= self.cap {
+                m.clear();
+            }
+            m.insert(key, n);
+        }
+    }
+}
+
+static CACHE: Lazy<CountCache> = Lazy::new(|| CountCache::new(CACHE_MAX_ENTRIES));
+
+/// SipHash-1-3 with random per-process keys: fast on large inputs, and not
+/// predictable by whoever wrote the text being hashed (tool output can come
+/// from web pages and repository files).
+static HASH_STATE: Lazy<RandomState> = Lazy::new(RandomState::new);
+
+/// Hash of `text` for in-process comparison (dedup, duplicate detection, the
+/// count cache). Stable within a process only: never persist it.
+pub(crate) fn content_hash(text: &str) -> u64 {
+    HASH_STATE.hash_one(text)
 }
 
 fn encode_len(text: &str) -> usize {
@@ -62,26 +89,18 @@ fn encode_len(text: &str) -> usize {
 ///
 /// Repeat counts of the same text are served from a bounded content-hash
 /// cache. Callers that only need to know whether a text reaches a floor should
-/// use [`at_least`] / [`exceeds`], which skip the tokenizer for any text whose
-/// byte length already decides the answer.
+/// use [`count_at_least`] / [`count_over`], which skip the tokenizer for any
+/// text whose byte length already decides the answer.
 pub fn count(text: &str) -> usize {
     if text.len() < CACHE_MIN_BYTES {
         return encode_len(text);
     }
-    let key = content_key(text);
-    let cached = COUNT_CACHE.lock().ok().and_then(|c| c.get(&key).copied());
-    if let Some(n) = cached {
-        HITS.fetch_add(1, Relaxed);
+    let key = (text.len(), content_hash(text));
+    if let Some(n) = CACHE.get(&key) {
         return n;
     }
-    MISSES.fetch_add(1, Relaxed);
     let n = encode_len(text); // tokenize WITHOUT holding the lock
-    if let Ok(mut c) = COUNT_CACHE.lock() {
-        if c.len() >= CACHE_MAX_ENTRIES {
-            c.clear();
-        }
-        c.insert(key, n);
-    }
+    CACHE.put(key, n);
     n
 }
 
@@ -172,15 +191,24 @@ mod tests {
     }
 
     #[test]
-    fn repeat_counts_are_cache_hits() {
+    fn counted_text_is_cached() {
         let t = big("repeat");
-        count(&t);
-        let (h0, _) = cache_stats();
-        for _ in 0..5 {
-            count(&t);
+        let key = (t.len(), content_hash(&t));
+        assert!(CACHE.get(&key).is_none());
+        let n = count(&t);
+        assert_eq!(CACHE.get(&key), Some(n));
+    }
+
+    #[test]
+    fn a_full_cache_resets_and_keeps_serving_correct_counts() {
+        let c = CountCache::new(3);
+        for i in 0..3 {
+            c.put((i, 0), i * 10);
         }
-        // Other tests share the process counters, so only a lower bound holds.
-        assert!(cache_stats().0 - h0 >= 5);
+        assert_eq!(c.get(&(2, 0)), Some(20));
+        c.put((9, 9), 90); // full: clear, then insert
+        assert_eq!(c.get(&(9, 9)), Some(90));
+        assert_eq!(c.get(&(0, 0)), None);
     }
 
     #[test]

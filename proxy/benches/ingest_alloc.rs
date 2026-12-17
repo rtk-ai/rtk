@@ -15,46 +15,22 @@
 //!   cargo bench --bench ingest_alloc
 //!
 //! `harness = false`: this is a plain `main` that prints the table and exits
-//! non-zero if a guard below is violated, so `cargo bench` doubles as the check.
+//! non-zero if a guard below is violated. CI does not run benches, so run it
+//! by hand when touching the filter or the tokenizer.
 
 mod common;
 
 use common::*;
 use rtk_proxy::pipeline::Transform;
+use rtk_proxy::pipeline::ingest_filter::IngestFilterTransform;
 
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
-#[derive(Debug, Clone, Copy)]
-struct Heap {
-    allocs: u64,
-    bytes: u64,
-    peak: usize,
-}
-
-fn profile(
-    f: &rtk_proxy::pipeline::ingest_filter::IngestFilterTransform,
-    body: serde_json::Value,
-) -> Heap {
+fn profile(f: &IngestFilterTransform, body: serde_json::Value) -> Heap {
     let rt = runtime();
     let mut req = request(body);
-    let _p = dhat::Profiler::builder().testing().build();
-    rt.block_on(f.on_request(&mut req)).expect("on_request");
-    let s = dhat::HeapStats::get();
-    Heap {
-        allocs: s.total_blocks,
-        bytes: s.total_bytes,
-        peak: s.max_bytes,
-    }
-}
-
-fn show(label: &str, h: Heap) {
-    println!(
-        "{label:<28} {:>9} allocs {:>10.1} KiB allocated {:>9.1} KiB peak",
-        h.allocs,
-        h.bytes as f64 / 1024.0,
-        h.peak as f64 / 1024.0,
-    );
+    measure(|| rt.block_on(f.on_request(&mut req)).expect("on_request")).1
 }
 
 /// (cold, warm) for one workload.
@@ -69,6 +45,12 @@ fn workload(tag: &str, turns: usize, big_every: usize) -> (Heap, Heap) {
 
 fn main() {
     println!("\n== ingest_filter heap, 60 exchanges, Balanced (1500 tok / 60 head / 20 tail) ==");
+    // The first count in a process builds the tokenizer. Measure it on its own
+    // so the "cold" rows below are the filter's cost, not the tokenizer's start-up.
+    show(
+        "tokenizer init (one-time)",
+        measure(|| rtk_proxy::tokenizer::count("warm up")).1,
+    );
 
     let (cold, warm) = workload("noop", 60, 0);
     println!("-- nothing over the limit (no-op path)");
