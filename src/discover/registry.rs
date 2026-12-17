@@ -6160,6 +6160,60 @@ mod tests {
         );
     }
 
+    // --- #3652: standalone docker-compose routed to rtk docker compose ---
+
+    #[test]
+    fn test_rewrite_standalone_docker_compose() {
+        for (cmd, rewritten) in [
+            ("docker-compose ps", "rtk docker compose ps"),
+            ("docker-compose ps -a", "rtk docker compose ps -a"),
+            ("docker-compose ps --all", "rtk docker compose ps --all"),
+            ("docker-compose logs", "rtk docker compose logs"),
+            ("docker-compose logs web", "rtk docker compose logs web"),
+            (
+                "docker-compose logs --tail 50",
+                "rtk docker compose logs --tail 50",
+            ),
+            (
+                "docker-compose logs --tail 50 web",
+                "rtk docker compose logs --tail 50 web",
+            ),
+            (
+                "docker-compose logs web --tail 50",
+                "rtk docker compose logs web --tail 50",
+            ),
+            ("docker-compose build", "rtk docker compose build"),
+            ("docker-compose build web", "rtk docker compose build web"),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(rewritten.into()),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rewrite_standalone_docker_compose_unsupported_skipped() {
+        for cmd in [
+            "docker-compose up -d",
+            "docker-compose down",
+            "docker-compose config --services",
+            // Flags the rtk compose subcommands do not parse must stay native; rewriting them
+            // would turn a working command into a clap error.
+            "docker-compose ps -q",
+            "docker-compose ps --services",
+            "docker-compose ps --format json",
+            "docker-compose logs -f",
+            "docker-compose logs -f web",
+            "docker-compose logs --follow web",
+            "docker-compose build --no-cache",
+            "docker-compose build --pull web",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+    }
+
     // --- AWS / psql (PR #216) ---
 
     #[test]
