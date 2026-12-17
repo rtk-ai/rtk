@@ -3949,7 +3949,7 @@ impl LineHandler for GitPushLineHandler {
         }
     }
 
-    fn format_summary(&self, exit_code: i32, _raw: &str) -> Option<String> {
+    fn format_summary(&self, exit_code: i32, _raw: &str, _raw_truncated: bool) -> Option<String> {
         if exit_code != 0 {
             return None;
         }
@@ -9102,7 +9102,7 @@ Your stash currently has 1 entry
             }
         }
         out.push_str(&f.flush());
-        if let Some(s) = f.on_exit(exit_code, input) {
+        if let Some(s) = f.on_exit(exit_code, input, false) {
             out.push_str(&s);
         }
         out
