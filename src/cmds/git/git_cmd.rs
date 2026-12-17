@@ -3929,7 +3929,7 @@ impl LineHandler for GitPushLineHandler {
         if line.is_empty() {
             return true;
         }
-        if line.contains("Everything up-to-date") {
+        if line.trim() == "Everything up-to-date" {
             self.up_to_date = true;
             return true;
         }
