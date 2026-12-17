@@ -32,14 +32,64 @@ fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
 /// The installed OpenCode version banner, or `None` when there is none we can read.
 #[cfg(not(test))]
 fn opencode_version() -> Option<String> {
-    let out = std::process::Command::new("opencode")
-        .arg("--version")
-        .output()
-        .ok()?;
+    /// Cap for `opencode --version`; past this the probe counts as no version.
+    const OPENCODE_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    let mut cmd = std::process::Command::new("opencode");
+    cmd.arg("--version");
+    let out = output_with_timeout(&mut cmd, OPENCODE_VERSION_TIMEOUT)?;
     if !out.status.success() {
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `None` if spawn fails or the child does not exit in time.
+/// `--version` is tiny, so a try_wait loop without pipe-draining threads is enough.
+#[cfg(not(test))]
+fn output_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::Instant;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => thread::sleep(std::time::Duration::from_millis(20)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_end(&mut stdout);
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_end(&mut stderr);
+    }
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Unit tests never ask the developer's own OpenCode for its version; the
@@ -102,12 +152,8 @@ pub(super) fn prepare_opencode_plugin_path() -> Result<PathBuf> {
 /// Returns whether a plugin is in place afterwards, so callers report a plugin
 /// path only when there is one.
 pub(super) fn ensure_opencode_plugin_installed(path: &Path, ctx: InitContext) -> Result<bool> {
-    // A dry run skips the floor check, so it has no reason to spawn OpenCode.
-    let banner = if ctx.dry_run {
-        None
-    } else {
-        opencode_version()
-    };
+    // Version probe is side-effect free, so dry-run uses the same floor.
+    let banner = opencode_version();
     ensure_opencode_plugin_installed_for(path, ctx, banner.as_deref())
 }
 
@@ -122,7 +168,7 @@ fn ensure_opencode_plugin_installed_for(
     banner: Option<&str>,
 ) -> Result<bool> {
     let InitContext { dry_run, .. } = ctx;
-    if !dry_run && let Some(found) = too_old_opencode(banner) {
+    if let Some(found) = too_old_opencode(banner) {
         let need = format!("{}.{}.{}", MIN_OPENCODE.0, MIN_OPENCODE.1, MIN_OPENCODE.2);
         let existing = if path.exists() {
             "left the plugin that is already there in place"
@@ -237,6 +283,20 @@ mod tests {
         assert_eq!(too_old_opencode(Some("")), None);
         assert_eq!(too_old_opencode(Some("opencode (unknown)")), None);
         assert_eq!(too_old_opencode(Some("v")), None);
+    }
+
+    #[test]
+    fn dry_run_applies_the_version_floor() {
+        let dry = InitContext {
+            dry_run: true,
+            ..InitContext::default()
+        };
+        let temp = TempDir::new().unwrap();
+        let plugin_path = opencode_plugin_path(&temp.path().join("opencode"));
+        let installed =
+            ensure_opencode_plugin_installed_for(&plugin_path, dry, Some("1.1.4")).unwrap();
+        assert!(!installed);
+        assert!(!plugin_path.exists());
     }
 
     #[test]
