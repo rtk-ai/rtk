@@ -304,6 +304,49 @@ fn rg_streams_matches_before_stdin_closes() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn grep_streams_named_pipe_matches_before_writer_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("matches.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut child = rtk()
+        .args(["grep", "ERROR"])
+        .arg(&fifo)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Linux permits a read/write open even before grep has opened the pipe.
+    let mut writer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fifo)
+        .unwrap();
+    writer.write_all(b"ERROR live\n").unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let (send, receive) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
+        let _ = send.send(line);
+    });
+    let first = receive.recv_timeout(Duration::from_secs(3));
+    drop(writer);
+    assert!(child.wait().unwrap().success());
+    reader.join().unwrap();
+    assert_eq!(
+        first.expect("search should emit before the writer closes"),
+        "ERROR live\n"
+    );
+}
+
 #[test]
 fn grep_passthrough_streams_before_stdin_closes() {
     assert_streams_before_stdin_closes(&["grep", "-o", "ERROR"], "ERROR");
