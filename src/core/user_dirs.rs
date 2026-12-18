@@ -90,6 +90,18 @@ pub fn home() -> Option<PathBuf> {
     }
 }
 
+/// The XDG config home other agents keep their global config under
+/// (`~/.config/opencode`): `$XDG_CONFIG_HOME` when it is set to an absolute
+/// path, otherwise `.config` under [`home`] on every platform, the same rule the
+/// `xdg-basedir` package those agents use applies. A relative value is ignored,
+/// as the XDG spec requires.
+pub fn xdg_config_home() -> Option<PathBuf> {
+    env_path("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home().map(|h| h.join(".config")))
+}
+
 /// [`data`], falling back to rtk's own directory under `root` where the
 /// platform gives no answer. For callers that carry on without one rather
 /// than failing.
