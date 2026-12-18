@@ -448,12 +448,21 @@ pub fn exec_runner(runner: Option<&str>, missing: MissingTool) -> &str {
 /// user who types `bunx tsc` must not get `pnpm` because a lockfile is present.
 /// Detection applies only when nothing was named, as with a bare `rtk tsc`.
 ///
-/// A tool already on PATH is run directly only when no runner was named.
+/// When no runner was named, the project's own `node_modules/.bin` copy runs
+/// first, then one on PATH.
 pub fn tool_exec(runner: Option<&str>, tool: &str, missing: MissingTool) -> Command {
     // Only when nothing was named: `bunx tsc` must resolve the project's tsc,
     // not a global one that happens to be on PATH. Both bunx and npx prefer
     // node_modules/.bin before fetching, so naming one is a real choice.
-    if runner.is_none() && tool_exists(tool) {
+    //
+    // The project's copy comes before PATH: the hook rewrites `pnpm exec tsc`
+    // to a bare `rtk tsc`, and a global tsc of another major version then
+    // fails a project whose pinned one passes.
+    if runner.is_none()
+        && let Some(local) = local_node_bin(tool)
+    {
+        Command::new(local)
+    } else if runner.is_none() && tool_exists(tool) {
         resolved_command(tool)
     } else {
         match exec_runner(runner, missing) {
@@ -482,6 +491,21 @@ pub fn tool_exec(runner: Option<&str>, tool: &str, missing: MissingTool) -> Comm
             }
         }
     }
+}
+
+/// The project's own copy of a JS tool: `node_modules/.bin/<tool>` in the
+/// working directory or the nearest directory above it that has one, as
+/// `npx` and `pnpm exec` resolve it.
+pub fn local_node_bin(tool: &str) -> Option<PathBuf> {
+    let start = user_dirs::working_dir()?;
+    user_dirs::ancestors(&start).find_map(|dir| {
+        let bin = dir.join("node_modules").join(".bin");
+        if bin.is_dir() {
+            which::which_in(tool, Some(&bin), dir).ok()
+        } else {
+            None
+        }
+    })
 }
 
 /// Encode one argument for a child's raw command line the way libuv's
@@ -1252,6 +1276,53 @@ mod tests {
         assert_eq!(result.chars().count(), 25);
         assert!(result.ends_with("..."));
         assert_eq!(result, "rtk ls -la Ародинамиче...");
+    }
+
+    // ===== tool_exec: project node_modules/.bin before PATH =====
+
+    /// `cargo` stands in for a global tool: it is on PATH wherever these tests
+    /// run, so the project's copy has to beat a real PATH entry.
+    #[cfg(unix)]
+    #[test]
+    fn tool_exec_prefers_the_project_bin_over_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = test_isolation::tempdir();
+        let project = tmp.path().join("project");
+        let bin = project.join("node_modules").join(".bin");
+        let nested = project.join("packages").join("app");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        let local = bin.join("cargo");
+        fs::write(&local, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _entered = test_isolation::enter(&nested);
+        let cmd = tool_exec(None, "cargo", MissingTool::Fetch);
+        assert_eq!(
+            cmd.get_program(),
+            local.as_os_str(),
+            "a bare `rtk tsc` must run the project's pinned tsc, found walking up"
+        );
+
+        let named = tool_exec(Some("pnpm"), "cargo", MissingTool::Fetch);
+        assert_ne!(
+            named.get_program(),
+            local.as_os_str(),
+            "a runner the user named still decides"
+        );
+    }
+
+    #[test]
+    fn tool_exec_falls_back_to_path_without_a_project_bin() {
+        let tmp = test_isolation::tempdir();
+        let _entered = test_isolation::enter(tmp.path());
+        assert_eq!(local_node_bin("cargo"), None);
+        let cmd = tool_exec(None, "cargo", MissingTool::Fetch);
+        assert_eq!(
+            cmd.get_program(),
+            resolve_binary("cargo").unwrap().as_os_str()
+        );
     }
 
     // ===== resolve_binary tests (issue #212) =====
