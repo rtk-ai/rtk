@@ -339,10 +339,9 @@ fn is_copilot_cli_pascal_case(input: &Value) -> bool {
 /// Copilot CLI shows `progress` lines to the user ("display-only") and reads
 /// the last line as the answer, so the notice goes on its own line first.
 fn emit_copilot_cli_notice() {
-    if let Some((text, version)) = version_check::pending_hook_notice() {
+    if let Some(text) = version_check::take_hook_notice() {
         let line = json!({ "type": "progress", "message": text });
         let _ = writeln!(io::stdout(), "{line}");
-        version_check::mark_announced(&version);
     }
 }
 
@@ -1352,14 +1351,13 @@ fn droid_response_from_decision(v: &Value, cmd: &str, decision: HookDecision) ->
 /// `NoticeFormat`). It shares the announced release with every hook, so a
 /// release is announced once in all.
 pub fn run_notice(format: NoticeFormat) -> Result<()> {
-    if let Some((text, version)) = version_check::pending_hook_notice() {
+    if let Some(text) = version_check::take_hook_notice() {
         let line = match format {
             NoticeFormat::Plain => text,
             NoticeFormat::Vibe => vibe_notice_answer(&text),
             NoticeFormat::Antigravity => antigravity_notice_answer(&text),
         };
         let _ = writeln!(io::stdout(), "{line}");
-        version_check::mark_announced(&version);
     }
     Ok(())
 }

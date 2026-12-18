@@ -16,7 +16,7 @@
 //!   output reaches the model;
 //! - an agent's UI, through the hook field each agent shows the user and does not
 //!   send to the model (see `hooks::hook_cmd::NoticeField`). There it is shown
-//!   once per release, shared by every agent ([`mark_announced`]).
+//!   once per release, shared by every agent ([`take_hook_notice`]).
 //!
 //! Off with `RTK_NO_UPDATE_CHECK=1`, `[updates] check = false` in config.toml, or
 //! under CI. Off means no request and no notice.
@@ -161,19 +161,20 @@ fn load_state(path: &Path) -> State {
         .unwrap_or_default()
 }
 
-/// Best effort: a state that cannot be written just means another check later.
 /// Written through a temp file and a rename, so a reader never sees half of it.
-fn save_state(path: &Path, state: &State) {
+/// Returns whether it was written. A caller about to do something it must not
+/// repeat (start a check, announce a release) does it only on `true`: where the
+/// data directory is read-only, as in an agent's sandbox, nothing would record
+/// that it was done, and every later command would do it again.
+fn save_state(path: &Path, state: &State) -> bool {
     let (Ok(json), Some(dir)) = (serde_json::to_string(state), path.parent()) else {
-        return;
+        return false;
     };
     let _ = std::fs::create_dir_all(dir);
     let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) else {
-        return;
+        return false;
     };
-    if std::io::Write::write_all(&mut tmp, json.as_bytes()).is_ok() {
-        let _ = tmp.persist(path);
-    }
+    std::io::Write::write_all(&mut tmp, json.as_bytes()).is_ok() && tmp.persist(path).is_ok()
 }
 
 fn now_secs() -> u64 {
@@ -206,15 +207,21 @@ pub fn maybe_refresh() {
     let Some(path) = state_path() else {
         return;
     };
-    let mut state = load_state(&path);
     let now = now_secs();
-    if !state.check_due(now) || disabled() {
+    if !load_state(&path).check_due(now) || disabled() {
         return;
     }
-    // Claim the attempt first: commands running meanwhile see it and skip.
+    if claim_attempt(&path, now) {
+        let _ = spawn_detached_check();
+    }
+}
+
+/// Claims the attempt before the spawn, so commands running meanwhile see it
+/// and skip. Returns whether the claim was recorded; without it no check starts.
+fn claim_attempt(path: &Path, now: u64) -> bool {
+    let mut state = load_state(path);
     state.attempted_at = now;
-    save_state(&path, &state);
-    let _ = spawn_detached_check();
+    save_state(path, &state)
 }
 
 fn spawn_detached_check() -> std::io::Result<()> {
@@ -320,15 +327,18 @@ pub fn pending_hook_notice() -> Option<(String, String)> {
     Some((text, latest.to_string()))
 }
 
-/// Records that `version` reached the user through an agent's UI, so no other
-/// agent shows it again.
-pub fn mark_announced(version: &str) {
-    let Some(path) = state_path() else {
-        return;
-    };
-    let mut state = load_state(&path);
+/// The pending notice for an agent's UI, recorded as announced so no agent
+/// shows that release again. `None` when there is nothing to announce, or when
+/// the record could not be written: the caller shows only what this returns.
+pub fn take_hook_notice() -> Option<String> {
+    let (text, version) = pending_hook_notice()?;
+    record_announced(&state_path()?, &version).then_some(text)
+}
+
+fn record_announced(path: &Path, version: &str) -> bool {
+    let mut state = load_state(path);
     state.announced = version.to_string();
-    save_state(&path, &state);
+    save_state(path, &state)
 }
 
 /// Puts the pending notice in a hook's JSON answer under `field`, and records it
@@ -339,7 +349,7 @@ pub fn attach_hook_notice(answer: &mut serde_json::Value, field: &str) -> bool {
     let Some(object) = answer.as_object_mut() else {
         return false;
     };
-    let Some((notice, version)) = pending_hook_notice() else {
+    let Some(notice) = take_hook_notice() else {
         return false;
     };
     let text = match object.get(field).and_then(serde_json::Value::as_str) {
@@ -347,7 +357,6 @@ pub fn attach_hook_notice(answer: &mut serde_json::Value, field: &str) -> bool {
         _ => notice,
     };
     object.insert(field.to_string(), serde_json::Value::String(text));
-    mark_announced(&version);
     true
 }
 
@@ -490,6 +499,42 @@ mod tests {
         // Fields added later default instead of discarding the file.
         std::fs::write(&path, r#"{"latest":"v0.50.0"}"#).expect("write");
         assert_eq!(load_state(&path).latest, "v0.50.0");
+    }
+
+    /// A state path nothing can be written at, on every platform: its parent
+    /// directory would have to be created under a regular file.
+    fn unwritable_state_path(dir: &Path) -> PathBuf {
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "").expect("write blocker");
+        blocker.join("rtk").join(STATE_FILE)
+    }
+
+    #[test]
+    fn an_attempt_is_claimed_only_when_it_is_recorded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = now_secs();
+
+        let path = dir.path().join("rtk").join(STATE_FILE);
+        assert!(claim_attempt(&path, now));
+        assert!(!load_state(&path).check_due(now));
+
+        // Nothing recorded means every later command would find a check due:
+        // no claim, so the caller starts none.
+        let unwritable = unwritable_state_path(dir.path());
+        assert!(!claim_attempt(&unwritable, now));
+    }
+
+    #[test]
+    fn a_release_is_announced_only_when_that_is_recorded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let path = dir.path().join("rtk").join(STATE_FILE);
+        assert!(record_announced(&path, "v0.50.0"));
+        assert_eq!(load_state(&path).announced, "v0.50.0");
+
+        // Nothing recorded means every later hook call would announce it again.
+        let unwritable = unwritable_state_path(dir.path());
+        assert!(!record_announced(&unwritable, "v0.50.0"));
     }
 
     #[test]
