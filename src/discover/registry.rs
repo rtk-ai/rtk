@@ -8,7 +8,7 @@ use crate::core::arg_tokenizer::{self, Dialect, Grammar, TokenKind as ArgTokenKi
 use crate::core::utils::composer_bin_dirs;
 use regex::{Regex, RegexSet};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use super::lexer::{
     ParsedToken, PipeKind, QuoteScan, TokenKind, ansi_c_quote_defeats_lexer,
@@ -62,12 +62,29 @@ pub fn category_avg_tokens(category: &str, subcmd: &str) -> usize {
 static REGEX_SET: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new(RULES.iter().map(|r| r.pattern)).expect("invalid regex patterns")
 });
-static COMPILED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    RULES
-        .iter()
-        .map(|r| Regex::new(r.pattern).expect("invalid regex"))
-        .collect()
-});
+/// Regexes compiled on first use, one slot per rule.
+///
+/// `REGEX_SET` answers "which rule matched"; an individual regex is only needed
+/// afterwards, for the one rule that won, to read its capture group. Building
+/// all of them up front made every `rtk rewrite` (a fresh process per hook call)
+/// pay for regexes it never used.
+static RULE_REGEX: [OnceLock<Option<Regex>>; RULES.len()] =
+    [const { OnceLock::new() }; RULES.len()];
+
+/// The compiled regex for `RULES[idx]`, built on first use.
+///
+/// `None` for an out-of-range index or a pattern that fails to compile. Neither
+/// can happen for an index that came from `REGEX_SET`, which compiled every
+/// pattern in `RULES` before it could return a match, and the caller treats
+/// `None` as "no capture group", the safe default.
+fn rule_regex(idx: usize) -> Option<&'static Regex> {
+    let rule = RULES.get(idx)?;
+    RULE_REGEX
+        .get(idx)?
+        .get_or_init(|| Regex::new(rule.pattern).ok())
+        .as_ref()
+}
+
 /// One assignment word, in bash's own sense: a name of letters, digits and `_`
 /// not starting with a digit, then `=` or `+=`, in any case. The value is
 /// whatever the rest of the word is, since the word's end has already been
@@ -247,12 +264,14 @@ pub fn classify_command(cmd: &str) -> Classification {
     }
 
     // Fast check with RegexSet — take the last (most specific) match
-    let matches: Vec<usize> = REGEX_SET.matches(cmd_clean).into_iter().collect();
-    if let Some(&idx) = matches.last() {
-        let rule = &RULES[idx];
-
+    if let Some((idx, rule)) = last_matching_rule(cmd_clean) {
         // Extract subcommand for savings override and status detection
-        let (savings, status) = if let Some(caps) = COMPILED[idx].captures(cmd_clean) {
+        // Only rules with per-subcommand tables read the capture group; for the rest
+        // the answer is the rule's own savings and `Existing`, so skip the regex.
+        let caps = (!rule.subcmd_savings.is_empty() || !rule.subcmd_status.is_empty())
+            .then(|| rule_regex(idx)?.captures(cmd_clean))
+            .flatten();
+        let (savings, status) = if let Some(caps) = caps {
             if let Some(sub) = caps.get(1) {
                 // Collapse internal whitespace so a two-word capture ("pm  ls")
                 // still matches its single-spaced key in the tables below.
@@ -494,11 +513,16 @@ fn strip_pnpm_global_opts(cmd: &str) -> String {
 /// tool rule would diverge from the rewrite, which matches the original
 /// flag-first text and never fires there. See #3275.
 fn matches_pnpm_rule(cmd: &str) -> bool {
-    REGEX_SET
-        .matches(cmd)
-        .into_iter()
-        .next_back()
-        .is_some_and(|idx| RULES[idx].rtk_cmd == "rtk pnpm")
+    last_matching_rule(cmd).is_some_and(|(_, rule)| rule.rtk_cmd == "rtk pnpm")
+}
+
+/// The last (most specific) rule whose pattern matches `cmd`, with its index.
+///
+/// `REGEX_SET` is built from `RULES`, so a match index is always in range; `get`
+/// keeps that from being a panic if the two ever drift apart.
+fn last_matching_rule(cmd: &str) -> Option<(usize, &'static RtkRule)> {
+    let idx = REGEX_SET.matches(cmd).into_iter().next_back()?;
+    Some((idx, RULES.get(idx)?))
 }
 
 /// Strip golangci-lint global options before the `run` subcommand.
@@ -8193,6 +8217,47 @@ mod tests {
                 rule.rtk_cmd,
                 rule.pattern
             );
+        }
+    }
+
+    #[test]
+    fn test_rule_regex_compiles_only_the_rule_asked_for() {
+        let idx = RULES.len() - 1;
+        let rx = rule_regex(idx).expect("pattern compiles");
+        assert_eq!(rx.as_str(), RULES[idx].pattern);
+        assert!(
+            rule_regex(RULES.len()).is_none(),
+            "out of range is None, not a panic"
+        );
+        assert!(
+            std::ptr::eq(rx, rule_regex(idx).expect("pattern compiles")),
+            "a repeat lookup reuses the slot"
+        );
+        assert!(
+            RULE_REGEX.iter().any(|slot| slot.get().is_none()),
+            "one lookup must not compile every rule"
+        );
+    }
+
+    #[test]
+    fn test_rules_without_subcommand_tables_use_their_own_savings() {
+        for (cmd, rtk_cmd) in [("ls -la", "rtk ls"), ("grep foo src", "rtk grep")] {
+            let rule = RULES
+                .iter()
+                .find(|r| r.rtk_cmd == rtk_cmd)
+                .expect("rule exists");
+            assert!(rule.subcmd_savings.is_empty() && rule.subcmd_status.is_empty());
+            match classify_command(cmd) {
+                Classification::Supported {
+                    estimated_savings_pct,
+                    status,
+                    ..
+                } => {
+                    assert_eq!(estimated_savings_pct, rule.savings_pct, "{cmd}");
+                    assert_eq!(status, RtkStatus::Existing, "{cmd}");
+                }
+                other => panic!("{cmd} should be supported, got {other:?}"),
+            }
         }
     }
 
