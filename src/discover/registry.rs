@@ -62,38 +62,21 @@ pub fn category_avg_tokens(category: &str, subcmd: &str) -> usize {
 static REGEX_SET: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new(RULES.iter().map(|r| r.pattern)).expect("invalid regex patterns")
 });
-/// Regexes compiled on first use, one slot per pattern.
+/// Regexes compiled on first use, one slot per rule.
 ///
 /// `REGEX_SET` answers "which rule matched"; an individual regex is only needed
 /// afterwards, for the one rule that won, to read its capture group. Building
 /// all of them up front made every `rtk rewrite` (a fresh process per hook call)
 /// pay for regexes it never used.
-struct LazyRegexes(Vec<OnceLock<Regex>>);
-
-impl LazyRegexes {
-    fn new(len: usize) -> Self {
-        Self((0..len).map(|_| OnceLock::new()).collect())
-    }
-
-    /// The regex for slot `idx`, compiling `pattern` on first use.
-    fn get(&self, idx: usize, pattern: &str) -> &Regex {
-        self.0[idx].get_or_init(|| Regex::new(pattern).expect("invalid regex"))
-    }
-
-    #[cfg(test)]
-    fn filled(&self) -> usize {
-        self.0.iter().filter(|slot| slot.get().is_some()).count()
-    }
-}
-
-static RULE_REGEX: LazyLock<LazyRegexes> = LazyLock::new(|| LazyRegexes::new(RULES.len()));
+static RULE_REGEX: LazyLock<Vec<OnceLock<Regex>>> =
+    LazyLock::new(|| RULES.iter().map(|_| OnceLock::new()).collect());
 
 /// The compiled regex for `RULES[idx]`, built on first use.
 ///
 /// Compiling cannot fail here: `idx` comes from `REGEX_SET`, which compiled every
 /// pattern in `RULES` before it could return a match.
 fn rule_regex(idx: usize) -> &'static Regex {
-    RULE_REGEX.get(idx, RULES[idx].pattern)
+    RULE_REGEX[idx].get_or_init(|| Regex::new(RULES[idx].pattern).expect("invalid regex"))
 }
 
 /// One assignment word, in bash's own sense: a name of letters, digits and `_`
@@ -282,12 +265,9 @@ pub fn classify_command(cmd: &str) -> Classification {
         // Extract subcommand for savings override and status detection
         // Only rules with per-subcommand tables read the capture group; for the rest
         // the answer is the rule's own savings and `Existing`, so skip the regex.
-        let needs_subcommand = !rule.subcmd_savings.is_empty() || !rule.subcmd_status.is_empty();
-        let caps = if needs_subcommand {
-            rule_regex(idx).captures(cmd_clean)
-        } else {
-            None
-        };
+        let caps = (!rule.subcmd_savings.is_empty() || !rule.subcmd_status.is_empty())
+            .then(|| rule_regex(idx).captures(cmd_clean))
+            .flatten();
         let (savings, status) = if let Some(caps) = caps {
             if let Some(sub) = caps.get(1) {
                 // Collapse internal whitespace so a two-word capture ("pm  ls")
@@ -8233,36 +8213,28 @@ mod tests {
     }
 
     #[test]
-    fn test_lazy_regexes_compile_only_the_slot_asked_for() {
-        let slots = LazyRegexes::new(3);
-        assert_eq!(slots.filled(), 0);
-        let first = slots.get(1, r"^git\s+(status)");
-        assert_eq!(slots.filled(), 1, "one lookup fills exactly one slot");
-        assert!(std::ptr::eq(first, slots.get(1, r"^git\s+(status)")));
-        assert_eq!(slots.filled(), 1, "a repeat lookup reuses the slot");
-        slots.get(2, r"^ls(\s|$)");
-        assert_eq!(slots.filled(), 2);
+    fn test_rule_regex_compiles_only_the_rule_asked_for() {
+        let idx = RULES.len() - 1;
+        let rx = rule_regex(idx);
+        assert_eq!(rx.as_str(), RULES[idx].pattern);
+        assert!(
+            std::ptr::eq(rx, rule_regex(idx)),
+            "a repeat lookup reuses the slot"
+        );
+        assert!(
+            RULE_REGEX.iter().any(|slot| slot.get().is_none()),
+            "one lookup must not compile every rule"
+        );
     }
 
     #[test]
-    fn test_rule_regex_is_the_rules_own_pattern() {
-        for (i, rule) in RULES.iter().enumerate() {
-            assert_eq!(rule_regex(i).as_str(), rule.pattern, "RULES[{i}]");
-        }
-    }
-
-    #[test]
-    fn test_rules_without_subcommand_tables_classify_to_their_own_savings() {
-        for rule in RULES
-            .iter()
-            .filter(|r| r.subcmd_savings.is_empty() && r.subcmd_status.is_empty())
-            .filter(|r| r.rtk_cmd == "rtk ls" || r.rtk_cmd == "rtk grep")
-        {
-            let cmd = if rule.rtk_cmd == "rtk ls" {
-                "ls -la"
-            } else {
-                "grep foo src"
-            };
+    fn test_rules_without_subcommand_tables_use_their_own_savings() {
+        for (cmd, rtk_cmd) in [("ls -la", "rtk ls"), ("grep foo src", "rtk grep")] {
+            let rule = RULES
+                .iter()
+                .find(|r| r.rtk_cmd == rtk_cmd)
+                .expect("rule exists");
+            assert!(rule.subcmd_savings.is_empty() && rule.subcmd_status.is_empty());
             match classify_command(cmd) {
                 Classification::Supported {
                     estimated_savings_pct,
@@ -8270,7 +8242,7 @@ mod tests {
                     ..
                 } => {
                     assert_eq!(estimated_savings_pct, rule.savings_pct, "{cmd}");
-                    assert_eq!(status, super::super::report::RtkStatus::Existing, "{cmd}");
+                    assert_eq!(status, RtkStatus::Existing, "{cmd}");
                 }
                 other => panic!("{cmd} should be supported, got {other:?}"),
             }
