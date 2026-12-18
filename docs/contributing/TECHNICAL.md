@@ -70,14 +70,15 @@ This is the full lifecycle of a command through RTK, from LLM agent to filtered 
 
 ### 3.1 Hook Installation (`rtk init`)
 
-The user runs `rtk init` to set up hooks for their LLM agent. This:
+The user runs `rtk init` to set up hooks for their LLM agents. In a terminal with no agent named, `src/hooks/init/guided.rs` first shows a checkbox menu of the agents the scope supports (the ones whose config directory exists are ticked), then, with `-g`, the menu of reviewed pipelines from the catalog (`src/core/pipeline_catalog.rs`), which installs the chosen one pinned to its reviewed commit. Naming an agent (`--agent <name>`, `--gemini`, `--codex`, `--copilot`, `--opencode`) or running without a terminal skips both menus; a bare run then sets up Claude Code, and `--pipeline <name>` picks a reviewed pipeline. For each agent, init:
 
-1. Writes a thin shell hook script (e.g., `~/.claude/hooks/rtk-rewrite.sh`)
-2. Stores its SHA-256 hash for integrity verification
-3. Patches the agent's settings file (e.g., `settings.json`) to register the hook
-4. Writes RTK awareness instructions (e.g., `RTK.md`) for prompt-level guidance
+1. Registers the hook in the agent's own configuration. For Claude Code that is the native `rtk hook claude` command in `settings.json`, for the events the active pipeline uses, after a consent prompt (`--auto-patch` skips it) and with a `.bak` backup. Other agents get their plugin, extension or rules file
+2. Writes RTK awareness instructions (e.g., `~/.claude/RTK.md`, referenced from `CLAUDE.md` as `@RTK.md`) for prompt-level guidance
+3. On a global Claude Code setup, offers the RTK daemon; when `rtk-proxy` is missing, a Yes first downloads the one of rtk's version into rtk's data folder (`src/core/proxy_download.rs`)
 
-RTK supports 7 agents, each with its own installation mode. The hook scripts are embedded in the binary and written at install time.
+Once every agent is set up, init asks the telemetry question, in a terminal, while there is no answer.
+
+`rtk init` sets up 17 agents, each with its own installation mode. Plugins, extensions and rules files are embedded in the binary and written at install time.
 
 > **Details**: [`src/hooks/README.md`](../../src/hooks/README.md) covers all installation modes, configuration files, and the uninstall flow.
 
@@ -87,7 +88,7 @@ When an LLM agent runs a command (e.g., `git status`):
 
 1. The agent fires a `PreToolUse` event (or equivalent) containing the command as JSON
 2. The hook script reads the JSON, extracts the command string
-3. The hook calls `rtk rewrite "git status"` as a subprocess
+3. The hook calls `rtk rewrite -- "git status"` as a subprocess
 4. `rtk rewrite` consults the command registry and returns `rtk git status`
 5. The hook sends a response telling the agent to use the rewritten command
 6. If anything fails (jq missing, rtk not found, no match), the hook exits silently -- the raw command runs unchanged
@@ -110,23 +111,27 @@ Traced step by step for `cargo fmt --all && cargo test 2>&1 | tail -20`:
 LLM Agent: "cargo fmt --all && cargo test 2>&1 | tail -20"
   |
   |  Hook shell (hooks/claude/rtk-rewrite.sh)
-  |  Reads JSON from agent, extracts command, calls `rtk rewrite "$CMD"`
+  |  Reads JSON from agent, extracts command, calls `rtk rewrite -- "$CMD"`
   |  On failure (jq missing, rtk missing, old version): exit 0 (passthrough)
   |
   v
 rewrite_cmd::run(cmd)                              [src/hooks/rewrite_cmd.rs]
   |  1. Load config → hooks.exclude_commands
-  |  2. check_command(cmd) → Deny → exit(2)
-  |  3. registry::rewrite_command(cmd, excluded)
+  |  2. permissions::check_command(cmd) → Deny → exit(2)
+  |  3. decision::decide — `rtk rewrite` never wraps a fish script
+  |     (permissions::DenyRules::Unattested: the delegates that call it do
+  |     not prompt on exit 3, and OpenClaw matches its own exec checks
+  |     against the returned string); registry::rewrite_command(cmd, excluded)
   |     → None → exit(1)          (no RTK equivalent, passthrough)
   |     → Some + Allow → print, exit(0)
   |     → Some + Ask   → print, exit(3)
   |  4. ApprovalOwner::from_env() — RTK_REWRITE_HOST names the calling
   |     delegate. For one that gates the rewritten command itself
   |     (OpenClaw), a Default ask renders as exit(0) instead of exit(3); an
-  |     explicit Ask rule still exits 3 so the host can prompt. Deny and
-  |     passthrough are untouched, so this never relaxes a deny or drops an
-  |     explicit ask.
+  |     explicit Ask rule still exits 3 so the host can prompt. A fish wrap
+  |     never reaches here: only `rtk hook claude` emits one, and it carries
+  |     its own `permissionDecision: ask`. Deny and passthrough are untouched,
+  |     so this never relaxes a deny or drops an explicit ask.
   |
   v
 rewrite_command(cmd, excluded)                     [src/discover/registry.rs]
@@ -183,9 +188,9 @@ rewrite_segment(seg, excluded)                     [src/discover/registry.rs]
   |
   |  Step 7 — Build rewritten command
   |  a. Find matching rule from rules.rs
-  |  b. Extract env prefix (ENV_PREFIX regex, second pass — first was in classify)
+  |  b. Extract env prefix (split_env_prefix, second pass — first was in classify)
   |     e.g. "GIT_SSH_COMMAND=\"ssh -o ...\" git push" → prefix="GIT_SSH_COMMAND=..."
-  |  c. Guard: RTK_DISABLED=1 in prefix → None
+  |  c. Guard: RTK_DISABLED=1 in the prefix of a command that has one behind it → None
   |  d. Guard: gh with --json/--jq/--template → None
   |  e. Apply rule's rewrite_prefixes: "cargo fmt" → "rtk cargo fmt"
   |  f. Reassemble: env_prefix + rtk_cmd + args + redirect_suffix
@@ -194,7 +199,7 @@ rewrite_segment(seg, excluded)                     [src/discover/registry.rs]
 classify_command(cmd)                              [src/discover/registry.rs]
   |  1. Check IGNORED_EXACT (cd, echo, fi, done, ...)
   |  2. Check IGNORED_PREFIXES (rtk, mkdir, mv, ...)
-  |  3. Strip env prefix with ENV_PREFIX regex (for pattern matching only)
+  |  3. Strip env prefix with split_env_prefix (for pattern matching only)
   |  4. Normalize absolute paths: /usr/bin/grep → grep
   |  5. Strip git global opts: git -C /tmp status → git status
   |  6. Guard: cat/head/tail with redirect (>, >>) → Unsupported (write, not read)
@@ -231,7 +236,7 @@ Once the rewritten command reaches RTK:
 4. **Integrity check**: `integrity::runtime_check()` verifies the hook's SHA-256 hash for operational commands
 5. **Routing**: A `match cli.command` dispatches to the specialized filter module
 
-If Clap parsing fails (command not in the enum), the fallback path runs instead.
+If Clap parsing fails (unknown command or native arguments Clap rejects), the fallback path runs instead. After root/meta diagnostics, it checks hook integrity before task, agent, TOML filter or raw-tool dispatch. No resolvable Claude directory means no legacy hook can be located, so both typed and fallback runtime checks continue; an explicitly configured hook is still verified.
 
 ### 3.4 Filter Execution
 
@@ -256,15 +261,20 @@ Each filter module follows the same pattern:
 When Clap parsing fails (unknown command):
 
 1. Guard: check if the command is an RTK meta-command (`gain`, `init`, etc.) -- if so, show Clap error
-2. Look up TOML DSL filters via `toml_filter::find_matching_filter()`
-3. If TOML match: capture stdout, apply filter pipeline, track savings
-4. If no match: pure passthrough with `Stdio::inherit`, track as 0% output reduction
+2. Check hook integrity via `integrity::runtime_check()` -- exit 1 if the legacy hook no longer matches its baseline
+3. Run a pipeline task when the name resolves to one that is not reserved and no TOML filter matches, otherwise launch a proxied agent when the name resolves to one
+4. Look up TOML DSL filters via `toml_filter::find_matching_filter()`
+5. If TOML match: capture stdout, apply filter pipeline, track savings
+6. If no match: pure passthrough with `Stdio::inherit`, track as 0% output reduction
 
 ```
 Command received
   -> Clap parse succeeds?
      -> Yes: Route to Rust filter module
      -> No:  run_fallback()
+              -> Meta-command? Show Clap error
+              -> Hook integrity check
+              -> Task no TOML filter claims, or agent? Run it
               -> TOML filter match?
                  -> Yes: Capture stdout, apply filter, track savings
                  -> No:  Passthrough (inherit stdio, track 0% reduction)

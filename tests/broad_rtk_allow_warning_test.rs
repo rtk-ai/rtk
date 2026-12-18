@@ -11,7 +11,7 @@ use std::process::Output;
 mod common;
 
 const BROAD_RULE: &str = "Bash(rtk:*)";
-const WARNING: &str = "allows every command rtk filters";
+const WARNING: &str = "allows any command run through rtk";
 
 /// Pins every directory the binary resolves from the environment, so a runner
 /// that exports `XDG_*` cannot reach past the temporary home.
@@ -47,6 +47,7 @@ fn run(home: &Path, args: &[&str]) -> Output {
     common::rtk_command()
         .args(args)
         .envs(isolating_env(home))
+        .current_dir(home)
         .output()
         .expect("run rtk")
 }
@@ -76,13 +77,18 @@ fn init_and_verify_report_a_broad_allow_rule() {
 
 #[test]
 fn a_narrow_allow_rule_is_not_reported() {
-    // Each is narrow for its own reason: `Bash(rtk git push)` is a single
-    // command, `Bash(rtk git:*)` covers one subcommand, `Bash(*rtk)` only
-    // matches the bare word, and `Bash(*)` is not about rtk at all.
+    // Claude Code's verdict on `rtk git push origin main` for each spelling
+    // below is "refused", so none may be reported.
     for narrow in [
+        "Bash(rtk)",
+        "Bash(rtk )",
         "Bash(rtk git push)",
         "Bash(rtk git:*)",
+        "Bash(rtk*:*)",
+        "Bash( rtk:*)",
+        "Bash(*:*)",
         "Bash(*rtk)",
+        "Bash(* *)",
         "Bash(*)",
     ] {
         let home = home_with_allow_rules(&[narrow]);
@@ -95,14 +101,70 @@ fn a_narrow_allow_rule_is_not_reported() {
 }
 
 #[test]
-fn a_prefix_rule_without_a_wildcard_is_reported() {
-    // Claude Code reads a wildcard-free pattern as a word-boundary prefix, so
-    // `Bash(rtk)` grants `rtk git push` just like `Bash(rtk:*)` does.
-    let home = home_with_allow_rules(&["Bash(rtk)"]);
+fn init_gates_stay_silent() {
+    // `--dry-run`, `--show` and `--uninstall` print a preview or undo state:
+    // none of them may carry the allow-rule warning.
+    for args in [
+        vec!["init", "-g", "--dry-run"],
+        vec!["init", "--show"],
+        vec!["init", "-g", "--uninstall"],
+    ] {
+        let home = home_with_allow_rules(&[BROAD_RULE]);
+        let stderr = stderr_of(&run(home.path(), &args));
+        assert!(
+            !stderr.contains(WARNING),
+            "rtk {} must stay silent: {stderr}",
+            args.join(" ")
+        );
+    }
+}
+
+#[test]
+fn a_deny_only_rule_and_an_empty_file_stay_silent() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let claude = home.path().join(".claude");
+    std::fs::create_dir_all(&claude).expect("claude dir");
+    let deny_only = serde_json::json!({ "permissions": { "deny": [BROAD_RULE] } });
+    std::fs::write(claude.join("settings.json"), deny_only.to_string()).expect("settings");
+    let stderr = stderr_of(&run(home.path(), &["verify"]));
+    assert!(!stderr.contains(WARNING), "deny rules must stay silent: {stderr}");
+
+    std::fs::write(claude.join("settings.json"), "").expect("empty settings");
     let stderr = stderr_of(&run(home.path(), &["verify"]));
     assert!(
-        stderr.contains("Bash(rtk)") && stderr.contains(WARNING),
-        "a wildcard-free prefix rule must be reported: {stderr}"
+        !stderr.contains("failed to parse permissions"),
+        "an empty file is not a parse failure: {stderr}"
+    );
+}
+
+#[test]
+fn the_hook_path_with_a_payload_stays_silent() {
+    let home = home_with_allow_rules(&[BROAD_RULE]);
+    let out = common::rtk_command()
+        .arg("hook")
+        .arg("claude")
+        .envs(isolating_env(home.path()))
+        .current_dir(home.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(b"{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git status\"}}")?;
+            child.wait_with_output()
+        })
+        .expect("run rtk hook claude");
+    let stderr = stderr_of(&out);
+    assert!(!stderr.contains(WARNING), "hook path must stay silent: {stderr}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains('{'),
+        "hook stdout must stay the host JSON protocol: {}",
+        String::from_utf8_lossy(&out.stdout)
     );
 }
 
@@ -143,5 +205,15 @@ fn a_rule_is_reported_once_per_file() {
         stderr.matches(WARNING).count(),
         1,
         "a repeated rule must warn once: {stderr}"
+    );
+
+    // cwd = HOME: the project lookup and the global Claude dir resolve to the
+    // same settings file, which must still warn once.
+    let home = home_with_allow_rules(&[BROAD_RULE]);
+    let stderr = stderr_of(&run(home.path(), &["verify"]));
+    assert_eq!(
+        stderr.matches(WARNING).count(),
+        1,
+        "one file reached two ways must warn once: {stderr}"
     );
 }
