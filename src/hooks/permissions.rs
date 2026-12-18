@@ -620,7 +620,20 @@ fn is_broad_rtk_allow_rule(rule: &str) -> bool {
 }
 
 fn normalize_rule_space(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::new();
+    let mut in_space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if !in_space {
+                out.push(' ');
+                in_space = true;
+            }
+        } else {
+            out.push(c);
+            in_space = false;
+        }
+    }
+    out
 }
 
 /// Claude Code's `Bash(...)` rule verdict for one command, limited to the
@@ -631,12 +644,12 @@ fn rule_matches_command(pattern: &str, command: &str) -> bool {
         return !prefix.is_empty() && command.starts_with(prefix);
     }
     if pattern.contains('*') {
-        return glob_matches(pattern, &command);
+        return rule_glob_matches(pattern, &command);
     }
     pattern == command
 }
 
-fn glob_matches(pattern: &str, text: &str) -> bool {
+fn rule_glob_matches(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
     let (mut p, mut t) = (0usize, 0usize);
