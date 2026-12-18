@@ -264,10 +264,7 @@ pub fn classify_command(cmd: &str) -> Classification {
     }
 
     // Fast check with RegexSet — take the last (most specific) match
-    let matches: Vec<usize> = REGEX_SET.matches(cmd_clean).into_iter().collect();
-    if let Some(&idx) = matches.last() {
-        let rule = &RULES[idx];
-
+    if let Some((idx, rule)) = last_matching_rule(cmd_clean) {
         // Extract subcommand for savings override and status detection
         // Only rules with per-subcommand tables read the capture group; for the rest
         // the answer is the rule's own savings and `Existing`, so skip the regex.
@@ -516,11 +513,16 @@ fn strip_pnpm_global_opts(cmd: &str) -> String {
 /// tool rule would diverge from the rewrite, which matches the original
 /// flag-first text and never fires there. See #3275.
 fn matches_pnpm_rule(cmd: &str) -> bool {
-    REGEX_SET
-        .matches(cmd)
-        .into_iter()
-        .next_back()
-        .is_some_and(|idx| RULES[idx].rtk_cmd == "rtk pnpm")
+    last_matching_rule(cmd).is_some_and(|(_, rule)| rule.rtk_cmd == "rtk pnpm")
+}
+
+/// The last (most specific) rule whose pattern matches `cmd`, with its index.
+///
+/// `REGEX_SET` is built from `RULES`, so a match index is always in range; `get`
+/// keeps that from being a panic if the two ever drift apart.
+fn last_matching_rule(cmd: &str) -> Option<(usize, &'static RtkRule)> {
+    let idx = REGEX_SET.matches(cmd).into_iter().next_back()?;
+    Some((idx, RULES.get(idx)?))
 }
 
 /// Strip golangci-lint global options before the `run` subcommand.
