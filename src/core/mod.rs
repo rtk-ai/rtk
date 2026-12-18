@@ -39,6 +39,7 @@ pub mod process;
 pub mod proxy_download;
 pub mod retriever;
 pub mod runner;
+pub mod self_update;
 pub mod shell;
 pub mod stream;
 #[cfg(feature = "engine")]
@@ -55,3 +56,4 @@ pub mod truncate;
 pub mod user_dirs;
 pub mod user_env;
 pub mod utils;
+pub mod version_check;

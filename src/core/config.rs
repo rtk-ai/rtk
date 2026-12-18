@@ -31,6 +31,8 @@ pub struct Config {
     pub limits: LimitsConfig,
     #[serde(default)]
     pub awareness: AwarenessConfig,
+    #[serde(default)]
+    pub updates: UpdatesConfig,
 }
 
 /// How much the agent is told about RTK by the instructions file `rtk init` writes.
@@ -259,6 +261,35 @@ impl TelemetryConfig {
             None => ConsentQuestion::First,
             Some(true) if answered < TELEMETRY_CONSENT_VERSION => ConsentQuestion::Again,
             Some(_) => ConsentQuestion::NotNeeded,
+        }
+    }
+}
+
+/// `[updates]`: the new-release notice and the automatic install
+/// (`core::version_check`).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UpdatesConfig {
+    /// Check once a day for a newer release and tell you about it, in the
+    /// terminal and in your agent's UI, never to the model (default: true).
+    #[serde(default = "default_true")]
+    pub check: bool,
+    /// Install a newer release when the daily check finds one, instead of only
+    /// telling you (default: false). Needs `check`. Only a binary nothing else
+    /// owns is replaced: one from Homebrew, winget, cargo or a system package
+    /// keeps getting the notice.
+    #[serde(default)]
+    pub install: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            check: true,
+            install: false,
         }
     }
 }
