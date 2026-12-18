@@ -771,6 +771,13 @@ enum Commands {
     #[command(name = "update-check", hide = true)]
     UpdateCheck,
 
+    /// Update rtk to the latest release (SHA-256 verified)
+    Update {
+        /// Only say whether a newer release is out
+        #[arg(long)]
+        check: bool,
+    },
+
     /// Manage telemetry consent and data (RGPD/GDPR)
     Telemetry {
         #[command(subcommand)]
@@ -2547,12 +2554,13 @@ fn meta_command_name(command: &Commands) -> Option<&'static str> {
 
 /// Whether this command may start the daily release check. Not a hook: it runs
 /// on every tool call an agent makes, and the commands it rewrites to start the
-/// check anyway. Not `update-check`, which is the check.
+/// check anyway. Not `update-check`, which is the check, nor `update`, which
+/// asks GitHub itself.
 fn refreshes_version(parsed: &Result<Cli, clap::Error>) -> bool {
     !matches!(
         parsed,
         Ok(Cli {
-            command: Commands::Hook { .. } | Commands::UpdateCheck,
+            command: Commands::Hook { .. } | Commands::UpdateCheck | Commands::Update { .. },
             ..
         })
     )
@@ -3551,6 +3559,8 @@ fn run_cli() -> Result<i32> {
             core::version_check::run_update_check();
             0
         }
+
+        Commands::Update { check } => core::version_check::run_update(check)?,
 
         Commands::LlmProxy { command } => {
             llm_proxy::run(&command)?;

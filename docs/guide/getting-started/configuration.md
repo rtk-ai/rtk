@@ -56,6 +56,7 @@ enabled = false             # opt-in anonymous daily ping (off by default) — s
 
 [updates]
 check = true                # daily check for a newer release, shown to you, never to the model
+install = false             # also install it (opt-in) — see Updating rtk
 
 [hooks]
 exclude_commands = []       # commands to never auto-rewrite
@@ -216,7 +217,33 @@ When a newer release is out, rtk tells you, never your agent's model:
 - in a terminal, after `rtk --version` and `rtk gain`, on stderr, only when stderr is a terminal;
 - in your agent's UI, once per release, through a channel the agent shows you and does not send to the model: Claude Code, Codex, Copilot CLI, Factory Droid and Gemini CLI on the command hook, OpenCode 2.x as a toast, Mistral Vibe and Antigravity when a session starts. Agents without such a channel (Cursor, Trae, VS Code Copilot Chat, rules-file integrations) get no notice.
 
-The notice names the upgrade command for the way rtk was installed (Homebrew, winget, cargo, the install script) when its path tells, and the releases page otherwise. Turn it off with `[updates] check = false` or `RTK_NO_UPDATE_CHECK=1`.
+The notice names the upgrade command for the way rtk was installed (Homebrew, winget, cargo, `rtk update` for a binary from the install script) when its path tells, and the releases page otherwise. Turn it off with `[updates] check = false` or `RTK_NO_UPDATE_CHECK=1`.
+
+## Updating rtk
+
+`rtk update` installs the latest release over the rtk that runs it; `rtk update --check` only says whether one is out. The install:
+
+1. reads the release's `checksums.txt` and downloads the archive for your platform and edition;
+2. compares the archive's SHA-256 with the one listed;
+3. writes the new binary next to the installed one and runs it once (`--version`): it must start on your machine and report the release;
+4. renames it over the installed one, which is kept until that worked and put back if it did not.
+
+The checksum comes from the same release as the archive, as it does for `install.sh`: it catches a damaged download, not a compromised release.
+
+`rtk update` replaces only a binary nothing else owns, such as one from the install script. For an rtk from Homebrew, winget, cargo or a system package (`/usr/bin`), it names the command to use instead and exits 1. It does not replace the binary on Windows.
+
+### Automatic install
+
+Off by default. With
+
+```toml
+[updates]
+install = true
+```
+
+the daily background check installs a newer release when it finds one, through the same four steps, and prints nothing. The next command is the new rtk, and you are told once, in the terminal or your agent's UI, that rtk updated itself. Where `rtk update` would not replace the binary, nothing is installed and you keep getting the notice. A release whose install failed is not tried again by itself: you get the usual notice, and `rtk update --check` shows why.
+
+`[updates] check = false`, `RTK_NO_UPDATE_CHECK=1` and `CI` turn the automatic install off along with the check. `rtk update` still works: you asked for it.
 
 ## Custom filters
 

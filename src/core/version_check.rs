@@ -18,10 +18,22 @@
 //!   send to the model (see `hooks::hook_cmd::NoticeField`). There it is shown
 //!   once per release, shared by every agent ([`take_hook_notice`]).
 //!
+//! **Installing it.** Off unless `[updates] install = true`. The same detached
+//! child that learned of a newer release then installs it, through
+//! [`self_update::install_release`] (SHA-256 from the release's `checksums.txt`,
+//! a trial run of the new binary, a swap that puts the old one back on failure),
+//! and only where nothing else owns the binary ([`self_update::refusal`]). The
+//! next command is the new rtk, and the human is told once that it updated
+//! itself. A release whose install failed is not tried again by itself: the
+//! usual notice appears instead, and `rtk update` shows why. `rtk update` is the
+//! same install, asked for by hand ([`run_update`]).
+//!
 //! Off with `RTK_NO_UPDATE_CHECK=1`, `[updates] check = false` in config.toml, or
-//! under CI. Off means no request and no notice.
+//! under CI. Off means no request, no notice and no install.
 
+use crate::core::self_update::{self, InstallKind};
 use crate::core::{config, http, user_dirs, user_env, utils};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -36,6 +48,8 @@ const LATEST_RELEASE_URL: &str = "https://github.com/rtk-ai/rtk/releases/latest"
 const RELEASES_URL: &str = "https://github.com/rtk-ai/rtk/releases";
 /// The child has no one waiting on it, so it can afford a patient request.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest install error kept in the state file.
+const MAX_ERROR_CHARS: usize = 300;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
@@ -51,6 +65,25 @@ struct State {
     /// The release an agent UI last announced.
     #[serde(default)]
     announced: String,
+    /// A release rtk installed by itself that the user has not been told of yet.
+    #[serde(default)]
+    installed: String,
+    /// The release whose automatic install failed. It is not tried again by
+    /// itself; a later release is.
+    #[serde(default)]
+    install_failed: String,
+    /// Why it failed, in words, for `rtk update --check`.
+    #[serde(default)]
+    install_error: String,
+}
+
+/// What there is to tell the user about releases.
+#[derive(Debug, PartialEq, Eq)]
+enum News<'a> {
+    /// rtk updated itself to the version now running.
+    Installed,
+    /// A newer release is out.
+    Available(&'a str),
 }
 
 impl State {
@@ -63,6 +96,15 @@ impl State {
     /// running binary.
     fn newer_release(&self, current: &str) -> Option<&str> {
         is_newer(&self.latest, current).then_some(self.latest.as_str())
+    }
+
+    fn news(&self, current: &str) -> Option<News<'_>> {
+        // Only the binary that install produced says so: `installed` naming
+        // another version is a leftover (the user went back, or moved on).
+        if same_version(&self.installed, current) {
+            return Some(News::Installed);
+        }
+        self.newer_release(current).map(News::Available)
     }
 }
 
@@ -87,49 +129,59 @@ fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
+/// Whether both name the same release; an unparsable side never does.
+fn same_version(a: &str, b: &str) -> bool {
+    parse_version(a).is_some_and(|version| Some(version) == parse_version(b))
+}
+
 /// The tag a `/releases/latest` redirect points to
 /// (`https://github.com/rtk-ai/rtk/releases/tag/v0.50.0` → `v0.50.0`).
 fn tag_from_location(location: &str) -> Option<String> {
     let (_, rest) = location.split_once("/releases/tag/")?;
     let tag = rest.split(['?', '#', '/']).next()?;
-    parse_version(tag).map(|_| tag.to_string())
+    (parse_version(tag).is_some() && self_update::is_plain_tag(tag)).then(|| tag.to_string())
 }
 
 // ── Upgrade command ───────────────────────────────────────────
 
 /// The command that upgrades the rtk at `exe`, judged by where it is installed;
-/// `None` when the path says nothing about how it got there.
-fn upgrade_command(exe: &str) -> Option<String> {
+/// `None` when the path says nothing about how it got there. A binary nothing
+/// else owns upgrades with `rtk update`, except on Windows, where rtk does not
+/// replace itself.
+fn upgrade_command(exe: &str, windows: bool) -> Option<String> {
     let path = exe.replace('\\', "/");
-    if let Some((_, rest)) = path.split_once("/Cellar/") {
-        // The formula is the directory under Cellar: `rtk`, or `rtk-oss`.
-        let formula = rest.split('/').next().filter(|f| !f.is_empty())?;
-        return Some(format!("brew upgrade {formula}"));
+    match self_update::install_kind(exe) {
+        InstallKind::Homebrew => {
+            // The formula is the directory under Cellar: `rtk`, or `rtk-oss`.
+            let (_, rest) = path.split_once("/Cellar/")?;
+            let formula = rest.split('/').next().filter(|f| !f.is_empty())?;
+            Some(format!("brew upgrade {formula}"))
+        }
+        InstallKind::Winget => Some("winget upgrade rtk-ai.rtk".to_string()),
+        InstallKind::SourceBuild => path.contains("/.cargo/bin/").then(|| {
+            let edition = if cfg!(feature = "engine") {
+                ""
+            } else {
+                " --no-default-features"
+            };
+            format!(
+                "cargo install --git https://github.com/rtk-ai/rtk --branch master rtk{edition}"
+            )
+        }),
+        InstallKind::SystemPackage => None,
+        InstallKind::Standalone if exe.is_empty() => None,
+        InstallKind::Standalone if !windows => Some("rtk update".to_string()),
+        InstallKind::Standalone => path.contains("/.local/bin/").then(|| {
+            let edition = if cfg!(feature = "engine") {
+                ""
+            } else {
+                "RTK_EDITION=oss "
+            };
+            format!(
+                "curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | {edition}sh"
+            )
+        }),
     }
-    if path.contains("/WinGet/") {
-        return Some("winget upgrade rtk-ai.rtk".to_string());
-    }
-    if path.contains("/.cargo/bin/") {
-        let edition = if cfg!(feature = "engine") {
-            ""
-        } else {
-            " --no-default-features"
-        };
-        return Some(format!(
-            "cargo install --git https://github.com/rtk-ai/rtk --branch master rtk{edition}"
-        ));
-    }
-    if path.contains("/.local/bin/") {
-        let edition = if cfg!(feature = "engine") {
-            ""
-        } else {
-            "RTK_EDITION=oss "
-        };
-        return Some(format!(
-            "curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | {edition}sh"
-        ));
-    }
-    None
 }
 
 /// The notice for `latest`: `[rtk] v0.50.0 is out (you have 0.49.0). Upgrade: …`.
@@ -139,6 +191,13 @@ fn notice_text(latest: &str, current: &str, upgrade: Option<&str>) -> String {
         None => format!("See {RELEASES_URL}"),
     };
     format!("[rtk] {latest} is out (you have {current}). {how}")
+}
+
+/// The notice after an automatic install, by the binary it produced.
+fn installed_text(current: &str) -> String {
+    format!(
+        "[rtk] updated itself to v{current} ([updates] install = true). What's new: {RELEASES_URL}/tag/v{current}"
+    )
 }
 
 fn current_exe_path() -> String {
@@ -263,9 +322,126 @@ pub fn run_update_check() {
     };
     // Re-read: an agent may have announced a release while this one ran.
     let mut state = load_state(&path);
-    state.latest = tag;
+    state.latest = tag.clone();
     state.checked_at = now_secs();
-    save_state(&path, &state);
+    // Nothing is installed from a state that cannot be written: the outcome
+    // could not be recorded either, and every check would install again.
+    if save_state(&path, &state) {
+        install_if_asked(&path, &tag);
+    }
+}
+
+/// Whether the user asked for new releases to be installed. Read from config
+/// only; a config that does not load means no.
+fn install_enabled() -> bool {
+    !disabled_by_env() && config::Config::load().is_ok_and(|c| c.updates.check && c.updates.install)
+}
+
+/// Whether the automatic install goes ahead for `tag`.
+fn should_install(state: &State, tag: &str, current: &str, refusal: Option<&str>) -> bool {
+    is_newer(tag, current) && state.install_failed != tag && refusal.is_none()
+}
+
+fn clip(text: String) -> String {
+    match text.char_indices().nth(MAX_ERROR_CHARS) {
+        Some((end, _)) => text[..end].to_string(),
+        None => text,
+    }
+}
+
+/// Records how an install of `tag` ended. `announce` is for the automatic
+/// install, whose success nobody saw.
+fn record_install(path: &Path, tag: &str, outcome: &Result<()>, announce: bool) -> bool {
+    let mut state = load_state(path);
+    match outcome {
+        Ok(()) => {
+            state.installed = if announce {
+                tag.to_string()
+            } else {
+                String::new()
+            };
+            state.install_failed.clear();
+            state.install_error.clear();
+        }
+        Err(e) => {
+            state.install_failed = tag.to_string();
+            state.install_error = clip(format!("{e:#}"));
+        }
+    }
+    save_state(path, &state)
+}
+
+/// The automatic install: `tag` over the running binary, when the user asked
+/// for it and nothing else owns that binary. Prints nothing.
+fn install_if_asked(path: &Path, tag: &str) {
+    let exe = current_exe_path();
+    if exe.is_empty() || !install_enabled() {
+        return;
+    }
+    let refusal = self_update::refusal(self_update::install_kind(&exe), cfg!(windows));
+    if !should_install(&load_state(path), tag, env!("CARGO_PKG_VERSION"), refusal) {
+        return;
+    }
+    let outcome = self_update::install_release(tag, Path::new(&exe), &mut |_| {});
+    record_install(path, tag, &outcome, true);
+}
+
+/// `rtk update`: install the latest release over this binary, or with
+/// `check_only` say whether there is one. Returns the exit code: 1 when a newer
+/// release exists and this rtk is not one `rtk update` replaces.
+pub fn run_update(check_only: bool) -> Result<i32> {
+    let current = env!("CARGO_PKG_VERSION");
+    let tag = fetch_latest_tag().context("could not learn the latest release from GitHub")?;
+    let path = state_path();
+    if let Some(path) = &path {
+        let mut state = load_state(path);
+        state.latest = tag.clone();
+        state.checked_at = now_secs();
+        save_state(path, &state);
+    }
+    if !is_newer(&tag, current) {
+        println!("rtk {current} is up to date (latest release: {tag}).");
+        return Ok(0);
+    }
+
+    let exe = current_exe_path();
+    let upgrade = upgrade_command(&exe, cfg!(windows));
+    if check_only {
+        println!("{}", notice_text(&tag, current, upgrade.as_deref()));
+        let state = path.as_deref().map(load_state).unwrap_or_default();
+        if state.install_failed == tag {
+            println!(
+                "The automatic install of {tag} failed: {}",
+                state.install_error
+            );
+        }
+        return Ok(0);
+    }
+
+    let refusal = if exe.is_empty() {
+        Some("its own path is unknown")
+    } else {
+        self_update::refusal(self_update::install_kind(&exe), cfg!(windows))
+    };
+    if let Some(why) = refusal {
+        println!(
+            "rtk {tag} is out (you have {current}). `rtk update` does not replace this rtk: {why}."
+        );
+        match upgrade {
+            Some(command) => println!("Upgrade with: {command}"),
+            None => println!("See {RELEASES_URL}"),
+        }
+        return Ok(1);
+    }
+
+    let outcome =
+        self_update::install_release(&tag, Path::new(&exe), &mut |line| println!("{line}"));
+    if let Some(path) = &path {
+        record_install(path, &tag, &outcome, false);
+    }
+    outcome?;
+    println!("Updated rtk {current} -> {tag}.");
+    Ok(0)
 }
 
 fn fetch_latest_tag() -> Option<String> {
@@ -285,54 +461,99 @@ fn fetch_latest_tag() -> Option<String> {
 
 // ── Notices ───────────────────────────────────────────────────
 
-/// The notice for a human at a terminal (`rtk --version`, `rtk gain`), shown
-/// whenever a newer release is known. `None` unless stderr is a terminal: an
-/// agent runs these through a shell, and its tool hands stderr to the model.
+/// The notice for a human at a terminal (`rtk --version`, `rtk gain`): a newer
+/// release, shown whenever one is known, or that rtk updated itself, shown
+/// once. `None` unless stderr is a terminal: an agent runs these through a
+/// shell, and its tool hands stderr to the model.
 pub fn terminal_notice() -> Option<String> {
     use std::io::IsTerminal;
     if !std::io::stderr().is_terminal() || disabled_by_env() {
         return None;
     }
-    let state = load_state(&state_path()?);
+    let path = state_path()?;
+    let state = load_state(&path);
     let current = env!("CARGO_PKG_VERSION");
-    let latest = state.newer_release(current)?;
+    let news = state.news(current)?;
     if disabled() {
         return None;
     }
-    Some(notice_text(
-        latest,
-        current,
-        upgrade_command(&current_exe_path()).as_deref(),
-    ))
+    match news {
+        News::Installed => clear_installed(&path).then(|| installed_text(current)),
+        News::Available(latest) => Some(notice_text(
+            latest,
+            current,
+            upgrade_command(&current_exe_path(), cfg!(windows)).as_deref(),
+        )),
+    }
 }
 
-/// The notice for an agent's UI, with the release it announces, when that
-/// release has not been announced through an agent yet. Hooks run on every
-/// tool call, so the path with nothing to say is one small file read.
-pub fn pending_hook_notice() -> Option<(String, String)> {
+/// How a hook notice is recorded as shown.
+#[derive(Debug, PartialEq, Eq)]
+enum Shown {
+    /// This release was announced.
+    Announced(String),
+    /// The user was told rtk updated itself.
+    Installed,
+}
+
+/// A notice waiting for an agent's UI.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HookNotice {
+    text: String,
+    shown: Shown,
+}
+
+fn hook_notice(state: &State, current: &str, exe: &str, windows: bool) -> Option<HookNotice> {
+    match state.news(current)? {
+        News::Installed => Some(HookNotice {
+            text: installed_text(current),
+            shown: Shown::Installed,
+        }),
+        News::Available(latest) if state.announced == latest => None,
+        News::Available(latest) => Some(HookNotice {
+            text: notice_text(latest, current, upgrade_command(exe, windows).as_deref()),
+            shown: Shown::Announced(latest.to_string()),
+        }),
+    }
+}
+
+/// The notice for an agent's UI: a release not announced through an agent yet,
+/// or that rtk updated itself. Hooks run on every tool call, so the path with
+/// nothing to say is one small file read.
+pub fn pending_hook_notice() -> Option<HookNotice> {
     if disabled_by_env() {
         return None;
     }
     let state = load_state(&state_path()?);
-    let current = env!("CARGO_PKG_VERSION");
-    let latest = state.newer_release(current)?;
-    if state.announced == latest || disabled() {
-        return None;
-    }
-    let text = notice_text(
-        latest,
-        current,
-        upgrade_command(&current_exe_path()).as_deref(),
-    );
-    Some((text, latest.to_string()))
+    let notice = hook_notice(
+        &state,
+        env!("CARGO_PKG_VERSION"),
+        &current_exe_path(),
+        cfg!(windows),
+    )?;
+    (!disabled()).then_some(notice)
 }
 
-/// The pending notice for an agent's UI, recorded as announced so no agent
-/// shows that release again. `None` when there is nothing to announce, or when
-/// the record could not be written: the caller shows only what this returns.
+/// The pending notice for an agent's UI, recorded as shown so no agent shows
+/// it again. `None` when there is nothing to say, or when the record could not
+/// be written: the caller shows only what this returns.
 pub fn take_hook_notice() -> Option<String> {
-    let (text, version) = pending_hook_notice()?;
-    record_announced(&state_path()?, &version).then_some(text)
+    let notice = pending_hook_notice()?;
+    let path = state_path()?;
+    let recorded = match &notice.shown {
+        Shown::Announced(version) => record_announced(&path, version),
+        Shown::Installed => clear_installed(&path),
+    };
+    recorded.then_some(notice.text)
+}
+
+/// Forgets the automatic install once the user was told. Returns whether that
+/// was recorded; without it the caller says nothing, or it would say so again
+/// on every command.
+fn clear_installed(path: &Path) -> bool {
+    let mut state = load_state(path);
+    state.installed.clear();
+    save_state(path, &state)
 }
 
 fn record_announced(path: &Path, version: &str) -> bool {
@@ -415,6 +636,11 @@ mod tests {
             tag_from_location("https://github.com/rtk-ai/rtk/releases"),
             None
         );
+        // The tag goes into a download address: nothing but a plain one.
+        assert_eq!(
+            tag_from_location("https://github.com/rtk-ai/rtk/releases/tag/v0.50.0-a%2Fb"),
+            None
+        );
         assert_eq!(
             tag_from_location("https://github.com/rtk-ai/rtk/releases/tag/nightly"),
             None
@@ -445,26 +671,48 @@ mod tests {
     #[test]
     fn upgrade_command_follows_the_install_location() {
         assert_eq!(
-            upgrade_command("/opt/homebrew/Cellar/rtk/0.49.0/bin/rtk").as_deref(),
+            upgrade_command("/opt/homebrew/Cellar/rtk/0.49.0/bin/rtk", false).as_deref(),
             Some("brew upgrade rtk")
         );
         assert_eq!(
-            upgrade_command("/home/linuxbrew/.linuxbrew/Cellar/rtk-oss/0.49.0/bin/rtk").as_deref(),
+            upgrade_command(
+                "/home/linuxbrew/.linuxbrew/Cellar/rtk-oss/0.49.0/bin/rtk",
+                false
+            )
+            .as_deref(),
             Some("brew upgrade rtk-oss")
         );
         assert_eq!(
             upgrade_command(
-                r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\rtk-ai.rtk_x\rtk.exe"
+                r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\rtk-ai.rtk_x\rtk.exe",
+                true
             )
             .as_deref(),
             Some("winget upgrade rtk-ai.rtk")
         );
-        let cargo = upgrade_command("/home/me/.cargo/bin/rtk").expect("cargo install");
+        let cargo = upgrade_command("/home/me/.cargo/bin/rtk", false).expect("cargo install");
         assert!(cargo.starts_with("cargo install --git https://github.com/rtk-ai/rtk"));
-        let script = upgrade_command("/home/me/.local/bin/rtk").expect("install script");
+        // A build tree is rebuilt, a system package belongs to its manager:
+        // the path names no command for either.
+        assert_eq!(upgrade_command("/src/rtk/target/release/rtk", false), None);
+        assert_eq!(upgrade_command("/usr/bin/rtk", false), None);
+        assert_eq!(upgrade_command("", false), None);
+    }
+
+    #[test]
+    fn a_binary_nothing_else_owns_upgrades_with_rtk_update_except_on_windows() {
+        assert_eq!(
+            upgrade_command("/home/me/.local/bin/rtk", false).as_deref(),
+            Some("rtk update")
+        );
+        assert_eq!(
+            upgrade_command("/usr/local/bin/rtk", false).as_deref(),
+            Some("rtk update")
+        );
+        let script =
+            upgrade_command(r"C:\Users\me\.local\bin\rtk.exe", true).expect("install script");
         assert!(script.contains("install.sh"));
-        assert_eq!(upgrade_command("/usr/bin/rtk"), None);
-        assert_eq!(upgrade_command(""), None);
+        assert_eq!(upgrade_command(r"C:\tools\rtk.exe", true), None);
     }
 
     #[test]
@@ -490,6 +738,9 @@ mod tests {
             checked_at: 1,
             attempted_at: 2,
             announced: "v0.49.0".into(),
+            installed: "v0.50.0".into(),
+            install_failed: "v0.51.0".into(),
+            install_error: "no space left".into(),
         };
         save_state(&path, &state);
         assert_eq!(load_state(&path), state);
@@ -535,6 +786,117 @@ mod tests {
         // Nothing recorded means every later hook call would announce it again.
         let unwritable = unwritable_state_path(dir.path());
         assert!(!record_announced(&unwritable, "v0.50.0"));
+    }
+
+    #[test]
+    fn the_binary_an_automatic_install_produced_says_so_before_anything_else() {
+        let state = State {
+            latest: "v0.51.0".into(),
+            installed: "v0.50.0".into(),
+            ..State::default()
+        };
+        assert_eq!(state.news("0.50.0"), Some(News::Installed));
+        // Another version is running: the record is a leftover.
+        assert_eq!(state.news("0.49.0"), Some(News::Available("v0.51.0")));
+        assert_eq!(state.news("0.51.0"), None);
+        assert_eq!(State::default().news("0.50.0"), None);
+    }
+
+    #[test]
+    fn an_agent_is_told_of_a_release_once_and_of_an_install_until_recorded() {
+        let exe = "/home/me/.local/bin/rtk";
+        let mut state = State {
+            latest: "v0.50.0".into(),
+            ..State::default()
+        };
+        assert_eq!(
+            hook_notice(&state, "0.49.0", exe, false),
+            Some(HookNotice {
+                text: "[rtk] v0.50.0 is out (you have 0.49.0). Upgrade: rtk update".into(),
+                shown: Shown::Announced("v0.50.0".into()),
+            })
+        );
+        state.announced = "v0.50.0".into();
+        assert_eq!(hook_notice(&state, "0.49.0", exe, false), None);
+
+        state.installed = "v0.50.0".into();
+        let told = hook_notice(&state, "0.50.0", exe, false).expect("installed");
+        assert_eq!(told.shown, Shown::Installed);
+        assert_eq!(
+            told.text,
+            format!(
+                "[rtk] updated itself to v0.50.0 ([updates] install = true). What's new: {RELEASES_URL}/tag/v0.50.0"
+            )
+        );
+    }
+
+    #[test]
+    fn the_automatic_install_needs_a_newer_release_it_may_replace_and_has_not_failed_on() {
+        let state = State::default();
+        assert!(should_install(&state, "v0.50.0", "0.49.0", None));
+        assert!(!should_install(&state, "v0.49.0", "0.49.0", None));
+        assert!(!should_install(&state, "v0.48.0", "0.49.0", None));
+        assert!(!should_install(
+            &state,
+            "v0.50.0",
+            "0.49.0",
+            Some("Homebrew installed it")
+        ));
+
+        let failed = State {
+            install_failed: "v0.50.0".into(),
+            ..State::default()
+        };
+        assert!(!should_install(&failed, "v0.50.0", "0.49.0", None));
+        // A later release gets its own try.
+        assert!(should_install(&failed, "v0.51.0", "0.49.0", None));
+    }
+
+    #[test]
+    fn an_install_is_recorded_as_done_or_as_failed_with_its_reason() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rtk").join(STATE_FILE);
+
+        let failed = Err(anyhow::anyhow!("{}", "x".repeat(1000)));
+        assert!(record_install(&path, "v0.50.0", &failed, true));
+        let state = load_state(&path);
+        assert_eq!(state.install_failed, "v0.50.0");
+        assert_eq!(state.install_error.chars().count(), MAX_ERROR_CHARS);
+        assert_eq!(state.installed, "");
+
+        assert!(record_install(&path, "v0.50.0", &Ok(()), true));
+        let state = load_state(&path);
+        assert_eq!(state.installed, "v0.50.0");
+        assert_eq!(state.install_failed, "");
+        assert_eq!(state.install_error, "");
+
+        // `rtk update` by hand: the user watched it, nothing to announce.
+        assert!(record_install(&path, "v0.51.0", &Ok(()), false));
+        assert_eq!(load_state(&path).installed, "");
+
+        let unwritable = unwritable_state_path(dir.path());
+        assert!(!record_install(&unwritable, "v0.50.0", &Ok(()), true));
+    }
+
+    #[test]
+    fn an_install_is_forgotten_only_when_that_is_recorded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rtk").join(STATE_FILE);
+        assert!(record_install(&path, "v0.50.0", &Ok(()), true));
+
+        assert!(clear_installed(&path));
+        assert_eq!(load_state(&path).installed, "");
+
+        // Nothing recorded means every later command would say it again.
+        let unwritable = unwritable_state_path(dir.path());
+        assert!(!clear_installed(&unwritable));
+    }
+
+    #[test]
+    fn a_long_error_is_cut_on_a_character_boundary() {
+        assert_eq!(clip("short".to_string()), "short");
+        let cut = clip("é".repeat(MAX_ERROR_CHARS + 50));
+        assert_eq!(cut.chars().count(), MAX_ERROR_CHARS);
     }
 
     #[test]

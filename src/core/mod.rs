@@ -30,6 +30,7 @@ pub mod pipeline_remote;
 pub mod plugins_cmd;
 pub mod retriever;
 pub mod runner;
+pub mod self_update;
 pub mod shell;
 pub mod stream;
 #[cfg(feature = "engine")]

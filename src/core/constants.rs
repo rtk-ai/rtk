@@ -30,6 +30,7 @@ pub const RTK_META_COMMANDS: &[&str] = &[
     "rewrite",
     "telemetry",
     "update-check",
+    "update",
     "smart",
     "deps",
     "json",
