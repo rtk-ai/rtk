@@ -68,15 +68,21 @@ static REGEX_SET: LazyLock<RegexSet> = LazyLock::new(|| {
 /// afterwards, for the one rule that won, to read its capture group. Building
 /// all of them up front made every `rtk rewrite` (a fresh process per hook call)
 /// pay for regexes it never used.
-static RULE_REGEX: LazyLock<Vec<OnceLock<Regex>>> =
-    LazyLock::new(|| RULES.iter().map(|_| OnceLock::new()).collect());
+static RULE_REGEX: [OnceLock<Option<Regex>>; RULES.len()] =
+    [const { OnceLock::new() }; RULES.len()];
 
 /// The compiled regex for `RULES[idx]`, built on first use.
 ///
-/// Compiling cannot fail here: `idx` comes from `REGEX_SET`, which compiled every
-/// pattern in `RULES` before it could return a match.
-fn rule_regex(idx: usize) -> &'static Regex {
-    RULE_REGEX[idx].get_or_init(|| Regex::new(RULES[idx].pattern).expect("invalid regex"))
+/// `None` for an out-of-range index or a pattern that fails to compile. Neither
+/// can happen for an index that came from `REGEX_SET`, which compiled every
+/// pattern in `RULES` before it could return a match, and the caller treats
+/// `None` as "no capture group", the safe default.
+fn rule_regex(idx: usize) -> Option<&'static Regex> {
+    let rule = RULES.get(idx)?;
+    RULE_REGEX
+        .get(idx)?
+        .get_or_init(|| Regex::new(rule.pattern).ok())
+        .as_ref()
 }
 
 /// One assignment word, in bash's own sense: a name of letters, digits and `_`
@@ -266,7 +272,7 @@ pub fn classify_command(cmd: &str) -> Classification {
         // Only rules with per-subcommand tables read the capture group; for the rest
         // the answer is the rule's own savings and `Existing`, so skip the regex.
         let caps = (!rule.subcmd_savings.is_empty() || !rule.subcmd_status.is_empty())
-            .then(|| rule_regex(idx).captures(cmd_clean))
+            .then(|| rule_regex(idx)?.captures(cmd_clean))
             .flatten();
         let (savings, status) = if let Some(caps) = caps {
             if let Some(sub) = caps.get(1) {
@@ -8215,10 +8221,14 @@ mod tests {
     #[test]
     fn test_rule_regex_compiles_only_the_rule_asked_for() {
         let idx = RULES.len() - 1;
-        let rx = rule_regex(idx);
+        let rx = rule_regex(idx).expect("pattern compiles");
         assert_eq!(rx.as_str(), RULES[idx].pattern);
         assert!(
-            std::ptr::eq(rx, rule_regex(idx)),
+            rule_regex(RULES.len()).is_none(),
+            "out of range is None, not a panic"
+        );
+        assert!(
+            std::ptr::eq(rx, rule_regex(idx).expect("pattern compiles")),
             "a repeat lookup reuses the slot"
         );
         assert!(
