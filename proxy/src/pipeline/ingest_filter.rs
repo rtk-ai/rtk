@@ -53,6 +53,7 @@ use crate::model::{InterceptedRequest, Provider};
 use crate::pipeline::Transform;
 use crate::pipeline::level::{CompressionLevel, SharedCompression};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::{Arc, RwLock};
 
 /// Marker substring used for size-truncated middles. Its presence is also the
@@ -170,51 +171,68 @@ pub fn dedup_only_description() -> String {
     )
 }
 
+/// A truncated block plus the token count of the original, so the caller
+/// does not tokenize the original a second time to price the saving.
+struct Truncated {
+    text: String,
+    before: usize,
+}
+
 /// Line-oriented head+tail truncation. Pure function of `text` and `th`.
 ///
-/// Returns `text` unchanged when it is within the token budget, already
-/// truncated by us (idempotency), or too few lines to be worth truncating.
-fn truncate(text: &str, th: Thresholds) -> String {
-    // Idempotency guard: never re-truncate our own output.
-    if text.contains(TRUNC_MARKER_TAG) {
-        return text.to_string();
+/// Returns `None` when the text is left as is: within the token budget,
+/// already truncated by us (idempotency), or too few lines to be worth
+/// truncating. `None` copies nothing — on a resent history that is almost
+/// every block, so this is the path that has to be free.
+fn truncate(text: &str, th: Thresholds) -> Option<Truncated> {
+    // Cheapest checks first: the length gate (a token is at least one byte),
+    // then the idempotency guard (never re-truncate our own output). Only
+    // after both is the text worth hashing and, on a first sight, tokenizing.
+    if text.len() <= th.max_tokens || text.contains(TRUNC_MARKER_TAG) {
+        return None;
     }
-    // Cheap length gate before tokenizing (≈ < 1 token/byte, so this never
-    // skips anything that could exceed the threshold).
-    if text.len() <= th.max_tokens {
-        return text.to_string();
+    let before = crate::tokenizer::count_over(text, th.max_tokens)?;
+    // Locate the cut points by byte offset instead of collecting every line
+    // into a Vec. `head_end` is just past the `head`-th newline; `tail_start`
+    // is just past the `tail`-th newline counted from the end.
+    let mut head_end = 0;
+    for _ in 0..th.head {
+        head_end += text[head_end..].find('\n')? + 1;
     }
-    if crate::tokenizer::count(text) <= th.max_tokens {
-        return text.to_string();
-    }
-    let lines: Vec<&str> = text.split('\n').collect();
-    // Nothing to gain if the kept head+tail would cover the whole thing.
-    if lines.len() <= th.head + th.tail + 1 {
-        return text.to_string();
-    }
-    let omitted = lines.len() - th.head - th.tail;
-    let mut out = String::with_capacity(th.max_tokens * 4);
-    for l in &lines[..th.head] {
-        out.push_str(l);
-        out.push('\n');
-    }
-    out.push('\n');
-    out.push_str(&format!("[… {omitted} {TRUNC_MARKER_TAG} …]"));
-    out.push('\n');
-    out.push('\n');
-    for (i, l) in lines[lines.len() - th.tail..].iter().enumerate() {
-        if i > 0 {
-            out.push('\n');
+    let tail_start = if th.tail == 0 {
+        text.len()
+    } else {
+        let mut nl = text.len();
+        for _ in 0..th.tail {
+            nl = text[..nl].rfind('\n')?;
         }
-        out.push_str(l);
+        nl + 1
+    };
+    if tail_start < head_end {
+        return None; // fewer lines than head + tail
     }
-    out
+    // Every middle line is newline-terminated inside `head_end..tail_start`,
+    // except when there is no tail and the last line is unterminated.
+    let omitted = text[head_end..tail_start].matches('\n').count() + usize::from(th.tail == 0);
+    // Nothing to gain unless at least two lines go (the marker replaces them
+    // with one line).
+    if omitted < 2 {
+        return None;
+    }
+    let mut out = String::with_capacity(head_end + (text.len() - tail_start) + 64);
+    out.push_str(&text[..head_end]);
+    out.push('\n');
+    // `fmt::Write` into a String cannot fail.
+    let _ = write!(out, "[… {omitted} {TRUNC_MARKER_TAG} …]\n\n");
+    out.push_str(&text[tail_start..]);
+    Some(Truncated { text: out, before })
 }
 
 /// Which mode the filter runs in for a single request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// Level-based: size truncation + exact dedup of `tool_result` blocks.
+    /// Level-based: size truncation of `tool_result` / `tool_use` blocks. A
+    /// level mode never dedups (see `Filter::process`).
     LevelFilter(Thresholds),
     /// Dedup-only: NEVER truncate; remove exact byte-identical repeats of an
     /// earlier large block (tool_result, tool_use input value, OR plain text).
@@ -238,11 +256,23 @@ struct Filter {
 }
 
 impl Filter {
-    fn hash(s: &str) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        s.hash(&mut h);
-        h.finish()
+    /// Size filter shared by every level-mode block kind. `None` leaves the
+    /// block untouched; otherwise the shortened text, with the saving booked.
+    fn shrink(&mut self, text: &str, th: Thresholds) -> Option<String> {
+        let t = truncate(text, th)?;
+        let after = crate::tokenizer::count(&t.text);
+        self.saved += (t.before as i64 - after as i64).max(0);
+        Some(t.text)
+    }
+
+    /// Dedup-only path shared by every block kind: blocks below the floor are
+    /// left alone (and never tokenized when their length already says so).
+    fn dedup_large(&mut self, text: &str, origin: Option<&str>) -> Option<String> {
+        let before = crate::tokenizer::count_at_least(text, DEDUP_ONLY_MIN_TOKENS)?;
+        let marker = self.dedup_decision(text, origin)?;
+        let after = crate::tokenizer::count(&marker);
+        self.saved += (before as i64 - after as i64).max(0);
+        Some(marker)
     }
 
     /// Core backward-only dedup decision, shared by every block kind.
@@ -257,7 +287,7 @@ impl Filter {
     /// could point at two different originals).
     fn dedup_decision(&mut self, text: &str, origin: Option<&str>) -> Option<String> {
         let marker = dedup_marker(text, origin);
-        let content_hash = Self::hash(text);
+        let content_hash = crate::tokenizer::content_hash(text);
         match self.seen.get(&marker) {
             Some(&first_hash) if first_hash == content_hash => {
                 // Exact repeat of the earlier block with this identifier → dedup.
@@ -283,34 +313,16 @@ impl Filter {
             return None;
         }
         match self.mode {
-            Mode::DedupOnly => {
-                // Dedup-only: NEVER truncate. Only dedup blocks above the floor.
-                let before = crate::tokenizer::count(text);
-                if before < DEDUP_ONLY_MIN_TOKENS {
-                    return None;
-                }
-                let marker = self.dedup_decision(text, origin)?;
-                let after = crate::tokenizer::count(&marker);
-                self.saved += (before as i64 - after as i64).max(0);
-                Some(marker)
-            }
-            Mode::LevelFilter(th) => {
-                // Truncate ONLY — a level mode NEVER dedups. A dedup marker
-                // replaces a whole block, and coding agents copy tool_result
-                // content verbatim into edits (Edit `old_string`, Write
-                // `content`), so a marker there corrupts the edit ("File not
-                // found" / no match). Truncation keeps head + tail verbatim and
-                // clearly marks the omitted middle, so the agent only acts on
-                // content it can actually see. Dedup stays opt-in (DedupOnly).
-                let truncated = truncate(text, th);
-                if truncated == text {
-                    return None;
-                }
-                let before = crate::tokenizer::count(text);
-                let after = crate::tokenizer::count(&truncated);
-                self.saved += (before as i64 - after as i64).max(0);
-                Some(truncated)
-            }
+            // Dedup-only: NEVER truncate. Only dedup blocks above the floor.
+            Mode::DedupOnly => self.dedup_large(text, origin),
+            // Truncate ONLY — a level mode NEVER dedups. A dedup marker
+            // replaces a whole block, and coding agents copy tool_result
+            // content verbatim into edits (Edit `old_string`, Write
+            // `content`), so a marker there corrupts the edit ("File not
+            // found" / no match). Truncation keeps head + tail verbatim and
+            // clearly marks the omitted middle, so the agent only acts on
+            // content it can actually see. Dedup stays opt-in (DedupOnly).
+            Mode::LevelFilter(th) => self.shrink(text, th),
         }
     }
 
@@ -331,25 +343,9 @@ impl Filter {
                 if text.contains(DEDUP_MARKER_TAG) {
                     return None;
                 }
-                let before = crate::tokenizer::count(text);
-                if before < DEDUP_ONLY_MIN_TOKENS {
-                    return None;
-                }
-                let marker = self.dedup_decision(text, None)?;
-                let after = crate::tokenizer::count(&marker);
-                self.saved += (before as i64 - after as i64).max(0);
-                Some(marker)
+                self.dedup_large(text, None)
             }
-            Mode::LevelFilter(th) => {
-                let truncated = truncate(text, th);
-                if truncated == text {
-                    return None;
-                }
-                let before = crate::tokenizer::count(text);
-                let after = crate::tokenizer::count(&truncated);
-                self.saved += (before as i64 - after as i64).max(0);
-                Some(truncated)
-            }
+            Mode::LevelFilter(th) => self.shrink(text, th),
         }
     }
 
@@ -359,20 +355,10 @@ impl Filter {
     /// text/code block. In `LevelFilter` mode plain text is left untouched (its
     /// historical scope is only tool_result / tool_use), so this is a no-op there.
     fn process_text_block(&mut self, text: &str) -> Option<String> {
-        if self.mode != Mode::DedupOnly {
+        if self.mode != Mode::DedupOnly || text.contains(DEDUP_MARKER_TAG) {
             return None;
         }
-        if text.contains(DEDUP_MARKER_TAG) {
-            return None;
-        }
-        let before = crate::tokenizer::count(text);
-        if before < DEDUP_ONLY_MIN_TOKENS {
-            return None;
-        }
-        let marker = self.dedup_decision(text, None)?;
-        let after = crate::tokenizer::count(&marker);
-        self.saved += (before as i64 - after as i64).max(0);
-        Some(marker)
+        self.dedup_large(text, None)
     }
 }
 
@@ -608,10 +594,20 @@ pub struct IngestFilterTransform {
 
 impl IngestFilterTransform {
     pub fn new(level: SharedCompression, dedup_only: SharedFlag) -> Self {
+        Self::with_guard(level, dedup_only, ContextGuard::from_env())
+    }
+
+    /// [`Self::new`] with an explicit context guard instead of the one the
+    /// environment describes, for callers that must not depend on it (benches).
+    pub fn with_guard(
+        level: SharedCompression,
+        dedup_only: SharedFlag,
+        guard: ContextGuard,
+    ) -> Self {
         Self {
             level,
             dedup_only,
-            guard: ContextGuard::from_env(),
+            guard,
         }
     }
 
@@ -704,9 +700,13 @@ impl Transform for IngestFilterTransform {
             return Ok(());
         };
         // Pre-pass: map tool_use_id → originating call, so a tool_result's dedup
-        // marker can name its call (read-only over the same history).
+        // marker can name its call (read-only over the same history). Only the
+        // dedup marker reads it; the level filter never dedups, so skip the
+        // walk (and its per-call String copies) there.
         let mut calls = CallMap::new();
-        collect_calls(messages, &mut calls);
+        if mode == Mode::DedupOnly {
+            collect_calls(messages, &mut calls);
+        }
 
         let mut f = Filter {
             mode,
@@ -747,6 +747,125 @@ mod tests {
         head: 60,
         tail: 20,
     };
+
+    /// `truncate`, as the old `String -> String` contract: unchanged text comes
+    /// back as-is.
+    fn trunc(text: &str, th: Thresholds) -> String {
+        truncate(text, th)
+            .map(|t| t.text)
+            .unwrap_or_else(|| text.to_string())
+    }
+
+    /// The previous implementation (collect every line into a Vec, tokenize,
+    /// copy on every path), kept as the oracle for the offset-based rewrite.
+    fn reference_truncate(text: &str, th: Thresholds) -> String {
+        if text.contains(TRUNC_MARKER_TAG) || text.len() <= th.max_tokens {
+            return text.to_string();
+        }
+        if crate::tokenizer::count(text) <= th.max_tokens {
+            return text.to_string();
+        }
+        let lines: Vec<&str> = text.split('\n').collect();
+        if lines.len() <= th.head + th.tail + 1 {
+            return text.to_string();
+        }
+        let omitted = lines.len() - th.head - th.tail;
+        let mut out = String::new();
+        for l in &lines[..th.head] {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out.push('\n');
+        out.push_str(&format!("[… {omitted} {TRUNC_MARKER_TAG} …]"));
+        out.push('\n');
+        out.push('\n');
+        for (i, l) in lines[lines.len() - th.tail..].iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(l);
+        }
+        out
+    }
+
+    #[test]
+    fn truncate_matches_the_reference_on_every_shape() {
+        // Sweep line counts across the head+tail boundary, with and without a
+        // trailing newline, blank lines, and tail = 0 / head = 0.
+        for (head, tail) in [(60, 20), (3, 2), (1, 1), (5, 0), (0, 4), (0, 0)] {
+            for n in [
+                0,
+                1,
+                2,
+                head + tail,
+                head + tail + 1,
+                head + tail + 2,
+                head + tail + 3,
+                400,
+            ] {
+                for suffix in ["", "\n", "\n\n"] {
+                    for filler in ["x", "", "é long-ish line with some words in it"] {
+                        let text = (0..n)
+                            .map(|i| format!("{filler}{i}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                            + suffix;
+                        // max_tokens 1 forces the token gate open so only the
+                        // line logic is under test.
+                        let th = Thresholds {
+                            max_tokens: 1,
+                            head,
+                            tail,
+                        };
+                        assert_eq!(
+                            trunc(&text, th),
+                            reference_truncate(&text, th),
+                            "head={head} tail={tail} lines={n} suffix={suffix:?} filler={filler:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn untouched_blocks_are_not_copied() {
+        // None (not Some(copy)) is the contract for "leave it alone".
+        assert!(truncate("short", BAL).is_none());
+        assert!(truncate(&lines(30), BAL).is_none());
+        let once = trunc(&lines(5000), BAL);
+        assert!(
+            truncate(&once, BAL).is_none(),
+            "own output is not re-truncated"
+        );
+    }
+
+    #[test]
+    fn truncate_reports_the_original_token_count() {
+        let text = lines(5000);
+        let t = truncate(&text, BAL).expect("truncated");
+        assert_eq!(t.before, crate::tokenizer::count(&text));
+    }
+
+    #[test]
+    fn level_mode_truncates_without_origin_labels() {
+        // Level mode never reads the origin labels (only dedup markers do),
+        // which is why `on_request` skips building the call map there.
+        let msgs = vec![
+            tu_msg("t1", "Read", serde_json::json!({ "file_path": "/a.rs" })),
+            tr_msg("t1", serde_json::json!(lines(5000))),
+        ];
+        let mut f = Filter {
+            mode: Mode::LevelFilter(BAL),
+            seen: HashMap::new(),
+            saved: 0,
+        };
+        let mut m = msgs;
+        for msg in m.iter_mut() {
+            filter_message(msg, &mut f, &CallMap::new());
+        }
+        assert!(f.saved > 0);
+    }
 
     fn lines(n: usize) -> String {
         (0..n)
@@ -888,7 +1007,7 @@ mod tests {
     #[test]
     fn truncate_keeps_head_tail_and_marker() {
         let text = lines(2000); // far over 1500 tokens, 2000 lines
-        let out = truncate(&text, BAL);
+        let out = trunc(&text, BAL);
         let out_lines: Vec<&str> = out.split('\n').collect();
         assert_eq!(out_lines[0], "line-0", "head preserved");
         assert_eq!(out_lines[1], "line-1");
@@ -908,14 +1027,14 @@ mod tests {
     #[test]
     fn truncate_under_threshold_is_untouched() {
         let text = "small\noutput\nhere";
-        assert_eq!(truncate(text, BAL), text);
+        assert_eq!(trunc(text, BAL), text);
     }
 
     #[test]
     fn truncate_is_idempotent() {
         let text = lines(2000);
-        let once = truncate(&text, BAL);
-        let twice = truncate(&once, BAL);
+        let once = trunc(&text, BAL);
+        let twice = trunc(&once, BAL);
         assert_eq!(once, twice, "re-truncating filtered text is a no-op");
     }
 
@@ -923,7 +1042,7 @@ mod tests {
     fn truncate_few_lines_huge_is_untouched_by_line_count() {
         // Over the token budget but only 3 lines: head+tail covers it, no gain.
         let text = format!("{}\nmid\n{}", "x".repeat(8000), "y".repeat(8000));
-        assert_eq!(truncate(&text, BAL), text);
+        assert_eq!(trunc(&text, BAL), text);
     }
 
     // ---- dedup -----------------------------------------------------------
