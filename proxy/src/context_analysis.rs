@@ -10,7 +10,6 @@
 //! display — never stores the bodies themselves.
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 
 /// Flat per-image token allowance: a base64 payload's byte length has no
 /// relation to its token cost (providers bill an image at roughly its
@@ -41,12 +40,6 @@ pub struct ContextComposition {
 /// Rough token estimate: ~4 chars/token (same heuristic rtk uses).
 fn est_tokens(s: &str) -> i64 {
     (s.len() as f64 / 4.0).ceil() as i64
-}
-
-fn hash_str(s: &str) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
 }
 
 /// Which compression lever a noted text feeds.
@@ -90,7 +83,7 @@ impl Analyzer {
             Kind::ToolUseInput => self.comp.tool_use_input_tokens += t,
             Kind::Other => {}
         }
-        let h = hash_str(text);
+        let h = crate::tokenizer::content_hash(text);
         match self.seen.entry(h) {
             std::collections::hash_map::Entry::Occupied(_) => self.comp.duplicate_tokens += t,
             std::collections::hash_map::Entry::Vacant(e) => {

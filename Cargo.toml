@@ -20,6 +20,14 @@
 [workspace]
 members = [".", "text", "engine", "plugin"]
 
+# Versions shared by members. `proxy/` is a separate workspace and cannot
+# inherit from here, so a dependency it also uses is pinned by hand in
+# proxy/Cargo.toml, like rusqlite above. Keep both in step.
+[workspace.dependencies]
+# Benchmarks (proxy/benches/). Declared here so there is one place to read the
+# version the repo benchmarks with; see docs/contributing/CODING_PRACTICES.md.
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
 [package]
 name = "rtk"
 version = "0.49.0"
