@@ -171,6 +171,26 @@ Fixtures go in `tests/fixtures/` and should be captured from real command output
 
 ---
 
+## Benchmarks
+
+Benchmarks live in `proxy/benches/` and run with `cargo bench --manifest-path proxy/Cargo.toml`. They are the one place the repo uses `criterion` and `dhat`, and that is deliberate rather than a pattern to copy everywhere.
+
+**When a benchmark is expected.** Add one when a change claims to make a long-running, in-process path faster or lighter, such as the daemon's request pipeline, and the claim is about time or allocations that a unit test cannot show. Put the number in the PR from a bench, not from a one-off script, so a reviewer can re-run it.
+
+**When it is not.** A CLI filter in `src/cmds/` does not need one. Its budget is process startup (<10ms), which `hyperfine` measures against the real binary, and its quality bar is the ≥20% savings assertion in a unit test (see [Testing](#testing)). Adding `criterion` to the CLI crate would put a dev-dependency tree behind every `cargo test --all` for no gain, so keep benches in `proxy/`, which has its own workspace.
+
+**Guidelines.**
+- **Prove the bench exercises the path.** Assert on the result (for example that CCR compressed the request), not just that the code ran. A bench that silently takes the cheap branch reports a flattering number for work it never did.
+- **Time cold and warm separately.** A resent history is the daemon's common case, and the first request pays one-off costs the rest do not.
+- **Use a realistic input.** Build it from the shapes the daemon sees (a long conversation, large tool results, the tool kinds that take each branch). Share the builder in `benches/common/` so every bench measures the same thing.
+- **Count allocations with `dhat` in a separate target** (`harness = false`), since timing and heap profiling disturb each other. Assert a ceiling there if a regression would be easy to miss.
+- **Keep both databases honest.** The daemon keeps SQLite on disk, where each commit syncs. Run with `BENCH_DB_DIR=<empty dir>` when a change touches storage, because `:memory:` hides that cost.
+- **Compare against the base branch on a quiet machine.** Run both builds back to back, repeat the rounds, and discard results taken while the load average is high. Report the range, not the best run.
+- **Do not hard-code results in comments or docs.** Figures rot; the PR description is where they belong.
+- **Pin `criterion` with `default-features = false, features = ["cargo_bench_support"]`.** The default features pull in plotting and a thread pool the benches do not use. The version is declared in the root `Cargo.toml` under `[workspace.dependencies]` and repeated in `proxy/Cargo.toml`, which cannot inherit it; change both together.
+
+---
+
 ## Security
 
 RTK executes shell commands on behalf of the user, so security is a first-class concern.
