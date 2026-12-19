@@ -28,6 +28,7 @@ use crate::core::user_dirs;
 use crate::core::user_env;
 use regex::{Regex, RegexSet};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -190,6 +191,17 @@ pub struct TomlFilterRegistry {
     pub filters: Vec<CompiledFilter>,
 }
 
+/// Normalize CRLF line endings to LF before TOML parsing so multiline strings
+/// match `apply_filter`'s LF output on CRLF checkouts and user-authored files,
+/// while leaving explicit `\r\n` escape sequences untouched.
+fn normalize_crlf(content: &str) -> Cow<'_, str> {
+    if content.contains("\r\n") {
+        Cow::Owned(content.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(content)
+    }
+}
+
 impl TomlFilterRegistry {
     /// Load registry from disk + built-in. Emits warnings to stderr on parse
     /// errors but never panics — bad files are silently ignored.
@@ -235,7 +247,8 @@ impl TomlFilterRegistry {
     }
 
     fn parse_and_compile(content: &str, source: &str) -> Result<Vec<CompiledFilter>, String> {
-        let file: TomlFilterFile = toml::from_str(content)
+        let normalized = normalize_crlf(content);
+        let file: TomlFilterFile = toml::from_str(&normalized)
             .map_err(|e| format!("TOML parse error in {}: {}", source, e))?;
 
         if file.schema_version != 1 {
@@ -879,7 +892,8 @@ fn collect_test_outcomes(
     all_filter_names: &mut Vec<String>,
     tested_filter_names: &mut std::collections::HashSet<String>,
 ) {
-    let file: TomlFilterFile = match toml::from_str(content) {
+    let normalized = normalize_crlf(content);
+    let file: TomlFilterFile = match toml::from_str(&normalized) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("[rtk] warning: TOML parse error during verify: {}", e);
@@ -2276,6 +2290,135 @@ expected = "wrong output"
     }
 
     #[test]
+    fn test_collect_test_outcomes_handles_crlf_multiline_strings() {
+        let lf_content = r#"
+schema_version = 1
+
+[filters.demo]
+match_command = "^demo\\b"
+strip_lines_matching = ["^noise"]
+
+[[tests.demo]]
+name = "single line inside multiline basic string"
+input = """
+noise
+gcc -O2 foo.c
+"""
+expected = """
+gcc -O2 foo.c
+"""
+
+[[tests.demo]]
+name = "multiline basic string"
+input = """
+noise
+line 1
+line 2
+"""
+expected = """line 1
+line 2"""
+
+[[tests.demo]]
+name = "multiline literal string"
+input = '''
+noise
+alpha
+beta
+'''
+expected = '''
+alpha
+beta'''
+"#;
+        let crlf_content = lf_content.replace('\n', "\r\n");
+        let mut outcomes = Vec::new();
+        let mut all_names = Vec::new();
+        let mut tested = std::collections::HashSet::new();
+        collect_test_outcomes(
+            &crlf_content,
+            None,
+            &mut outcomes,
+            &mut all_names,
+            &mut tested,
+        );
+        assert_eq!(outcomes.len(), 3);
+        for outcome in &outcomes {
+            assert!(
+                outcome.passed,
+                "{}: expected {:?}, actual {:?}",
+                outcome.test_name, outcome.expected, outcome.actual
+            );
+        }
+    }
+
+    #[test]
+    fn test_collect_test_outcomes_preserves_escaped_crlf() {
+        let content = r#"
+schema_version = 1
+
+[filters.crlf_input]
+match_command = "^crlf-in\\b"
+strip_lines_matching = ["^noise"]
+
+[[tests.crlf_input]]
+name = "escaped crlf input normalizes via lines()"
+input = "noise\r\nline 1\r\nline 2\r\n"
+expected = "line 1\nline 2"
+
+[[tests.crlf_input]]
+name = "escaped crlf expected is not silently stripped"
+input = "line 1\nline 2\n"
+expected = "line 1\r\nline 2"
+
+[filters.crlf_msg]
+match_command = "^crlf-msg\\b"
+strip_lines_matching = [".*"]
+on_empty = "a\r\nb"
+
+[[tests.crlf_msg]]
+name = "escaped crlf matches escaped on_empty"
+input = "dropped"
+expected = "a\r\nb"
+"#;
+        let mut outcomes = Vec::new();
+        let mut all_names = Vec::new();
+        let mut tested = std::collections::HashSet::new();
+        collect_test_outcomes(content, None, &mut outcomes, &mut all_names, &mut tested);
+        assert_eq!(outcomes.len(), 3);
+        assert!(
+            outcomes[0].passed,
+            "escaped crlf input should pass: {:?}",
+            outcomes[0].actual
+        );
+        assert!(
+            !outcomes[1].passed,
+            "escaped crlf in expected must not be silently normalized away"
+        );
+        assert!(
+            outcomes[2].passed,
+            "escaped crlf on_empty should match escaped expected: {:?} vs {:?}",
+            outcomes[2].actual, outcomes[2].expected
+        );
+    }
+
+    #[test]
+    fn test_parse_and_compile_normalizes_crlf_multiline_messages() {
+        let crlf_content = [
+            "schema_version = 1",
+            "[filters.msg]",
+            "match_command = \"^msg\\\\b\"",
+            "match_output = [{ pattern = \"ok\", message = \"\"\"done",
+            "ok\"\"\" }]",
+            "on_empty = '''",
+            "empty",
+            "line'''",
+        ]
+        .join("\r\n");
+        let filter = first_filter(&crlf_content);
+        assert_eq!(apply_filter(&filter, "ok"), "done\nok");
+        assert_eq!(apply_filter(&filter, ""), "empty\nline");
+    }
+
+    #[test]
     fn test_filters_without_tests_detected() {
         let content = r#"
 schema_version = 1
@@ -2457,6 +2600,39 @@ match_command = "^make\\b"
             "The following built-in filters have no inline tests: {:?}\n\
              Add [[tests.<name>]] entries to the corresponding src/filters/<name>.toml file.",
             untested
+        );
+    }
+
+    /// Run every built-in filter's inline tests during `cargo test` so failures
+    /// (such as platform line-ending regressions) are caught in CI.
+    #[test]
+    fn test_builtin_inline_tests_all_pass() {
+        let mut all_names = Vec::new();
+        let mut tested = std::collections::HashSet::new();
+        let mut outcomes = Vec::new();
+        collect_test_outcomes(
+            BUILTIN_TOML,
+            None,
+            &mut outcomes,
+            &mut all_names,
+            &mut tested,
+        );
+
+        let failures: Vec<String> = outcomes
+            .into_iter()
+            .filter(|o| !o.passed)
+            .map(|o| {
+                format!(
+                    "[{}] {}: expected {:?}, actual {:?}",
+                    o.filter_name, o.test_name, o.expected, o.actual
+                )
+            })
+            .collect();
+
+        assert!(
+            failures.is_empty(),
+            "Built-in inline filter test(s) failed:\n{}",
+            failures.join("\n")
         );
     }
 

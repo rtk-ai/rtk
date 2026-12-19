@@ -8,3 +8,8 @@ tests/fixtures/** -text
 # .ts, .md, .py, .yaml -- and a CRLF checkout would make a Windows-built binary
 # emit different bytes than a Linux-built one from the same commit.
 hooks/** -text
+# Built-in TOML filters are concatenated by build.rs and embedded with
+# include_str!. With Windows core.autocrlf=true, CRLF line endings survive
+# inside multiline TOML strings (e.g. inline test expectations), causing
+# `rtk verify` to fail and Windows builds to differ from Unix ones.
+src/filters/** -text

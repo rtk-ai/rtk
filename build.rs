@@ -54,7 +54,8 @@ fn main() {
 
     for entry in &files {
         let content = fs::read_to_string(entry.path())
-            .unwrap_or_else(|e| panic!("Failed to read {:?}: {}", entry.path(), e));
+            .unwrap_or_else(|e| panic!("Failed to read {:?}: {}", entry.path(), e))
+            .replace("\r\n", "\n");
         combined.push_str(&format!(
             "# --- {} ---\n",
             entry.file_name().to_string_lossy()
