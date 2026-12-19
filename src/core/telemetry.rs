@@ -109,7 +109,7 @@ const MODEL_FAMILIES: [&str; 7] = [
 
 const PUBLIC_TOOL_NAMES: &str = "
     7z ab ack act adb ag aider ansible ansible-playbook ant apk apt apt-get argocd artisan asdf
-    ast-grep awk aws aws-vault az babel bandit basedpyright bash bat bazel biome black bq brew buck
+    ast-grep awk aws aws-vault az babel bandit basedpyright bash bat bazel bgrep biome black bq brew buck
     buildah bun bundle bundler bunx bypass bzip2 cabal cargo cat cc-economics cd cdk changeset
     checkov chmod choco chown clang clang++ claude clickhouse-client cmake cmd code codex composer
     compose conda config consul convert corepack cosign coverage cp crontab crystal csvkit ctags

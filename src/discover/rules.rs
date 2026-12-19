@@ -151,6 +151,15 @@ pub const RULES: &[RtkRule] = &[
         ..RtkRule::DEFAULT
     },
     RtkRule {
+        pattern: r"^bgrep\b",
+        rtk_cmd: "rtk bgrep",
+        pipeline_safety: PipelineSafety::Both,
+        rewrite_prefixes: &["bgrep"],
+        category: "Files",
+        savings_pct: 75.0,
+        ..RtkRule::DEFAULT
+    },
+    RtkRule {
         pattern: r"^ast-grep\s+",
         rtk_cmd: "rtk ast-grep",
         // Unlike grep/rg, `rtk ast-grep`'s run() captures with stdin null on the
