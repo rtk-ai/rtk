@@ -92,6 +92,7 @@ crossterm = "0.29"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1.1", features = ["process", "termios"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -119,6 +120,9 @@ toml = "1.2"
 # in edition 2024 and has no safe std replacement; temp-env restores the
 # previous value on completion or panic and serializes callers internally.
 temp-env = "0.3"
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1", features = ["pty", "termios"] }
 
 [profile.release]
 opt-level = 3
