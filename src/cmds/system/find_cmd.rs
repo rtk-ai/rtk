@@ -690,23 +690,9 @@ fn render(
         }
 
         let files_in_dir = &by_dir[dir];
-        let dir_display = if dir.chars().count() > 50 {
-            let tail: String = dir
-                .chars()
-                .rev()
-                .take(47)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            format!("...{}", tail)
-        } else {
-            dir.clone()
-        };
-
         let remaining_budget = max_results - displayed;
         if files_in_dir.len() <= remaining_budget {
-            body.push_str(&format!("{}/ {}\n", dir_display, files_in_dir.join(" ")));
+            body.push_str(&format!("{}/ {}\n", dir, files_in_dir.join(" ")));
             displayed += files_in_dir.len();
         } else {
             // Partial display: show only what fits in budget
@@ -715,7 +701,7 @@ fn render(
                 .take(remaining_budget)
                 .cloned()
                 .collect();
-            body.push_str(&format!("{}/ {}\n", dir_display, partial.join(" ")));
+            body.push_str(&format!("{}/ {}\n", dir, partial.join(" ")));
             displayed += partial.len();
             break;
         }
@@ -1628,5 +1614,24 @@ mod tests {
         assert!(filtered_hint(&[]).is_none());
         let h = filtered_hint(&["secret.txt".to_string(), ".hidden/h.txt".to_string()]).unwrap();
         assert!(h.starts_with("... (2 filtered"), "{h}");
+    }
+
+    #[test]
+    fn test_render_preserves_long_directory_path_without_truncation() {
+        // Directory longer than 50 characters must keep its exact prefix so agents can Read/cat it (#2110).
+        let long_dir = "very/deeply/nested/workspace/packages/frontend/src/components/navigation";
+        assert!(long_dir.chars().count() > 50);
+        let files: Vec<String> = (1..=6).map(|i| format!("{long_dir}/file{i}.ts")).collect();
+        let raw = files.join("\n");
+        let timer = tracking::TimedExecution::start();
+        let output = render(files, 50, false, &[], "find", &raw, &timer);
+        assert!(
+            output.contains(long_dir),
+            "expected full directory path in output, got: {output}"
+        );
+        assert!(
+            !output.contains("..."),
+            "directory path must not be truncated with ellipsis, got: {output}"
+        );
     }
 }
