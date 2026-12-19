@@ -1,12 +1,59 @@
-Yapay zekâ kodlama ajanları için maliyet azaltma motoru.
+<p align="center">
+  <img src=".github/assets/rtk-banner.png" alt="RTK — Rust Token Killer. Daha az token, daha çok olanak.">
+</p>
 
-Kurup unutun; işlem hatlarıyla dilediğiniz kadar ileri gidin.
+<p align="center">
+  <strong>Yapay zekâ kodlama ajanları için maliyet azaltma motoru.</strong>
+  <br>
+  Kurup unutun; işlem hatlarıyla dilediğiniz kadar ileri gidin.
+</p>
 
-[Kurulum](#kur-ve-unut) • [İşlem hatları](https://www.rtk-ai.app/pipelines/) • [Belgeler](https://www.rtk-ai.app/docs/) • [Web sitesi](https://www.rtk-ai.app) • [RTK Pro](https://pro.rtk-ai.app) • [Discord](https://discord.gg/RySmvNF5kF)
+<p align="center">
+  <a href="https://github.com/rtk-ai/rtk/actions"><img src="https://github.com/rtk-ai/rtk/workflows/Security%20Check/badge.svg" alt="CI"></a>
+  <a href="https://github.com/rtk-ai/rtk/releases"><img src="https://img.shields.io/github/v/release/rtk-ai/rtk" alt="Release"></a>
+  <a href="#sürümler-ve-lisans"><img src="https://img.shields.io/badge/license-Apache--2.0%20%2B%20BUSL--1.1-blue.svg" alt="License: Apache-2.0 and BUSL-1.1"></a>
+  <a href="https://discord.gg/RySmvNF5kF"><img src="https://img.shields.io/discord/1470188214710046894?label=Discord&logo=discord" alt="Discord"></a>
+  <a href="https://formulae.brew.sh/formula/rtk"><img src="https://img.shields.io/homebrew/v/rtk" alt="Homebrew"></a>
+</p>
 
-[English](README.md) • [Français](README_fr.md) • [中文](README_zh.md) • [日本語](README_ja.md) • [한국어](README_ko.md) • [Español](README_es.md) • [Português](README_pt.md) • [Türkçe](README_tr.md)
+<p align="center">
+  <a href="#kur-ve-unut">Kurulum</a> &bull;
+  <a href="https://www.rtk-ai.app/pipelines/">İşlem hatları</a> &bull;
+  <a href="https://www.rtk-ai.app/docs/">Belgeler</a> &bull;
+  <a href="https://www.rtk-ai.app">Web sitesi</a> &bull;
+  <a href="https://pro.rtk-ai.app">RTK Pro</a> &bull;
+  <a href="https://discord.gg/RySmvNF5kF">Discord</a>
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> &bull;
+  <a href="README_fr.md">Français</a> &bull;
+  <a href="README_zh.md">中文</a> &bull;
+  <a href="README_ja.md">日本語</a> &bull;
+  <a href="README_ko.md">한국어</a> &bull;
+  <a href="README_es.md">Español</a> &bull;
+  <a href="README_pt.md">Português</a> &bull;
+  <a href="README_tr.md">Türkçe</a>
+</p>
+
+<p align="center">
+  <img src=".github/assets/companies.png" alt="Microsoft, Google, Amazon ve 1.100’den fazla şirkette RTK’ye yıldız veren geliştiriciler.">
+</p>
+
+**① Kurun ve unutun: %90'a varan oranda daha az komut çıktısı.**
+Test çalıştırmaları, farklar, günlükler ve derlemeler, ajanınız okumadan önce sıkıştırılır. 100'den fazla komut, komut başına 25 ms'nin altında ek süre, sıfır yapılandırma; çalışma biçiminiz değişmez. `rtk gain` ne kadar tasarruf ettiğinizi gösterir.
+
+**② İşlem hatlarıyla istediğiniz kadar ileri gidin.**
+Büyük okumaları daha ucuz bir modele verin, bash dışındaki çıktıları da sıkıştırın, istem önbelleğini bozmadan API trafiğini temizleyin. Ajandan bağımsız tek bir dosya yeterlidir: yerleşik bir işlem hattıyla başlayın, paylaşılan birini kurun veya kendinizinkini yazıp paylaşın.
+85 bin geliştiricinin yıldız verdiği bash sıkıştırıcısını topluluk geliştirdi. Topluluk şimdi işlem hatları geliştiriyor: bugün listelenenlerin en iyisi, [yazarının kıyaslamasında](https://www.rtk-ai.app/pipelines/) toplam maliyeti %20,2 azaltıyor.
+
+**Şirket genelinde ajan mı kullanıyorsunuz?** [RTK Pro](https://pro.rtk-ai.app) tüm yapay zekâ ajanları için kontrol katmanıdır. [RTK Pro'yu keşfedin ↓](#şirket-genelindeki-ajanları-takip-edin)
 
 ## Kur ve unut
+
+<p align="center">
+  <img src=".github/assets/demo.gif" alt="Terminal örneğinde Claude başarısız üç testi listeliyor ve rtk gain yüzde 93,3 tasarruf gösteriyor.">
+</p>
 
 RTK, yapay zekâ kodlama ajanlarının okuduğu komut çıktısını sıkıştırır. Test çalıştırmaları, farklar, günlükler ve derlemeler ajanınız okumadan önce işlenir. 100'den fazla komut desteklenir; işlem başına ek yük 25 ms'nin altındadır. Yapılandırma gerekmez ve çalışma biçiminiz değişmez. `rtk gain` ile tasarrufunuzu görün.
 
@@ -33,7 +80,8 @@ curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/instal
 Ardından RTK'yi ajanınıza bağlayın ve ajanı yeniden başlatın:
 
 ```bash
-rtk init -g                      # Claude Code; diğer ajanlar için aşağıdaki listeye bakın
+rtk init -g                      # menü: ajanlarınızı işaretleyin, sonra bir işlem hattı seçin
+rtk init -g --agent claude       # veya menü olmadan tek bir ajanı doğrudan kurun
 ```
 
 Ajan `git status` çalıştırdığında RTK `rtk git status` komutunu çalıştırır; ajan 40 satır yerine 3 satırlık özet okur. Öğrenmeniz veya ayrıca çağırmanız gereken bir şey yoktur. RTK'yi güncellemek bu işleyişi değiştirmez.
@@ -67,18 +115,21 @@ Bir haftalık veri toplandıktan sonra `rtk gain`, en fazla günde bir kez ve ya
 
 ## Hazır gelen bash sıkıştırıcısı
 
+<p align="center">
+  <img src=".github/assets/before-after.png" alt="48 testlik örnekte RTK, 71 satırlık çıktıyı hata konumu ve test özetiyle birlikte 11 satıra indirir.">
+</p>
 85 bin geliştiricinin yıldız verdiği bölüm. 200'den fazla katkıcı tarafından gerçek komut çıktıları temel alınarak geliştirildi; yayımlanması için her filtrenin çıktıyı en az %20 azaltması gerekir.
 
 | İşlem | Ajanın okuduğu |
 |---|---|
-| `cargo test` / `npm test` / `pytest` / `go test` | Yalnızca hatalar ve doğrulamaları; başarılı testler tek sayıya indirilir |
+| `cargo test` / `npm test` / `pytest` / `go test` | Yalnızca başarısız testler ve ilgili assertion'lar; başarılı testler tek bir sayıya indirilir |
 | `git status` / `git diff` / `git log` | Kısa durum, azaltılmış fark bağlamı, her commit için tek satır |
 | `git add/commit/push` | İlerleme çıktısı yerine bir onay satırı |
 | `ls` / `tree` / `grep` / `rg` | Sayımlı ağaçlar, dosyaya göre gruplanmış eşleşmeler, kısaltılmış uzun satırlar |
 | `ruff check` / `eslint` / `cargo clippy` | Kurala ve dosyaya göre gruplanmış sonuçlar |
 | `docker ps` / `kubectl` | Yalnızca gerekli alanlar |
 
-Git, GitHub CLI, Cargo/Rust, JavaScript (npm, pnpm, vitest, jest, tsc, Next.js, Angular, Playwright, Prisma), Python (ruff, pytest, mypy, pip), Go, Ruby, .NET, JVM (Gradle, Maven), PHP, Docker, Kubernetes, AWS, Terraform ve dosya/arama araçları dâhil 100'den fazla komut desteklenir. Komutların ve filtrelerin tamamı: [RTK'nin optimize ettikleri](https://www.rtk-ai.app/docs/resources/what-rtk-covers/).
+Git, GitHub CLI, Cargo/Rust, JavaScript (npm, pnpm, vitest, jest, tsc, Next.js, Angular, Playwright, Prisma), Python (ruff, pytest, mypy, pip), Go (go test, golangci-lint), Ruby, .NET, JVM (Gradle, Maven), PHP, Docker, Kubernetes, AWS, Terraform ve dosya/arama araçları dâhil 100'den fazla komut desteklenir. Komutların ve filtrelerin tamamı: [RTK'nin optimize ettikleri](https://www.rtk-ai.app/docs/resources/what-rtk-covers/).
 
 **Üç garanti**
 
@@ -97,6 +148,9 @@ Kanca, kabuk komutlarını yeniden yazar. `Read`, `Grep` ve `Glob` gibi yerleşi
 
 ## Daha ileri gitmek için: işlem hatları
 
+<p align="center">
+  <img src=".github/assets/go-further.png" alt="İşlem hatları komut ve araç çıktılarını sıkıştırır, büyük dosyaları daha ekonomik modellere yönlendirir ve proxy üzerinden API trafiğini azaltır.">
+</p>
 RTK varsayılan olarak komut çıktısını sıkıştırır. Daha fazlası için işlem hattı kullanabilirsiniz: bu küçük dosya, RTK'ye ajanınızın okuduğu ve gönderdiği içerikle ne yapacağını söyler. İşlem hattı yoksa yalnızca sıkıştırıcı çalışır; işlem hattı özellikleri teker teker ekler ve istediğiniz zaman kaldırabilirsiniz.
 
 **Kullanıcıların ilk açtığı özellikler**
@@ -118,7 +172,7 @@ rtk pipeline add github:user/repo        # Paylaşılan işlem hattını kontrol
 
 ### RTK Proxy (isteğe bağlı)
 
-`rtk-proxy` arka plan hizmeti, işlem hattını ajanınızın **sağlayıcı API trafiğine** uygular: istem önbelleğini bozmadan modellerin ihtiyaç duymadığı baytları çıkarır ve daha ucuz modellere yönlendirilen çağrıları ajanınızın zaten gönderdiği kimlik bilgileriyle iletir. Böylece bu çağrılar `rtk gain` içinde görünür. `rtk init -g` kurulumu önerir; `rtk claude` hizmeti başlatıp Claude'u proxy üzerinden açar.
+`rtk-proxy` arka plan hizmeti, işlem hattını ajanınızın **sağlayıcı API trafiğine** uygular: istem önbelleğini bozmadan modellerin ihtiyaç duymadığı baytları çıkarır ve daha ucuz modellere yönlendirilen çağrıları ajanınızın zaten gönderdiği kimlik bilgileriyle iletir. Böylece bu çağrılar `rtk gain` içinde görünür. `rtk init -g` kurulumu önerir ve `rtk-proxy` kurulu değilse indirir; `rtk claude` hizmeti başlatıp Claude'u proxy üzerinden açar.
 
 ```bash
 rtk claude              # Gerekirse hizmeti başlatır ve Claude'u proxy üzerinden açar
@@ -126,12 +180,15 @@ rtk llm-proxy status    # Çalışıyor mu?
 rtk gain                # Tasarruf, komut filtreleme ve proxy kullanımını göster
 ```
 
-Ayrı bir ikili dosyadır; ayrı lisansı (BUSL-1.1) ve `rtk-proxy-<target>` arşivi vardır. `rtk`, bunu kendi içine bağlamaz. Tek bir yerel komutu filtresiz çalıştıran `rtk bypass` ile aynı şey değildir.
+Ayrı bir ikili dosyadır; ayrı lisansı (BUSL-1.1) ve `rtk-proxy-<target>` arşivi vardır. `rtk`, bunu kendi içine bağlamaz; arka plan hizmeti sorusuna Yes yanıtı verirseniz `rtk init -g`, rtk sürümünüze uygun arşivi indirir ve sağlama toplamını doğrular. Tek bir yerel komutu filtresiz çalıştıran `rtk bypass` ile aynı şey değildir.
 
 [RTK Proxy kurulumu ve komutları](https://www.rtk-ai.app/docs/proxy/overview/) • [Proxy sıkıştırma ayrıntıları](https://www.rtk-ai.app/docs/proxy/compression/) • [Proxy yapılandırması](https://www.rtk-ai.app/docs/proxy/configuration/)
 
 ## Şirket genelindeki ajanları takip edin
 
+<p align="center">
+  <img src=".github/assets/rtk-pro.png" alt="RTK Pro ile ekiplerin harcamalarını, erişim kurallarını ve ajan etkinliklerini izleyin.">
+</p>
 RTK her geliştiricinin bilgisayarında çalışır. **[RTK Pro](https://pro.rtk-ai.app)** ajanları şirket genelinde tek bir kontrol katmanında birleştirir:
 
 - **Ağ geçidi:** Tüm yapay zekâ çağrıları tek bir noktadan geçer.
@@ -152,9 +209,11 @@ Geliştiricinin çalışma biçimi değişmez. Gizli değerler bilgisayarın dı
 
 RTK, 18 yapay zekâ kodlama aracını destekler. **Kanca** veya **eklenti** ile `rtk init` kurulumu yapar ve sıkıştırma otomatik gerçekleşir. **Kural dosyası** kullanıldığında RTK, modelden `rtk` komutlarını tercih etmesini ister.
 
+Terminalde `rtk init -g`, kullanıcı hesabınız için kurabileceği ajanların menüsünü gösterir. Bilgisayarınızda bulunan ajanlar önceden işaretlidir; böylece birkaçını aynı anda kurabilirsiniz. Aşağıdaki her satır tek bir ajanı doğrudan kurar; betikler ve CI işleri de bu komutları kullanır.
+
 | Araç | Kurulum | Yöntem |
 |---|---|---|
-| **Claude Code** | `rtk init -g` | Kanca |
+| **Claude Code** | `rtk init -g --agent claude` | Kanca |
 | **GitHub Copilot** (VS Code, CLI) | `rtk init -g --copilot` | Kanca |
 | **Cursor** | `rtk init -g --agent cursor` | Kanca |
 | **Gemini CLI** | `rtk init -g --gemini` | Kanca |
@@ -205,7 +264,7 @@ RTK üç indirme seçeneği sunar. İki `rtk` sürümü de **aynı adlı** bir i
 |---|---|---|
 | `rtk-<target>` | Apache-2.0 + BUSL-1.1 | Kanca çekirdeği, tüm komut filtreleri **ve** işlem hattı motoru |
 | `rtk-oss-<target>` | Yalnızca Apache-2.0 | Kanca çekirdeği ve tüm komut filtreleri; motor yok |
-| `rtk-proxy-<target>` | BUSL-1.1 | RTK Proxy hizmeti; `rtk` sürümleriyle birlikte sunulmaz |
+| `rtk-proxy-<target>` | BUSL-1.1 | RTK Proxy hizmeti; `rtk` sürümleriyle birlikte sunulmaz; arka plan hizmetini kurduğunuzda `rtk init -g` indirir |
 
 **Üretimde kullanım ücretsizdir**; motor ve hizmet de buna dâhildir. BUSL lisansı, RTK'yi veya türevini üçüncü taraflara ticari ürün ya da hizmet olarak sunmayı kapsamaz. Bu kullanım için **contact@rtk-ai.app** adresine yazın.
 
@@ -254,7 +313,7 @@ flowchart TD
 
 ### Çekirdek ekip
 
-- **Patrick Szymkowiak** - Kurucu ([GitHub](https://github.com/pszymkowiak), [LinkedIn](https://www.linkedin.com/in/pszymkowiak/))
+- **Patrick Szymkowiak** - Kurucu ([GitHub](https://github.com/pszymkowiak), [LinkedIn](https://www.linkedin.com/in/patrick-szymkowiak/))
 - **Florian Bruniaux** - Çekirdek katkıcı ([GitHub](https://github.com/FlorianBruniaux), [LinkedIn](https://www.linkedin.com/in/florian-bruniaux-43408b83/))
 - **Adrien Eppling** - Çekirdek katkıcı ([GitHub](https://github.com/aeppling), [LinkedIn](https://www.linkedin.com/in/adrien-eppling/))
 - **Nicolas Le Cam** - Çekirdek katkıcı ([GitHub](https://github.com/kush), [LinkedIn](https://www.linkedin.com/in/nicolas-le-cam-386387160/))
