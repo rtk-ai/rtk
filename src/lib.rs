@@ -474,6 +474,13 @@ enum Commands {
         extra_args: Vec<String>,
     },
 
+    /// Compact bgrep - runs bgrep natively, same ripgrep flags and output filter as rg
+    Bgrep {
+        /// Pattern, path, and any ripgrep-compatible flags (e.g. -v, -i, -t rust, --glob)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        extra_args: Vec<String>,
+    },
+
     /// Compact ast-grep - runs ast-grep natively, groups matches by file
     AstGrep {
         /// ast-grep subcommand, pattern, path, and any flags (e.g. run -p '$$$', --json)
@@ -3047,6 +3054,14 @@ fn run_cli() -> Result<i32> {
         Commands::Rg { extra_args } => {
             search::run(search::Engine::Rg, 80, 200, false, &extra_args, cli.verbose)?
         }
+        Commands::Bgrep { extra_args } => search::run(
+            search::Engine::Bgrep,
+            80,
+            200,
+            false,
+            &extra_args,
+            cli.verbose,
+        )?,
 
         Commands::Init {
             global,
@@ -4145,6 +4160,7 @@ fn is_operational_command(cmd: &Commands) -> bool {
             | Commands::Summary { .. }
             | Commands::Grep { .. }
             | Commands::Rg { .. }
+            | Commands::Bgrep { .. }
             | Commands::AstGrep { .. }
             | Commands::Wget { .. }
             | Commands::Wc { .. }
@@ -4815,6 +4831,7 @@ mod tests {
             "tree",
             "read",
             "rg",
+            "bgrep",
             "ast-grep",
             "git",
             "gh",
