@@ -2807,12 +2807,15 @@ fn version_line(program: &Path) -> Option<String> {
 }
 
 /// Show current rtk configuration
-pub fn show_config(codex: bool, omp: bool) -> Result<()> {
+pub fn show_config(codex: bool, omp: bool, copilot: bool) -> Result<()> {
     if omp {
         return show_omp_config();
     }
     if codex {
         return show_codex_config();
+    }
+    if copilot {
+        return copilot::show_copilot_config();
     }
 
     show_claude_config()
@@ -3072,6 +3075,8 @@ fn show_claude_config() -> Result<()> {
         _ => println!("[--] Cursor: home dir not found"),
     }
 
+    copilot::print_copilot_summary();
+
     println!("\nUsage:");
     println!("  rtk init              # Full injection into local CLAUDE.md");
     println!("  rtk init -g           # Hook + RTK.md + @RTK.md + settings.json (recommended)");
@@ -3084,6 +3089,10 @@ fn show_claude_config() -> Result<()> {
     println!("  rtk init -g --codex         # Configure global AGENTS.md + RTK.md + hooks.json");
     println!("  rtk init -g --opencode      # Claude setup + OpenCode plugin");
     println!("  rtk init -g --agent cursor  # Install Cursor Agent hooks");
+    println!(
+        "  rtk init --copilot          # Configure local .github/ Copilot hook + instructions"
+    );
+    println!("  rtk init -g --copilot       # Configure global ~/.copilot/ hook + instructions");
 
     Ok(())
 }

@@ -216,6 +216,297 @@ pub fn is_configured() -> bool {
         .any(|path| path.is_file())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopilotHookStatus {
+    Missing,
+    Configured,
+    OutdatedDualSchema,
+    OutdatedLegacyOnly,
+    NotConfigured,
+    InvalidJson,
+    Unreadable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopilotInstructionsStatus {
+    Missing,
+    Configured,
+    Outdated,
+    Malformed,
+    NotConfigured,
+    Unreadable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CopilotScopeStatus {
+    hook_path: PathBuf,
+    hook: CopilotHookStatus,
+    instructions_path: PathBuf,
+    instructions: CopilotInstructionsStatus,
+}
+
+fn is_copilot_hook_command(command: &str) -> bool {
+    crate::hooks::is_rtk_hook_command(command, "copilot")
+}
+
+fn copilot_hook_already_present(root: &serde_json::Value) -> bool {
+    hook_present(
+        root,
+        PRE_TOOL_USE_KEY,
+        HookEntries::Flat,
+        |_| true,
+        |hook| is_command_hook(hook, is_copilot_hook_command),
+    )
+}
+
+fn is_legacy_copilot_hook_entry(hook: &serde_json::Value) -> bool {
+    if !hook.get("type").is_none_or(|kind| kind == "command") {
+        return false;
+    }
+    ["command", "bash", "powershell"].iter().any(|key| {
+        hook.get(*key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(is_copilot_hook_command)
+    })
+}
+
+fn has_legacy_camelcase_copilot_hook(root: &serde_json::Value) -> bool {
+    hook_present(
+        root,
+        "preToolUse",
+        HookEntries::Flat,
+        |_| true,
+        is_legacy_copilot_hook_entry,
+    )
+}
+
+fn inspect_copilot_hook(path: &Path) -> CopilotHookStatus {
+    match read_json_file(path) {
+        Ok(Some(root)) => {
+            let current = copilot_hook_already_present(&root);
+            let legacy = has_legacy_camelcase_copilot_hook(&root);
+            match (current, legacy) {
+                (true, false) => CopilotHookStatus::Configured,
+                (true, true) => CopilotHookStatus::OutdatedDualSchema,
+                (false, true) => CopilotHookStatus::OutdatedLegacyOnly,
+                (false, false) => CopilotHookStatus::NotConfigured,
+            }
+        }
+        Ok(None) => CopilotHookStatus::Missing,
+        Err(error) if error.downcast_ref::<serde_json::Error>().is_some() => {
+            CopilotHookStatus::InvalidJson
+        }
+        Err(_) => CopilotHookStatus::Unreadable,
+    }
+}
+
+fn inspect_copilot_instructions(path: &Path) -> CopilotInstructionsStatus {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return CopilotInstructionsStatus::Missing;
+        }
+        Err(_) => return CopilotInstructionsStatus::Unreadable,
+    };
+    let Some(start) = content.find(RTK_BLOCK_START) else {
+        return CopilotInstructionsStatus::NotConfigured;
+    };
+    let Some(relative_end) = content[start..].find(RTK_BLOCK_END) else {
+        return CopilotInstructionsStatus::Malformed;
+    };
+    let end_pos = start + relative_end + RTK_BLOCK_END.len();
+    let current_block = content[start..end_pos].replace("\r\n", "\n");
+    let desired_block = COPILOT_INSTRUCTIONS.replace("\r\n", "\n");
+    if current_block.trim() == desired_block.trim() {
+        CopilotInstructionsStatus::Configured
+    } else {
+        CopilotInstructionsStatus::Outdated
+    }
+}
+
+fn inspect_copilot_dir(copilot_dir: &Path) -> CopilotScopeStatus {
+    let hook_path = copilot_dir.join(HOOKS_SUBDIR).join(COPILOT_HOOK_FILE);
+    let instructions_path = copilot_dir.join(COPILOT_INSTRUCTIONS_FILE);
+    CopilotScopeStatus {
+        hook: inspect_copilot_hook(&hook_path),
+        hook_path,
+        instructions: inspect_copilot_instructions(&instructions_path),
+        instructions_path,
+    }
+}
+
+fn format_copilot_summary_line(
+    scope_label: &str,
+    reinstall_cmd: &str,
+    status: &CopilotScopeStatus,
+) -> String {
+    match (status.hook, status.instructions) {
+        (CopilotHookStatus::Configured, CopilotInstructionsStatus::Configured) => format!(
+            "[ok] Copilot ({scope_label}): hook + instructions configured ({})",
+            status.hook_path.display()
+        ),
+        (CopilotHookStatus::Missing, CopilotInstructionsStatus::Missing) => {
+            format!("[--] Copilot ({scope_label}): not found")
+        }
+        (
+            CopilotHookStatus::Missing | CopilotHookStatus::NotConfigured,
+            CopilotInstructionsStatus::Missing | CopilotInstructionsStatus::NotConfigured,
+        ) => {
+            format!("[--] Copilot ({scope_label}): exists but rtk not configured")
+        }
+        (hook, instructions) => {
+            let hook_note = match hook {
+                CopilotHookStatus::Configured => "hook configured".to_string(),
+                CopilotHookStatus::OutdatedDualSchema => {
+                    format!("hook outdated (dual-schema — run `{reinstall_cmd}`)")
+                }
+                CopilotHookStatus::OutdatedLegacyOnly => {
+                    format!("hook outdated (legacy preToolUse — run `{reinstall_cmd}`)")
+                }
+                CopilotHookStatus::InvalidJson => "hook invalid JSON".to_string(),
+                CopilotHookStatus::Unreadable => "hook unreadable".to_string(),
+                CopilotHookStatus::NotConfigured => "hook exists without RTK entry".to_string(),
+                CopilotHookStatus::Missing => "hook not found".to_string(),
+            };
+            let instructions_note = match instructions {
+                CopilotInstructionsStatus::Configured => "instructions configured".to_string(),
+                CopilotInstructionsStatus::Outdated => {
+                    format!("instructions outdated (run `{reinstall_cmd}`)")
+                }
+                CopilotInstructionsStatus::Malformed => {
+                    "instructions malformed RTK block".to_string()
+                }
+                CopilotInstructionsStatus::Unreadable => "instructions unreadable".to_string(),
+                CopilotInstructionsStatus::NotConfigured => {
+                    "instructions exist without RTK block".to_string()
+                }
+                CopilotInstructionsStatus::Missing => "instructions not found".to_string(),
+            };
+            format!("[warn] Copilot ({scope_label}): {hook_note}, {instructions_note}")
+        }
+    }
+}
+
+fn format_copilot_hook_detail_line(
+    label: &str,
+    reinstall_cmd: &str,
+    path: &Path,
+    status: CopilotHookStatus,
+) -> String {
+    match status {
+        CopilotHookStatus::Configured => format!("[ok] {label} hook: {}", path.display()),
+        CopilotHookStatus::OutdatedDualSchema => format!(
+            "[warn] {label} hook: {} (outdated dual-schema — run `{reinstall_cmd}` to upgrade)",
+            path.display()
+        ),
+        CopilotHookStatus::OutdatedLegacyOnly => format!(
+            "[warn] {label} hook: {} (outdated legacy preToolUse — run `{reinstall_cmd}` to upgrade)",
+            path.display()
+        ),
+        CopilotHookStatus::InvalidJson => {
+            format!("[warn] {label} hook: {} (invalid JSON)", path.display())
+        }
+        CopilotHookStatus::Unreadable => {
+            format!("[warn] {label} hook: {} (unreadable)", path.display())
+        }
+        CopilotHookStatus::NotConfigured => format!(
+            "[--] {label} hook: {} (exists but RTK hook is not configured)",
+            path.display()
+        ),
+        CopilotHookStatus::Missing => format!("[--] {label} hook: not found"),
+    }
+}
+
+fn format_copilot_instructions_detail_line(
+    label: &str,
+    reinstall_cmd: &str,
+    path: &Path,
+    status: CopilotInstructionsStatus,
+) -> String {
+    match status {
+        CopilotInstructionsStatus::Configured => {
+            format!(
+                "[ok] {label} instructions: {} (RTK instructions block)",
+                path.display()
+            )
+        }
+        CopilotInstructionsStatus::Outdated => format!(
+            "[warn] {label} instructions: {} (outdated RTK instructions block — run `{reinstall_cmd}` to update)",
+            path.display()
+        ),
+        CopilotInstructionsStatus::Malformed => format!(
+            "[warn] {label} instructions: {} (malformed RTK block — missing closing marker)",
+            path.display()
+        ),
+        CopilotInstructionsStatus::Unreadable => {
+            format!(
+                "[warn] {label} instructions: {} (unreadable)",
+                path.display()
+            )
+        }
+        CopilotInstructionsStatus::NotConfigured => format!(
+            "[--] {label} instructions: {} (exists but rtk not configured)",
+            path.display()
+        ),
+        CopilotInstructionsStatus::Missing => format!("[--] {label} instructions: not found"),
+    }
+}
+
+pub(super) fn print_copilot_summary() {
+    match copilot_user_dir() {
+        Ok(dir) => {
+            let status = inspect_copilot_dir(&dir);
+            println!(
+                "{}",
+                format_copilot_summary_line("global", "rtk init -g --copilot", &status)
+            );
+        }
+        Err(_) => println!("[--] Copilot (global): home dir not found"),
+    }
+    let local_status = inspect_copilot_dir(&user_dirs::in_working_dir(GITHUB_DIR));
+    println!(
+        "{}",
+        format_copilot_summary_line("local", "rtk init --copilot", &local_status)
+    );
+}
+
+pub(super) fn show_copilot_config() -> Result<()> {
+    let global_dir = copilot_user_dir()?;
+    let local_dir = user_dirs::in_working_dir(GITHUB_DIR);
+    let global_status = inspect_copilot_dir(&global_dir);
+    let local_status = inspect_copilot_dir(&local_dir);
+
+    println!("rtk Configuration (GitHub Copilot):\n");
+    for (label, reinstall_cmd, status) in [
+        ("Global", "rtk init -g --copilot", &global_status),
+        ("Local", "rtk init --copilot", &local_status),
+    ] {
+        println!(
+            "{}",
+            format_copilot_hook_detail_line(label, reinstall_cmd, &status.hook_path, status.hook)
+        );
+        println!(
+            "{}",
+            format_copilot_instructions_detail_line(
+                label,
+                reinstall_cmd,
+                &status.instructions_path,
+                status.instructions
+            )
+        );
+    }
+
+    println!("\nUsage:");
+    println!("  rtk init --copilot                 # Configure local .github/ hook + instructions");
+    println!(
+        "  rtk init -g --copilot              # Configure global ~/.copilot/ hook + instructions"
+    );
+    println!("  rtk init --copilot --uninstall     # Remove local Copilot RTK artifacts");
+    println!("  rtk init -g --copilot --uninstall  # Remove global Copilot RTK artifacts");
+
+    Ok(())
+}
+
 pub fn run_copilot_global(ctx: InitContext) -> Result<()> {
     let copilot_dir = copilot_user_dir()?;
     run_copilot_global_at(&copilot_dir, ctx)
@@ -862,5 +1153,308 @@ mod tests {
             "Hook config must not be written when the upsert aborts: {}",
             hook_path.display()
         );
+    }
+
+    #[test]
+    fn test_copilot_status_uninstalled() {
+        let temp = TempDir::new().unwrap();
+        let status = inspect_copilot_dir(temp.path());
+        assert_eq!(status.hook, CopilotHookStatus::Missing);
+        assert_eq!(status.instructions, CopilotInstructionsStatus::Missing);
+        assert_eq!(
+            format_copilot_summary_line("local", "rtk init --copilot", &status),
+            "[--] Copilot (local): not found"
+        );
+        assert_eq!(
+            format_copilot_hook_detail_line(
+                "Local",
+                "rtk init --copilot",
+                &status.hook_path,
+                status.hook
+            ),
+            "[--] Local hook: not found"
+        );
+        assert_eq!(
+            format_copilot_instructions_detail_line(
+                "Local",
+                "rtk init --copilot",
+                &status.instructions_path,
+                status.instructions
+            ),
+            "[--] Local instructions: not found"
+        );
+    }
+
+    #[test]
+    fn test_copilot_status_project_and_global_configured() {
+        let project = TempDir::new().unwrap();
+        run_copilot_at(project.path(), InitContext::default()).unwrap();
+        let local_status = inspect_copilot_dir(&project.path().join(GITHUB_DIR));
+        assert_eq!(local_status.hook, CopilotHookStatus::Configured);
+        assert_eq!(
+            local_status.instructions,
+            CopilotInstructionsStatus::Configured
+        );
+        assert!(
+            format_copilot_summary_line("local", "rtk init --copilot", &local_status)
+                .starts_with("[ok] Copilot (local): hook + instructions configured")
+        );
+
+        let global = TempDir::new().unwrap();
+        run_copilot_global_at(global.path(), InitContext::default()).unwrap();
+        let global_status = inspect_copilot_dir(global.path());
+        assert_eq!(global_status.hook, CopilotHookStatus::Configured);
+        assert_eq!(
+            global_status.instructions,
+            CopilotInstructionsStatus::Configured
+        );
+        assert!(
+            format_copilot_summary_line("global", "rtk init -g --copilot", &global_status)
+                .starts_with("[ok] Copilot (global): hook + instructions configured")
+        );
+    }
+
+    #[test]
+    fn test_copilot_status_partial_and_unconfigured_files() {
+        let temp = TempDir::new().unwrap();
+        let hooks_dir = temp.path().join(HOOKS_SUBDIR);
+        fs::create_dir_all(&hooks_dir).unwrap();
+
+        // Hook only (missing instructions)
+        fs::write(hooks_dir.join(COPILOT_HOOK_FILE), COPILOT_HOOK_JSON).unwrap();
+        let status = inspect_copilot_dir(temp.path());
+        assert_eq!(status.hook, CopilotHookStatus::Configured);
+        assert_eq!(status.instructions, CopilotInstructionsStatus::Missing);
+        let summary = format_copilot_summary_line("global", "rtk init -g --copilot", &status);
+        assert!(summary.starts_with("[warn] Copilot (global):"));
+        assert!(summary.contains("hook configured"));
+        assert!(summary.contains("instructions not found"));
+
+        // Instructions only (missing hook)
+        fs::remove_file(hooks_dir.join(COPILOT_HOOK_FILE)).unwrap();
+        fs::write(
+            temp.path().join(COPILOT_INSTRUCTIONS_FILE),
+            COPILOT_INSTRUCTIONS,
+        )
+        .unwrap();
+        let status = inspect_copilot_dir(temp.path());
+        assert_eq!(status.hook, CopilotHookStatus::Missing);
+        assert_eq!(status.instructions, CopilotInstructionsStatus::Configured);
+        let summary = format_copilot_summary_line("local", "rtk init --copilot", &status);
+        assert!(summary.starts_with("[warn] Copilot (local):"));
+        assert!(summary.contains("hook not found"));
+        assert!(summary.contains("instructions configured"));
+
+        // Empty / BOM / foreign hook JSON + plain user instructions
+        for content in [
+            "",
+            "  \n",
+            "\u{feff}",
+            r#"{"version":1,"hooks":{"PreToolUse":[{"type":"command","command":"other-tool"}]}}"#,
+        ] {
+            fs::write(hooks_dir.join(COPILOT_HOOK_FILE), content).unwrap();
+            fs::write(
+                temp.path().join(COPILOT_INSTRUCTIONS_FILE),
+                "# User rules\n",
+            )
+            .unwrap();
+            let status = inspect_copilot_dir(temp.path());
+            assert_eq!(status.hook, CopilotHookStatus::NotConfigured);
+            assert_eq!(
+                status.instructions,
+                CopilotInstructionsStatus::NotConfigured
+            );
+            assert_eq!(
+                format_copilot_summary_line("local", "rtk init --copilot", &status),
+                "[--] Copilot (local): exists but rtk not configured"
+            );
+        }
+    }
+
+    #[test]
+    fn test_copilot_status_outdated_invalid_malformed_and_crlf() {
+        let temp = TempDir::new().unwrap();
+        let hooks_dir = temp.path().join(HOOKS_SUBDIR);
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let hook_path = hooks_dir.join(COPILOT_HOOK_FILE);
+        let instructions_path = temp.path().join(COPILOT_INSTRUCTIONS_FILE);
+
+        // Dual-schema (outdated)
+        let dual = r#"{
+  "version": 1,
+  "hooks": {
+    "PreToolUse": [
+      { "type": "command", "command": "rtk hook copilot", "cwd": ".", "timeout": 5 }
+    ],
+    "preToolUse": [
+      { "type": "command", "bash": "rtk hook copilot", "powershell": "rtk hook copilot", "cwd": ".", "timeoutSec": 5 }
+    ]
+  }
+}"#;
+        fs::write(&hook_path, dual).unwrap();
+        assert_eq!(
+            inspect_copilot_hook(&hook_path),
+            CopilotHookStatus::OutdatedDualSchema
+        );
+
+        // Legacy-only camelCase preToolUse
+        let legacy_only = r#"{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      { "type": "command", "bash": "rtk hook copilot", "powershell": "rtk hook copilot", "cwd": ".", "timeoutSec": 5 }
+    ]
+  }
+}"#;
+        fs::write(&hook_path, legacy_only).unwrap();
+        assert_eq!(
+            inspect_copilot_hook(&hook_path),
+            CopilotHookStatus::OutdatedLegacyOnly
+        );
+
+        // Unrelated user preToolUse alongside current PreToolUse stays Configured
+        let with_user_legacy = r#"{
+  "version": 1,
+  "hooks": {
+    "PreToolUse": [
+      { "type": "command", "command": "rtk hook copilot", "cwd": ".", "timeout": 5 }
+    ],
+    "preToolUse": [
+      { "type": "command", "bash": "other-tool", "cwd": "." }
+    ]
+  }
+}"#;
+        fs::write(&hook_path, with_user_legacy).unwrap();
+        assert_eq!(
+            inspect_copilot_hook(&hook_path),
+            CopilotHookStatus::Configured
+        );
+
+        // Invalid JSON
+        fs::write(&hook_path, "{broken").unwrap();
+        assert_eq!(
+            inspect_copilot_hook(&hook_path),
+            CopilotHookStatus::InvalidJson
+        );
+
+        // Outdated v1 instructions block
+        fs::write(
+            &instructions_path,
+            format!("{RTK_BLOCK_START} v1 -->\nold\n{RTK_BLOCK_END}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_copilot_instructions(&instructions_path),
+            CopilotInstructionsStatus::Outdated
+        );
+
+        // Stale v2 instructions block (same header, outdated body)
+        let stale_v2 = COPILOT_INSTRUCTIONS.replace("rtk bypass <cmd>", "rtk proxy <cmd>");
+        assert_ne!(stale_v2, COPILOT_INSTRUCTIONS);
+        fs::write(&instructions_path, stale_v2).unwrap();
+        assert_eq!(
+            inspect_copilot_instructions(&instructions_path),
+            CopilotInstructionsStatus::Outdated
+        );
+
+        // Closing marker before opening marker is Malformed
+        fs::write(
+            &instructions_path,
+            format!("{RTK_BLOCK_END}\n{RTK_BLOCK_START} v2 -->\nincomplete\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_copilot_instructions(&instructions_path),
+            CopilotInstructionsStatus::Malformed
+        );
+
+        // Malformed instructions block (missing closing marker)
+        fs::write(
+            &instructions_path,
+            format!("{RTK_BLOCK_START} v2 -->\nincomplete\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_copilot_instructions(&instructions_path),
+            CopilotInstructionsStatus::Malformed
+        );
+
+        // Exact current block with LF line endings is Configured
+        fs::write(&instructions_path, COPILOT_INSTRUCTIONS).unwrap();
+        assert_eq!(
+            inspect_copilot_instructions(&instructions_path),
+            CopilotInstructionsStatus::Configured
+        );
+
+        // Exact current block with CRLF line endings is Configured
+        fs::write(
+            &instructions_path,
+            COPILOT_INSTRUCTIONS.replace('\n', "\r\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_copilot_instructions(&instructions_path),
+            CopilotInstructionsStatus::Configured
+        );
+    }
+
+    #[test]
+    fn test_copilot_status_unreadable_entries_warn_without_error() {
+        // Directories at both expected file paths
+        let dir_case = TempDir::new().unwrap();
+        let hooks_dir = dir_case.path().join(HOOKS_SUBDIR);
+        fs::create_dir_all(hooks_dir.join(COPILOT_HOOK_FILE)).unwrap();
+        fs::create_dir_all(dir_case.path().join(COPILOT_INSTRUCTIONS_FILE)).unwrap();
+
+        let status = inspect_copilot_dir(dir_case.path());
+        assert_eq!(status.hook, CopilotHookStatus::Unreadable);
+        assert_eq!(status.instructions, CopilotInstructionsStatus::Unreadable);
+        let summary = format_copilot_summary_line("local", "rtk init --copilot", &status);
+        assert!(summary.starts_with("[warn] Copilot (local):"), "{summary}");
+        assert!(summary.contains("hook unreadable"), "{summary}");
+        assert!(summary.contains("instructions unreadable"), "{summary}");
+        assert!(
+            format_copilot_hook_detail_line(
+                "Local",
+                "rtk init --copilot",
+                &status.hook_path,
+                status.hook
+            )
+            .contains("(unreadable)")
+        );
+        assert!(
+            format_copilot_instructions_detail_line(
+                "Local",
+                "rtk init --copilot",
+                &status.instructions_path,
+                status.instructions
+            )
+            .contains("(unreadable)")
+        );
+
+        // Non-UTF-8 bytes at both expected file paths
+        let utf8_case = TempDir::new().unwrap();
+        let hooks_dir = utf8_case.path().join(HOOKS_SUBDIR);
+        fs::create_dir_all(&hooks_dir).unwrap();
+        fs::write(hooks_dir.join(COPILOT_HOOK_FILE), [0xff, 0xfe]).unwrap();
+        fs::write(
+            utf8_case.path().join(COPILOT_INSTRUCTIONS_FILE),
+            [0xff, 0xfe],
+        )
+        .unwrap();
+
+        let status = inspect_copilot_dir(utf8_case.path());
+        assert_eq!(status.hook, CopilotHookStatus::Unreadable);
+        assert_eq!(status.instructions, CopilotInstructionsStatus::Unreadable);
+
+        // print_copilot_summary never aborts on unreadable project-scoped files
+        let home_case = test_isolation::tempdir();
+        let project_github = home_case.path().join(GITHUB_DIR);
+        fs::create_dir_all(project_github.join(HOOKS_SUBDIR).join(COPILOT_HOOK_FILE)).unwrap();
+        fs::create_dir_all(project_github.join(COPILOT_INSTRUCTIONS_FILE)).unwrap();
+        test_isolation::with_root(home_case.path(), || {
+            let _entered = test_isolation::enter(home_case.path());
+            print_copilot_summary();
+        });
     }
 }
