@@ -551,7 +551,7 @@ When adding Python/Go module support:
 
 Every command that inspects its own arguments — which flags were passed, which tokens are paths, what to inject or strip — classifies them with `src/core/arg_tokenizer.rs`. String scans (`starts_with('-')`, `arg == "--flag"`) miss a flag's own value, attached values, short clusters and everything past `--`, which is where this module's whole bug class lives.
 
-> For the predicate contract and the four rules that come with it (one grammar per subcommand, scope the lookup to the region the tool parses, inject before the boundary, detect and act with one rule), see [src/core/README.md](../../src/core/README.md#argument-tokenizer-arg_tokenizerrs).
+> For how a tool declares its flag grammar once, as data, and the four rules that come with it (one grammar per subcommand, scope the lookup to the region the tool parses, inject before the boundary, detect and act with one rule), see [src/core/README.md](../../src/core/README.md#argument-tokenizer-arg_tokenizerrs).
 
 ### Package Manager Detection Pattern
 
@@ -828,7 +828,7 @@ Modules with Exit Code Preservation:
 
 > For config file format, recall/tee settings, tracking database path, and TOML filter tiers, see [src/core/README.md](../../src/core/README.md).
 
-Two tiers: **User settings** (`~/.config/rtk/config.toml`) and **LLM integration** (CLAUDE.md via `rtk init`).
+Two tiers: **User settings** (`~/.config/rtk/config.toml`) and **LLM integration** (the agent's hook and awareness file, via `rtk init`).
 
 ### Initialization Flow
 
@@ -837,30 +837,35 @@ Two tiers: **User settings** (`~/.config/rtk/config.toml`) and **LLM integration
 │                      rtk init Workflow                                 │
 └────────────────────────────────────────────────────────────────────────┘
 
-$ rtk init [--global]
+$ rtk init [-g] [--agent <name>] [--pipeline <name>]
       ↓
-Check existing CLAUDE.md:
-  • --global? → ~/.config/rtk/CLAUDE.md
-  • else      → ./CLAUDE.md
+Agent named, no terminal, CI, --auto-patch, --no-patch or --dry-run?
+  ├─ Yes → that agent (Claude Code when none is named, with a stderr hint)
+  └─ No  → checkbox menu of the agents the scope supports
+           (agents whose config directory exists are ticked)
       ↓
-      ├─ Exists? → Warn user, ask to overwrite
-      └─ Not exists? → Continue
+-g in the menu flow, or --pipeline given?   (full edition only)
+  └─ Yes → reviewed-pipeline menu (or the named one), pinned to its
+           reviewed commit
       ↓
-Prompt: "Initialize rtk for LLM usage? [y/N]"
-      ↓ Yes
-Write template:
-┌─────────────────────────────────────┐
-│ # CLAUDE.md                         │
-│                                     │
-│ Use `rtk` prefix for commands:      │
-│ - rtk git status                    │
-│ - rtk lint                          │
-│ - rtk test                          │
-│                                     │
-│ Benefits: ≥20% less bash output     │
-└─────────────────────────────────────┘
+For each agent: its own mode (src/hooks/init/<agent>.rs)
+  Claude Code, global:
+    • ~/.claude/RTK.md          awareness file (awareness.level)
+    • ~/.claude/CLAUDE.md       @RTK.md reference
+    • ~/.claude/settings.json   `rtk hook claude` for the events the
+                                active pipeline uses; ticking the
+                                agent in the menu is the yes, a
+                                named --agent run asks (Yes first)
+                                (backup: settings.json.bak)
+    • RTK daemon question; Yes downloads rtk-proxy of
+      rtk's version first when it is missing
+      (src/core/proxy_download.rs)
+  Claude Code, project:
+    • ./CLAUDE.md               RTK block
+    • .rtk/filters.toml         template
       ↓
-Success: "✓ Initialized rtk for LLM integration"
+Telemetry consent, the last question (asked while there is
+no answer)
 ```
 
 ---

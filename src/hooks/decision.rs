@@ -158,8 +158,8 @@ impl ApprovalOwner {
 /// The gate order is load-bearing:
 ///
 /// 1. **Deny wins outright.** Checked before anything else so a denied command
-///    is never even considered for rewriting. A deny rule matched inside a
-///    shell wrapper's script yields `Defer` instead: no rewrite, no decision.
+///    is never even considered for rewriting. A [`PermissionVerdict::Defer`]
+///    yields `Defer` instead: no rewrite, no decision.
 /// 2. **A provably-fish script is wrapped, where no deny rule can be in play.**
 ///    A host that evaluates the command string with a POSIX layer fails to
 ///    parse it before RTK is consulted at all, so it is handed back as
@@ -265,7 +265,7 @@ fn decide_with_attestation(
     // leading command. Never auto-allowed: the script's content is not
     // attested, so its strongest verdict is `Ask` even under an allow rule,
     // and the Claude hook says so explicitly rather than leaving the decision
-    // to the host (`hook_cmd::process_claude_payload_from_decision`).
+    // to the host (`hook_cmd::pre_tool_use_action_from_decision`).
     //
     // Offered only where there is provably no deny rule for the script to
     // escape. Once the script reaches a fish, RTK's segmenters no longer
