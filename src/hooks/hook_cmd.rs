@@ -265,13 +265,17 @@ fn decide_hook_action(cmd: &str, host: permissions::Host, cwd: Option<&str>) -> 
 /// settings RTK reads and whose hook asks explicitly for a wrap. Copilot
 /// shares `Host::Claude` for its verdict but judges the returned command
 /// itself, so it keeps [`decide_hook_action`].
-fn decide_claude_hook_action(cmd: &str, cwd: Option<&str>) -> HookDecision {
+fn decide_claude_hook_action(
+    cmd: &str,
+    cwd: Option<&str>,
+    transcript_path: Option<&str>,
+) -> HookDecision {
     let permissions = permissions::check_claude_hook_command(cmd);
     if permissions.verdict == PermissionVerdict::Deny {
         return HookDecision::Deny;
     }
     crate::hooks::rewrite_cmd::track_tee_read(cmd);
-    decision::decide_for_claude_hook_at(cmd, &permissions, cwd)
+    decision::decide_for_claude_hook_at(cmd, &permissions, cwd, transcript_path)
 }
 
 fn handle_vscode(cmd: &str, input: &Value) -> Result<()> {
@@ -715,7 +719,12 @@ fn process_claude_payload(v: &Value) -> PayloadAction {
     };
 
     let cwd = v.get("cwd").and_then(Value::as_str);
-    process_claude_payload_from_decision(v, cmd, decide_claude_hook_action(cmd, cwd))
+    let transcript_path = v.get("transcript_path").and_then(Value::as_str);
+    process_claude_payload_from_decision(
+        v,
+        cmd,
+        decide_claude_hook_action(cmd, cwd, transcript_path),
+    )
 }
 
 /// Pure core of `process_claude_payload`, taking the hook decision directly so the
@@ -1899,6 +1908,68 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// #4634: worktrees placed outside `.claude/worktrees/` are detected from
+    /// the latest `worktree-state` entry in `transcript_path`.
+    #[test]
+    fn test_claude_payload_external_worktree_transcript_guards_git_only() {
+        let tmp = crate::core::test_isolation::tempdir();
+        let enter = r#"{"type":"worktree-state","worktreeSession":{"originalCwd":"/repo","worktreePath":"/tmp/ext-wt"}}"#;
+        let exit = r#"{"type":"worktree-state","worktreeSession":null}"#;
+        let entered = tmp.path().join("entered.jsonl");
+        let exited = tmp.path().join("exited.jsonl");
+        std::fs::write(&entered, format!("{enter}\n")).unwrap();
+        std::fs::write(&exited, format!("{enter}\n{exit}\n")).unwrap();
+
+        let payload = |cmd: &str, transcript: &str| {
+            json!({
+                "session_id": "sess-1",
+                "transcript_path": transcript,
+                "cwd": "/tmp/ext-wt",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": { "command": cmd },
+                "tool_use_id": "toolu_01ABC"
+            })
+        };
+
+        let entered_s = entered.to_str().unwrap();
+        let exited_s = exited.to_str().unwrap();
+
+        crate::core::test_isolation::with_root(tmp.path(), || {
+            assert!(matches!(
+                process_claude_payload(&payload("git status", entered_s)),
+                PayloadAction::Skip {
+                    decision: HookOutcome::Defer,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                process_claude_payload(&payload("cargo build", entered_s)),
+                PayloadAction::Rewrite { rewritten, .. } if rewritten == "rtk cargo build"
+            ));
+            assert!(matches!(
+                process_claude_payload(&payload("git status && cargo build", entered_s)),
+                PayloadAction::Rewrite { rewritten, .. }
+                    if rewritten == "git status && rtk cargo build"
+            ));
+            assert!(matches!(
+                process_claude_payload(&payload("git status", exited_s)),
+                PayloadAction::Rewrite { rewritten, .. } if rewritten == "rtk git status"
+            ));
+            // Directory path as unreadable transcript: falls back to false
+            // (leaving default rewrite intact) and does not error for non-git.
+            let bad = tmp.path().to_str().unwrap();
+            assert!(matches!(
+                process_claude_payload(&payload("cargo build", bad)),
+                PayloadAction::Rewrite { rewritten, .. } if rewritten == "rtk cargo build"
+            ));
+            assert!(matches!(
+                process_claude_payload(&payload("git status", bad)),
+                PayloadAction::Rewrite { rewritten, .. } if rewritten == "rtk git status"
+            ));
+        });
     }
 
     #[test]

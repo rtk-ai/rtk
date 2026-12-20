@@ -319,11 +319,14 @@ pub(crate) fn decide_for_agent(
 /// has rewritten it, and it only accepts git spelled plainly (or under the few
 /// launchers it models). A rewritten `rtk git …` is refused outright as
 /// "cannot be shown not to be git", so no git command could run from an
-/// isolated session (#3864). The payload carries no isolation flag, so the
-/// signal is the path shape Claude Code gives the worktrees it creates,
-/// `<repo>/.claude/worktrees/<name>` (see [`in_claude_worktree`]). A worktree a
-/// `WorktreeCreate` hook places elsewhere is not detected, and git there is
-/// still rewritten. The rest of a chain is still rewritten:
+/// isolated session (#3864). The payload carries no isolation flag, so this
+/// checks `<repo>/.claude/worktrees/<name>` (see [`in_claude_worktree`]) as a
+/// zero-I/O fast path. [`decide_for_claude_hook_at`] additionally checks the
+/// session transcript for the latest `worktree-state` record when a command
+/// mentions `git` (see [`transcript_in_worktree`]), covering worktrees placed
+/// outside `.claude/worktrees/` (#4634); if the transcript is missing,
+/// unreadable, malformed, or lacks a record within the scan cap, it falls back
+/// silently to `false`. The rest of a chain is still rewritten:
 /// `git status && cargo build` → `git status && rtk cargo build`.
 pub(crate) fn decide_for_agent_at(
     cmd: &str,
@@ -335,7 +338,7 @@ pub(crate) fn decide_for_agent_at(
         cmd,
         verdict,
         deny_rules.permit_wrap().then_some(|| deny_rules),
-        cwd,
+        cwd.is_some_and(in_claude_worktree),
     )
 }
 
@@ -344,12 +347,15 @@ pub(crate) fn decide_for_claude_hook_at(
     cmd: &str,
     permissions: &super::permissions::ClaudeHookPermissions,
     cwd: Option<&str>,
+    transcript_path: Option<&str>,
 ) -> HookDecision {
+    let in_worktree = cwd.is_some_and(in_claude_worktree)
+        || (cmd_mentions_git(cmd) && transcript_path.is_some_and(transcript_in_worktree));
     decide_for_agent_at_with_attestation(
         cmd,
         permissions.verdict,
         Some(|| permissions.deny_rules()),
-        cwd,
+        in_worktree,
     )
 }
 
@@ -357,10 +363,10 @@ fn decide_for_agent_at_with_attestation(
     cmd: &str,
     verdict: PermissionVerdict,
     attest: Option<impl FnOnce() -> DenyRules>,
-    cwd: Option<&str>,
+    in_worktree: bool,
 ) -> HookDecision {
     let (mut excluded, transparent_prefixes) = crate::core::config::hook_rewrite_params();
-    if cwd.is_some_and(in_claude_worktree) {
+    if in_worktree {
         excluded.push("git".to_string());
     }
     suppress_identity(
@@ -386,6 +392,155 @@ pub(crate) fn in_claude_worktree(cwd: &str) -> bool {
     parts
         .windows(3)
         .any(|w| w[0] == super::constants::CLAUDE_DIR && w[1] == "worktrees")
+}
+
+const WORKTREE_SCAN_CHUNK: usize = 64 * 1024;
+const WORKTREE_SCAN_CAP: u64 = 32 * 1024 * 1024;
+const WORKTREE_LINE_CAP: usize = 1024 * 1024;
+const WORKTREE_MARKER: &[u8] = b"worktree-state";
+
+fn cmd_mentions_git(cmd: &str) -> bool {
+    cmd.as_bytes()
+        .windows(3)
+        .any(|w| w.eq_ignore_ascii_case(b"git"))
+}
+
+/// Whether the Claude Code session transcript records an active worktree
+/// isolation (`type == "worktree-state"` with an object `worktreeSession`).
+///
+/// Scans backwards from EOF in 64 KiB chunks up to 32 MiB so a `claude -w`
+/// entry written at session start is still found past a large tail, and stops
+/// at the first valid `worktree-state` record so an `ExitWorktree` (`null`)
+/// hides earlier entries. Lines larger than 1 MiB are skipped without dropping
+/// neighboring lines. Any I/O error, non-regular file, or malformed line
+/// returns `false` silently — hooks must never block or print to stderr.
+pub(crate) fn transcript_in_worktree(path: &str) -> bool {
+    transcript_in_worktree_with_limits(
+        path,
+        WORKTREE_SCAN_CHUNK,
+        WORKTREE_SCAN_CAP,
+        WORKTREE_LINE_CAP,
+    )
+}
+
+fn transcript_in_worktree_with_limits(
+    path: &str,
+    chunk_size: usize,
+    scan_cap: u64,
+    line_cap: usize,
+) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if path.is_empty() || chunk_size == 0 {
+        return false;
+    }
+    // Check before open so a FIFO or device cannot block inside File::open.
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let len = meta.len();
+    if len == 0 {
+        return false;
+    }
+
+    let floor = len.saturating_sub(scan_cap);
+    let mut offset = len;
+    let mut buf = vec![0u8; (chunk_size as u64).min(len) as usize];
+    let mut carry_rev: Vec<u8> = Vec::new();
+    let mut skip_line = false;
+
+    while offset > floor {
+        let to_read = (offset - floor).min(buf.len() as u64) as usize;
+        offset -= to_read as u64;
+        if file.seek(SeekFrom::Start(offset)).is_err() {
+            return false;
+        }
+        let chunk = &mut buf[..to_read];
+        if file.read_exact(chunk).is_err() {
+            return false;
+        }
+
+        let mut end = chunk.len();
+        while let Some(nl) = chunk[..end].iter().rposition(|&b| b == b'\n') {
+            if let Some(state) = finish_line(
+                &chunk[nl + 1..end],
+                &mut carry_rev,
+                &mut skip_line,
+                line_cap,
+            ) {
+                return state;
+            }
+            end = nl;
+        }
+
+        let remainder = &chunk[..end];
+        if offset == 0 {
+            if let Some(state) = finish_line(remainder, &mut carry_rev, &mut skip_line, line_cap) {
+                return state;
+            }
+        } else if !skip_line {
+            if carry_rev.len().saturating_add(remainder.len()) > line_cap {
+                carry_rev.clear();
+                skip_line = true;
+            } else {
+                carry_rev.extend(remainder.iter().rev());
+            }
+        }
+    }
+
+    false
+}
+
+fn finish_line(
+    prefix: &[u8],
+    carry_rev: &mut Vec<u8>,
+    skip_line: &mut bool,
+    line_cap: usize,
+) -> Option<bool> {
+    if *skip_line {
+        *skip_line = false;
+        carry_rev.clear();
+        return None;
+    }
+    if carry_rev.is_empty() {
+        return parse_worktree_state(prefix);
+    }
+    let result = if carry_rev.len().saturating_add(prefix.len()) <= line_cap {
+        carry_rev.extend(prefix.iter().rev());
+        carry_rev.reverse();
+        parse_worktree_state(carry_rev)
+    } else {
+        None
+    };
+    carry_rev.clear();
+    result
+}
+
+fn parse_worktree_state(line: &[u8]) -> Option<bool> {
+    if !line
+        .windows(WORKTREE_MARKER.len())
+        .any(|w| w == WORKTREE_MARKER)
+    {
+        return None;
+    }
+    let entry: serde_json::Value = serde_json::from_slice(line).ok()?;
+    if entry.get("type").and_then(serde_json::Value::as_str) != Some("worktree-state") {
+        return None;
+    }
+    match entry.get("worktreeSession") {
+        Some(serde_json::Value::Object(_)) => Some(true),
+        Some(serde_json::Value::Null) => Some(false),
+        _ => None,
+    }
 }
 
 /// Turn a rewrite that changed nothing into a [`HookDecision::Defer`].
@@ -567,7 +722,7 @@ impl AgentPath {
     pub(crate) fn decide(&self, cmd: &str) -> HookDecision {
         if matches!(self, Self::ClaudeHook) {
             let permissions = super::permissions::check_claude_hook_command(cmd);
-            return decide_for_claude_hook_at(cmd, &permissions, None);
+            return decide_for_claude_hook_at(cmd, &permissions, None, None);
         }
         let verdict = self.verdict(cmd);
         self.approval_owner().apply(
@@ -592,6 +747,162 @@ mod tests {
         assert!(!in_claude_worktree("/repo/.claude/worktrees"));
         assert!(!in_claude_worktree("/repo/worktrees/feat-x"));
         assert!(!in_claude_worktree("/repo/.claude/skills/feat-x"));
+    }
+
+    // --- #4634: worktrees outside .claude/worktrees/ via transcript ---
+
+    const WT_ENTER: &str = r#"{"type":"worktree-state","worktreeSession":{"originalCwd":"/repo","worktreePath":"/tmp/ext-wt"}}"#;
+    const WT_EXIT: &str = r#"{"type":"worktree-state","worktreeSession":null}"#;
+
+    fn write_transcript(dir: &std::path::Path, name: &str, contents: &[u8]) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, contents).expect("write transcript");
+        path.to_str().expect("utf-8 path").to_string()
+    }
+
+    #[test]
+    fn cmd_mentions_git_filters_non_git_commands() {
+        assert!(cmd_mentions_git("git status"));
+        assert!(cmd_mentions_git("git.exe status"));
+        assert!(cmd_mentions_git("GIT.EXE diff"));
+        assert!(cmd_mentions_git("/usr/bin/git log"));
+        assert!(cmd_mentions_git("cargo build && git status"));
+        assert!(!cmd_mentions_git("cargo build"));
+        assert!(!cmd_mentions_git("ls -la"));
+        assert!(!cmd_mentions_git(""));
+    }
+
+    #[test]
+    fn transcript_in_worktree_tracks_enter_exit_and_reenter() {
+        let tmp = crate::core::test_isolation::tempdir();
+
+        let enter_only = write_transcript(
+            tmp.path(),
+            "enter.jsonl",
+            format!("{WT_ENTER}\n{{\"type\":\"assistant\",\"text\":\"ok\"}}\n").as_bytes(),
+        );
+        assert!(transcript_in_worktree(&enter_only));
+
+        let exited = write_transcript(
+            tmp.path(),
+            "exit.jsonl",
+            format!("{WT_ENTER}\n{WT_EXIT}\n{{\"type\":\"assistant\",\"text\":\"ok\"}}\n")
+                .as_bytes(),
+        );
+        assert!(!transcript_in_worktree(&exited));
+
+        let reentered = write_transcript(
+            tmp.path(),
+            "reenter.jsonl",
+            format!("{WT_ENTER}\n{WT_EXIT}\n{WT_ENTER}\n").as_bytes(),
+        );
+        assert!(transcript_in_worktree(&reentered));
+    }
+
+    #[test]
+    fn transcript_in_worktree_ignores_non_state_messages_and_bad_records() {
+        let tmp = crate::core::test_isolation::tempdir();
+
+        let fake_assistant = r#"{"type":"assistant","message":{"content":"\"type\":\"worktree-state\",\"worktreeSession\":{}"}}"#;
+        let fake_user = r#"{"type":"user","content":"worktree-state worktreeSession:{}"}"#;
+        let spoof = write_transcript(
+            tmp.path(),
+            "spoof.jsonl",
+            format!("{fake_user}\n{fake_assistant}\n").as_bytes(),
+        );
+        assert!(!transcript_in_worktree(&spoof));
+
+        let missing_field = write_transcript(
+            tmp.path(),
+            "missing_field.jsonl",
+            format!("{WT_ENTER}\n{{\"type\":\"worktree-state\"}}\n{{\"type\":\"worktree-state\",\"worktreeSession\":\"oops\"}}\n").as_bytes(),
+        );
+        assert!(transcript_in_worktree(&missing_field));
+    }
+
+    #[test]
+    fn transcript_in_worktree_finds_entry_past_512kib_tail() {
+        let tmp = crate::core::test_isolation::tempdir();
+        let mut bytes = format!("{WT_ENTER}\n").into_bytes();
+        let filler = format!(
+            "{{\"type\":\"assistant\",\"text\":\"{}\"}}\n",
+            "x".repeat(1000)
+        );
+        while bytes.len() < 600 * 1024 {
+            bytes.extend_from_slice(filler.as_bytes());
+        }
+        let path = write_transcript(tmp.path(), "large.jsonl", &bytes);
+        assert!(transcript_in_worktree(&path));
+    }
+
+    #[test]
+    fn transcript_in_worktree_handles_chunk_boundaries_crlf_and_no_trailing_newline() {
+        let tmp = crate::core::test_isolation::tempdir();
+
+        let single = write_transcript(tmp.path(), "single.jsonl", WT_ENTER.as_bytes());
+        assert!(transcript_in_worktree(&single));
+
+        let crlf = write_transcript(
+            tmp.path(),
+            "crlf.jsonl",
+            format!("{WT_ENTER}\r\n{{\"type\":\"user\",\"text\":\"hi\"}}\r\n").as_bytes(),
+        );
+        assert!(transcript_in_worktree_with_limits(&crlf, 32, 4096, 1024));
+
+        // Force the entry line to span multiple chunks and test a newline on the boundary.
+        let content = format!(
+            "{{\"a\":1}}\n{WT_ENTER}\n{}\n",
+            "{\"type\":\"assistant\",\"text\":\"pad\"}"
+        );
+        let straddle = write_transcript(tmp.path(), "straddle.jsonl", content.as_bytes());
+        for chunk in 16..=40 {
+            assert!(
+                transcript_in_worktree_with_limits(&straddle, chunk, 4096, 1024),
+                "failed for chunk={chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn transcript_in_worktree_skips_oversized_line_and_honors_scan_cap() {
+        let tmp = crate::core::test_isolation::tempdir();
+
+        let big_line = format!(
+            "{{\"type\":\"assistant\",\"text\":\"{}\"}}",
+            "y".repeat(256)
+        );
+        let content = format!("{WT_ENTER}\n{big_line}\n{{\"type\":\"user\",\"text\":\"ok\"}}\n");
+        let path = write_transcript(tmp.path(), "oversized.jsonl", content.as_bytes());
+        assert!(transcript_in_worktree_with_limits(&path, 32, 4096, 128));
+        assert!(!transcript_in_worktree_with_limits(&path, 32, 200, 512));
+    }
+
+    #[test]
+    fn transcript_in_worktree_falls_back_on_errors_and_garbage() {
+        let tmp = crate::core::test_isolation::tempdir();
+
+        assert!(!transcript_in_worktree(""));
+        assert!(!transcript_in_worktree(
+            tmp.path().join("does-not-exist.jsonl").to_str().unwrap()
+        ));
+        assert!(!transcript_in_worktree(tmp.path().to_str().unwrap()));
+
+        let empty = write_transcript(tmp.path(), "empty.jsonl", b"");
+        assert!(!transcript_in_worktree(&empty));
+
+        let invalid_utf8 = write_transcript(
+            tmp.path(),
+            "utf8.jsonl",
+            b"{\"type\":\"worktree-state\",\"worktreeSession\":{},\"x\":\"\xff\xfe\"}\n",
+        );
+        assert!(!transcript_in_worktree(&invalid_utf8));
+
+        let partial = write_transcript(
+            tmp.path(),
+            "partial.jsonl",
+            b"{\"type\":\"worktree-state\",\"worktreeSession\":{",
+        );
+        assert!(!transcript_in_worktree(&partial));
     }
 
     #[test]
