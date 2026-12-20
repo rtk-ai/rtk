@@ -515,14 +515,15 @@ pub(crate) fn publish_gist(
             }
         })
         .collect();
-    let file = std::env::temp_dir().join(format!("{safe}.md"));
-    std::fs::write(&file, card_md).with_context(|| format!("write {}", file.display()))?;
+    let (temp_dir, file) = write_gist_temp_file(&safe, card_md)?;
 
     if !gh_available() {
+        let kept_dir = temp_dir.keep();
+        let kept_file = kept_dir.join(format!("{safe}.md"));
         println!("The `gh` CLI is not available, so rtk cannot create the gist for you.");
         println!("Publish manually:");
         println!("  1. open https://gist.github.com");
-        println!("  2. create a PUBLIC gist from: {}", file.display());
+        println!("  2. create a PUBLIC gist from: {}", kept_file.display());
         println!(
             "  3. share the gist URL \u{2014} others install with: rtk pipeline add <gist-url>"
         );
@@ -548,6 +549,29 @@ pub(crate) fn publish_gist(
     println!("published \u{2192} {page_url}");
     println!("others install it with:  rtk pipeline add {page_url}");
     Ok(0)
+}
+
+fn write_gist_temp_file(
+    safe_name: &str,
+    content: &str,
+) -> Result<(tempfile::TempDir, std::path::PathBuf)> {
+    use std::io::Write;
+    let dir = tempfile::Builder::new()
+        .prefix("rtk-gist-")
+        .tempdir()
+        .context("create private temporary directory for gist")?;
+    crate::core::utils::create_private_dir(dir.path())
+        .with_context(|| format!("set permissions on {}", dir.path().display()))?;
+    let file = dir.path().join(format!("{safe_name}.md"));
+    let mut handle = crate::core::utils::open_private(
+        std::fs::OpenOptions::new().create_new(true).write(true),
+        &file,
+    )
+    .with_context(|| format!("create {}", file.display()))?;
+    handle
+        .write_all(content.as_bytes())
+        .with_context(|| format!("write {}", file.display()))?;
+    Ok((dir, file))
 }
 
 pub(crate) enum Added {
@@ -2763,5 +2787,35 @@ mod tests {
         let (present, missing) = super::referenced_plugin_methods(&resolved);
         assert!(present.is_empty(), "present={present:?}");
         assert!(missing.is_empty(), "missing={missing:?}");
+    }
+
+    #[test]
+    fn gist_temp_file_uses_unique_private_dir_and_cleans_up_on_drop() {
+        let (dir_a, file_a) = super::write_gist_temp_file("demo", "# card A").expect("write A");
+        let (dir_b, file_b) = super::write_gist_temp_file("demo", "# card B").expect("write B");
+        assert_ne!(file_a, file_b, "gist temp files must not collide");
+        assert_ne!(
+            file_a,
+            std::env::temp_dir().join("demo.md"),
+            "must not use predictable top-level temp path"
+        );
+        assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "# card A");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(dir_a.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = std::fs::metadata(&file_a).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "gist temp dir must be 0700");
+            assert_eq!(file_mode, 0o600, "gist temp file must be 0600");
+        }
+
+        drop(dir_a);
+        assert!(!file_a.exists(), "gist temp file must be removed on drop");
+        drop(dir_b);
     }
 }

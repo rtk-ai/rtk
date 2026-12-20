@@ -3,8 +3,12 @@
 //! Resolved with precedence **CLI flag > environment variable > config file >
 //! built-in default**. Everything works with zero config; a `rtk-proxy.toml`
 //! file is an optional convenience for anyone who prefers one versioned file
-//! over a handful of env vars. The file is discovered via `RTK_PROXY_CONFIG`,
-//! else `./rtk-proxy.toml`, else `/etc/rtk-proxy/rtk-proxy.toml`.
+//! over a handful of env vars. The file is discovered via `--config` /
+//! `RTK_PROXY_CONFIG`, else the user's trusted config directory
+//! (`<config_dir>/rtk/llm-proxy/rtk-proxy.toml`,
+//! `<config_dir>/rtk-proxy/rtk-proxy.toml`), else `/etc/rtk-proxy/rtk-proxy.toml`.
+//! Working-directory `rtk-proxy.toml` files are never auto-loaded so launching
+//! inside an untrusted repository cannot hijack upstream endpoints or bind settings.
 //!
 //! The generic [`load_toml_file`] discovery/parse helper is deliberately
 //! public: a downstream binary with a larger config *shape* can still locate
@@ -46,46 +50,11 @@ pub fn default_icm_db_path() -> String {
     default_path(ICM_DB_FILE_NAME)
 }
 
-/// Move a database found in the launch directory to where the CLI looks, so its history shows up in `rtk gain` instead of being
-/// orphaned. Returns the path it came from.
-///
-/// Refuses to act unless the destination is absent — an existing canonical
-/// file is real data, never overwritten. The write-ahead log travels with the
-/// database: a daemon killed uncleanly leaves committed rows in `-wal`, and
-/// moving the main file alone would drop them.
-pub fn adopt_stray_db(canonical: &str) -> Option<std::path::PathBuf> {
-    let dest = std::path::Path::new(canonical);
-    adopt_from(&std::path::PathBuf::from(dest.file_name()?), dest)
-}
-
-fn adopt_from(stray: &std::path::Path, dest: &std::path::Path) -> Option<std::path::PathBuf> {
-    if stray == dest || !stray.is_file() || dest.exists() {
-        return None;
-    }
-    std::fs::create_dir_all(dest.parent()?).ok()?;
-    move_file(stray, dest)?;
-    for suffix in ["-wal", "-shm"] {
-        let from = with_suffix(stray, suffix);
-        if from.is_file() {
-            move_file(&from, &with_suffix(dest, suffix));
-        }
-    }
-    Some(stray.to_path_buf())
-}
-
-fn with_suffix(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(suffix);
-    std::path::PathBuf::from(name)
-}
-
-fn move_file(from: &std::path::Path, to: &std::path::Path) -> Option<()> {
-    if std::fs::rename(from, to).is_ok() {
-        return Some(());
-    }
-    std::fs::copy(from, to).ok()?;
-    let _ = std::fs::remove_file(from);
-    Some(())
+/// Disabled: auto-adopting a database from the launch directory would allow an
+/// untrusted repository to plant `./rtk-proxy.db` and poison proxy state.
+/// Kept as a no-op for API compatibility.
+pub fn adopt_stray_db(_canonical: &str) -> Option<std::path::PathBuf> {
+    None
 }
 /// Total timeout for a BUFFERED upstream call, retries included. Ten minutes
 /// is far above any real non-streaming completion and still finite: without a
@@ -99,8 +68,28 @@ const DEFAULT_UPSTREAM_TIMEOUT_SECS: u64 = 600;
 /// raw tool output verbatim -- expiry bounds how long that sits on disk.
 const DEFAULT_ICM_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
-/// Default config-file locations tried when `RTK_PROXY_CONFIG` is unset.
-const CONFIG_PATHS: &[&str] = &["rtk-proxy.toml", "/etc/rtk-proxy/rtk-proxy.toml"];
+const CONFIG_FILE_NAME: &str = "rtk-proxy.toml";
+const SYSTEM_CONFIG_PATH: &str = "/etc/rtk-proxy/rtk-proxy.toml";
+
+/// Trusted default config-file locations tried when `--config` /
+/// `RTK_PROXY_CONFIG` are unset. Never includes a CWD-relative path so
+/// starting the daemon inside an untrusted checkout cannot load attacker TOML.
+fn default_config_paths() -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(dir) = default_data_dir() {
+        paths.push(dir.join(CONFIG_FILE_NAME).to_string_lossy().into_owned());
+    }
+    if let Some(dir) = dirs::config_dir() {
+        paths.push(
+            dir.join("rtk-proxy")
+                .join(CONFIG_FILE_NAME)
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    paths.push(SYSTEM_CONFIG_PATH.to_string());
+    paths
+}
 
 /// The resolved runtime configuration (all layers merged).
 #[derive(Debug, Clone)]
@@ -159,6 +148,10 @@ pub struct Config {
 /// the default.
 #[derive(Debug, Args)]
 pub struct StartArgs {
+    /// Path to a TOML config file (overrides default trusted config locations).
+    #[arg(long, env = "RTK_PROXY_CONFIG")]
+    config: Option<String>,
+
     /// Address the proxy HTTP server binds to. [default: 127.0.0.1:8080]
     #[arg(long, env = "RTK_PROXY_BIND")]
     bind: Option<String>,
@@ -302,8 +295,19 @@ impl Default for PixelCompressConfig {
 impl Config {
     /// Resolve from already-parsed `start` args + env + config file + defaults.
     pub fn from_cli(cli: StartArgs) -> anyhow::Result<Self> {
-        let file: FileConfig =
-            load_toml_file("RTK_PROXY_CONFIG", CONFIG_PATHS)?.unwrap_or_default();
+        let file: FileConfig = match cli
+            .config
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(path) => load_explicit_toml_file(path)?,
+            None => {
+                let defaults = default_config_paths();
+                let refs: Vec<&str> = defaults.iter().map(String::as_str).collect();
+                load_toml_file("RTK_PROXY_CONFIG", &refs)?.unwrap_or_default()
+            }
+        };
         Ok(Self::resolve(cli, file))
     }
 
@@ -401,6 +405,15 @@ pub fn bind_is_loopback(addr: &str) -> bool {
     }
 }
 
+fn load_explicit_toml_file<T: DeserializeOwned>(path: &str) -> anyhow::Result<T> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("cannot read config {path}: {e}"))?;
+    let parsed: T =
+        toml::from_str(&text).map_err(|e| anyhow::anyhow!("invalid config {path}: {e}"))?;
+    tracing::info!(path = %path, "loaded TOML config");
+    Ok(parsed)
+}
+
 /// Load a TOML config file into `T`, to layer under CLI/env in the caller.
 ///
 /// An explicit path in `env_var` wins; otherwise `default_paths` are tried in
@@ -448,6 +461,7 @@ mod tests {
 
     fn empty_cli() -> StartArgs {
         StartArgs {
+            config: None,
             bind: None,
             anthropic_upstream: None,
             openai_upstream: None,
@@ -565,6 +579,7 @@ mod default_paths {
     fn default_db_paths_are_absolute() {
         let c = Config::resolve(
             StartArgs {
+                config: None,
                 bind: None,
                 anthropic_upstream: None,
                 openai_upstream: None,
@@ -610,5 +625,78 @@ mod default_paths {
                 );
             },
         );
+    }
+
+    #[test]
+    fn default_config_paths_never_include_relative_cwd_path() {
+        let paths = default_config_paths();
+        assert!(!paths.is_empty());
+        for p in &paths {
+            assert!(
+                std::path::Path::new(p).is_absolute() || p.starts_with('/'),
+                "default config path must never be CWD-relative: {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn adopt_stray_db_refuses_cwd_adoption() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("rtk-proxy.db");
+        assert!(
+            adopt_stray_db(dest.to_str().unwrap()).is_none(),
+            "adopt_stray_db must never auto-adopt a CWD database"
+        );
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn explicit_cli_config_loads_and_errors_when_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("custom.toml");
+        std::fs::write(&cfg_path, "bind = \"127.0.0.1:9123\"\nccr = false\n").unwrap();
+
+        let cli = StartArgs {
+            config: Some(cfg_path.to_string_lossy().into_owned()),
+            bind: None,
+            anthropic_upstream: None,
+            openai_upstream: None,
+            ccr: None,
+            cache_align: None,
+            normalize: None,
+            compression: None,
+            relay_borrowing: None,
+            db: None,
+            icm_db: None,
+            icm_ttl_secs: None,
+            upstream_timeout_secs: None,
+            upstream_retries: None,
+        };
+        let resolved = Config::from_cli(cli).expect("explicit --config loads");
+        assert_eq!(resolved.bind, "127.0.0.1:9123");
+        assert!(!resolved.ccr);
+
+        let missing = StartArgs {
+            config: Some(
+                dir.path()
+                    .join("missing.toml")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            bind: None,
+            anthropic_upstream: None,
+            openai_upstream: None,
+            ccr: None,
+            cache_align: None,
+            normalize: None,
+            compression: None,
+            relay_borrowing: None,
+            db: None,
+            icm_db: None,
+            icm_ttl_secs: None,
+            upstream_timeout_secs: None,
+            upstream_retries: None,
+        };
+        assert!(Config::from_cli(missing).is_err());
     }
 }

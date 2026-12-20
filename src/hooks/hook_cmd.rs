@@ -645,13 +645,15 @@ fn audit_log_inner(action: &str, original: &str, rewritten: &str) -> Option<()> 
     )
     .ok()?;
     let ts = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S");
+    let redacted_original = crate::core::tracking::redact_command(original);
+    let redacted_rewritten = crate::core::tracking::redact_command(rewritten);
     writeln!(
         file,
         "{} | {} | {} | {}",
         ts,
         action,
-        sanitize_log_field(original),
-        sanitize_log_field(rewritten)
+        sanitize_log_field(&redacted_original),
+        sanitize_log_field(&redacted_rewritten)
     )
     .ok()
 }
@@ -2773,6 +2775,27 @@ mod tests {
         assert_eq!(parts[1], "rewrite");
         assert_eq!(parts[2], "git status");
         assert_eq!(parts[3], "rtk git status");
+    }
+
+    #[test]
+    fn test_audit_log_redacts_credentials() {
+        let root = test_isolation::tempdir();
+        test_isolation::with_root(root.path(), || {
+            user_env::with_vars(&[("RTK_HOOK_AUDIT", Some("1"))], || {
+                audit_log(
+                    "rewrite",
+                    "curl -H 'Authorization: Bearer supersecret999' -u alice:pw999 https://u:p@api.test",
+                    "rtk curl -H 'Authorization: Bearer supersecret999' -u alice:pw999 https://u:p@api.test",
+                );
+            });
+        });
+
+        let content =
+            std::fs::read_to_string(audit_log_under(root.path())).expect("audit log written");
+        assert!(!content.contains("supersecret999"), "{content}");
+        assert!(!content.contains("pw999"), "{content}");
+        assert!(!content.contains("u:p@"), "{content}");
+        assert!(content.contains("[REDACTED]"), "{content}");
     }
 
     // --- Adversarial tests ---

@@ -5,6 +5,7 @@
 
 use crate::core::runner::{self, RunOptions};
 use crate::core::shell::display_args;
+use crate::core::tracking;
 use crate::core::truncate::CAP_LIST;
 use crate::core::utils::resolved_command;
 use anyhow::Result;
@@ -31,14 +32,15 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
         cmd.arg(arg);
     }
 
+    let redacted_args = tracking::redact_command(&display_args(args));
     if verbose > 0 {
-        eprintln!("Running: psql {}", args.join(" "));
+        eprintln!("Running: psql {}", redacted_args);
     }
 
     runner::run_filtered(
         cmd,
         "psql",
-        &display_args(args),
+        &redacted_args,
         filter_psql_output,
         RunOptions::stdout_only()
             .tee("psql")
