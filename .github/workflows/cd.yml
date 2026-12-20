@@ -9,9 +9,7 @@ concurrency:
   group: cd-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   # ═══════════════════════════════════════════════
@@ -23,16 +21,21 @@ jobs:
       github.ref == 'refs/heads/develop'
       || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/master')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false
 
       - name: Compute version from commits like release please   
         id: tag
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           LATEST_TAG=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname | grep -v '-' | head -1)
           if [ -z "$LATEST_TAG" ]; then
@@ -71,7 +74,7 @@ jobs:
             fi
           fi
           VERSION="${MAJOR}.${MINOR}.${PATCH}"
-          TAG="dev-${VERSION}-rc.${{ github.run_number }}"
+          TAG="dev-${VERSION}-rc.${RUN_NUMBER}"
 
           echo "Next version: $VERSION (from $LATEST_VERSION)"
           echo "Pre-release tag: $TAG"
@@ -93,7 +96,7 @@ jobs:
       tag: ${{ needs.pre-release.outputs.tag }}
       prerelease: true
     permissions:
-      contents: write
+      contents: read
     secrets: inherit
 
   # ═══════════════════════════════════════════════
@@ -128,7 +131,7 @@ jobs:
     with:
       tag: ${{ needs.release-please.outputs.tag_name }}
     permissions:
-      contents: write
+      contents: read
     secrets: inherit
 
   update-latest-tag:
@@ -144,14 +147,16 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           permission-contents: write
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
 
       - name: Update latest tag
+        env:
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -fa latest -m "Latest stable release (${{ needs.release-please.outputs.tag_name }})"
+          git tag -fa latest -m "Latest stable release (${RELEASE_TAG})"
           git push origin latest --force
