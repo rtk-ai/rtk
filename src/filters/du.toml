@@ -1,6 +1,8 @@
 [filters.du]
 description = "Compact du output"
 match_command = "^du\\b"
+# A summary or a depth limit requests totals that can fall beyond max_lines.
+exclude_command = '\s(?:--summarize(?:\s|$)|--max-depth(?:=|\s|$)|-[a-zA-Z0-9]*(?:s[a-zA-Z0-9]*|d[0-9]*)(?:\s|$))'
 strip_lines_matching = ["^\\s*$"]
 truncate_lines_at = 120
 max_lines = 40

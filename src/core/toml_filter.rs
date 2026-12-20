@@ -1089,6 +1089,31 @@ mod tests {
     }
 
     #[test]
+    fn du_preserves_summary_and_depth_limited_output() {
+        for cmd in [
+            "du -s a b",
+            "du -sh *",
+            "du -hs .",
+            "du --summarize .",
+            "du -h -d 1 .",
+            "du -hd2 .",
+            "du --max-depth 1 .",
+            "du --max-depth=10 .",
+        ] {
+            assert!(find_matching_filter(cmd).is_none(), "{cmd:?}");
+            assert!(!command_matches_filter(cmd), "{cmd:?}");
+        }
+        for cmd in ["du", "du -h .", "du --all src", "du -h ./cache-s"] {
+            assert_eq!(
+                find_matching_filter(cmd).map(|f| f.name.as_str()),
+                Some("du"),
+                "{cmd:?}"
+            );
+            assert!(command_matches_filter(cmd), "{cmd:?}");
+        }
+    }
+
+    #[test]
     fn exclude_command_skips_matching_filter_and_allows_fallback() {
         let toml = r#"
 schema_version = 1
