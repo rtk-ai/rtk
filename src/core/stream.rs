@@ -824,6 +824,12 @@ pub fn exec_capture_bytes(cmd: &mut ChildCommand) -> Result<CaptureBytes> {
     capture_raw(cmd)
 }
 
+/// Like [`exec_capture_stdin`] but returns raw bytes so the caller decides how to decode.
+pub fn exec_capture_stdin_bytes(cmd: &mut ChildCommand) -> Result<CaptureBytes> {
+    cmd.stdin(Stdio::inherit());
+    capture_raw(cmd)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
