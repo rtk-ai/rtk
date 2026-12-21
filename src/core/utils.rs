@@ -488,8 +488,8 @@ pub fn tool_exec(runner: Option<&str>, tool: &str, missing: MissingTool) -> Comm
 /// `quote_cmd_arg` does: wrap it in `"`, escape an inner `"` as `\"`, and double
 /// every backslash run that ends up in front of a quote so it stays literal.
 ///
-/// std's encoder emits the same bytes but wraps only for a space or a tab, which
-/// is what leaves MSYS children with a mangled command line (#3727).
+/// std's encoder emits the same bytes but wraps only for a space or a tab. Used
+/// for native children; MSYS/Cygwin children get [`quote_arg_for_msys_child`].
 // Windows-only in production; the rules stay unit-tested on every platform.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn quote_arg_for_child(arg: &str) -> String {
@@ -523,6 +523,33 @@ pub fn quote_arg_for_child(arg: &str) -> String {
     out
 }
 
+/// Encode one argument for an MSYS/Cygwin child's raw command line: wrap it in
+/// `"`, write every `\` as `\\` and every `"` as `\"`.
+///
+/// The MSYS runtime re-parses each bare word of its command line: it unescapes
+/// backslashes (`a\*b` becomes `a*b`, `\(x\)` becomes `(x)`), expands globs,
+/// braces and a leading `~`, treats `'` as a quote and reads a leading `@` as a
+/// response file (#3727, #5579). Inside double quotes it does none of that, but
+/// it turns *every* `\\` into `\` — not only a run in front of a quote, as
+/// MSVCRT/UCRT do — so the libuv encoding of [`quote_arg_for_child`] would
+/// halve `\\srv\share` there. Doubling each backslash survives both rules of
+/// the MSYS parser: `\\` → `\`, `\"` → `"`.
+// Windows-only in production; the rules stay unit-tested on every platform.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn quote_arg_for_msys_child(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Pass caller-supplied arguments to a child so that MSYS/Cygwin children on
 /// Windows receive them intact.
 ///
@@ -548,22 +575,40 @@ impl ChildArgExt for Command {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        #[cfg(windows)]
+        let msys = is_msys_program(self);
         for arg in args {
+            #[cfg(windows)]
+            push_child_arg_as(self, arg.as_ref(), msys);
+            #[cfg(not(windows))]
             push_child_arg(self, arg.as_ref());
         }
         self
     }
 }
 
-/// Windows: `"` is the only character std encodes differently from libuv, so
-/// re-encode just those arguments and leave the rest on std's path. `.bat`/`.cmd`
-/// shims stay on it too — cmd.exe parses by its own rules and `raw_arg` would
-/// bypass the escaping std applies for them.
 #[cfg(windows)]
 fn push_child_arg(cmd: &mut Command, arg: &OsStr) {
+    let msys = is_msys_program(cmd);
+    push_child_arg_as(cmd, arg, msys);
+}
+
+/// Windows: an MSYS/Cygwin child gets every argument wrapped by its own rules
+/// ([`quote_arg_for_msys_child`]). Any other child keeps std's encoding, except
+/// that an argument holding a `"` is re-encoded the libuv way — the only
+/// character std encodes differently from libuv. cmd.exe, PowerShell and other
+/// native programs therefore see the same command line as before.
+/// `.bat`/`.cmd` shims always stay on std's path: cmd.exe parses by its own
+/// rules and `raw_arg` would bypass the escaping std applies for them.
+#[cfg(windows)]
+fn push_child_arg_as(cmd: &mut Command, arg: &OsStr, msys: bool) {
+    use std::os::windows::process::CommandExt;
     match arg.to_str() {
+        Some(s) if msys => {
+            cmd.raw_arg(quote_arg_for_msys_child(s));
+        }
         Some(s) if s.contains('"') && !is_batch_program(cmd) => {
-            std::os::windows::process::CommandExt::raw_arg(cmd, quote_arg_for_child(s));
+            cmd.raw_arg(quote_arg_for_child(s));
         }
         _ => {
             cmd.arg(arg);
@@ -576,6 +621,24 @@ fn is_batch_program(cmd: &Command) -> bool {
     std::path::Path::new(cmd.get_program())
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+}
+
+/// True when the program is linked against the MSYS2 or Cygwin runtime, which
+/// both installers keep beside their programs (`usr\bin\msys-2.0.dll` in Git
+/// for Windows and MSYS2, `bin\cygwin1.dll` in Cygwin). One `stat` per spawn; a
+/// program `resolved_command` could not resolve has no directory and is native.
+#[cfg(windows)]
+fn is_msys_program(cmd: &Command) -> bool {
+    let program = std::path::Path::new(cmd.get_program());
+    if is_batch_program(cmd) {
+        return false;
+    }
+    match program.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => {
+            dir.join("msys-2.0.dll").is_file() || dir.join("cygwin1.dll").is_file()
+        }
+        _ => false,
+    }
 }
 
 /// Unix: the argument vector reaches `execvp` verbatim, so there is nothing to
@@ -1380,10 +1443,178 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn test_child_arg_re_encodes_only_arguments_holding_a_quote() {
+        // `grep` unresolved has no directory, so it is treated as native.
         let mut cmd = Command::new("grep");
-        cmd.child_args(["-c", r#""type""#, "q.jsonl"]);
+        cmd.child_args(["-c", r#""type""#, r"a\*b", "q.jsonl"]);
         let args: Vec<_> = cmd.get_args().collect();
-        assert_eq!(args, ["-c", r#""\"type\"""#, "q.jsonl"]);
+        assert_eq!(args, ["-c", r#""\"type\"""#, r"a\*b", "q.jsonl"]);
+    }
+
+    // ===== MSYS/Cygwin children (issue #5579) =====
+
+    #[test]
+    fn test_msys_quote_wraps_a_plain_word() {
+        assert_eq!(quote_arg_for_msys_child("-n"), r#""-n""#);
+        assert_eq!(quote_arg_for_msys_child(""), r#""""#);
+    }
+
+    #[test]
+    fn test_msys_quote_doubles_every_backslash() {
+        assert_eq!(quote_arg_for_msys_child(r"a\*b"), r#""a\\*b""#);
+        assert_eq!(quote_arg_for_msys_child(r"\(x\)"), r#""\\(x\\)""#);
+        assert_eq!(
+            quote_arg_for_msys_child(r"\\srv\share"),
+            r#""\\\\srv\\share""#
+        );
+        assert_eq!(quote_arg_for_msys_child("a\\"), r#""a\\""#);
+    }
+
+    #[test]
+    fn test_msys_quote_escapes_quotes() {
+        assert_eq!(quote_arg_for_msys_child(r#""type""#), r#""\"type\"""#);
+        assert_eq!(quote_arg_for_msys_child(r#"a\"b"#), r#""a\\\"b""#);
+    }
+
+    #[test]
+    fn test_msys_quote_round_trips_through_the_msys_rules() {
+        for original in MSYS_ROUND_TRIP {
+            let quoted = quote_arg_for_msys_child(original);
+            assert_eq!(
+                decode_msys_quoted_arg(&quoted),
+                original,
+                "round trip failed for {original:?} via {quoted}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_libuv_quote_round_trips_through_the_msvc_rules() {
+        for original in MSYS_ROUND_TRIP {
+            let quoted = quote_arg_for_child(original);
+            assert_eq!(
+                decode_msvc_quoted_arg(&quoted),
+                original,
+                "round trip failed for {original:?} via {quoted}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_libuv_quote_would_halve_inner_backslash_runs_for_msys() {
+        // Why MSYS children need their own encoding: the MSVCRT-correct form of
+        // a UNC path loses a backslash under the MSYS rules.
+        assert_eq!(
+            decode_msys_quoted_arg(&quote_arg_for_child(r"\\srv\share")),
+            r"\srv\share"
+        );
+    }
+
+    const MSYS_ROUND_TRIP: [&str; 16] = [
+        r"a\*b",
+        r"\(x\)",
+        "a\\",
+        "C:\\dir\\\\",
+        r"C:\a\b",
+        r"\\srv\share",
+        r"a\\b",
+        r"a\\\b",
+        r#"a"b"#,
+        r#"a\"b"#,
+        r#"a\\"b"#,
+        "a b",
+        "",
+        "t*",
+        "it's",
+        "@rf",
+    ];
+
+    /// Decode one double-quoted argument by the MSYS/Cygwin rules: `\\` gives
+    /// `\`, `\"` gives `"`, any other backslash is literal.
+    fn decode_msys_quoted_arg(raw: &str) -> String {
+        let inner = &raw[1..raw.len() - 1];
+        let mut out = String::new();
+        let mut chars = inner.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match (ch, chars.peek()) {
+                ('\\', Some('\\')) | ('\\', Some('"')) => out.extend(chars.next()),
+                ('"', _) => panic!("unescaped quote inside {raw}"),
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    /// Decode one double-quoted argument by the MSVCRT/UCRT rules: 2n
+    /// backslashes before `"` give n backslashes and a quote delimiter, 2n+1
+    /// give n backslashes and a literal `"`, backslashes elsewhere are literal.
+    fn decode_msvc_quoted_arg(raw: &str) -> String {
+        let inner = &raw[1..raw.len() - 1];
+        let mut out = String::new();
+        let mut backslashes = 0usize;
+        for ch in inner.chars() {
+            match ch {
+                '\\' => backslashes += 1,
+                '"' => {
+                    assert!(backslashes % 2 == 1, "unescaped quote inside {raw}");
+                    out.extend(std::iter::repeat_n('\\', backslashes / 2));
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    out.extend(std::iter::repeat_n('\\', backslashes));
+                    backslashes = 0;
+                    out.push(ch);
+                }
+            }
+        }
+        // A trailing run sits before the closing quote, so it was doubled.
+        out.extend(std::iter::repeat_n('\\', backslashes / 2));
+        out
+    }
+
+    /// A directory that looks like Git for Windows' `usr\bin`, or a native one.
+    #[cfg(target_os = "windows")]
+    fn fake_program(msys_runtime: Option<&str>) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let exe = dir.path().join("grep.exe");
+        std::fs::write(&exe, b"").expect("write fake exe");
+        if let Some(dll) = msys_runtime {
+            std::fs::write(dir.path().join(dll), b"").expect("write fake dll");
+        }
+        (dir, exe)
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_child_arg_wraps_every_argument_for_an_msys_program() {
+        for dll in ["msys-2.0.dll", "cygwin1.dll"] {
+            let (_dir, exe) = fake_program(Some(dll));
+            let mut cmd = Command::new(&exe);
+            cmd.child_args(["-c", r"a\*b", r"\\srv\share", "t*"]);
+            cmd.child_arg(r#""type""#);
+            let args: Vec<_> = cmd.get_args().collect();
+            assert_eq!(
+                args,
+                [
+                    r#""-c""#,
+                    r#""a\\*b""#,
+                    r#""\\\\srv\\share""#,
+                    r#""t*""#,
+                    r#""\"type\"""#
+                ],
+                "with {dll}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_child_arg_keeps_stds_encoding_for_a_native_program() {
+        let (_dir, exe) = fake_program(None);
+        let mut cmd = Command::new(&exe);
+        cmd.child_args(["/c", r"a\*b", r"\\srv\share", "t*"]);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["/c", r"a\*b", r"\\srv\share", "t*"]);
     }
 
     #[cfg(target_os = "windows")]
