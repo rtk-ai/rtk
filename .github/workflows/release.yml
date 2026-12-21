@@ -527,6 +527,8 @@ jobs:
     needs: [release]
     if: ${{ !inputs.prerelease }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     # A failed submission must not fail the release workflow: cd.yml gates
     # update-latest-tag on build-release, so a red job here would leave the
     # 'latest' tag on the previous version.
