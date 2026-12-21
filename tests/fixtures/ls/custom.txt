@@ -1,0 +1,11 @@
+b:
+total 0
+-rw-r--r-- 1 ubuntu ubuntu 0 2026 Jan 1 12:00 anchor
+
+d:
+total 0
+-rw-r--r-- 1 ubuntu ubuntu 0 2026 Jan 1 12:00 .
+-rw-r--r-- 1 ubuntu ubuntu 0 2026 Jan 1 12:00 ..
+
+empty:
+total 0

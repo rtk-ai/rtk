@@ -1,0 +1,15 @@
+5348197 0 -rwSr--r-- 1 ubuntu ubuntu    0 Dec 21 03:16 S:
+5348199 0 -rw-r--r-T 1 ubuntu ubuntu    0 Dec 21 03:16 T:
+5348201 0 prw-r--r-- 1 ubuntu ubuntu    0 Dec 21 03:16 fifo:
+5348203 0 lrwxrwxrwx 1 ubuntu ubuntu    4 Dec 21 03:16 link: -> tgt:
+5348200 4 -rw-r--r-- 1 ubuntu ubuntu 4096 Dec 21 03:16 padded:
+5348196 0 -rwsr-xr-x 1 ubuntu ubuntu    0 Dec 21 03:16 s:
+5348202 0 srwxr-xr-x 1 ubuntu ubuntu    0 Dec 21 03:16 socket:
+5348198 0 -rwxr-xr-t 1 ubuntu ubuntu    0 Dec 21 03:16 t:
+
+empty:
+total 0
+
+other:
+total 0
+5768919 0 -rw-r--r-- 1 ubuntu ubuntu 0 Dec 21 03:16 same:

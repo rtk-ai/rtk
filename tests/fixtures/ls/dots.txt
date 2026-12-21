@@ -1,0 +1,21 @@
+alsoempty:
+total 8
+drwxr-xr-x  2 ubuntu ubuntu 4096 Dec 21 03:16 .
+drwxr-xr-x 23 ubuntu ubuntu 4096 Dec 21 03:16 ..
+
+dots:
+total 8
+drwxr-xr-x  2 ubuntu ubuntu 4096 Dec 21 03:16 .
+drwxr-xr-x 23 ubuntu ubuntu 4096 Dec 21 03:16 ..
+-rw-r--r--  1 ubuntu ubuntu    0 Dec 21 03:16 notes.
+
+empty:
+total 8
+drwxr-xr-x  2 ubuntu ubuntu 4096 Dec 21 03:16 .
+drwxr-xr-x 23 ubuntu ubuntu 4096 Dec 21 03:16 ..
+
+other:
+total 8
+drwxr-xr-x  2 ubuntu ubuntu 4096 Dec 21 03:16 .
+drwxr-xr-x 23 ubuntu ubuntu 4096 Dec 21 03:16 ..
+-rw-r--r--  1 ubuntu ubuntu    0 Dec 21 03:16 same:

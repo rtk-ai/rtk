@@ -542,8 +542,11 @@ static LS_ROW_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-fn is_listing_header(line: &str) -> bool {
-    line.ends_with(':') && !LS_ROW_RE.is_match(line)
+fn is_listing_header(line: &str, next: Option<&str>) -> bool {
+    // Even a complete long row can be a directory name. Only a directory
+    // section has a following total, indented under GNU --dired.
+    line.ends_with(':')
+        && (next.is_some_and(|l| l.trim_start().starts_with("total ")) || !LS_ROW_RE.is_match(line))
 }
 
 /// The section still has entries when a row cannot be parsed or is filtered.
@@ -621,7 +624,8 @@ fn compact_ls(
             .next_back()
             .is_some_and(|line| line.starts_with("//DIRED-OPTIONS// "));
     let mut at_section_start = true;
-    for raw_line in raw.lines() {
+    let mut lines = raw.lines().peekable();
+    while let Some(raw_line) = lines.next() {
         if raw_line.is_empty() {
             at_section_start = true;
             continue;
@@ -637,7 +641,7 @@ fn compact_ls(
         } else {
             raw_line
         };
-        if keep_sections && at_section_start && is_listing_header(line) {
+        if keep_sections && at_section_start && is_listing_header(line, lines.peek().copied()) {
             groups.push(ListingGroup {
                 header: Some(line.to_string()),
                 ..ListingGroup::default()
@@ -869,6 +873,184 @@ mod tests {
     }
 
     #[test]
+    fn gnu_row_shaped_operands_keep_their_sections() {
+        let raw = include_str!("../../../tests/fixtures/ls/mixed.txt");
+        let (entries, count, truncated, filtered) = compact_ls(raw, false, true);
+        let mut expected = String::from("4755  s:  0B\n");
+        for header in [
+            "  2 4.0K -rw-r--r-- 1 user staff 0 Jan  1 12:00 name",
+            "-rw-r--r--. 1 example",
+            "123 -rw-r--r-- 1 example",
+            "123 -rw-r--r-- 1x example",
+            "?rw-r--r-- 1 example",
+            "dir -rw-r--r-- 1 example",
+        ] {
+            expected.push_str(&format!("\n{header}:\n644  same:  0B\n"));
+        }
+        expected.push_str("\nempty:\n(empty)\n\nother:\n644  same:  0B\n");
+        assert_eq!(entries, expected);
+        assert_eq!(count, 8);
+        assert!(truncated.is_empty() && filtered.is_empty());
+        assert!(estimate_tokens(&entries) * 100 <= estimate_tokens(raw) * 80);
+    }
+
+    #[test]
+    fn gnu_colon_operands_stay_loose_at_start_of_listing() {
+        let modes = include_str!("../../../tests/fixtures/ls/modes.txt");
+        let devices = include_str!("../../../tests/fixtures/ls/devices.txt");
+        let human = include_str!("../../../tests/fixtures/ls/human.txt");
+        let rows = modes
+            .lines()
+            .take(8)
+            .chain(devices.lines().take(2))
+            .chain(human.lines().take(2));
+        for (row, expected) in rows.zip([
+            "4644  S:",
+            "1644  T:",
+            "644  fifo:",
+            "777  link: -> tgt:",
+            "644  padded:",
+            "4755  s:",
+            "755  socket:",
+            "1755  t:",
+            "660  block:",
+            "666  char:",
+            "644  fifo:",
+            "644  padded:",
+        ]) {
+            let raw = format!("{row}\n\nother:\ntotal 0\n{}", long_line('-', "same:"));
+            let (visible, count, _, filtered) = compact_ls(&raw, false, true);
+            let (loose, group) = visible.split_once("\n\n").expect(&visible);
+            assert_eq!(loose.rsplit_once("  ").expect(loose).0, expected, "{row}");
+            assert_eq!(group, "other:\n644  same:  1.2K\n");
+            assert_eq!(count, 2);
+            assert!(filtered.is_empty());
+        }
+    }
+
+    #[test]
+    fn gnu_symlink_fragments_do_not_start_sections() {
+        let raw = include_str!("../../../tests/fixtures/ls/boundary.txt");
+        let (visible, _, _, filtered) = compact_ls(raw, false, false);
+        assert_eq!(visible, "bound:\nlink -> tgt\n\nother:\nsame:\n");
+        assert_eq!(filtered, ["bound:\nfake:", "bound:\nnext:"]);
+    }
+
+    #[test]
+    fn section_boundaries_require_a_separator_and_colon() {
+        let raw = format!(
+            "a:\nfake:\ntotal 0\n{}\nother;\n{}",
+            long_line('-', "one"),
+            long_line('-', "two")
+        );
+        let (visible, _, _, filtered) = compact_ls(&raw, false, false);
+        assert_eq!(visible, "a:\none\ntwo\n");
+        assert_eq!(filtered, ["a:\nfake:", "a:\nother;"]);
+    }
+
+    #[test]
+    fn gnu_dot_directories_are_empty_but_filtered_lookalikes_are_not() {
+        let raw = include_str!("../../../tests/fixtures/ls/dots.txt");
+        let (visible, _, _, filtered) = compact_ls(raw, true, false);
+        assert_eq!(
+            visible,
+            "alsoempty:\n(empty)\n\nempty:\n(empty)\n\nother:\nsame:\n"
+        );
+        assert_eq!(
+            filtered,
+            [format!(
+                "dots:\n{}",
+                raw.lines().find(|l| l.ends_with(" notes.")).expect("file")
+            )]
+        );
+
+        let custom = include_str!("../../../tests/fixtures/ls/custom.txt");
+        let (visible, _, _, filtered) = compact_ls(custom, false, false);
+        assert_eq!(visible, "b:\nanchor\n\nempty:\n(empty)\n");
+        let rows: Vec<_> = custom
+            .lines()
+            .filter(|l| l.ends_with('.'))
+            .map(|l| format!("d:\n{l}"))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(filtered, rows);
+
+        let unknown = include_str!("../../../tests/fixtures/ls/unknown.txt");
+        let (visible, _, _, filtered) = compact_ls(unknown, false, false);
+        assert_eq!(visible, "b:\nanchor\n");
+        assert_eq!(
+            filtered.last().expect("unparsed directory"),
+            &format!("unknown:\n{}", unknown.lines().next_back().expect("row"))
+        );
+    }
+
+    #[test]
+    fn gnu_filtered_only_sections_keep_recovery_and_unparsed_sections_fall_back() {
+        let noise = include_str!("../../../tests/fixtures/ls/noise.txt");
+        let (visible, count, _, filtered) = compact_ls(noise, false, true);
+        assert_eq!(visible, "");
+        assert_eq!(count, 2);
+        assert_eq!(filtered, ["more:\nnode_modules/", "noise:\ntarget/"]);
+        assert_eq!(
+            render(noise, None, false, true, 0).lines().next(),
+            Some("... (2 filtered)")
+        );
+
+        let raw = include_str!("../../../tests/fixtures/ls/fallback.txt");
+        assert_eq!(render(raw, None, false, true, 0), raw);
+        let native = "empty:\n\nonly:\nunparsed\n";
+        assert_eq!(render(raw, Some(native), false, false, 0), native);
+    }
+
+    #[test]
+    fn gnu_dired_strips_metadata_only_for_nonrecursive_sections() {
+        let raw = include_str!("../../../tests/fixtures/ls/dired.txt");
+        let (visible, count, _, filtered) = compact_ls(raw, false, false);
+        assert_eq!(
+            visible,
+            "123 -rw-r--r-- 1 example:\nsame:\n\nempty:\n(empty)\n\nother:\nsame:\n"
+        );
+        assert_eq!(count, 2);
+        assert!(filtered.is_empty());
+
+        let recursive = include_str!("../../../tests/fixtures/ls/recursive-dired.txt");
+        let (visible, count, _, filtered) = super::compact_ls(recursive, false, true, false);
+        assert_eq!(
+            visible,
+            "755  sub/\n755  deep/\n644  top  0B\n644  leaf  0B\n644  end  0B\n"
+        );
+        assert_eq!(count, 5);
+        assert_eq!(filtered.len(), 9);
+        assert_eq!(
+            &filtered[..6],
+            [
+                "rec:",
+                "total 4",
+                "rec/sub:",
+                "total 4",
+                "rec/sub/deep:",
+                "total 0"
+            ]
+        );
+        assert!(
+            filtered
+                .iter()
+                .rev()
+                .take(3)
+                .map(String::as_str)
+                .eq(recursive.lines().rev().take(3))
+        );
+    }
+
+    #[test]
+    fn gnu_dired_options_without_space_is_a_recoverable_symlink_fragment() {
+        let raw = include_str!("../../../tests/fixtures/ls/fragment.txt");
+        let (visible, _, _, filtered) = compact_ls(raw, false, false);
+        assert_eq!(visible, "other:\nsame:\n\ntail:\nlink -> tgt\n");
+        assert_eq!(filtered, ["tail:\n//DIRED-OPTIONS//fragment"]);
+    }
+
+    #[test]
     fn regression_review_prefixed_and_indented_rows_are_not_headers() {
         for (prefix, indent) in [("0 ", ""), ("12345 ", ""), ("", "  ")] {
             let mut raw = format!(
@@ -902,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    fn regression_review_colon_rows_in_captured_long_formats() {
+    fn regression_review_colon_rows_in_synthetic_long_formats() {
         let raw = "d:\ntotal 0\n\
                    -rw-rw-r--+ 1 me me 0 Jan  1 12:00 acl:\n\
                    -rw-r--r--@ 1 me me 0 Jan  1 12:00 x:\n\
@@ -911,7 +1093,7 @@ mod tests {
                    b:\ntotal 0\n";
         // The same shapes can appear before the first header as loose operands.
         for row in raw.lines().skip(2).take(4) {
-            assert!(!is_listing_header(row), "{row}");
+            assert!(!is_listing_header(row, None), "{row}");
         }
         let (visible, count, _, _) = compact_ls(raw, true, true);
         assert_eq!(count, 4);
@@ -1030,7 +1212,7 @@ mod tests {
         let native = "a b c d Jan 1 12:00 folder:\n\nother:\n";
         let expected = "a b c d Jan 1 12:00 folder:\n(empty)\n\nother:\n(empty)\n";
         for long in [false, true] {
-            assert!(is_listing_header("a b c d Jan 1 12:00 folder:"));
+            assert!(is_listing_header("a b c d Jan 1 12:00 folder:", None));
             let (entries, parsed, truncated, filtered) = compact_ls(raw, false, long);
             assert_eq!(entries, expected);
             assert_eq!(parsed, 0);

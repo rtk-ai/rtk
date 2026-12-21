@@ -1,0 +1,9 @@
+5348201    0 prw-r--r-- 1 ubuntu ubuntu    0 Dec 21 03:16 fifo:
+5348200 4.0K -rw-r--r-- 1 ubuntu ubuntu 4.0K Dec 21 03:16 padded:
+
+empty:
+total 0
+
+other:
+total 0
+5768919 0 -rw-r--r-- 1 ubuntu ubuntu 0 Dec 21 03:16 same:

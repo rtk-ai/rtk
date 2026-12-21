@@ -1,0 +1,7 @@
+more:
+total 4
+drwxr-xr-x 2 ubuntu ubuntu 4096 Dec 21 03:16 node_modules
+
+noise:
+total 4
+drwxr-xr-x 2 ubuntu ubuntu 4096 Dec 21 03:16 target

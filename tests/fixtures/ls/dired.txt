@@ -1,0 +1,13 @@
+  123 -rw-r--r-- 1 example:
+  total 0
+  -rw-r--r-- 1 ubuntu ubuntu 0 Dec 21 03:16 same:
+
+  empty:
+  total 0
+
+  other:
+  total 0
+  -rw-r--r-- 1 ubuntu ubuntu 0 Dec 21 03:16 same:
+//DIRED// 82 87 172 177
+//SUBDIRED// 2 26 91 96 111 116
+//DIRED-OPTIONS// --quoting-style=literal
