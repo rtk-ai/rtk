@@ -277,6 +277,45 @@ fn globs_past_the_command_line_limit_are_left_to_the_msys_child() {
     let out = run(&["find", "./*.txt", "-name", "*_0001.txt"]);
     assert!(out.status.success(), "find: {}", describe(&out));
     assert!(stdout(&out).contains(one), "find: {}", describe(&out));
+
+    // A limit the caller set still leaves the rest recoverable on this route, which failed
+    // before rtk expanded operands: the hint's recall returns every file not shown.
+    let shown = 5;
+    for flag in ["-m", "--max"] {
+        let out = run(&["find", "./*.txt", "-name", "*.txt", flag, "5"]);
+        assert!(out.status.success(), "find {flag}: {}", describe(&out));
+        let listed = stdout(&out);
+        assert!(
+            listed.contains(&format!("+{} more", MANY - shown)),
+            "find {flag}: {}",
+            describe(&out)
+        );
+        let hash = listed
+            .split("rtk recall ")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .unwrap_or_else(|| panic!("find {flag}: no recovery hint\n{}", describe(&out)));
+        let recalled = run(&["recall", hash]);
+        assert!(recalled.status.success(), "recall: {}", describe(&recalled));
+        let names: std::collections::BTreeSet<String> = stdout(&recalled)
+            .lines()
+            .filter(|l| l.starts_with("longer_file_name_number_") && l.ends_with(".txt"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            names.len(),
+            MANY - shown,
+            "find {flag} recall: {}",
+            describe(&recalled)
+        );
+        assert!(
+            !listed
+                .lines()
+                .any(|l| names.iter().any(|n| l.contains(n.as_str()))),
+            "find {flag}: a shown file was also recalled\n{}",
+            describe(&out)
+        );
+    }
 }
 
 /// rg has no globbing of its own to fall back to, so past the limit rtk says why it cannot
@@ -316,5 +355,95 @@ fn rg_past_the_command_line_limit_names_the_limit() {
             "{args:?}: {}",
             describe(&out)
         );
+    }
+}
+
+/// `args` run by `cmd` in `dir` with `input` on its stdin, or nothing on it when `input` is None.
+#[cfg(windows)]
+fn output_with_stdin(mut cmd: std::process::Command, dir: &Path, input: Option<&[u8]>) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    cmd.current_dir(dir)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn");
+    if let Some(input) = input {
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input)
+            .expect("write stdin");
+    }
+    child.wait_with_output().expect("wait")
+}
+
+/// A glob rtk expanded reaches files whose bytes are not UTF-8 text, and the search prints them
+/// exactly as the engine run on the file itself does: a byte `ff` decoded through the console
+/// code page came out as `c2 a0`, with exit 0 (#4822). Captured, `-o` and stdin-plus-file runs
+/// each reach the engine through a different path. rg's half needs an rg on PATH.
+#[cfg(windows)]
+#[test]
+fn expanded_search_operands_keep_the_files_bytes() {
+    let Some(bin) = msys_bin() else {
+        eprintln!("skipping: no Git for Windows MSYS tools found");
+        return;
+    };
+    let dir = common::tempdir();
+    std::fs::write(dir.path().join("data.bin"), b"prefix x\xffsuffix\n").expect("write data.bin");
+
+    let mut engines = vec![("grep", bin.join("grep.exe"))];
+    match which::which("rg") {
+        Ok(rg) => engines.push(("rg", rg)),
+        Err(_) => eprintln!("rg not on PATH: checking grep only"),
+    }
+    for (engine, native) in &engines {
+        // rg's `.` matches only UTF-8 unless the pattern turns Unicode off.
+        let only = if *engine == "rg" { "(?-u)x.*" } else { "x.*" };
+        let forms: [(&[&str], Option<&[u8]>); 3] = [
+            (&["-a", "x"], None),
+            (&["-a", "-o", only], None),
+            (&["-a", "x", "-"], Some(b"x in\n")),
+        ];
+        for (flags, input) in forms {
+            let mut rtk_cmd = common::rtk_command();
+            let mut path = bin.as_os_str().to_os_string();
+            path.push(";");
+            path.push(std::env::var_os("PATH").unwrap_or_default());
+            rtk_cmd
+                .env("PATH", path)
+                .arg(engine)
+                .args(flags)
+                .arg("*.bin");
+            let got = output_with_stdin(rtk_cmd, dir.path(), input);
+
+            let mut native_cmd = common::native_command(&native.to_string_lossy());
+            native_cmd.args(flags).arg("data.bin");
+            let want = output_with_stdin(native_cmd, dir.path(), input);
+
+            assert!(
+                want.stdout.contains(&0xff),
+                "{engine} {flags:?}: the native run should print the byte"
+            );
+            // rg searches stdin and the file in parallel, so only their order may differ.
+            let lines = |out: &[u8]| {
+                let mut lines: Vec<Vec<u8>> =
+                    out.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect();
+                lines.sort();
+                lines
+            };
+            assert_eq!(
+                lines(&got.stdout),
+                lines(&want.stdout),
+                "{engine} {flags:?} *.bin: {}",
+                describe(&got)
+            );
+            assert_eq!(got.status.code(), want.status.code(), "{engine} {flags:?}");
+        }
     }
 }

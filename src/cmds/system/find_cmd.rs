@@ -375,10 +375,13 @@ fn run_compress(
             })
             .collect();
         let raw_output = files.join("\n");
+        // Starting points left for find to glob mean the expanded list was past the command-line
+        // limit: a run that failed before rtk expanded operands. Its omissions stay recoverable
+        // even under a limit the caller set.
         render(
             files,
             max_results,
-            max_explicit,
+            max_explicit && globs.is_empty(),
             &[],
             track_cmd,
             &raw_output,
@@ -709,10 +712,12 @@ fn filtered_hint(filtered: &[String]) -> Option<String> {
     }
 }
 
+/// `omit_recovery` leaves out the hint that recovers the files past `max_results`: for a limit
+/// the caller set, which they raise to see more.
 fn render(
     mut files: Vec<String>,
     max_results: usize,
-    max_explicit: bool,
+    omit_recovery: bool,
     filtered: &[String],
     track_cmd: &str,
     raw_output: &str,
@@ -814,7 +819,7 @@ fn render(
     }
 
     let capped_raw = build_capped_listing(&ordered, max_results);
-    let hint = if displayed < total_files && !max_explicit {
+    let hint = if displayed < total_files && !omit_recovery {
         crate::core::tee::force_tee_tail_hint(&ordered.join("\n"), "find", displayed + 1)
     } else {
         None

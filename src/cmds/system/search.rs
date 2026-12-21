@@ -9,16 +9,15 @@ use crate::core::guard::never_worse;
 use crate::core::operand_glob::{self, ChildGlobs};
 use crate::core::shell::{display_args, with_args};
 use crate::core::stream::{
-    self, CaptureResult, FilterMode, StdinMode, StreamFilter, exec_capture_stdin,
-    exec_capture_unguarded,
+    self, CaptureBytes, CaptureResult, FilterMode, StdinMode, StreamFilter, exec_capture_unguarded,
 };
 use crate::core::tracking;
-use crate::core::utils::{resolved_command, strip_ansi};
+use crate::core::utils::{decode_process_output, resolved_command, strip_ansi};
 use crate::core::{args_utils, config};
 use anyhow::{Context, Result};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::sync::LazyLock;
 
 /// True if stdin is something the engine actually reads: a regular file, FIFO or socket --
@@ -612,6 +611,27 @@ impl Engine {
     }
 }
 
+/// What a search child printed: decoded for rtk to read, or its bytes as printed.
+enum Captured {
+    Text(CaptureResult),
+    Bytes(CaptureBytes),
+}
+
+/// Runs `cmd` with stdin inherited and captures what it prints. With `keep_bytes`, a stdout that
+/// is not UTF-8 is kept as bytes: decoding would change the file content it carries, as the
+/// console code page turns a byte `ff` into `c2 a0` (#4822).
+fn capture_search(cmd: &mut ChildCommand, keep_bytes: bool) -> Result<Captured> {
+    let raw = stream::exec_capture_stdin_bytes(cmd).context("search failed")?;
+    if keep_bytes && std::str::from_utf8(&raw.stdout).is_err() {
+        return Ok(Captured::Bytes(raw));
+    }
+    Ok(Captured::Text(CaptureResult {
+        stdout: decode_process_output(&raw.stdout),
+        stderr: decode_process_output(&raw.stderr),
+        exit_code: raw.exit_code,
+    }))
+}
+
 /// Runs the agent's exact engine + flags for the grouping path, appending only the
 /// parse aids (see `Engine::parse_flags`).
 fn engine_capture<T: AsRef<str>>(
@@ -620,9 +640,10 @@ fn engine_capture<T: AsRef<str>>(
     patterns: &[String],
     paths: &[String],
     globs: &ChildGlobs,
-) -> Result<CaptureResult> {
+    keep_bytes: bool,
+) -> Result<Captured> {
     let mut cmd = engine_command(engine, extra_args, patterns, paths, globs, false);
-    exec_capture_stdin(&mut cmd).context("search failed")
+    capture_search(&mut cmd, keep_bytes)
 }
 
 fn engine_command<T: AsRef<str>>(
@@ -761,6 +782,7 @@ fn run_streaming_search(
 /// One exception: a bare file list (`-l`/`-L`/`--files`, see [`is_bare_file_list`]) has its
 /// shared directory prefix folded into a header when captured. The streaming form reads
 /// stdin, where the only "file" is `(standard input)`, so it has nothing to fold.
+#[allow(clippy::too_many_arguments)]
 fn passthrough<T: AsRef<str>>(
     timer: &tracking::TimedExecution,
     engine: Engine,
@@ -769,6 +791,7 @@ fn passthrough<T: AsRef<str>>(
     real_cmd: &str,
     stream_stdin: bool,
     fold_file_list: bool,
+    keep_bytes: bool,
 ) -> Result<i32> {
     let mut cmd = resolved_command(engine.bin());
     if stream_stdin
@@ -789,7 +812,19 @@ fn passthrough<T: AsRef<str>>(
         return Ok(exit_code);
     }
 
-    let result = exec_capture_stdin(&mut cmd).context("search failed")?;
+    let result = match capture_search(&mut cmd, keep_bytes)? {
+        Captured::Text(result) => result,
+        Captured::Bytes(raw) => {
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(&raw.stdout)?;
+            stdout.flush()?;
+            let mut stderr = std::io::stderr().lock();
+            stderr.write_all(&raw.stderr)?;
+            stderr.flush()?;
+            timer.track_passthrough(real_cmd, &tracking::passthrough_label(real_cmd));
+            return Ok(raw.exit_code);
+        }
+    };
     let cleaned = strip_ansi(&result.stdout);
     let folded = if fold_file_list {
         fold_path_prefix(&cleaned).filter(|f| never_worse(&cleaned, f) == f)
@@ -903,6 +938,9 @@ pub fn run(
         |path| operand_glob::expand_operands([path]),
         |expanded| search_fits(engine, expanded),
     );
+    // A glob rtk expanded names files the user never typed, and these runs failed before it
+    // did: their output keeps the files' bytes. Typed paths decode as they always have (#4822).
+    let keep_bytes = args != *typed;
     let (args, globs) = (&args, &globs);
 
     let tokens = tokenize_search_args(args, engine);
@@ -912,7 +950,9 @@ pub fn run(
         .any(|t| t.value_spec().is_some() && t.value(&tokens).is_none());
     if dangling_value_flag {
         let real_cmd = with_args(engine.bin(), &display_args(typed));
-        return passthrough(&timer, engine, args, globs, &real_cmd, false, false);
+        return passthrough(
+            &timer, engine, args, globs, &real_cmd, false, false, keep_bytes,
+        );
     }
 
     if asks_for_help {
@@ -935,7 +975,9 @@ pub fn run(
     if patterns.is_empty() {
         // `rg --files` lists paths without a pattern; fold it like `-l`.
         let fold = tokens_are_bare_file_list(engine, &tokens);
-        return passthrough(&timer, engine, args, globs, &real_cmd, false, fold);
+        return passthrough(
+            &timer, engine, args, globs, &real_cmd, false, fold, keep_bytes,
+        );
     }
 
     let pattern_display = if patterns.len() == 1 {
@@ -964,14 +1006,23 @@ pub fn run(
             &real_cmd,
             reads_piped_stdin,
             fold,
+            keep_bytes,
         );
+    }
+
+    // The streaming filter reads the engine's output as text, line by line, so with an expanded
+    // operand the engine streams its own output instead, which keeps every byte.
+    if reads_piped_stdin && keep_bytes {
+        return passthrough(&timer, engine, args, globs, &real_cmd, true, false, true);
     }
 
     if reads_piped_stdin {
         if engine == Engine::Grep
             && !grep_supports_flags(&[engine.parse_flags(), &["--line-buffered"]].concat())
         {
-            return passthrough(&timer, engine, args, globs, &real_cmd, true, false);
+            return passthrough(
+                &timer, engine, args, globs, &real_cmd, true, false, keep_bytes,
+            );
         }
         return run_streaming_search(
             &timer,
@@ -986,7 +1037,14 @@ pub fn run(
         );
     }
 
-    let result = engine_capture(engine, &extra_args, &patterns, &paths, globs)?;
+    let result = match engine_capture(engine, &extra_args, &patterns, &paths, globs, keep_bytes)? {
+        Captured::Text(result) => result,
+        // Not text rtk can group without changing it, and this run's bytes carry the parse aids:
+        // the engine runs again as typed, its output kept byte for byte.
+        Captured::Bytes(_) => {
+            return passthrough(&timer, engine, args, globs, &real_cmd, false, false, true);
+        }
+    };
 
     let exit_code = result.exit_code;
     let raw_output = result.stdout.clone();
@@ -994,7 +1052,9 @@ pub fn run(
     // Unparseable shape re-runs verbatim below (with its own stderr), so handle it
     // before surfacing this run's stderr (#2333).
     if unparsed_signal(&raw_output) > 0 {
-        return passthrough(&timer, engine, args, globs, &real_cmd, false, false);
+        return passthrough(
+            &timer, engine, args, globs, &real_cmd, false, false, keep_bytes,
+        );
     }
 
     // BusyBox/non-GNU grep rejects RTK's injected parse aids (BusyBox: `--null`) with
@@ -1004,7 +1064,9 @@ pub fn run(
         && raw_output.trim().is_empty()
         && is_unsupported_parse_flag_stderr(&result.stderr)
     {
-        return passthrough(&timer, engine, args, globs, &real_cmd, false, false);
+        return passthrough(
+            &timer, engine, args, globs, &real_cmd, false, false, keep_bytes,
+        );
     }
 
     if !result.stderr.is_empty() {
