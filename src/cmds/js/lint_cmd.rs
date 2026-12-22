@@ -217,7 +217,7 @@ pub fn run(runner: Option<&str>, args: &[String], verbose: u8) -> Result<i32> {
         plan.render(&result.stdout, result.exit_code)
     } else {
         match linter {
-            "eslint" => filter_eslint_json(&result.stdout),
+            "eslint" => filter_eslint_json(&result.stdout, &result.stderr),
             "ruff" => {
                 // Reuse ruff_cmd's JSON parser
                 if !result.stdout.trim().is_empty() {
@@ -249,11 +249,18 @@ pub fn run(runner: Option<&str>, args: &[String], verbose: u8) -> Result<i32> {
 }
 
 /// Filter ESLint JSON output - group by rule and file
-fn filter_eslint_json(output: &str) -> String {
+fn filter_eslint_json(output: &str, stderr: &str) -> String {
     let results: Result<Vec<EslintResult>, _> = serde_json::from_str(output);
 
     let results = match results {
         Ok(r) => r,
+        // ESLint crashed (config/rule load error): the reason is only on stderr
+        Err(_) if output.trim().is_empty() && !stderr.trim().is_empty() => {
+            return format!(
+                "ESLint failed (no JSON output):\n{}",
+                truncate(stderr.trim(), config::limits().passthrough_max_chars)
+            );
+        }
         Err(e) => {
             // Fallback if JSON parsing fails
             return format!(
@@ -579,11 +586,23 @@ mod tests {
             }
         ]"#;
 
-        let result = filter_eslint_json(json);
+        let result = filter_eslint_json(json, "");
         assert!(result.contains("ESLint:"));
         assert!(result.contains("prefer-const"));
         assert!(result.contains("no-unused-vars"));
         assert!(result.contains("src/utils.ts"));
+    }
+
+    #[test]
+    fn test_filter_eslint_json_crash_shows_stderr() {
+        let stderr = "\nOops! Something went wrong! :(\n\nESLint: 9.39.4\n\nError: Error while loading rule '@typescript-eslint/prefer-readonly': You have used a rule which requires type information\n";
+        let result = filter_eslint_json("", stderr);
+        assert!(result.contains("Oops! Something went wrong!"), "{result}");
+        assert!(
+            result.contains("@typescript-eslint/prefer-readonly"),
+            "{result}"
+        );
+        assert!(!result.contains("JSON parse failed"), "{result}");
     }
 
     #[test]
