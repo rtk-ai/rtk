@@ -6,7 +6,9 @@ use crate::core::shell::{display_args, quote_program, with_args};
 use crate::core::stream::exec_capture;
 use crate::core::tracking;
 use crate::core::truncate::{CAP_ERRORS, CAP_WARNINGS};
-use crate::core::utils::{MissingTool, resolved_command, tool_exec, truncate};
+use crate::core::utils::{
+    MissingTool, from_json_str, resolved_command, strip_ansi, tool_exec, truncate,
+};
 use crate::mypy_cmd;
 use crate::ruff_cmd;
 use anyhow::{Context, Result};
@@ -210,14 +212,14 @@ pub fn run(runner: Option<&str>, args: &[String], verbose: u8) -> Result<i32> {
         return Ok(result.exit_code);
     }
 
-    let raw = format!("{}\n{}", result.stdout, result.stderr);
+    let raw = combine_streams(&result.stdout, &result.stderr);
 
     // Dispatch to appropriate filter based on linter
     let filtered = if let Some(plan) = &sqlfluff {
         plan.render(&result.stdout, result.exit_code)
     } else {
         match linter {
-            "eslint" => filter_eslint_json(&result.stdout),
+            "eslint" => filter_eslint_output(&result.stdout, &result.stderr, result.exit_code),
             "ruff" => {
                 // Reuse ruff_cmd's JSON parser
                 if !result.stdout.trim().is_empty() {
@@ -248,20 +250,24 @@ pub fn run(runner: Option<&str>, args: &[String], verbose: u8) -> Result<i32> {
     Ok(0)
 }
 
-/// Filter ESLint JSON output - group by rule and file
-fn filter_eslint_json(output: &str) -> String {
-    let results: Result<Vec<EslintResult>, _> = serde_json::from_str(output);
+/// Combine stdout and stderr without adding stray blank lines when one stream is empty.
+fn combine_streams(stdout: &str, stderr: &str) -> String {
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => stdout.to_string(),
+        (true, false) => stderr.to_string(),
+        (false, false) if stdout.ends_with('\n') => format!("{stdout}{stderr}"),
+        (false, false) => format!("{stdout}\n{stderr}"),
+    }
+}
+
+/// Filter ESLint output - group by rule and file, or surface stderr cleanly on failure.
+fn filter_eslint_output(stdout: &str, stderr: &str, exit_code: i32) -> String {
+    let results: Result<Vec<EslintResult>, _> = from_json_str(stdout);
 
     let results = match results {
         Ok(r) => r,
-        Err(e) => {
-            // Fallback if JSON parsing fails
-            return format!(
-                "ESLint output (JSON parse failed: {})\n{}",
-                e,
-                truncate(output, config::limits().passthrough_max_chars)
-            );
-        }
+        Err(e) => return format_eslint_unparsed(stdout, stderr, exit_code, &e),
     };
 
     // Count total issues
@@ -270,6 +276,13 @@ fn filter_eslint_json(output: &str) -> String {
     let total_files = results.iter().filter(|r| !r.messages.is_empty()).count();
 
     if total_errors == 0 && total_warnings == 0 {
+        if exit_code != 0 {
+            let clean_stderr = strip_ansi(stderr);
+            let stderr_trimmed = clean_stderr.trim();
+            if !stderr_trimmed.is_empty() {
+                return truncate(stderr_trimmed, config::limits().passthrough_max_chars);
+            }
+        }
         return "ESLint: No issues found".to_string();
     }
 
@@ -345,6 +358,40 @@ fn filter_eslint_json(output: &str) -> String {
     }
 
     result.trim().to_string()
+}
+
+/// Format ESLint output when stdout is not valid JSON.
+///
+/// ESLint crashes (e.g., exit 2 on invalid config or missing tsconfig project)
+/// write diagnostics to stderr with empty or non-JSON stdout; surface stderr
+/// directly rather than hiding it behind a JSON parse error.
+fn format_eslint_unparsed(
+    stdout: &str,
+    stderr: &str,
+    exit_code: i32,
+    parse_err: &serde_json::Error,
+) -> String {
+    let clean_stdout = strip_ansi(stdout);
+    let clean_stderr = strip_ansi(stderr);
+    let stdout_trimmed = clean_stdout.trim();
+    let stderr_trimmed = clean_stderr.trim();
+    let max_chars = config::limits().passthrough_max_chars;
+
+    match (stderr_trimmed.is_empty(), stdout_trimmed.is_empty()) {
+        (false, true) => truncate(stderr_trimmed, max_chars),
+        (false, false) if exit_code != 0 => {
+            // Put stderr first so noisy stdout cannot push the crash error past the cap.
+            truncate(&format!("{stderr_trimmed}\n{stdout_trimmed}"), max_chars)
+        }
+        (false, false) => truncate(&format!("{stdout_trimmed}\n{stderr_trimmed}"), max_chars),
+        (true, true) => String::new(),
+        (true, false) if exit_code != 0 => truncate(stdout_trimmed, max_chars),
+        (true, false) => format!(
+            "ESLint output (JSON parse failed: {})\n{}",
+            parse_err,
+            truncate(stdout_trimmed, max_chars)
+        ),
+    }
 }
 
 /// Filter pylint JSON2 output - group by symbol and file
@@ -579,11 +626,125 @@ mod tests {
             }
         ]"#;
 
-        let result = filter_eslint_json(json);
+        let result = filter_eslint_output(json, "", 1);
         assert!(result.contains("ESLint:"));
         assert!(result.contains("prefer-const"));
         assert!(result.contains("no-unused-vars"));
         assert!(result.contains("src/utils.ts"));
+    }
+
+    #[test]
+    fn test_filter_eslint_clean_exit_0() {
+        let result = filter_eslint_output("[]", "", 0);
+        assert_eq!(result, "ESLint: No issues found");
+    }
+
+    #[test]
+    fn test_filter_eslint_crash_exit_2_empty_stdout_surfaces_stderr() {
+        let stderr = "Oops! Something went wrong! :(\n\nESLint: 9.39.4\n\nError: path/to/file.ts was not found by the project service. Consider either including it in the tsconfig.json or including it in allowDefaultProject.\n    at getFileName (node_modules/@typescript-eslint/typescript-estree/dist/useProgramFromProjectService.js:123:15)\n";
+        let result = filter_eslint_output("", stderr, 2);
+
+        assert!(
+            !result.contains("JSON parse failed"),
+            "crash should not be hidden behind JSON parse error: {result}"
+        );
+        assert!(result.contains("Oops! Something went wrong! :("));
+        assert!(result.contains("ESLint: 9.39.4"));
+        assert!(result.contains("was not found by the project service"));
+    }
+
+    #[test]
+    fn test_filter_eslint_crash_exit_2_strips_ansi_and_bounds_large_stderr() {
+        let max_chars = config::limits().passthrough_max_chars;
+        let frame = "    at parseAndGenerateServices (node_modules/@typescript-eslint/parser/dist/parser.js:156:32)\n";
+        let stderr = format!(
+            "\x1b[31mOops! Something went wrong! :(\x1b[0m\n\nESLint: 9.39.4\n\nError: project service failure\n{}",
+            frame.repeat(60)
+        );
+        let raw = combine_streams("", &stderr);
+        let filtered = filter_eslint_output("", &stderr, 2);
+
+        assert!(!filtered.contains("\x1b["));
+        assert!(!filtered.contains("JSON parse failed"));
+        assert!(filtered.contains("Oops! Something went wrong! :("));
+        assert!(filtered.contains("Error: project service failure"));
+        assert!(filtered.chars().count() <= max_chars);
+        assert!(filtered.ends_with("..."));
+
+        let hint = Some("[full output: rtk recall abcd1234]");
+        let shown = crate::core::runner::emit_guarded(&filtered, hint, &raw);
+        assert!(shown.contains("Oops! Something went wrong! :("));
+        assert!(shown.contains("[full output: rtk recall abcd1234]"));
+        assert!(shown.len() < raw.len());
+    }
+
+    #[test]
+    fn test_filter_eslint_crash_exit_2_non_json_stdout_and_stderr() {
+        let noisy_stdout = "plugin debug line\n".repeat(200);
+        let stderr = "Oops! Something went wrong! :(\n\nESLint: 9.39.4\n\nError: Cannot find module 'missing-plugin'\n";
+        let result = filter_eslint_output(&noisy_stdout, stderr, 2);
+
+        assert!(!result.contains("JSON parse failed"));
+        assert!(
+            result.starts_with("Oops! Something went wrong! :("),
+            "stderr should come first so noisy stdout cannot truncate the crash: {result}"
+        );
+        assert!(result.contains("Cannot find module 'missing-plugin'"));
+        assert!(result.contains("plugin debug line"));
+    }
+
+    #[test]
+    fn test_filter_eslint_non_json_stdout_empty_stderr() {
+        let exit0 = filter_eslint_output("unexpected output", "", 0);
+        assert!(exit0.contains("JSON parse failed"));
+        assert!(exit0.contains("unexpected output"));
+
+        let exit2 = filter_eslint_output("Invalid option '--bogus'", "", 2);
+        assert!(!exit2.contains("JSON parse failed"));
+        assert_eq!(exit2, "Invalid option '--bogus'");
+    }
+
+    #[test]
+    fn test_filter_eslint_empty_stdout_and_stderr() {
+        assert_eq!(filter_eslint_output("", "", 0), "");
+        assert_eq!(filter_eslint_output("   \n", "  ", 2), "");
+    }
+
+    #[test]
+    fn test_filter_eslint_exit_2_empty_json_with_stderr_avoids_false_green() {
+        let stderr = "ESLint configuration error";
+        let result = filter_eslint_output("[]", stderr, 2);
+        assert_eq!(result, stderr);
+    }
+
+    #[test]
+    fn test_filter_eslint_valid_json_ignores_stderr_warnings() {
+        let json = r#"[{"filePath":"/project/src/app.ts","messages":[{"ruleId":"no-console","severity":2,"message":"Unexpected console statement.","line":1,"column":1}],"errorCount":1,"warningCount":0}]"#;
+        let stderr =
+            "(node:12345) ExperimentalWarning: Importing JSON modules is an experimental feature.";
+        let result = filter_eslint_output(json, stderr, 1);
+
+        assert!(result.contains("ESLint: 1 errors, 0 warnings in 1 files"));
+        assert!(result.contains("no-console"));
+        assert!(!result.contains("ExperimentalWarning"));
+    }
+
+    #[test]
+    fn test_filter_eslint_exit_0_non_json_stdout_with_stderr() {
+        let result = filter_eslint_output("v9.39.4\n", "(node:123) DeprecationWarning\n", 0);
+        assert!(!result.contains("JSON parse failed"));
+        assert!(result.starts_with("v9.39.4"));
+        assert!(result.contains("DeprecationWarning"));
+    }
+
+    #[test]
+    fn test_combine_streams_avoids_spurious_newlines() {
+        assert_eq!(combine_streams("", ""), "");
+        assert_eq!(combine_streams("out\n", ""), "out\n");
+        assert_eq!(combine_streams("", "err\n"), "err\n");
+        assert_eq!(combine_streams("out\n", "err\n"), "out\nerr\n");
+        assert_eq!(combine_streams("out\r\n", "err\r\n"), "out\r\nerr\r\n");
+        assert_eq!(combine_streams("out", "err"), "out\nerr");
     }
 
     #[test]
