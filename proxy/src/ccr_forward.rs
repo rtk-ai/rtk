@@ -591,7 +591,7 @@ fn synthesize_anthropic_sse(bytes: &[u8]) -> String {
     // Claude Code reads the server-side auto-mode verdict from the final
     // message_delta. Dropping it makes the client fall back to billed checks.
     if let Some(safeguard_results) = json.get("safeguard_results") {
-        message_delta["safeguard_results"] = safeguard_results.clone();
+        message_delta["delta"]["safeguard_results"] = safeguard_results.clone();
     }
     ev(&mut out, "message_delta", &message_delta);
     ev(
@@ -728,7 +728,10 @@ mod tests {
             .expect("message_delta data");
         let event: serde_json::Value = serde_json::from_str(data).expect("valid event JSON");
 
-        assert_eq!(event["safeguard_results"], body["safeguard_results"]);
+        assert_eq!(
+            event["delta"]["safeguard_results"],
+            body["safeguard_results"]
+        );
     }
 
     #[test]
