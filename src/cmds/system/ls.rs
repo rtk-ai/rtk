@@ -536,10 +536,7 @@ fn perms_to_octal(perms: &str) -> Option<String> {
 /// Long-listing mode and link-count fields remain recognizable even when the
 /// date parser cannot understand the locale or an explicit time format.
 static LS_ROW_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^[ \t]*(?:[0-9]+(?:\.[0-9]+)?[KMGTPEZY]?[ \t]+)*([bcdlps?-][rwxstST-]{9}[.+@]?)\s+\d+\s",
-    )
-    .unwrap()
+    Regex::new(r"^[ \t]*(?:[0-9][^ \t]*[ \t]+)*([bcdlps?-][rwxstST-]{9}[.+@]?)\s+\d+\s").unwrap()
 });
 
 fn is_listing_header(line: &str, next: Option<&str>) -> bool {
@@ -559,13 +556,7 @@ fn is_section_dot_entry(line: &str) -> bool {
 }
 
 fn strip_numeric_row_prefix(line: &str) -> &str {
-    if line
-        .trim_start()
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_digit)
-        && let Some(mode) = LS_ROW_RE.captures(line).and_then(|fields| fields.get(1))
-    {
+    if let Some(mode) = LS_ROW_RE.captures(line).and_then(|fields| fields.get(1)) {
         &line[mode.start()..]
     } else {
         line
@@ -1088,18 +1079,20 @@ mod tests {
         let raw = "d:\ntotal 0\n\
                    -rw-rw-r--+ 1 me me 0 Jan  1 12:00 acl:\n\
                    -rw-r--r--@ 1 me me 0 Jan  1 12:00 x:\n\
+                   -rw-r--r--. 1 me me 0 Jan  1 12:00 selinux:\n\
+                   2kB -rw-r--r-- 1 me me 0 Jan  1 12:00 kilo:\n\
                    prw-rw-r-- 1 me me 0 Jan  1 12:00 fifo:\n\
                    lrwxrwxrwx 1 me me 4 Jan  1 12:00 link -> tgt:\n\n\
                    b:\ntotal 0\n";
         // The same shapes can appear before the first header as loose operands.
-        for row in raw.lines().skip(2).take(4) {
+        for row in raw.lines().skip(2).take(6) {
             assert!(!is_listing_header(row, None), "{row}");
         }
         let (visible, count, _, _) = compact_ls(raw, true, true);
-        assert_eq!(count, 4);
+        assert_eq!(count, 6);
         assert_eq!(
             visible,
-            "d:\n664  acl:  0B\n644  x:  0B\n664  fifo:  0B\n777  link -> tgt:  4B\n\nb:\n(empty)\n"
+            "d:\n664  acl:  0B\n644  x:  0B\n644  selinux:  0B\n644  kilo:  0B\n664  fifo:  0B\n777  link -> tgt:  4B\n\nb:\n(empty)\n"
         );
     }
 
