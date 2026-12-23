@@ -11,7 +11,7 @@
 //! otherwise replace non-UTF-8 bytes with U+FFFD and corrupt the stream
 //! (`#1087`).
 
-use crate::core::shell::display_args;
+use crate::core::shell::{display_args, spawn_error};
 use crate::core::tee::force_tee_hint;
 use crate::core::tracking;
 use crate::core::utils::resolved_command;
@@ -44,7 +44,7 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     // survive intact. `String::from_utf8_lossy` would otherwise replace
     // every non-UTF-8 byte with U+FFFD (3 bytes), corrupting e.g. gzip
     // magic `1f 8b 08 00` into `1f ef bf bd 08 00` (#1087).
-    let output = cmd.output().context("Failed to run curl")?;
+    let output = cmd.output().map_err(|e| spawn_error(&cmd, e))?;
     let exit_code = output.status.code().unwrap_or(1);
 
     // Skip filtering on failure: curl can return HTML error bodies that would

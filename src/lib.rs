@@ -1967,24 +1967,18 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
 
     if let Some(filter) = toml_match {
         // TOML match: capture stdout for filtering
-        let result = if filter.filter_stderr {
-            // Merge stderr into stdout so the filter can strip banners emitted by tools like liquibase
-            core::utils::resolved_command(&args[0])
-                .child_args(&args[1..])
-                .stdin(std::process::Stdio::inherit())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped()) // captured for merging
-                .output()
-        } else {
-            core::utils::resolved_command(&args[0])
-                .child_args(&args[1..])
-                .stdin(std::process::Stdio::inherit())
-                .stdout(std::process::Stdio::piped()) // capture
-                .stderr(std::process::Stdio::inherit()) // stderr always direct
-                .output()
-        };
+        let mut cmd = core::utils::resolved_command(&args[0]);
+        cmd.child_args(&args[1..])
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::piped())
+            .stderr(if filter.filter_stderr {
+                // Merge stderr into stdout so the filter can strip banners emitted by tools like liquibase
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::inherit()
+            });
 
-        match result {
+        match cmd.output() {
             Ok(output) => {
                 let exit_code = core::utils::exit_code_from_output(&output, &raw_command);
                 let stdout_raw = core::utils::decode_process_output(&output.stdout);
@@ -2037,26 +2031,23 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
                 Ok(exit_code)
             }
             Err(e) => {
-                // Command not found — same behaviour as no-TOML path
                 core::tracking::record_parse_failure_silent(
                     &tracked_command,
                     &error_message,
                     false,
                 );
-                eprintln!("[rtk: {}]", e);
-                Ok(127)
+                Err(core::shell::spawn_error(&cmd, e))
             }
         }
     } else {
         // No TOML match: original passthrough behaviour (Stdio::inherit, streaming)
-        let status = core::utils::resolved_command(&args[0])
-            .child_args(&args[1..])
+        let mut cmd = core::utils::resolved_command(&args[0]);
+        cmd.child_args(&args[1..])
             .stdin(std::process::Stdio::inherit())
             .stdout(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::inherit())
-            .status();
+            .stderr(std::process::Stdio::inherit());
 
-        match status {
+        match cmd.status() {
             Ok(s) => {
                 timer.track_passthrough(
                     &tracked_command,
@@ -2073,9 +2064,7 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
                     &error_message,
                     false,
                 );
-                // Command not found or other OS error — single message, no duplicate Clap error
-                eprintln!("[rtk: {}]", e);
-                Ok(127)
+                Err(core::shell::spawn_error(&cmd, e))
             }
         }
     }
@@ -2348,6 +2337,10 @@ pub fn entry() -> i32 {
     match run_cli() {
         Ok(code) => code,
         Err(e) => {
+            if let Some(outcome) = e.downcast_ref::<core::shell::Unrunnable>() {
+                eprint!("{}", outcome.message);
+                return outcome.code;
+            }
             eprintln!("rtk: {:#}", e);
             1
         }
@@ -3630,7 +3623,9 @@ fn run_cli() -> Result<i32> {
                                 for arg in &args {
                                     cmd.arg(arg);
                                 }
-                                let status = cmd.status().context("Failed to run npx prisma")?;
+                                let status = cmd
+                                    .status()
+                                    .map_err(|e| core::shell::spawn_error(&cmd, e))?;
                                 let tracked = core::shell::with_args(
                                     "npx",
                                     &core::shell::display_args(&args),
@@ -3644,10 +3639,11 @@ fn run_cli() -> Result<i32> {
                         }
                     } else {
                         let timer = core::tracking::TimedExecution::start();
-                        let status = core::utils::resolved_command("npx")
+                        let mut cmd = core::utils::resolved_command("npx");
+                        let status = cmd
                             .arg("prisma")
                             .status()
-                            .context("Failed to run npx prisma")?;
+                            .map_err(|e| core::shell::spawn_error(&cmd, e))?;
                         timer.track_passthrough(
                             "npx prisma",
                             &core::tracking::passthrough_label("npx prisma"),
@@ -3978,13 +3974,13 @@ fn run_cli() -> Result<i32> {
                 }
             }
 
+            let mut cmd = core::utils::resolved_command(cmd_name.as_ref());
             let mut child = ChildGuard(Some(
-                core::utils::resolved_command(cmd_name.as_ref())
-                    .child_args(&cmd_args)
+                cmd.child_args(&cmd_args)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()
-                    .context(format!("Failed to execute command: {}", cmd_name))?,
+                    .map_err(|e| core::shell::spawn_error(&cmd, e))?,
             ));
 
             // Store child PID for signal handler before anything can fail

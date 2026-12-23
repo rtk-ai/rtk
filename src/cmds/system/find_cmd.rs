@@ -1,10 +1,10 @@
 //! Filters find results by grouping files by directory.
 
-use crate::core::shell::{display_args, with_args};
+use crate::core::shell::{display_args, spawn_error, with_args};
 use crate::core::tracking;
 use crate::core::truncate::CAP_INVENTORY;
 use crate::core::utils::ChildArgExt;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use ignore::WalkBuilder;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -286,7 +286,7 @@ fn run_compress(
     }
     cmd.child_arg("-print0")
         .stdin(std::process::Stdio::inherit());
-    let output = cmd.output().context("Failed to execute find")?;
+    let output = cmd.output().map_err(|e| spawn_error(&cmd, e))?;
     let exit_code = crate::core::utils::exit_code_from_output(&output, "find");
     {
         let mut stderr = std::io::stderr().lock();
