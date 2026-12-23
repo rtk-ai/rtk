@@ -102,6 +102,7 @@ Project-scoped queries use GLOB patterns (not LIKE) to avoid `_`/`%` wildcard is
 - **A file's owner** is its `application_id`, `0x5254_4B00 | DbKind`. A file that is another database's is refused.
 - **A step that fails** rolls back and keeps the stamp, and the next open tries again. Meanwhile the database is used as it is: `rtk gain` reports the cause, a query that needs what is missing says so, and `rtk init` warns.
 - **A file that cannot be opened normally** is read without its sidecars first, so one that is not rtk's is refused as it is. Then its owner gets back a directory or a file they cannot use, and a file that only this made readable and that is refused gets its modes back. On a read-only filesystem a WAL-mode file that holds nothing in its `-wal` is read with `immutable=1`.
+- **A WAL-mode file does not wait for the disk in every process**: it runs with `synchronous=NORMAL` and the last close keeps the `-wal` (`NO_CKPT_ON_CLOSE`). A `-wal` over 1 MiB at open is written back and deleted by the last close instead. A power cut can lose the latest rows, not corrupt the file.
 
 ## Config Sections
 

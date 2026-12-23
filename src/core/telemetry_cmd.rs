@@ -241,6 +241,14 @@ fn run_forget() -> Result<()> {
             Err(e) => eprintln!("rtk: could not delete {}: {}", db_path.display(), e),
         }
     }
+    // The log stays behind the last close and holds history too.
+    for sidecar in super::db::db_sidecars(&db_path) {
+        match std::fs::remove_file(&sidecar) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("rtk: could not delete {}: {}", sidecar.display(), e),
+        }
+    }
 
     // Send server-side erasure request
     if let Some(hash) = device_hash {
@@ -332,9 +340,17 @@ mod tests {
             std::fs::create_dir_all(marker.parent().expect("parent")).expect("data dir");
             std::fs::write(&marker, b"").expect("seed marker");
 
+            let history = crate::core::user_dirs::data_under(".").join("history.db");
+            let mut files = crate::core::db::db_sidecars(&history);
+            files.push(history);
+            for file in &files {
+                std::fs::write(file, b"history").expect("seed history");
+            }
+
             run_forget().expect("forget goes on");
 
             assert!(!marker.exists());
+            assert!(files.iter().all(|file| !file.exists()), "{files:?}");
             assert_eq!(std::fs::read_to_string(&path).expect("read config"), broken);
         });
     }
