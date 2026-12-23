@@ -45,9 +45,10 @@ rtk gain    # should now show token savings stats
 
 2. Initialize the hook:
    ```bash
-   rtk init --global    # Claude Code
+   rtk init --global                   # in a terminal: tick your agents in the menu
+   rtk init --global --agent claude    # Claude Code
    rtk init --global --agent cursor    # Cursor
-   rtk init --global --opencode  # OpenCode
+   rtk init --global --opencode        # OpenCode
    ```
 
 3. Restart your AI assistant.
@@ -111,14 +112,16 @@ rtk --version
 
 **Fix:** Upgrade to v0.37.2 or later, where `rtk init -g` registers the auto-rewrite hook on Windows as a native binary command (`rtk hook claude`). No Unix shell, bash, or jq is required. Re-run `rtk init -g` to replace the CLAUDE.md block with an `@RTK.md` reference. When you confirm the settings patch, RTK replaces the legacy entry with `rtk hook claude` in `settings.json` and then removes the old `rtk-rewrite.sh` script and its `.rtk-hook.sha256` file.
 
-Answer `y` when it asks to patch `settings.json`. Outside a terminal it cannot ask and defaults to `N`, so use `--auto-patch` there:
+In a terminal, the `settings.json` question has Yes pre-selected, so Enter patches it. Outside a terminal it cannot ask and defaults to `N`, so use `--auto-patch` there:
 
 ```powershell
-rtk init -g                # answer y at the settings.json prompt
-rtk init -g --auto-patch   # or: patch settings.json without asking
+rtk init -g --agent claude                # Enter (Yes) at the settings.json question
+rtk init -g --agent claude --auto-patch   # or: patch settings.json without asking
 ```
 
-The default `N` preserves `settings.json` and any legacy hook files. The `RTK hook registered (global).` banner prints either way. Look for `settings.json: hook added` or `settings.json: hook already present` before you restart Claude Code and confirm:
+A plain `rtk init -g` in a terminal works too: tick Claude Code in the agent menu, which counts as the yes.
+
+Answering `N` leaves `settings.json` and any legacy hook files unchanged. `rtk hook claude` is not added, and init ends with `RTK hook NOT registered (global)` instead of `RTK hook registered (global).`. Once the hook is registered, restart Claude Code, then confirm:
 
 ```powershell
 rtk init --show
@@ -127,6 +130,14 @@ rtk init --show
 It should report `[ok] Hook: rtk hook claude (native binary command)`.
 
 [WSL](https://learn.microsoft.com/en-us/windows/wsl/install) also works and behaves like Linux if you prefer it.
+
+### The hook is registered but nothing is rewritten (`rtk` not on PATH)
+
+**Symptom:** `rtk init -g` succeeded, but commands are never rewritten and `rtk gain` stays empty. The installer put `rtk` in a folder that is not on your `PATH` yet (often `~/.local/bin`).
+
+**Cause:** every hook calls `rtk` by name. Without it on `PATH`, the hook exits 127 and the agent runs the command unchanged.
+
+**Fix:** init and `rtk init --show` warn when `rtk` is not on `PATH` and name the folder it is in. Add that folder to `PATH` in your shell profile, open a new terminal, and restart your agent.
 
 ### Node.js tools not found
 
