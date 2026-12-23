@@ -392,6 +392,12 @@ fn normalize_php_tool_command_with_dirs(cmd: &str, bin_dirs: &[std::path::PathBu
 }
 
 fn normalize_php_tool_word<'a>(word: &str, bin_dirs: &'a [std::path::PathBuf]) -> Option<&'a str> {
+    // `PINT=./vendor/bin/pint`, `#./vendor/bin/pint`, `(./vendor/bin/pint`: not a plain path,
+    // and the shell syntax in front would be dropped with the directory (#5586).
+    if word.starts_with(['#', '!', '(']) || word.contains('=') {
+        return None;
+    }
+
     let normalized_word = normalize_php_tool_path(word);
 
     for tool in PHP_TOOL_NAMES {
@@ -9739,6 +9745,35 @@ mod tests {
             rewrite_command_no_prefixes("php run-tests.php", &[]),
             Some("rtk phpt".into())
         );
+    }
+
+    /// #5586: only a plain path names the tool. Anything glued in front of the path
+    /// (an assignment, a comment, a subshell) would be dropped with its directory.
+    #[test]
+    fn test_php_tool_path_with_shell_syntax_in_front_is_not_rewritten() {
+        for cmd in [
+            "PINT=./vendor/bin/pint; $PINT --test",
+            "pint=./vendor/bin/pint",
+            "TOOLS[0]=./vendor/bin/pint",
+            "#./vendor/bin/pint --dirty",
+            "(./vendor/bin/pint --test)",
+            "!./vendor/bin/pint --test",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+        for cmd in [
+            "/app/vendor/bin/pint --test",
+            "$PWD/vendor/bin/pint --test",
+            "\"$PWD\"/vendor/bin/pint --test",
+            "~/app/vendor/bin/pint --test",
+            "C:/app/vendor/bin/pint.bat --test",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some("rtk pint --test".into()),
+                "{cmd}"
+            );
+        }
     }
 
     #[test]
