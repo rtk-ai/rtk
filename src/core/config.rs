@@ -31,6 +31,16 @@ pub struct Config {
     pub limits: LimitsConfig,
     #[serde(default)]
     pub awareness: AwarenessConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<bool>,
 }
 
 /// How much the agent is told about RTK by the instructions file `rtk init` writes.

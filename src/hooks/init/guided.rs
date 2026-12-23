@@ -262,6 +262,7 @@ pub fn run_guided(
     #[cfg(not(feature = "engine"))]
     let _ = claude_picked;
     super::warn_if_rtk_missing(ctx.dry_run);
+    super::ask_auto_update_consent(ctx.dry_run)?;
     super::ask_telemetry_consent(ctx.dry_run)?;
     Ok(code)
 }

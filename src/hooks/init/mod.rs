@@ -24,6 +24,7 @@ use crate::core::user_dirs;
 
 mod agents_md;
 pub(crate) mod antigravity;
+mod auto_update;
 pub(crate) mod claude;
 pub(crate) mod codex;
 pub(crate) mod copilot;
@@ -1825,6 +1826,10 @@ fn read_consent_answer(
     }
 }
 
+pub fn ask_auto_update_consent(dry_run: bool) -> Result<()> {
+    auto_update::ask_once(dry_run)
+}
+
 pub fn ask_telemetry_consent(dry_run: bool) -> Result<()> {
     if dry_run {
         return Ok(());
@@ -2318,6 +2323,8 @@ pub fn uninstall_with_patch_mode(
             }
         }
     }
+
+    removed.extend(auto_update::uninstall_lines(dry_run));
 
     #[cfg(feature = "engine")]
     match crate::core::proxy_download::remove(dry_run) {

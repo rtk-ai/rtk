@@ -139,3 +139,37 @@ Trigger: workflow_dispatch
      Homebrew       badge only
      latest tag
 ```
+
+## Signed update feed (manual, after each stable release)
+
+`rtk auto-update` installs a release only through `update.json`, a feed signed
+with an offline minisign key that never enters CI. Until a release carries a
+signed feed, installs that opted in stay on the version they have.
+
+Once, to set up the key:
+
+```
+minisign -G -p rtk-update.pub -s ~/.minisign/rtk-update.key
+```
+
+Store the secret key offline. Put the public key line (the second line of
+`rtk-update.pub`) in the repository variable `RTK_UPDATE_PUBLIC_KEYS`;
+`release.yml` builds it into every binary. Several keys, separated by commas or
+spaces, let a backup key take over without breaking installed binaries. A build
+without the variable never updates itself.
+
+After each stable release:
+
+```
+scripts/sign-update.sh -s ~/.minisign/rtk-update.key -p rtk-update.pub            # build, sign, verify
+scripts/sign-update.sh -s ~/.minisign/rtk-update.key -p rtk-update.pub --upload   # attach to the latest release
+```
+
+The script lists the three newest stable releases, downloads each macOS and
+Linux archive and checks it against `checksums.txt` before its hash goes into
+the feed. Installs wait 7 days after a release's publication before taking it,
+so a feed can be signed right away. To pull a release within that window,
+delete or demote it, then run the script again with `--upload`: it signs a feed
+without it, with a newer serial, on the release that is now the latest.
+Installs refuse a feed older than the last one they saw, so the feed already on
+the previous release is not enough.

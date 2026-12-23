@@ -25,9 +25,7 @@ use ureq::http::Uri;
 
 /// The longest a connection may take to open, whatever the request's own deadline.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(feature = "engine")]
 const DOWNLOAD_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
-#[cfg(feature = "engine")]
 const DOWNLOAD_BODY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Abandons the whole exchange after `timeout` (ureq's `timeout_global`), and the
@@ -65,30 +63,45 @@ pub fn get(url: &str) -> anyhow::Result<ureq::http::Response<ureq::Body>> {
         .with_context(|| format!("GET {url}"))
 }
 
-#[cfg(feature = "engine")]
 pub fn get_release_asset(url: &str) -> anyhow::Result<ureq::http::Response<ureq::Body>> {
     use anyhow::Context;
-    // nosemgrep: ureq-outside-telemetry -- inbound GET of the rtk-proxy release asset of this rtk's version, checked against that release's checksums.txt, only after the user said yes to the daemon
+    // nosemgrep: ureq-outside-telemetry -- inbound GET of an rtk or rtk-proxy release asset, checked against its published or signed checksum, only after the user said yes
     let request = ureq::get(url);
     download(request)
         .call()
         .with_context(|| format!("GET {url}"))
 }
 
-#[cfg(feature = "engine")]
 pub fn get_within(
     url: &str,
     timeout: Duration,
 ) -> anyhow::Result<ureq::http::Response<ureq::Body>> {
     use anyhow::Context;
-    // nosemgrep: ureq-outside-telemetry -- inbound GET of the reviewed-pipeline catalog, during rtk init and a terminal rtk pipeline add
+    // nosemgrep: ureq-outside-telemetry -- inbound GET of the reviewed-pipeline catalog or of the signed update feed the user opted into
     let request = ureq::get(url);
     global_timeout(request, timeout)
         .call()
         .with_context(|| format!("GET {url}"))
 }
 
-#[cfg(feature = "engine")]
+pub fn redirect_target(url: &str, timeout: Duration) -> anyhow::Result<String> {
+    use anyhow::Context;
+    // nosemgrep: ureq-outside-telemetry -- inbound GET that stops at the redirect of the public latest-release page and sends no identifier
+    let request = ureq::get(url);
+    let response = global_timeout(request, timeout)
+        .config()
+        .max_redirects(0)
+        .build()
+        .call()
+        .with_context(|| format!("GET {url}"))?;
+    response
+        .headers()
+        .get("location")
+        .and_then(|target| target.to_str().ok())
+        .map(str::to_string)
+        .with_context(|| format!("{url} did not redirect"))
+}
+
 fn download<B>(request: RequestBuilder<B>) -> RequestBuilder<B> {
     let local = request.uri_ref().is_some_and(is_local);
     skip_proxy_if_local(
@@ -112,6 +125,25 @@ fn connect_timeout<B>(request: RequestBuilder<B>, timeout: Duration) -> RequestB
 /// The largest body RTK reads, once decompressed.
 #[cfg(feature = "engine")]
 pub const MAX_BODY: u64 = 10 * 1024 * 1024;
+
+pub fn is_out_of_reach(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| match cause.downcast_ref::<ureq::Error>() {
+            Some(ureq::Error::StatusCode(code)) => *code >= 500,
+            Some(_) => true,
+            None => cause.is::<std::io::Error>(),
+        })
+}
+
+pub fn is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ureq::Error>(),
+            Some(ureq::Error::StatusCode(404))
+        )
+    })
+}
 
 /// The body as text, at most `limit` bytes once decompressed, whatever its content
 /// type: invalid UTF-8 becomes U+FFFD. ureq's own limit counts the bytes on the
@@ -178,7 +210,7 @@ fn is_local(uri: &Uri) -> bool {
 /// A one-shot HTTP server on `127.0.0.1` for tests of code that sends requests.
 #[cfg(test)]
 pub(crate) mod test_server {
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::thread::JoinHandle;
 
@@ -227,6 +259,38 @@ pub(crate) mod test_server {
             String::from_utf8_lossy(&request).into_owned()
         });
         (port, server)
+    }
+
+    pub(crate) fn serve_files(files: std::collections::HashMap<String, Vec<u8>>) -> String {
+        // nosemgrep: raw-socket-usage -- test-only stand-in for the GitHub release download
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let base = format!("http://{}", listener.local_addr().expect("server address"));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(8) {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut request = String::new();
+                if reader.read_line(&mut request).is_err() {
+                    continue;
+                }
+                let mut header = String::new();
+                while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
+                    header.clear();
+                }
+                let path = request.split_whitespace().nth(1).unwrap_or("/");
+                let (status, body) = match files.get(path) {
+                    Some(body) => ("200 OK", body.clone()),
+                    None => ("404 Not Found", Vec::new()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        base
     }
 
     /// The port of a proxy that hangs up on every connection. Its listener stays

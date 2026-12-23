@@ -18,8 +18,12 @@ use anyhow::Context;
 use crate::llm_proxy::loopback_addrs;
 
 pub(super) fn run() {
-    if let Some(message) = ensure_proxy() {
-        let payload = serde_json::json!({ "systemMessage": message });
+    let messages: Vec<String> = ensure_proxy()
+        .into_iter()
+        .chain(crate::core::auto_update::available::take_agent_notice())
+        .collect();
+    if !messages.is_empty() {
+        let payload = serde_json::json!({ "systemMessage": messages.join("\n") });
         let mut out = std::io::stdout();
         let _ = writeln!(out, "{payload}");
         let _ = out.flush();

@@ -110,7 +110,8 @@ fn isolate_environment_in(cmd: &mut Command, root: &Path) {
         // Set although the environment starts empty: on Windows the child
         // still reads the developer's real config directory, and a consent
         // recorded there would let it send a ping.
-        .env("RTK_TELEMETRY_DISABLED", "1");
+        .env("RTK_TELEMETRY_DISABLED", "1")
+        .env("RTK_NO_UPDATE_CHECK", "1");
     // The profile a Windows tool the child runs reads from the environment, as
     // cargo and git do, rather than through the shell API.
     #[cfg(windows)]

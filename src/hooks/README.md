@@ -39,7 +39,19 @@ LLM agent integration layer that installs, validates, and executes command-rewri
 | Oh My Pi (OMP) | `rtk init --agent omp` | `.omp/extensions/rtk.ts` (shared Pi extension) | -- |
 | Hermes | `rtk init --agent hermes` | Python plugin in `~/.hermes/plugins/rtk-rewrite/` | `config.yaml` `plugins.enabled` |
 
-Two questions close an interactive setup. A global Claude Code setup offers the RTK daemon (`init/mod.rs`, `offer_proxy_onramp`); when `rtk-proxy` is missing, a Yes first downloads the one of rtk's version into rtk's data folder (`core/proxy_download.rs`), and a later init offers to update that copy when rtk's version changed. After every picked agent, project or global, init asks the telemetry question (`ask_telemetry_consent`), while there is no answer. `session_start.rs` keeps the daemon alive for sessions routed through it and its `systemMessage` says when the downloaded `rtk-proxy` is older than rtk.
+Questions close an interactive setup. A global Claude Code setup offers the RTK daemon (`init/mod.rs`, `offer_proxy_onramp`); when `rtk-proxy` is missing, a Yes first downloads the one of rtk's version into rtk's data folder (`core/proxy_download.rs`), and a later init offers to update that copy when rtk's version changed. After every picked agent, project or global, init asks whether rtk may keep itself up to date (`ask_auto_update_consent`, `init/auto_update.rs`), once per computer and only for an rtk the install script put in a folder the user owns, then the telemetry question (`ask_telemetry_consent`), each while there is no answer. `session_start.rs` keeps the daemon alive for sessions routed through it and its `systemMessage` says when the downloaded `rtk-proxy` is older than rtk, and passes on the update notice below.
+
+**Update notice.** `core/auto_update/available.rs` holds at most one line for the user: a newer release, or what an automatic update did. `hook_cmd.rs` puts it, once per release across all agents, in a place the agent shows its user and keeps from the model:
+
+| Agent | Where |
+|-------|-------|
+| Claude Code, Codex, Factory Droid, Gemini CLI | `systemMessage` of the rewrite answer |
+| Copilot CLI | a `{"type":"progress"}` line before the answer; never for VS Code Copilot Chat, which may reject extra lines |
+| OpenCode 2.x | a toast from `hooks/opencode/rtk-notice/tui.ts`, which runs `rtk hook notice` |
+| Mistral Vibe | `system_message` of the `rtk-update` `session_start` hook (`rtk hook notice --vibe`), or of the `pre_tool` answer when that hook is missing |
+| Antigravity | an `errorMessage` step of the `rtk-update` `SessionStart` hook (`rtk hook notice --antigravity`) |
+
+Cursor, Trae, VS Code Copilot Chat and the rules-file integrations have no such place and get no notice.
 
 
 ## Integrity Verification
