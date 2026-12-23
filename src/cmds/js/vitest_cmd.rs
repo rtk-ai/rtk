@@ -348,6 +348,7 @@ fn run_framework_test(invocation: TestInvocation, verbose: u8) -> Result<i32> {
     {
         filtered.text = format!("{}\n\n{}", filtered.text.trim_end(), coverage);
     }
+    note_a_run_without_tests(&mut filtered, framework, result.exit_code);
     let tee_label = format!("{}_run", framework);
 
     let rendered = render_test_output(&filtered, &raw, &tee_label, result.exit_code);
@@ -382,6 +383,8 @@ struct FormattedTestOutput {
     text: String,
     truncated: bool,
     is_parse_failure: bool,
+    /// The report counts no test and names no failure.
+    ran_no_tests: bool,
 }
 
 impl FormattedTestOutput {
@@ -390,6 +393,7 @@ impl FormattedTestOutput {
             text,
             truncated: false,
             is_parse_failure: false,
+            ran_no_tests: false,
         }
     }
 
@@ -398,6 +402,7 @@ impl FormattedTestOutput {
             text,
             truncated: true,
             is_parse_failure: false,
+            ran_no_tests: false,
         }
     }
 
@@ -407,6 +412,16 @@ impl FormattedTestOutput {
     fn parse_failure(mut self) -> Self {
         self.is_parse_failure = true;
         self
+    }
+}
+
+/// With `--reporter=json` vitest does not say why it failed when no test file
+/// matched, and `PASS (0) FAIL (0)` alone reads as a passing run.
+fn note_a_run_without_tests(filtered: &mut FormattedTestOutput, framework: &str, exit_code: i32) {
+    if filtered.ran_no_tests && exit_code != 0 {
+        filtered.text.push_str(&format!(
+            "\n[{framework} exited {exit_code} without running any tests]"
+        ));
     }
 }
 
@@ -503,7 +518,10 @@ fn format_test_output(
             if verbose > 0 {
                 eprintln!("{} run (Tier 1: Full JSON parse)", framework);
             }
-            FormattedTestOutput::new(data.format(mode))
+            FormattedTestOutput {
+                ran_no_tests: data.total == 0 && data.failures.is_empty(),
+                ..FormattedTestOutput::new(data.format(mode))
+            }
         }
         ParseResult::Degraded(data, warnings) => {
             if verbose > 0 {
@@ -918,6 +936,28 @@ Scope: all 6 workspace projects
             filtered.text,
             "PASS (0) FAIL (0)\n\n1. /repo/tests/a.test.js\n   Cannot find module '../src/does-not-exist.js' imported from /repo/tests/a.test.js"
         );
+    }
+
+    #[test]
+    fn test_failed_run_without_tests_says_so() {
+        let noted = |report: &str, exit_code: i32| {
+            let mut filtered = format_test_output("vitest", None, report, report, false, 0);
+            note_a_run_without_tests(&mut filtered, "vitest", exit_code);
+            filtered.text
+        };
+        let no_test_files = include_str!("../../../tests/fixtures/vitest_no_test_files_raw.json");
+        let failing_test =
+            include_str!("../../../tests/fixtures/vitest_run_reporter_json_raw.json");
+        let file_that_fails_to_load = r#"{"numTotalTests": 0, "numPassedTests": 0, "numFailedTests": 0, "testResults": [{"assertionResults": [], "status": "failed", "message": "Cannot find module", "name": "a.test.js"}]}"#;
+
+        assert_eq!(
+            noted(no_test_files, 1),
+            "PASS (0) FAIL (0)\n[vitest exited 1 without running any tests]"
+        );
+        // `--passWithNoTests` exits 0.
+        assert_eq!(noted(no_test_files, 0), "PASS (0) FAIL (0)");
+        assert!(!noted(failing_test, 1).contains("without running"));
+        assert!(!noted(file_that_fails_to_load, 1).contains("without running"));
     }
 
     #[test]
