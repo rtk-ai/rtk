@@ -53,7 +53,7 @@
 > هذه ترجمة لملف [README.md](README.md) الإنجليزي وقد تتأخر عنه. عند أي اختلاف، النسخة الإنجليزية هي المعتمدة.
 
 **① ثبّته وانسَه: مخرجات أوامر أقل بنسبة تصل إلى 90%.**
-تُضغط مخرجات تشغيل الاختبارات والفروقات (diffs) والسجلات وعمليات البناء قبل أن يقرأها وكيلك. أكثر من 100 أمر، وأقل من 25 ms لكل أمر، وبلا إعدادات، ولا يتغير شيء في طريقة عملك. يُظهر `rtk gain` ما وفّرته.
+تُضغط مخرجات تشغيل الاختبارات والفروقات (diffs) والسجلات وعمليات البناء قبل أن يقرأها وكيلك. يدعم RTK أوامر التطوير الشائعة، وبأقل من 25 ms لكل أمر، وبلا إعدادات، ولا يتغير شيء في طريقة عملك. يُظهر `rtk gain` ما وفّرته.
 
 **② امضِ أبعد مع المسارات، إلى الحد الذي تريده.**
 أسند القراءات الثقيلة إلى نموذج أرخص، واضغط ما هو أكثر من أوامر bash، ونظّف حركة الـ API دون إفساد ذاكرة التخزين المؤقت للموجّهات (prompt cache). ملف واحد لا يرتبط بوكيل معيّن: ابدأ من مسار مدمج، أو ثبّت مسارًا شاركه غيرك، أو اكتب مسارك وشاركه.
@@ -170,7 +170,7 @@ rtk session                     # اعرض مدى استخدام RTK في الج
 | `ruff check` / `eslint` / `cargo clippy` | مجمّعة حسب القاعدة والملف |
 | `docker ps` / `kubectl` | الحقول الأساسية فقط |
 
-أكثر من 100 أمر عبر Git، GitHub CLI، Cargo/Rust، JavaScript (npm, pnpm, vitest, jest, tsc, Next.js, Angular, Playwright, Prisma)، Python (ruff, pytest, mypy, pip)، Go (go test, golangci-lint)، Ruby، .NET، JVM (Gradle, Maven)، PHP، Docker، Kubernetes، AWS، Terraform، وأدوات الملفات والبحث المدمجة. كل أمر ومرشّحه: **[ما يحسّنه RTK](https://www.rtk-ai.app/docs/resources/what-rtk-covers/)**
+أوامر عبر Git، GitHub CLI، Cargo/Rust، JavaScript (npm, pnpm, vitest, jest, tsc, Next.js, Angular, Playwright, Prisma)، Python (ruff, pytest, mypy, pip)، Go (go test, golangci-lint)، Ruby، .NET، JVM (Gradle, Maven)، PHP، Docker، Kubernetes، AWS، Terraform، وأدوات الملفات والبحث المدمجة. كل أمر ومرشّحه: **[ما يحسّنه RTK](https://www.rtk-ai.app/docs/resources/what-rtk-covers/)**
 
 **ثلاثة وعود**
 
@@ -339,7 +339,7 @@ rtk gain                # التوفير وترشيح الأوامر والوس�
 
 ## الإصدارات والترخيص
 
-> هذا القسم ترجمة للتوضيح فقط وليس نصًا قانونيًا. المعتمد هو [القسم الإنجليزي](README.md#editions-and-licence) ونصّا الترخيص [LICENSE](LICENSE) و[engine/LICENSE](engine/LICENSE).
+> هذا القسم ترجمة للتوضيح فقط وليس نصًا قانونيًا. المعتمد هو [القسم الإنجليزي](README.md#editions-and-licence) ونصوص التراخيص [LICENSE](LICENSE) و[engine/LICENSE](engine/LICENSE) و[proxy/LICENSE](proxy/LICENSE).
 
 يُوزَّع RTK في ثلاثة تنزيلات. يثبّت إصدارا `rtk` ملفًا تنفيذيًا **بالاسم نفسه** (تعمل الخطّافات والنصوص البرمجية وإعدادات الوكلاء دون تغيير في كليهما)، لذا لا يمكن تثبيتهما معًا. أزل أحدهما قبل تثبيت الآخر.
 
