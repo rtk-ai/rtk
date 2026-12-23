@@ -300,7 +300,7 @@ RTK ships as three downloads. The two `rtk` editions install a binary with the *
 | `rtk-oss-<target>` | Apache-2.0 only | Hook core and every command filter. No engine. |
 | `rtk-proxy-<target>` | BUSL-1.1 | The RTK Proxy daemon. Never bundled with either `rtk`; `rtk init -g` downloads it when you set the daemon up. |
 
-**Production use is free**, engine and daemon included. What the BUSL grant does not cover is offering RTK or a derivative to third parties as a commercial product or service — for that, contact **contact@rtk-ai.app**.
+**Production use is free**, engine and daemon included. What the BUSL grant does not cover is offering RTK or a derivative to third parties as a commercial product or service — for that, contact **<contact@rtk-ai.app>**.
 
 ```bash
 curl -fsSL .../install.sh | RTK_EDITION=oss sh    # Apache-2.0 edition
