@@ -49,17 +49,31 @@ import { execFileSync } from "node:child_process";
  */
 const RTK_REWRITE_HOST = "openclaw";
 
-let rtkAvailable: boolean | null = null;
+let rtkCommand: string | null | undefined;
+
+function resolveRtk(): string | null {
+  if (rtkCommand !== undefined) return rtkCommand;
+  const candidates = [
+    "rtk",
+    process.env.LOCALAPPDATA
+      ? `${process.env.LOCALAPPDATA}\\Microsoft\\WinGet\\Links\\rtk.exe`
+      : null,
+  ].filter((candidate): candidate is string => Boolean(candidate));
+  for (const candidate of candidates) {
+    try {
+      execFileSync(candidate, ["--version"], { stdio: "ignore" });
+      rtkCommand = candidate;
+      return rtkCommand;
+    } catch {
+      // try the next candidate
+    }
+  }
+  rtkCommand = null;
+  return null;
+}
 
 function checkRtk(): boolean {
-  if (rtkAvailable !== null) return rtkAvailable;
-  try {
-    execFileSync("which", ["rtk"], { stdio: "ignore" });
-    rtkAvailable = true;
-  } catch {
-    rtkAvailable = false;
-  }
-  return rtkAvailable;
+  return resolveRtk() !== null;
 }
 
 /**
@@ -81,8 +95,10 @@ function tryRewrite(
     timeout: 2000,
     env: { ...process.env, RTK_REWRITE_HOST },
   };
+  const rtk = resolveRtk();
+  if (!rtk) return [null];
   try {
-    const result = execFileSync("rtk", ["rewrite", "--", command], options)
+    const result = execFileSync(rtk, ["rewrite", "--", command], options)
       .toString()
       .trim();
     // Exit 0 — no rule matched (or an explicit allow): rewrite and apply.
