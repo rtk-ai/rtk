@@ -23,7 +23,7 @@
 </p>
 
 <p align="center">
-  <img src=".github/assets/companies.png" alt="Starred by developers at Microsoft, Google, Amazon, Meta, Apple, NVIDIA, IBM, Tencent, ByteDance, Alibaba, Shopify, Datadog, SAP, Adobe, Intel, Samsung, Bosch, Cisco, JPMorgan Chase, Oracle, Netflix, Toyota, Salesforce, Siemens, Accenture, Uber, Spotify, and 1,100+ more companies">
+  <img src=".github/assets/companies.png" alt="Starred by developers at Microsoft, Google, Amazon, Meta, Apple, NVIDIA, IBM, Tencent, ByteDance, Alibaba, Shopify, Datadog, SAP, Adobe, Intel, Samsung, Bosch, Cisco, JPMorgan Chase, Oracle, Netflix, Toyota, Salesforce, Siemens, Accenture, Uber, Spotify, and more companies">
 </p>
 
 <p align="center">
@@ -50,12 +50,14 @@
 
 <div dir="rtl">
 
+> هذه ترجمة لملف [README.md](README.md) الإنجليزي وقد تتأخر عنه. عند أي اختلاف، النسخة الإنجليزية هي المعتمدة.
+
 **① ثبّته وانسَه: مخرجات أوامر أقل بنسبة تصل إلى 90%.**
 تُضغط مخرجات تشغيل الاختبارات والفروقات (diffs) والسجلات وعمليات البناء قبل أن يقرأها وكيلك. أكثر من 100 أمر، وأقل من 25 ms لكل أمر، وبلا إعدادات، ولا يتغير شيء في طريقة عملك. يُظهر `rtk gain` ما وفّرته.
 
 **② امضِ أبعد مع المسارات، إلى الحد الذي تريده.**
 أسند القراءات الثقيلة إلى نموذج أرخص، واضغط ما هو أكثر من أوامر bash، ونظّف حركة الـ API دون إفساد ذاكرة التخزين المؤقت للموجّهات (prompt cache). ملف واحد لا يرتبط بوكيل معيّن: ابدأ من مسار مدمج، أو ثبّت مسارًا شاركه غيرك، أو اكتب مسارك وشاركه.
-بنى المجتمع ضاغط bash الذي منحه 85 ألف مطوّر نجمة، وهو الآن يبني المسارات: أفضل مسار مُدرج اليوم يخفض التكلفة الإجمالية بنسبة 20.2% في [المؤشر المرجعي الذي أجراه مؤلفه](https://www.rtk-ai.app/pipelines/).
+بنى المجتمع ضاغط bash، وهو الآن يبني المسارات: اطّلع على المسارات المُدرجة ونتائج التوفير التي قاسها مؤلفوها في [صفحة المسارات](https://www.rtk-ai.app/pipelines/).
 
 **وكلاء عبر الشركة بأكملها؟** [RTK Pro](https://pro.rtk-ai.app) هو طبقة التحكم في كل وكيل ذكاء اصطناعي: بوابة واحدة لكل استدعاء للذكاء الاصطناعي، والتكاليف، والأسرار والبيانات الشخصية، والسياسات، وكتالوج الفريق، والتدقيق. [اكتشف RTK Pro ↓](#agents-across-the-whole-company-know-what-they-cost-what-they-touch-and-who-ran-what)
 
@@ -93,7 +95,7 @@ winget install rtk-ai.rtk
 
 <div dir="rtl">
 
-**Linux أو macOS أو WSL أو Git Bash على Windows، مع سكربت التثبيت**
+**Linux أو macOS أو WSL أو Git Bash على Windows، مع النص البرمجي للتثبيت**
 
 </div>
 
@@ -153,7 +155,7 @@ rtk session                     # اعرض مدى استخدام RTK في الج
 
 ## جاهز فور التثبيت: ضاغط bash
 
-الجزء الذي منحه 85 ألف مطوّر نجمة. بناه أكثر من 200 مساهم، وكُتب على مخرجات أوامر حقيقية، ولا يُعتمد أي مرشّح (filter) إلا إذا قلّص المخرجات بنسبة 20% على الأقل.
+الجزء الذي اشتهر به RTK. بناه المجتمع، وكُتب على مخرجات أوامر حقيقية، ولا يُعتمد أي مرشّح (filter) إلا إذا قلّص المخرجات بنسبة 20% على الأقل.
 
 <p align="center">
   <img src=".github/assets/before-after.png" alt="cargo test on a 48-test crate: 71 lines of raw output on the left; on the right, the 11 lines the agent reads with rtk: the failing test's panic, assertion and location, the pass/fail summary, and an rtk recall line to get the full output back">
@@ -198,7 +200,7 @@ rtk bypass npm install express          # مخرجات npm خام
 في الإعداد الافتراضي، يضغط RTK مخرجات الأوامر ويكتفي بذلك. والمسار هو طريقتك لطلب المزيد: ملف صغير يخبر RTK بما يفعله بما يقرؤه وكيلك وما يرسله. بلا ملف لا يعمل إلا الضاغط المذكور أعلاه؛ والمسار يضيف شيئًا واحدًا في كل مرة، ويمكنك إزالته.
 
 <p align="center">
-  <img src=".github/assets/go-further.png" alt="Four things a pipeline turns on, one line each: less command output (on by default, up to 90% less); every tool compressed, not just the shell (Claude Code); big files read by a cheaper model you choose (Claude Code, your API key); clean API traffic through the optional proxy. Below: install a pipeline someone shared or share yours; the best one listed cuts total cost by 20.2% in its author's benchmark">
+  <img src=".github/assets/go-further.png" alt="Four things a pipeline turns on, one line each: less command output (on by default, up to 90% less); every tool compressed, not just the shell (Claude Code); big files read by a cheaper model you choose (Claude Code, your API key); clean API traffic through the optional proxy. Below: install a pipeline someone shared or share yours">
 </p>
 
 **ما يفعّله الناس أولًا**
@@ -267,8 +269,8 @@ rtk gain                # التوفير وترشيح الأوامر والوس�
 
 | **أنت فقط؟** | **فريقك، أو الشركة بأكملها؟** |
 |---|---|
-| خطة **Dev**: ضوابط حماية وتحليلات لمطوّر واحد. لوحة متابعة خاصة بك للإنفاق حسب المشروع والنموذج، والدرع والسياسات على جهازك، دون أي إدارة. | **Teams** و**Business** و**Enterprise**: طبقة التحكم الكاملة لكل مطوّر، مع SSO وسجل التدقيق، على مستوى المؤسسة كلها، وصولًا إلى النشر داخل مقرّك (on-premises) واتفاقية مستوى خدمة (SLA) مخصّصة. |
-| [الخطط وما تتضمنه كل منها →](https://pro.rtk-ai.app/pricing) | [اعرف قيمتها لفريقك →](https://pro.rtk-ai.app/pricing) · [تواصل معنا →](https://pro.rtk-ai.app/contact) |
+| باقة **Dev**: ضوابط حماية وتحليلات لمطوّر واحد. لوحة متابعة خاصة بك للإنفاق حسب المشروع والنموذج، والدرع والسياسات على جهازك، دون أي إدارة. | **Teams** و**Business** و**Enterprise**: طبقة التحكم الكاملة لكل مطوّر، مع SSO وسجل التدقيق، على مستوى المؤسسة كلها، وصولًا إلى النشر داخل مقرّك (on-premises) واتفاقية مستوى خدمة (SLA) مخصّصة. |
+| [الباقات وما تتضمنه كل منها →](https://pro.rtk-ai.app/pricing) | [اعرف قيمتها لفريقك →](https://pro.rtk-ai.app/pricing) · [تواصل معنا →](https://pro.rtk-ai.app/contact) |
 
 <br>
 
@@ -278,9 +280,9 @@ rtk gain                # التوفير وترشيح الأوامر والوس�
 
 ## يعمل في وكيلك
 
-يدعم RTK 18 أداة برمجة بالذكاء الاصطناعي. مع **خطّاف (hook)** أو **إضافة (plugin)** يثبّته `rtk init` فيصبح الضغط تلقائيًا. ومع **ملف قواعد** يطلب RTK من النموذج أن يفضّل أوامر `rtk` بدلًا من ذلك.
+يدعم RTK أدوات البرمجة بالذكاء الاصطناعي المذكورة في الجدول أدناه. مع **خطّاف (hook)** أو **إضافة (plugin)** يثبّته `rtk init` فيصبح الضغط تلقائيًا. ومع **ملف قواعد** يطلب RTK من النموذج أن يفضّل أوامر `rtk` بدلًا من ذلك.
 
-في الطرفية، يعرض `rtk init -g` قائمة بالوكلاء التي يمكنه إعدادها لحساب مستخدمك، مع تحديد الموجود منها على حاسوبك مسبقًا، فيمكنك إعداد عدة وكلاء في وقت واحد. يضبط كل سطر أدناه وكيلًا واحدًا مباشرة، وهو ما تستخدمه أيضًا السكربتات ومهام CI.
+في الطرفية، يعرض `rtk init -g` قائمة بالوكلاء التي يمكنه إعدادها لحساب مستخدمك، مع تحديد الموجود منها على حاسوبك مسبقًا، فيمكنك إعداد عدة وكلاء في وقت واحد. يضبط كل سطر أدناه وكيلًا واحدًا مباشرة، وهو ما تستخدمه أيضًا النصوص البرمجية ومهام CI.
 
 | الأداة | التثبيت | الطريقة |
 |------|---------|-----|
@@ -329,13 +331,17 @@ rtk gain                # التوفير وترشيح الأوامر والوس�
 
 لا يجمع RTK **أي محتوى من الأوامر ولا من الملفات**. القياس عن بُعد (telemetry) مجهول الهوية و**معطّل افتراضيًا**، فلا يُرسل شيئًا حتى توافق صراحةً على تفعيله (المادتان 6 و7 من GDPR) عبر `rtk telemetry enable`، وهو موثّق في [القياس عن بُعد والخصوصية](https://www.rtk-ai.app/docs/resources/telemetry/).
 
+> هذه الفقرة ترجمة للتوضيح فقط. النص المعتمد بشأن القياس عن بُعد والموافقة عليه هو [النص الإنجليزي](README.md#documentation).
+
 <br>
 
 <a id="editions-and-licence"></a>
 
 ## الإصدارات والترخيص
 
-يُوزَّع RTK في ثلاثة تنزيلات. يثبّت إصدارا `rtk` ملفًا تنفيذيًا **بالاسم نفسه** (تعمل الخطّافات والسكربتات وإعدادات الوكلاء دون تغيير في كليهما)، لذا لا يمكن تثبيتهما معًا. أزل أحدهما قبل تثبيت الآخر.
+> هذا القسم ترجمة للتوضيح فقط وليس نصًا قانونيًا. المعتمد هو [القسم الإنجليزي](README.md#editions-and-licence) ونصّا الترخيص [LICENSE](LICENSE) و[engine/LICENSE](engine/LICENSE).
+
+يُوزَّع RTK في ثلاثة تنزيلات. يثبّت إصدارا `rtk` ملفًا تنفيذيًا **بالاسم نفسه** (تعمل الخطّافات والنصوص البرمجية وإعدادات الوكلاء دون تغيير في كليهما)، لذا لا يمكن تثبيتهما معًا. أزل أحدهما قبل تثبيت الآخر.
 
 | التنزيل | الترخيص | يحتوي على |
 |---|---|---|
