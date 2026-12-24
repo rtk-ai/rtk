@@ -93,6 +93,9 @@ options that take a value, options that do not, values that may be attached to
 their option, and any positional argument the wrapper consumes before the
 command (`timeout`'s duration).
 
+On macOS, `taskpolicy -b bun test` becomes `taskpolicy -b rtk bun test`.
+The `-p` form changes the policy of an existing process and is left alone.
+
 Two rules keep the peeling honest. An option the table does not describe drops
 the rewrite, because an unknown option may consume the following word and make
 the wrong token look like the command. Shell syntax before the command (a

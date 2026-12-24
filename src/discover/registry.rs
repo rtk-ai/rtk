@@ -1665,6 +1665,8 @@ struct ProcessWrapper {
     numeric_opts: bool,
 }
 
+const TASKPOLICY_VALUE_OPTS: &[&str] = &["-d", "-g", "-c", "-t", "-l", "-S", "-P", "-m", "-j"];
+
 const PROCESS_WRAPPERS: &[ProcessWrapper] = &[
     ProcessWrapper {
         name: "timeout",
@@ -1697,6 +1699,15 @@ const PROCESS_WRAPPERS: &[ProcessWrapper] = &[
         attached_opts: &["-n"],
         positionals: 0,
         numeric_opts: true,
+    },
+    ProcessWrapper {
+        // macOS taskpolicy -p acts on an existing PID and runs no command.
+        name: "taskpolicy",
+        value_opts: TASKPOLICY_VALUE_OPTS,
+        flag_opts: &["-b", "-a", "-s", "-x", "-X"],
+        attached_opts: TASKPOLICY_VALUE_OPTS,
+        positionals: 0,
+        numeric_opts: false,
     },
     ProcessWrapper {
         name: "nohup",
@@ -9118,6 +9129,41 @@ mod tests {
                 "{}",
                 input
             );
+        }
+    }
+
+    #[test]
+    fn test_process_wrapper_taskpolicy() {
+        for (input, expected) in [
+            (
+                "taskpolicy -b grep foo bar",
+                "taskpolicy -b rtk grep foo bar",
+            ),
+            ("taskpolicy -b bun test", "taskpolicy -b rtk bun test"),
+            (
+                "/usr/sbin/taskpolicy -d throttle -g default -c utility git status",
+                "/usr/sbin/taskpolicy -d throttle -g default -c utility rtk git status",
+            ),
+            (
+                "taskpolicy -cbackground  ls",
+                "taskpolicy -cbackground  rtk ls",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(input, &[]).as_deref(),
+                Some(expected),
+                "{input}"
+            );
+        }
+
+        for input in [
+            "taskpolicy -b -p 123",
+            "taskpolicy -p 123 git status",
+            "taskpolicy -b",
+            "taskpolicy -c",
+            "taskpolicy -Z git status",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(input, &[]), None, "{input}");
         }
     }
 
