@@ -388,10 +388,9 @@ enum Commands {
     /// diff to condense; `-` reads a piped diff from stdin. Non-UTF-8 files are
     /// compared byte for byte.
     Diff {
-        /// First file or - for stdin (unified diff)
-        file1: PathBuf,
-        /// Second file (omit only when the first is - for stdin)
-        file2: Option<PathBuf>,
+        /// Files to compare, `-` for stdin (unified diff), or native diff options + operands
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
     },
 
     /// Filter and deduplicate log output
@@ -2905,19 +2904,7 @@ fn run_cli() -> Result<i32> {
 
         Commands::Find { args } => find_cmd::run_from_args(&args, cli.verbose)?,
 
-        Commands::Diff { file1, file2 } => {
-            if let Some(f2) = file2 {
-                diff_cmd::run(&file1, &f2, cli.verbose)?
-            } else if file1.as_os_str() == "-" {
-                diff_cmd::run_stdin(cli.verbose)?;
-                0
-            } else {
-                // `diff` rejects a lone file operand as a usage error, exit 2,
-                // before opening it, so `diff <file> && next` stops here too.
-                eprintln!("diff: missing operand after '{}'", file1.display());
-                2
-            }
-        }
+        Commands::Diff { args } => diff_cmd::run_from_args(&args, cli.verbose)?,
 
         Commands::Log { file } => {
             if let Some(f) = file {
@@ -5273,11 +5260,11 @@ mod tests {
     /// Commands that wrap nothing are not in `RTK_META_COMMANDS`, so the fuzz above never
     /// reaches them. Removing the `forwards_to_native_tool` early return passes everything
     /// else and breaks exactly these: `read` and `log` fall back to resolving a binary of
-    /// that name, `diff` and `env` print GNU's usage.
+    /// that name, `env` prints GNU's usage.
     #[test]
     fn rtk_commands_that_wrap_nothing_keep_their_help() {
         let root = rtk_command();
-        for name in ["read", "diff", "log", "env", "json", "deps", "smart"] {
+        for name in ["read", "log", "env", "json", "deps", "smart"] {
             let sub = root
                 .get_subcommands()
                 .find(|s| s.get_name() == name || s.get_all_aliases().any(|a| a == name))
