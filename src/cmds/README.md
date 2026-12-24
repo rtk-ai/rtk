@@ -62,13 +62,14 @@ The shared wrappers in [`core/runner.rs`](../core/runner.rs) encapsulate the exe
 
 ### Filter modes
 
-All execution goes through `core::stream::run_streaming()` with one of four `FilterMode` variants. The runner entry points (`run_filtered`, `run_streamed`, `run_passthrough`) select the appropriate mode automatically — module authors don't interact with `FilterMode` directly.
+All execution goes through `core::stream::run_streaming()` with one of five `FilterMode` variants. The runner entry points (`run_filtered`, `run_streamed`, `run_passthrough`) select the appropriate mode automatically — module authors don't interact with `FilterMode` directly.
 
 | FilterMode | How it works | Used by |
 |------------|-------------|---------|
 | **`CaptureOnly`** | Buffers all stdout silently, then passes the full string to `filter_fn` post-hoc. Stderr streams to terminal in real time. | `run_filtered()` (default path) |
 | **`Buffered`** | Buffers all stdout, applies filter, then prints the result. Stderr streams live. Chosen automatically by `run_filtered()` when `filter_stdout_only` is set. | `run_filtered()` (stdout-only path) |
 | **`Streaming`** | Feeds each stdout line to a `StreamFilter::feed_line()` as it arrives. Emitted lines print immediately. Calls `flush()` after process exits for final output. | `run_streamed()` |
+| **`StreamingContent`** | `Streaming` for a stdout that is file content: a byte that is not UTF-8 reaches the filter as a stand-in character (`core::raw_text`) and is printed as the byte it was. | `rtk grep`/`rtk rg` reading stdin |
 | **`Passthrough`** | Inherits the parent TTY directly — no piping, no buffering. `raw`/`filtered` are empty. | `run_passthrough()` |
 
 ### When to use which
