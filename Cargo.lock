@@ -2006,6 +2006,7 @@ dependencies = [
  "quick-xml",
  "ratatui",
  "regex",
+ "regex-syntax",
  "rtk-engine",
  "rtk-plugin",
  "rtk-text",

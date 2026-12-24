@@ -85,6 +85,58 @@ fn main() {
     }
 
     fs::write(&dest, combined).expect("Failed to write combined builtin_filters.toml");
+    fs::write(
+        Path::new(&out_dir).join("builtin_match_rules.rs"),
+        builtin_match_rules(&parsed),
+    )
+    .expect("Failed to write builtin_match_rules.rs");
+}
+
+/// The `match_command`/`exclude_command` pairs of the built-in filters as a Rust
+/// slice. The hook looks a command up in them in a fresh process every time, so it
+/// must not parse the whole filter TOML for them.
+fn builtin_match_rules(parsed: &toml::Table) -> String {
+    let filters = parsed
+        .get("filters")
+        .and_then(|f| f.as_table())
+        .expect("built-in filters must have a [filters] table");
+    let mut out = String::from("&[\n");
+    for (name, filter) in filters {
+        let pattern = |key: &str| {
+            let pattern = filter.get(key)?.as_str()?;
+            let hir = regex_syntax::parse(pattern)
+                .unwrap_or_else(|e| panic!("filter '{name}': invalid {key}: {e}"));
+            Some((pattern, hir))
+        };
+        let (match_command, hir) =
+            pattern("match_command").unwrap_or_else(|| panic!("filter '{name}': no match_command"));
+        let exclude_command = pattern("exclude_command").map(|(pattern, _)| pattern);
+        out.push_str(&format!(
+            "    BuiltinMatchRule {{ match_command: {match_command:?}, \
+             exclude_command: {exclude_command:?}, starts: {} }},\n",
+            match match_starts(&hir) {
+                Some(starts) => format!("Some(&{starts:?})"),
+                None => "None".to_string(),
+            }
+        ));
+    }
+    out.push_str("]\n");
+    out
+}
+
+/// What every command a pattern matches starts with (one of them), or `None` when
+/// the pattern does not say.
+fn match_starts(hir: &regex_syntax::hir::Hir) -> Option<Vec<String>> {
+    use regex_syntax::hir::{Look, literal::Extractor};
+    if !hir.properties().look_set_prefix().contains(Look::Start) {
+        return None;
+    }
+    Extractor::new()
+        .extract(hir)
+        .literals()?
+        .iter()
+        .map(|literal| String::from_utf8(literal.as_bytes().to_vec()).ok())
+        .collect()
 }
 
 /// Every `.rs` under `src/cmds/<ecosystem>/` must be declared in that folder's

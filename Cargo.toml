@@ -114,6 +114,7 @@ mimalloc = { version = "0.1", features = ["no_thp"] }
 
 [build-dependencies]
 toml = "1.2"
+regex-syntax = "0.8"
 
 [dev-dependencies]
 # Safe, closure-scoped env mutation for tests. std::env::set_var is unsafe
