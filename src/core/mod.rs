@@ -39,6 +39,7 @@ pub mod plugins_cmd;
 pub mod process;
 #[cfg(feature = "engine")]
 pub mod proxy_download;
+pub mod raw_text;
 pub mod retriever;
 pub mod runner;
 pub mod shell;

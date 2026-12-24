@@ -9,15 +9,15 @@ use crate::core::guard::never_worse;
 use crate::core::operand_glob::{self, ChildGlobs};
 use crate::core::shell::{display_args, with_args};
 use crate::core::stream::{
-    self, CaptureBytes, CaptureResult, FilterMode, StdinMode, StreamFilter, exec_capture_unguarded,
+    self, CaptureResult, FilterMode, StdinMode, StreamFilter, exec_capture_unguarded,
 };
 use crate::core::tracking;
 use crate::core::utils::{decode_process_output, resolved_command, strip_ansi};
-use crate::core::{args_utils, config};
+use crate::core::{args_utils, config, raw_text};
 use anyhow::{Context, Result};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::sync::LazyLock;
 
 /// True if stdin is something the engine actually reads: a regular file, FIFO or socket --
@@ -611,25 +611,15 @@ impl Engine {
     }
 }
 
-/// What a search child printed: decoded for rtk to read, or its bytes as printed.
-enum Captured {
-    Text(CaptureResult),
-    Bytes(CaptureBytes),
-}
-
-/// Runs `cmd` with stdin inherited and captures what it prints. With `keep_bytes`, a stdout that
-/// is not UTF-8 is kept as bytes: decoding would change the file content it carries, as the
-/// console code page turns a byte `ff` into `c2 a0` (#4822).
-fn capture_search(cmd: &mut ChildCommand, keep_bytes: bool) -> Result<Captured> {
+/// Runs `cmd` with stdin inherited and captures what it prints. Its stdout is the content of
+/// files, read as [`raw_text`] and printed with [`raw_text::print`]; its stderr is messages.
+fn capture_search(cmd: &mut ChildCommand) -> Result<CaptureResult> {
     let raw = stream::exec_capture_stdin_bytes(cmd).context("search failed")?;
-    if keep_bytes && std::str::from_utf8(&raw.stdout).is_err() {
-        return Ok(Captured::Bytes(raw));
-    }
-    Ok(Captured::Text(CaptureResult {
-        stdout: decode_process_output(&raw.stdout),
+    Ok(CaptureResult {
+        stdout: raw_text::decode(&raw.stdout),
         stderr: decode_process_output(&raw.stderr),
         exit_code: raw.exit_code,
-    }))
+    })
 }
 
 /// Runs the agent's exact engine + flags for the grouping path, appending only the
@@ -640,10 +630,9 @@ fn engine_capture<T: AsRef<str>>(
     patterns: &[String],
     paths: &[String],
     globs: &ChildGlobs,
-    keep_bytes: bool,
-) -> Result<Captured> {
+) -> Result<CaptureResult> {
     let mut cmd = engine_command(engine, extra_args, patterns, paths, globs, false);
-    capture_search(&mut cmd, keep_bytes)
+    capture_search(&mut cmd)
 }
 
 fn engine_command<T: AsRef<str>>(
@@ -763,7 +752,7 @@ fn run_streaming_search(
     let result = stream::run_streaming(
         &mut cmd,
         StdinMode::Inherit,
-        FilterMode::Streaming(Box::new(filter)),
+        FilterMode::StreamingContent(Box::new(filter)),
     )
     .context("search failed")?;
 
@@ -782,7 +771,6 @@ fn run_streaming_search(
 /// One exception: a bare file list (`-l`/`-L`/`--files`, see [`is_bare_file_list`]) has its
 /// shared directory prefix folded into a header when captured. The streaming form reads
 /// stdin, where the only "file" is `(standard input)`, so it has nothing to fold.
-#[allow(clippy::too_many_arguments)]
 fn passthrough<T: AsRef<str>>(
     timer: &tracking::TimedExecution,
     engine: Engine,
@@ -791,7 +779,6 @@ fn passthrough<T: AsRef<str>>(
     real_cmd: &str,
     stream_stdin: bool,
     fold_file_list: bool,
-    keep_bytes: bool,
 ) -> Result<i32> {
     let mut cmd = resolved_command(engine.bin());
     if stream_stdin
@@ -812,29 +799,14 @@ fn passthrough<T: AsRef<str>>(
         return Ok(exit_code);
     }
 
-    let result = match capture_search(&mut cmd, keep_bytes)? {
-        Captured::Text(result) => result,
-        Captured::Bytes(raw) => {
-            let mut stdout = std::io::stdout().lock();
-            stdout.write_all(&raw.stdout)?;
-            stdout.flush()?;
-            let mut stderr = std::io::stderr().lock();
-            stderr.write_all(&raw.stderr)?;
-            stderr.flush()?;
-            timer.track_passthrough(real_cmd, &tracking::passthrough_label(real_cmd));
-            return Ok(raw.exit_code);
-        }
-    };
+    let result = capture_search(&mut cmd)?;
     let cleaned = strip_ansi(&result.stdout);
     let folded = if fold_file_list {
         fold_path_prefix(&cleaned).filter(|f| never_worse(&cleaned, f) == f)
     } else {
         None
     };
-    match &folded {
-        Some(folded) => print!("{}", folded),
-        None => print!("{}", cleaned),
-    }
+    raw_text::print(folded.as_deref().unwrap_or(&cleaned)).context("Failed to print matches")?;
     if !result.stderr.is_empty() {
         eprint!("{}", result.stderr);
     }
@@ -938,9 +910,6 @@ pub fn run(
         |path| operand_glob::expand_operands([path]),
         |expanded| search_fits(engine, expanded),
     );
-    // A glob rtk expanded names files the user never typed, and these runs failed before it
-    // did: their output keeps the files' bytes. Typed paths decode as they always have (#4822).
-    let keep_bytes = args != *typed;
     let (args, globs) = (&args, &globs);
 
     let tokens = tokenize_search_args(args, engine);
@@ -950,9 +919,7 @@ pub fn run(
         .any(|t| t.value_spec().is_some() && t.value(&tokens).is_none());
     if dangling_value_flag {
         let real_cmd = with_args(engine.bin(), &display_args(typed));
-        return passthrough(
-            &timer, engine, args, globs, &real_cmd, false, false, keep_bytes,
-        );
+        return passthrough(&timer, engine, args, globs, &real_cmd, false, false);
     }
 
     if asks_for_help {
@@ -975,9 +942,7 @@ pub fn run(
     if patterns.is_empty() {
         // `rg --files` lists paths without a pattern; fold it like `-l`.
         let fold = tokens_are_bare_file_list(engine, &tokens);
-        return passthrough(
-            &timer, engine, args, globs, &real_cmd, false, fold, keep_bytes,
-        );
+        return passthrough(&timer, engine, args, globs, &real_cmd, false, fold);
     }
 
     let pattern_display = if patterns.len() == 1 {
@@ -1006,23 +971,14 @@ pub fn run(
             &real_cmd,
             reads_piped_stdin,
             fold,
-            keep_bytes,
         );
-    }
-
-    // The streaming filter reads the engine's output as text, line by line, so with an expanded
-    // operand the engine streams its own output instead, which keeps every byte.
-    if reads_piped_stdin && keep_bytes {
-        return passthrough(&timer, engine, args, globs, &real_cmd, true, false, true);
     }
 
     if reads_piped_stdin {
         if engine == Engine::Grep
             && !grep_supports_flags(&[engine.parse_flags(), &["--line-buffered"]].concat())
         {
-            return passthrough(
-                &timer, engine, args, globs, &real_cmd, true, false, keep_bytes,
-            );
+            return passthrough(&timer, engine, args, globs, &real_cmd, true, false);
         }
         return run_streaming_search(
             &timer,
@@ -1037,14 +993,7 @@ pub fn run(
         );
     }
 
-    let result = match engine_capture(engine, &extra_args, &patterns, &paths, globs, keep_bytes)? {
-        Captured::Text(result) => result,
-        // Not text rtk can group without changing it, and this run's bytes carry the parse aids:
-        // the engine runs again as typed, its output kept byte for byte.
-        Captured::Bytes(_) => {
-            return passthrough(&timer, engine, args, globs, &real_cmd, false, false, true);
-        }
-    };
+    let result = engine_capture(engine, &extra_args, &patterns, &paths, globs)?;
 
     let exit_code = result.exit_code;
     let raw_output = result.stdout.clone();
@@ -1052,9 +1001,7 @@ pub fn run(
     // Unparseable shape re-runs verbatim below (with its own stderr), so handle it
     // before surfacing this run's stderr (#2333).
     if unparsed_signal(&raw_output) > 0 {
-        return passthrough(
-            &timer, engine, args, globs, &real_cmd, false, false, keep_bytes,
-        );
+        return passthrough(&timer, engine, args, globs, &real_cmd, false, false);
     }
 
     // BusyBox/non-GNU grep rejects RTK's injected parse aids (BusyBox: `--null`) with
@@ -1064,9 +1011,7 @@ pub fn run(
         && raw_output.trim().is_empty()
         && is_unsupported_parse_flag_stderr(&result.stderr)
     {
-        return passthrough(
-            &timer, engine, args, globs, &real_cmd, false, false, keep_bytes,
-        );
+        return passthrough(&timer, engine, args, globs, &real_cmd, false, false);
     }
 
     if !result.stderr.is_empty() {
@@ -1183,7 +1128,7 @@ pub fn run(
         // openably, skipping the lines already shown.
         let full_block = match_block(file, entries);
         match crate::core::tee::force_tee_tail_hint(
-            &full_block,
+            &raw_text::lossy(&full_block),
             &grep_slug(idx, file),
             file_shown + 1,
         ) {
@@ -1196,9 +1141,13 @@ pub fn run(
     }
 
     if skipped_files > 0 {
-        let hint = crate::core::tee::force_tee_tail_hint(&skipped_block, "grep_skipped", 1)
-            .map(|h| format!(" {}", h))
-            .unwrap_or_default();
+        let hint = crate::core::tee::force_tee_tail_hint(
+            &raw_text::lossy(&skipped_block),
+            "grep_skipped",
+            1,
+        )
+        .map(|h| format!(" {}", h))
+        .unwrap_or_default();
         body.push_str(&format!("+{} more files{}\n", skipped_files, hint));
     }
 
@@ -1216,13 +1165,13 @@ pub fn run(
         body
     };
 
-    let output = if capped && rtk_output.len() < plain.len() {
+    let output = if capped && raw_text::printed_len(&rtk_output) < raw_text::printed_len(&plain) {
         rtk_output
     } else {
         plain
     };
 
-    print!("{}", output);
+    raw_text::print(&output).context("Failed to print matches")?;
     timer.track(&real_cmd, &rtk_label, &raw_output, &output);
 
     Ok(exit_code)
@@ -1398,7 +1347,7 @@ fn clean_line(line: &str, max_len: usize, context_re: Option<&Regex>, pattern: &
         }
     }
 
-    if trimmed.len() <= max_len {
+    if raw_text::printed_len(trimmed) <= max_len {
         trimmed.to_string()
     } else {
         let lower = trimmed.to_lowercase();
@@ -1508,6 +1457,13 @@ mod tests {
         let cleaned = clean_line(line, 50, None, "result");
         assert!(!cleaned.starts_with(' '));
         assert!(cleaned.len() <= 50);
+    }
+
+    #[test]
+    fn a_line_is_as_long_as_it_prints() {
+        let line = raw_text::decode(&[b"x".as_slice(), &[0xff; 60]].concat());
+        assert_eq!(clean_line(&line, 80, None, "x"), line);
+        assert_ne!(clean_line(&line, 50, None, "x"), line);
     }
 
     #[test]

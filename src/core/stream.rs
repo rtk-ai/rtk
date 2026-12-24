@@ -1,4 +1,5 @@
 use crate::core::child_command::ChildCommand;
+use crate::core::raw_text;
 use anyhow::{Context, Result};
 use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -25,19 +26,24 @@ use regex::Regex;
 /// read, so the streamed path decodes them the same way the captured path
 /// does rather than going straight to U+FFFD.
 fn read_lines_lossy(reader: impl Read) -> impl Iterator<Item = String> {
-    BufReader::new(reader).split(b'\n').filter_map(|res| {
-        let mut buf = match res {
-            Ok(buf) => buf,
+    read_lines(reader, decode_message_line)
+}
+
+fn decode_message_line(line: &[u8]) -> String {
+    super::utils::decode_process_output(line.strip_suffix(b"\r").unwrap_or(line))
+}
+
+/// `reader` line by line, each read by `decode` without its newline.
+fn read_lines(reader: impl Read, decode: fn(&[u8]) -> String) -> impl Iterator<Item = String> {
+    BufReader::new(reader)
+        .split(b'\n')
+        .filter_map(move |res| match res {
+            Ok(line) => Some(decode(&line)),
             Err(e) => {
                 eprintln!("rtk: stream read error: {}", e);
-                return None;
+                None
             }
-        };
-        if buf.last() == Some(&b'\r') {
-            buf.pop();
-        }
-        Some(super::utils::decode_process_output(&buf))
-    })
+        })
 }
 
 pub trait StreamFilter {
@@ -241,6 +247,9 @@ pub trait StdinFilter: Send {
 
 pub enum FilterMode<'a> {
     Streaming(Box<dyn StreamFilter + 'a>),
+    /// `Streaming` for a stdout that is file content: the lines reach the filter as [`raw_text`],
+    /// and what it returns for them is printed with its bytes restored.
+    StreamingContent(Box<dyn StreamFilter + 'a>),
     #[allow(dead_code)]
     Buffered(Box<dyn Fn(&str) -> String + 'a>),
     CaptureOnly,
@@ -468,7 +477,8 @@ pub fn run_streaming(
         }
     }
 
-    let is_streaming = matches!(stdout_mode, FilterMode::Streaming(_));
+    let is_content = matches!(stdout_mode, FilterMode::StreamingContent(_));
+    let is_streaming = is_content || matches!(stdout_mode, FilterMode::Streaming(_));
 
     let mut child = ChildGuard(cmd.spawn().context("Failed to spawn process")?);
     let _signal_relay = signal_relay::Relay::install(child.0.id());
@@ -518,7 +528,12 @@ pub fn run_streaming(
         let (tx, rx) = mpsc::channel();
         let tx_out = tx.clone();
         let stdout_thread = std::thread::spawn(move || {
-            for line in read_lines_lossy(stdout) {
+            let decode = if is_content {
+                raw_text::decode_line
+            } else {
+                decode_message_line
+            };
+            for line in read_lines(stdout, decode) {
                 if tx_out.send(StreamLine::Stdout(line)).is_err() {
                     break;
                 }
@@ -533,7 +548,9 @@ pub fn run_streaming(
             }
         });
 
-        if let FilterMode::Streaming(mut filter) = stdout_mode {
+        if let FilterMode::Streaming(mut filter) | FilterMode::StreamingContent(mut filter) =
+            stdout_mode
+        {
             let stdout_handle = io::stdout();
             let mut out = stdout_handle.lock();
             let stderr_handle = io::stderr();
@@ -567,7 +584,12 @@ pub fn run_streaming(
                 if let Some(output) = filter.feed_line(&line) {
                     filtered.push_str(&output);
                     let dest: &mut dyn Write = if is_stderr { &mut err_out } else { &mut out };
-                    match write!(dest, "{}", output) {
+                    let bytes = if is_content && !is_stderr {
+                        raw_text::for_stdout(&output)
+                    } else {
+                        Cow::Borrowed(output.as_bytes())
+                    };
+                    match dest.write_all(&bytes) {
                         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
                         Err(e) => return Err(e.into()),
                         Ok(_) => {}
@@ -612,7 +634,9 @@ pub fn run_streaming(
 
             match stdout_mode {
                 FilterMode::Passthrough => unreachable!("handled by early-return above"),
-                FilterMode::Streaming(_) => unreachable!("handled by is_streaming branch"),
+                FilterMode::Streaming(_) | FilterMode::StreamingContent(_) => {
+                    unreachable!("handled by is_streaming branch")
+                }
                 FilterMode::Buffered(filter_fn) => {
                     for line in read_lines_lossy(stdout) {
                         if raw_stdout.len() + line.len() < RAW_CAP {
