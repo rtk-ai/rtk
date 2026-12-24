@@ -9,7 +9,7 @@ use rtk_engine::pipeline::{
     Code, Diagnostic, Resolved, ResolvedDirective, Scope, Severity, SourceFile, ValidateCtx,
     has_errors, parse, resolve, validate,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const PIPELINES_DIR: &str = "pipelines";
 
@@ -94,6 +94,17 @@ pub fn is_reserved_command_name(name: &str) -> bool {
         || crate::llm_proxy::resolve_agent(name).is_some()
         || crate::core::toml_filter::command_matches_filter(name)
         || crate::core::toml_filter::is_filtered_command_word(name)
+}
+
+pub fn backup_path(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(format!("{name}.toml.bak"));
+    if !first.exists() {
+        return first;
+    }
+    (2..)
+        .map(|n| dir.join(format!("{name}.toml.bak{n}")))
+        .find(|p| !p.exists())
+        .unwrap_or(first)
 }
 
 pub fn user_pipeline_path() -> Option<PathBuf> {
@@ -980,6 +991,20 @@ pub fn trust_summary(content: &str) -> Result<Vec<String>, String> {
         }
         lines.push(line);
     }
+    for (name, dependency) in &file.dependencies {
+        let clean = crate::core::utils::sanitize_for_terminal;
+        let installer = dependency
+            .npm
+            .as_ref()
+            .map(|npm| format!("npm {}", clean(&npm.package)))
+            .unwrap_or_else(|| "an installer this rtk does not know".to_string());
+        lines.push(format!(
+            "local service `{}`: {installer}, runs {} on {}\n  [warn] installed only by `rtk init`, in a terminal, after a Yes; the rules that ask it stay off until then",
+            clean(name),
+            clean(&dependency.run.join(" ")),
+            clean(dependency.listen.as_deref().unwrap_or_default())
+        ));
+    }
     for (target, override_) in &file.overrides {
         let patch =
             toml::to_string(&override_.patch).unwrap_or_else(|_| format!("{:?}", override_.patch));
@@ -1402,6 +1427,23 @@ text = "For files over 350 lines use bulk-read."
                 "mismatch on {name:?}"
             );
         }
+    }
+
+    #[test]
+    fn trust_summary_names_the_local_services_a_pipeline_needs() {
+        let lines = trust_summary(
+            "[pipeline]\nname = \"x\"\n\n[dependency.svc]\nrun = [\"node\", \"server.mjs\"]\nlisten = \"127.0.0.1:41000\"\nfuture = \"x\"\n",
+        )
+        .expect("summary");
+        let line = lines
+            .iter()
+            .find(|line| line.contains("local service `svc`"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(
+            line.contains("runs node server.mjs on 127.0.0.1:41000"),
+            "{line}"
+        );
+        assert!(line.contains("installed only by `rtk init`"), "{line}");
     }
 
     #[test]

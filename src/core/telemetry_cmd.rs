@@ -99,7 +99,7 @@ pub fn telemetry_disabled_by_env() -> bool {
     user_env::var(TELEMETRY_DISABLED_ENV).unwrap_or_default() == TELEMETRY_DISABLED_VALUE
 }
 
-const WHAT_IS_COLLECTED: [&str; 3] = [
+pub(crate) const WHAT_IS_COLLECTED: [&str; 3] = [
     "  What:    command names (not arguments), token savings, OS, version,",
     "           installed agents, CI flag, hook and engine counts,",
     "           LLM proxy tokens and estimated cost per provider",
@@ -209,7 +209,10 @@ fn run_disable() -> Result<()> {
 }
 
 fn run_forget() -> Result<()> {
-    crate::hooks::init::save_telemetry_consent(false)?;
+    if let Err(e) = crate::hooks::init::save_telemetry_consent(false) {
+        eprintln!("rtk: {e:#}");
+        eprintln!("  Fix config.toml, then run `rtk telemetry disable` to record the opt-out.");
+    }
 
     let salt_path = super::telemetry::salt_file_path();
     let marker_path = super::telemetry::telemetry_marker_path();
@@ -313,6 +316,27 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn test_forget_still_erases_when_the_config_cannot_be_saved() {
+        use crate::core::test_isolation;
+
+        let tmp = test_isolation::tempdir();
+        test_isolation::with_root(tmp.path(), || {
+            let path = crate::core::config::config_path().expect("config path");
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("config dir");
+            let broken = "[telemetry\nenabled = true\n";
+            std::fs::write(&path, broken).expect("seed config");
+            let marker = super::super::telemetry::telemetry_marker_path();
+            std::fs::create_dir_all(marker.parent().expect("parent")).expect("data dir");
+            std::fs::write(&marker, b"").expect("seed marker");
+
+            run_forget().expect("forget goes on");
+
+            assert!(!marker.exists());
+            assert_eq!(std::fs::read_to_string(&path).expect("read config"), broken);
+        });
     }
 
     // A canned 64-hex-char hash for deterministic `device_hash_line` assertions.
