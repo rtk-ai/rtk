@@ -1429,6 +1429,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     mod windows_tests {
         use super::super::*;
+        use super::path_with_dir;
         use std::fs;
 
         /// Create a temporary .cmd wrapper to simulate Node.js tool installation
