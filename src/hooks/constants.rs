@@ -94,11 +94,17 @@ pub const CURSOR_HOOK_COMMAND: &str = "rtk hook cursor";
 pub const DROID_HOOK_COMMAND: &str = "rtk hook droid";
 /// Native Rust hook command for Mistral Vibe.
 pub const VIBE_HOOK_COMMAND: &str = "rtk hook vibe";
+/// Vibe `session_start` hook that shows a new rtk release to the user.
+pub const VIBE_NOTICE_COMMAND: &str = "rtk hook notice --vibe";
 
 pub const CONFIG_DIR: &str = ".config";
 pub const OPENCODE_SUBDIR: &str = "opencode";
 pub const PLUGIN_SUBDIR: &str = "plugins";
 pub const OPENCODE_PLUGIN_FILE: &str = "rtk.ts";
+/// OpenCode 2.x loads a TUI part only from a plugin directory, so the release
+/// notice toast lives in `plugins/rtk-notice/tui.ts` beside `rtk.ts`.
+pub const OPENCODE_NOTICE_DIR: &str = "rtk-notice";
+pub const OPENCODE_NOTICE_FILE: &str = "tui.ts";
 
 pub const CURSOR_DIR: &str = ".cursor";
 /// The Trae tool name RTK's hook registers against.
@@ -157,6 +163,8 @@ pub const VIBE_HOOKS_FILE: &str = "hooks.toml";
 pub const VIBE_PROMPTS_SUBDIR: &str = "prompts";
 pub const VIBE_PROMPT_FILE: &str = "rtk.md";
 pub const VIBE_HOOK_NAME: &str = "rtk-rewrite";
+/// Vibe prefixes the hook's line with its name: `✓ [rtk-update] v… is out`.
+pub const VIBE_NOTICE_HOOK_NAME: &str = "rtk-update";
 pub const VIBE_BASH_MATCH: &str = "bash";
 
 #[cfg(all(test, feature = "engine"))]

@@ -54,6 +54,10 @@ tee_on_success = false      # tee mode: legacy `mode = "always"`, archive succes
 [telemetry]
 enabled = false             # opt-in anonymous daily ping (off by default) — see Telemetry & Privacy
 
+[updates]
+check = true                # daily check for a newer release, shown to you, never to the model
+install = false             # also install it (opt-in) — see Updating rtk
+
 [hooks]
 exclude_commands = []       # commands to never auto-rewrite
 suppress_hook_warning = false # suppress the missing-hook warning only
@@ -97,6 +101,7 @@ since the agent must type `rtk` itself. `rtk init` prints a note when it does th
 | `RTK_TEE_DIR` | Override the tee directory (tee mode) |
 | `RTK_INIT_PROJECTS` | Override the file where `rtk init` lists the projects it set up, which `rtk init -g --uninstall` cleans |
 | `RTK_TELEMETRY_DISABLED=1` | Disable telemetry |
+| `RTK_NO_UPDATE_CHECK=1` | Disable the new-release check and notice (also off when `CI` is set) |
 | `RTK_HOOK_AUDIT=1` | Enable hook audit logging |
 | `RTK_SUPPRESS_HOOK_WARNING=1` | Suppress the missing-hook warning only (not the outdated-hook upgrade prompt); `true`, `yes`, `on` also accepted |
 | `RTK_SUPPRESS_HOOK_WARNING=0` | Force the missing-hook warning back on, overriding `hooks.suppress_hook_warning`; `false`, `no`, `off` also accepted |
@@ -203,6 +208,43 @@ To opt out again:
 rtk telemetry disable              # withdraw consent
 export RTK_TELEMETRY_DISABLED=1    # block telemetry regardless of config
 ```
+
+## New-release notice
+
+Once a day at most, a command that finishes starts `rtk update-check` in the background: a detached process that asks GitHub which release is the latest (it reads the redirect of `github.com/rtk-ai/rtk/releases/latest`, and sends nothing but a `User-Agent`). No command waits on it.
+
+When a newer release is out, rtk tells you, never your agent's model:
+
+- in a terminal, after `rtk --version` and `rtk gain`, on stderr, only when stderr is a terminal;
+- in your agent's UI, once per release, through a channel the agent shows you and does not send to the model: Claude Code, Codex, Copilot CLI, Factory Droid and Gemini CLI on the command hook, OpenCode 2.x as a toast, Mistral Vibe and Antigravity when a session starts. Agents without such a channel (Cursor, Trae, VS Code Copilot Chat, rules-file integrations) get no notice.
+
+The notice names the upgrade command for the way rtk was installed (Homebrew, winget, cargo, `rtk update` for a binary from the install script) when its path tells, and the releases page otherwise. Turn it off with `[updates] check = false` or `RTK_NO_UPDATE_CHECK=1`.
+
+## Updating rtk
+
+`rtk update` installs the latest release over the rtk that runs it; `rtk update --check` only says whether one is out. The install:
+
+1. reads the release's `checksums.txt` and downloads the archive for your platform and edition;
+2. compares the archive's SHA-256 with the one listed;
+3. writes the new binary next to the installed one and runs it once (`--version`): it must start on your machine and report the release;
+4. renames it over the installed one, which is kept until that worked and put back if it did not.
+
+The checksum comes from the same release as the archive, as it does for `install.sh`: it catches a damaged download, not a compromised release.
+
+`rtk update` replaces only a binary nothing else owns, such as one from the install script. For an rtk from Homebrew, winget, cargo or a system package (`/usr/bin`), it names the command to use instead and exits 1. It does not replace the binary on Windows.
+
+### Automatic install
+
+Off by default. With
+
+```toml
+[updates]
+install = true
+```
+
+the daily background check installs a newer release when it finds one, through the same four steps, and prints nothing. The next command is the new rtk, and you are told once, in the terminal or your agent's UI, that rtk updated itself. Where `rtk update` would not replace the binary, nothing is installed and you keep getting the notice. A release whose install failed is not tried again by itself: you get the usual notice, and `rtk update --check` shows why.
+
+`[updates] check = false`, `RTK_NO_UPDATE_CHECK=1` and `CI` turn the automatic install off along with the check. `rtk update` still works: you asked for it.
 
 ## Custom filters
 
