@@ -792,8 +792,8 @@ fn write_via_temp(target: &Path, content: &[u8], access: Option<&FileAccess>) ->
 }
 
 /// `sync_all`, failing only when the content did not reach the disk: some network
-/// filesystems report a failed write only when it is synced. Any other failure,
-/// such as a filesystem that cannot sync, is no error.
+/// filesystems report a failed write only when it is synced. On Apple, retry
+/// an excused F_FULLFSYNC error with plain fsync before renaming the file.
 fn sync_to_disk(file: &fs::File) -> io::Result<()> {
     let result = file.sync_all();
     #[cfg(target_vendor = "apple")]
@@ -817,23 +817,17 @@ fn finish_apple_sync(
     full_sync: io::Result<()>,
     mut fsync: impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
-    use libc::{EINVAL, ENOSYS, ENOTSUP, ENOTTY, EOPNOTSUPP};
-    // F_FULLFSYNC takes no argument on this regular temp file. A volume can
-    // reject the command while still supporting ordinary fsync.
-    let unsupported = [ENOTSUP, EOPNOTSUPP, ENOTTY, EINVAL, ENOSYS];
-    if let Err(error) = &full_sync
-        && error
-            .raw_os_error()
-            .is_some_and(|code| unsupported.contains(&code))
-    {
-        loop {
-            match fsync() {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                result => return result.or_else(ignore_unless_lost_write),
-            }
+    let Err(error) = full_sync else {
+        return Ok(());
+    };
+    // A lost write must stop the rename even if a second sync would succeed.
+    ignore_unless_lost_write(error)?;
+    loop {
+        match fsync() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result.or_else(ignore_unless_lost_write),
         }
     }
-    full_sync.or_else(ignore_unless_lost_write)
 }
 
 #[cfg(any(target_vendor = "apple", all(test, unix)))]
@@ -5570,10 +5564,9 @@ level = "high"
 
     #[cfg(unix)]
     #[test]
-    fn apple_sync_skips_fallback_after_success_or_an_unrelated_error() {
+    fn apple_sync_skips_fallback_after_success_or_a_lost_write() {
         let no_fallback = || panic!("unexpected fsync");
         finish_apple_sync(Ok(()), no_fallback).unwrap();
-        finish_apple_sync(Err(io::Error::from_raw_os_error(libc::EPERM)), no_fallback).unwrap();
         for code in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::ESTALE] {
             let error = finish_apple_sync(Err(io::Error::from_raw_os_error(code)), no_fallback)
                 .unwrap_err();
@@ -5584,22 +5577,30 @@ level = "high"
     #[cfg(unix)]
     #[test]
     fn apple_sync_retries_an_interrupted_fsync_on_the_temp_file() {
-        use libc::{EINVAL, ENOSYS, ENOTSUP, ENOTTY, EOPNOTSUPP};
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(b"new settings").unwrap();
-        for code in [ENOTSUP, EOPNOTSUPP, ENOTTY, EINVAL, ENOSYS] {
-            let mut calls = 0;
-            finish_apple_sync(Err(io::Error::from_raw_os_error(code)), || {
-                calls += 1;
-                if calls == 1 {
-                    Err(io::Error::from_raw_os_error(libc::EINTR))
-                } else {
-                    plain_fsync(&file)
-                }
-            })
-            .unwrap();
-            assert_eq!(calls, 2, "full sync errno {code}");
-        }
+        let mut calls = 0;
+        // EPERM is outside the usual set of unsupported-operation errors.
+        finish_apple_sync(Err(io::Error::from_raw_os_error(libc::EPERM)), || {
+            calls += 1;
+            if calls == 1 {
+                Err(io::Error::from_raw_os_error(libc::EINTR))
+            } else {
+                plain_fsync(&file)
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_fsync_reports_a_pipe_error() {
+        use std::os::fd::OwnedFd;
+
+        let (_reader, writer) = io::pipe().unwrap();
+        let file = fs::File::from(OwnedFd::from(writer));
+        plain_fsync(&file).expect_err("a pipe cannot be synced");
     }
 
     #[cfg(unix)]
