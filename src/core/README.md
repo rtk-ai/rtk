@@ -236,6 +236,17 @@ argument instead of reconstructing it by joining parsed argv.
 
 Consumers must call `timer.track()` on **all** code paths — success, failure, and fallback. Calling `std::process::exit()` before `track()` loses metrics. The raw string passed to `track()` should include both stdout and stderr to produce accurate savings percentages.
 
+### Recovery data erasure
+
+`rtk telemetry forget` attempts both backends even when recovery is disabled.
+It uses the configured paths read before recording consent. If those paths cannot
+be resolved, it reports incomplete cleanup and leaves the default stores alone.
+
+Recall cleanup checks ownership without running migrations. It checks untagged
+legacy tables read-only and removes only the recall database and its sidecars.
+Tee cleanup removes RTK-shaped logs at the top level and directly inside
+`posthook`. It refuses symlinks and preserves unrelated files and directories.
+
 ### Output recovery (`tee_and_hint` + recall store)
 
 Consumers that parse structured output (JSON, NDJSON, state machines) should call `tee::tee_and_hint()` to persist raw output for LLM recovery on failure. It must be called before `std::process::exit()`.
@@ -262,8 +273,6 @@ Active readers can delay WAL compaction: the command reports this and suggests
 retrying `--gc`. Maintenance does not securely erase backups or snapshots.
 
 `recall_stats` has a separate fixed 500-row cap across `(slug, mode)` pairs. An insert trigger atomically evicts the least-used row (`elisions + recalls`, then oldest `rowid`), protecting the new row; repeated upserts keep accumulating without eviction. The versioned `StatsRetention` migration trims an older oversized store to the same limit and installs the trigger atomically; a failed trim leaves the prior version and rows intact for retry. A current database does not replay it on open; `rtk init` can restore a manually removed trigger. This bound allows hundreds of filter/mode pairs while preventing dynamic command names from growing statistics indefinitely. Evicted counters are discarded, so [recall efficiency](../../docs/guide/analytics/gain.md#recall-efficiency) is not a lifetime total.
-
-`rtk telemetry forget` clears both recovery backends, including when recovery is disabled. Each backend owns its cleanup and reuses its write-path resolver: the recall database and SQLite sidecars are removed without opening a new store; tee cleanup removes top-level `<epoch>_<sanitized-slug>.log` files and `<epoch-ms>_<pid>-<sequence>_<sanitized-slug>.log` files directly inside `posthook`, preserving unrelated files and directories. Cleanup errors are reported as failures; file symlinks are not followed. Recall cleanup uses the shared database ownership checks without applying schema migrations, so foreign/tracking databases are refused. Untagged legacy stores must have the recognizable stable recall table shape (checked read-only before opening for erasure); tagged recall stores can be erased even when incomplete or newer than this binary.
 
 ### Truncation Caps (`truncate`)
 
