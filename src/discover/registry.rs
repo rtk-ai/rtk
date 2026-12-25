@@ -179,6 +179,26 @@ struct PythonTestInvocation<'a> {
     bare_python: bool,
 }
 
+/// Index of the interpreter's own `-m`. The first word that is not an option is
+/// the script, and a `-m` after it, or after `-c`, belongs to the program.
+fn python_module_flag(tokens: &[ParsedToken]) -> Option<usize> {
+    let mut index = 1;
+    loop {
+        let token = tokens.get(index)?;
+        if token.kind != TokenKind::Arg {
+            return None;
+        }
+        index += match token.value.as_str() {
+            "-m" => return Some(index),
+            "-c" | "-" => return None,
+            // These take their value as the next word.
+            "-W" | "-X" | "--check-hash-based-pycs" => 2,
+            option if option.starts_with('-') => 1,
+            _ => return None,
+        };
+    }
+}
+
 fn parse_python_test_invocation(cmd: &str) -> Option<PythonTestInvocation<'_>> {
     let tokens = tokenize(cmd);
     let executable = tokens.first()?;
@@ -203,12 +223,7 @@ fn parse_python_test_invocation(cmd: &str) -> Option<PythonTestInvocation<'_>> {
         return None;
     }
 
-    let module_flag = tokens
-        .iter()
-        .enumerate()
-        .skip(1)
-        .find(|(_, token)| token.kind == TokenKind::Arg && token.value == "-m")?
-        .0;
+    let module_flag = python_module_flag(&tokens)?;
     let module_token = tokens.get(module_flag + 1)?;
     if module_token.kind != TokenKind::Arg {
         return None;
@@ -2505,6 +2520,11 @@ fn php_tool_form(cmd: &str, rtk_cmd: &str) -> Option<String> {
 }
 
 fn tool_form(cmd_clean: &str, rtk_equivalent: &str) -> String {
+    if let Some(invocation) = parse_python_test_invocation(cmd_clean) {
+        return format!("{} {}", invocation.module, invocation.args)
+            .trim_end()
+            .to_string();
+    }
     // Same normalization the rewrite path applies, so the exclusion sees the tool
     // whichever way it was spelled — including `php vendor/bin/phpunit`.
     let normalized = strip_absolute_path(
@@ -6411,6 +6431,11 @@ mod tests {
             "py -3.12 script.py",
             r".venv\Scripts\python.exe app.py",
             "python.exe -m pip list",
+            "python script.py -m pytest",
+            "py -3.12 script.py -m unittest",
+            "python -c 'print(1)' -m pytest",
+            "python - -m pytest",
+            "python -X utf8 script.py -m pytest",
             "unittest tests",
         ] {
             assert!(
@@ -6503,6 +6528,28 @@ mod tests {
         assert_eq!(
             rewrite_command_no_prefixes(r"C:\Python312\python.exe -m unittest", &[]),
             Some(r"rtk test C:\Python312\python.exe -m unittest".into())
+        );
+    }
+
+    #[test]
+    fn test_exclude_covers_every_python_test_launcher() {
+        for (excluded, command) in [
+            ("pytest", "python -m pytest tests/"),
+            ("pytest", "py -m pytest"),
+            ("pytest", "py -3.12 -m pytest tests/"),
+            ("pytest", r".venv\Scripts\python.exe -m pytest tests/"),
+            ("pytest", "./venv/bin/python -m pytest tests/"),
+            ("^pytest tests/", "python3.11 -m pytest tests/"),
+            ("unittest", "py -m unittest tests"),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &[excluded.to_string()]),
+                None,
+                "{excluded} should exclude {command}"
+            );
+        }
+        assert!(
+            rewrite_command_no_prefixes("py -m unittest tests", &["pytest".to_string()]).is_some()
         );
     }
 
