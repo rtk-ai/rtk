@@ -102,6 +102,11 @@ function Find-WindowsAsset([object]$release, [string]$arch) {
         $asset = $release.assets | Where-Object { $_.name -like "rtk-${arch}-pc-windows-msvc*" }
     }
     
+    if (-not $asset -and $arch -eq "aarch64") {
+        Write-WarningColor "This release has no ARM64 build: installing the x64 one, which Windows runs under emulation"
+        return Find-WindowsAsset -release $release -arch "x86_64"
+    }
+    
     if (-not $asset) {
         Write-ErrorColor "No matching asset found for architecture: $arch"
         Write-Info "Available assets:"
@@ -209,7 +214,7 @@ function Install-RTK {
     # Download
     Download-File -Url $asset.browser_download_url -OutputPath $zipPath
     
-    # Verify checksum if available
+    # Verify checksum: never install a file that could not be checked
     $checksumAsset = $release.assets | Where-Object { $_.name -eq "SHA256SUMS" -or $_.name -eq "sha256sums.txt" -or $_.name -like "*checksum*" }
     if ($checksumAsset) {
         $checksumUrl = $checksumAsset.browser_download_url
@@ -217,14 +222,12 @@ function Install-RTK {
         Download-File -Url $checksumUrl -OutputPath $checksumPath
         
         $checksumContent = Get-Content $checksumPath -Raw
-        $expectedHash = ($checksumContent -split "`n" | Where-Object { $_ -like "*$($asset.name)*" } -split '\s+')[0]
-        if ($expectedHash) {
-            Verify-Checksum -FilePath $zipPath -ExpectedHash $expectedHash
-        } else {
-            Write-WarningColor "Checksum for $($asset.name) not found in checksums file, skipping verification"
-        }
+        $line = $checksumContent -split "`n" | Where-Object { $_ -match "\s\*?$([regex]::Escape($asset.name))\s*$" } | Select-Object -First 1
+        if (-not $line) { throw "No checksum found for $($asset.name)" }
+        $expectedHash = ($line -split '\s+')[0]
+        Verify-Checksum -FilePath $zipPath -ExpectedHash $expectedHash
     } else {
-        Write-WarningColor "No checksum file found in release, skipping verification"
+        throw "No checksum file found in release $($release.tag_name)"
     }
     
     # Create install directory
@@ -285,6 +288,7 @@ function Install-RTK {
 try {
     Install-RTK
 } catch {
+    # `exit` would close the caller's session under `irm ... | iex`; with -File, throw still exits 1
     Write-ErrorColor "Installation failed: $_"
-    exit 1
+    throw
 }
