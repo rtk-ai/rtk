@@ -965,6 +965,11 @@ pub fn run_agent(agent: &ProxyAgent, args: &[String]) -> Result<i32> {
             cmd.env_remove(agent.base_url_var);
         }
     }
+    if daemon_up {
+        // The SessionStart hook restarts a dead daemon only at an address RTK
+        // was set up for, and settings.json may not name this one.
+        cmd.env("RTK_PROXY_BIND", &bind);
+    }
 
     #[cfg(unix)]
     {
@@ -1099,12 +1104,14 @@ pub(crate) fn ensure_running(bind: &str) -> Result<Option<DaemonPaths>> {
     );
 }
 
-fn env_line(bind: &str) -> String {
-    format!("export ANTHROPIC_BASE_URL=http://{bind}")
+/// `RTK_PROXY_BIND` tells the SessionStart hook the address is RTK's, so it
+/// restarts a daemon that died there.
+fn env_lines(bind: &str) -> String {
+    format!("export ANTHROPIC_BASE_URL=http://{bind}\nexport RTK_PROXY_BIND={bind}")
 }
 
 fn emit_env(bind: &str) {
-    println!("{}", env_line(bind));
+    println!("{}", env_lines(bind));
 }
 
 /// Build the argument vector for a forwarded subcommand: `<subcmd> [--bind
@@ -1286,10 +1293,10 @@ mod tests {
     }
 
     #[test]
-    fn env_line_points_at_the_bound_address() {
+    fn env_lines_point_at_the_bound_address_and_mark_it_as_ours() {
         assert_eq!(
-            env_line("127.0.0.1:8080"),
-            "export ANTHROPIC_BASE_URL=http://127.0.0.1:8080"
+            env_lines("127.0.0.1:8080"),
+            "export ANTHROPIC_BASE_URL=http://127.0.0.1:8080\nexport RTK_PROXY_BIND=127.0.0.1:8080"
         );
     }
 
