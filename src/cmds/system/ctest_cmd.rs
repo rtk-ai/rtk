@@ -53,6 +53,9 @@ static FAILURE_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"^\s*(?:FAIL!|QFATAL|XPASS)\s*:",
         r"|\[\s*FAILED\s*\]",
         r"|:\d+:\s*(?:Failure|FAILED:)",
+        // GoogleTest names an uncaught exception's failure with no file or
+        // line, and prints its description after it, before `[  FAILED  ]`.
+        r"|^\s*unknown file:\s*Failure",
         r#"|\(\d+\):\s*(?:fatal\s+)?error:?\s+in\s+""#,
         r"|Assertion\s+[`'].*'\s+failed",
         r"|panicked at",
@@ -1611,6 +1614,7 @@ Errors while running CTest"#
             "XPASS  : DemoTest::flaky() unexpectedly passed",
             "[  FAILED  ] MathTest.Adds (0 ms)",
             "/src/math_test.cc:12: Failure",
+            "unknown file: Failure",
             "/src/math_test.cpp:12: FAILED:",
             r#"/src/math_test.cpp(12): error: in "math/adds": check 1 == 2 has failed"#,
             r#"/src/math_test.cpp(12): fatal error: in "math/adds": critical check failed"#,
@@ -1720,6 +1724,34 @@ Errors while running CTest"#
 
         assert_eq!(rendered[..4], block[..4]);
         assert_eq!(rendered[4], "... +22 more lines");
+        assert_every_line_accounted_for(&block, &rendered);
+    }
+
+    #[test]
+    fn googletest_exception_keeps_its_description() {
+        let mut block = numbered("setup", 2);
+        block.extend(numbered("frame", 12));
+        block.extend(block_of(&[
+            "unknown file: Failure",
+            r#"C++ exception with description "fuzzing limit reached" thrown in the test body."#,
+            "[  FAILED  ] format_test.precision (0 ms)",
+        ]));
+        block.extend(numbered("frame after", 12));
+        let rendered = render_failure_block(&block);
+
+        let marker = rendered
+            .iter()
+            .position(|line| line == "unknown file: Failure")
+            .expect("exception marker kept");
+        assert_eq!(rendered[marker - 1], "... +12 more lines");
+        assert_eq!(
+            rendered[marker + 1],
+            r#"C++ exception with description "fuzzing limit reached" thrown in the test body."#
+        );
+        assert_eq!(
+            rendered[marker + 2],
+            "[  FAILED  ] format_test.precision (0 ms)"
+        );
         assert_every_line_accounted_for(&block, &rendered);
     }
 
