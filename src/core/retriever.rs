@@ -1321,12 +1321,12 @@ mod tests {
         });
         assert!(panic.is_err());
         let conn = open(&cfg).unwrap();
-        assert!(load_by_hash(&conn, &old.hash).unwrap().is_some());
+        assert!(load_reference(&conn, &old.reference).unwrap().is_some());
         assert_eq!(storage_totals(&conn), (1, 4));
 
         let new = store_inner(&cfg, b"new\n", "cmd", None, 1).unwrap();
-        assert!(load_by_hash(&conn, &old.hash).unwrap().is_none());
-        assert!(load_by_hash(&conn, &new.hash).unwrap().is_some());
+        assert!(load_reference(&conn, &old.reference).unwrap().is_none());
+        assert!(load_reference(&conn, &new.reference).unwrap().is_some());
         assert_eq!(storage_totals(&conn), (1, 4));
         assert_eq!(stats_snapshot_with(&cfg).unwrap()[0].elisions, 2);
     }
@@ -1339,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn test_total_budget_evicts_oldest_and_keeps_returned_hash() {
+    fn test_total_budget_evicts_oldest_and_keeps_returned_reference() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = RetrieverConfig {
             max_total_bytes: 8,
@@ -1350,10 +1350,10 @@ mod tests {
         let second = store_inner(&cfg, b"bbb\n", "cmd", None, 1).unwrap();
         let newest = store_inner(&cfg, b"ccc\n", "cmd", None, 1).unwrap();
         let conn = open(&cfg).unwrap();
-        assert!(load_by_hash(&conn, &first.hash).unwrap().is_none());
-        assert!(load_by_hash(&conn, &second.hash).unwrap().is_some());
+        assert!(load_reference(&conn, &first.reference).unwrap().is_none());
+        assert!(load_reference(&conn, &second.reference).unwrap().is_some());
         assert_eq!(
-            decode(&load_by_hash(&conn, &newest.hash).unwrap().unwrap()).unwrap(),
+            decode(&load_reference(&conn, &newest.reference).unwrap().unwrap()).unwrap(),
             b"ccc\n"
         );
         assert_eq!(storage_totals(&conn), (2, 8));
@@ -1379,7 +1379,7 @@ mod tests {
         ));
         let conn = open(&cfg).unwrap();
         assert_eq!(storage_totals(&conn), (1, bytes as i64));
-        assert!(load_by_hash(&conn, &saved.hash).unwrap().is_some());
+        assert!(load_reference(&conn, &saved.reference).unwrap().is_some());
         assert_eq!(stats_snapshot_with(&cfg).unwrap()[0].elisions, 1);
     }
 
@@ -1388,18 +1388,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = temp_cfg(dir.path());
         let content = vec![b'a'; 100];
+        let encoded = gzip(&content).unwrap();
         let stored = store_inner(&cfg, &content, "cmd", None, 1).unwrap();
         let raw = RetrieverConfig {
             compression: false,
             ..cfg.clone()
         };
-        store_inner(&raw, &content, "cmd", None, 1).unwrap();
+        let second = store_inner(&raw, &content, "cmd", None, 1).unwrap();
         let conn = open(&cfg).unwrap();
-        assert_eq!(storage_totals(&conn), (1, 100));
+        // Deduplication retains the first encoding even if compression changes.
+        assert_ne!(stored.reference, second.reference);
+        assert_eq!(
+            load_reference(&conn, &second.reference)
+                .unwrap()
+                .unwrap()
+                .blob,
+            encoded
+        );
+        assert_eq!(storage_totals(&conn), (1, encoded.len() as i64));
         conn.execute_batch("DROP TRIGGER recall_storage_insert; DROP TRIGGER recall_storage_update; DROP TRIGGER recall_storage_delete; DROP TABLE recall_storage;").unwrap();
         db::apply_migrations(&conn, &SCHEMA, MigrationMode::Always).unwrap();
         db::apply_migrations(&conn, &SCHEMA, MigrationMode::Always).unwrap();
-        assert_eq!(storage_totals(&conn), (1, 100));
+        assert_eq!(storage_totals(&conn), (1, encoded.len() as i64));
         conn.execute("DELETE FROM recall WHERE hash = ?1", [&stored.hash])
             .unwrap();
         assert_eq!(storage_totals(&conn), (0, 0));
@@ -1512,7 +1522,11 @@ mod tests {
             user_version(&opened.conn),
             RecallSchema::StatsRetention as i64
         );
-        assert!(load_by_hash(&opened.conn, &entry.hash).unwrap().is_some());
+        assert!(
+            load_reference(&opened.conn, &entry.reference)
+                .unwrap()
+                .is_some()
+        );
         opened
             .conn
             .execute_batch("DROP TABLE recall_storage")
@@ -1538,11 +1552,11 @@ mod tests {
         trim_family(&cfg, "posthook:", 1);
         let conn = open(&cfg).unwrap();
         assert_eq!(storage_totals(&conn), (2, 8));
-        assert!(load_by_hash(&conn, &failure.hash).unwrap().is_some());
-        assert!(load_by_hash(&conn, &newest.hash).unwrap().is_some());
+        assert!(load_reference(&conn, &failure.reference).unwrap().is_some());
+        assert!(load_reference(&conn, &newest.reference).unwrap().is_some());
         store_inner(&cfg, b"next log", "cargo build", Some(1), 1).unwrap();
         assert_eq!(storage_totals(&conn), (3, 16));
-        assert!(load_by_hash(&conn, &failure.hash).unwrap().is_some());
+        assert!(load_reference(&conn, &failure.reference).unwrap().is_some());
     }
 
     #[test]
@@ -1560,7 +1574,7 @@ mod tests {
             store(&cfg, b"new\n", "cmd", None, 1),
             Stored::Unavailable
         ));
-        assert!(load_by_hash(&conn, &old.hash).unwrap().is_some());
+        assert!(load_reference(&conn, &old.reference).unwrap().is_some());
         assert_eq!(storage_totals(&conn), (1, 4));
         assert_eq!(stats_snapshot_with(&cfg).unwrap()[0].elisions, 1);
     }
@@ -1585,7 +1599,7 @@ mod tests {
             ..cfg.clone()
         };
         assert_eq!(maintain_store(&bounded, false).unwrap(), 1);
-        assert!(load_by_hash(&conn, &keep.hash).unwrap().is_some());
+        assert!(load_reference(&conn, &keep.reference).unwrap().is_some());
         assert_eq!(storage_totals(&conn), (1, 4));
     }
 
@@ -1685,7 +1699,10 @@ mod tests {
         let stored = worker.join().unwrap().unwrap();
         observed.expect("worker must exercise SQLite's busy path");
         assert_eq!(
-            load_by_hash(&holder, &stored.hash).unwrap().unwrap().blob,
+            load_reference(&holder, &stored.reference)
+                .unwrap()
+                .unwrap()
+                .blob,
             b"new\n"
         );
         assert_eq!(storage_totals(&holder), (1, 4));
@@ -1741,7 +1758,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(actual, (1, 4));
-        assert!(load_by_hash(&holder, &old.hash).unwrap().is_some());
+        assert!(load_reference(&holder, &old.reference).unwrap().is_some());
         assert_eq!(stats_snapshot_with(&cfg).unwrap()[0].elisions, 1);
         with_open(&cfg, |conn| {
             assert!(
@@ -1755,8 +1772,8 @@ mod tests {
         tx.commit().unwrap();
 
         let new = store_inner(&cfg, b"new\n", "cmd", None, 1).unwrap();
-        assert!(load_by_hash(&holder, &old.hash).unwrap().is_none());
-        assert!(load_by_hash(&holder, &new.hash).unwrap().is_some());
+        assert!(load_reference(&holder, &old.reference).unwrap().is_none());
+        assert!(load_reference(&holder, &new.reference).unwrap().is_some());
         assert_eq!(storage_totals(&holder), (1, 4));
         let actual: (i64, i64) = holder
             .query_row(
@@ -1959,7 +1976,42 @@ mod tests {
             .unwrap();
         let protected = vec![saved.hash.as_str(); 40_000];
         evict(&conn, &cfg, &protected).unwrap();
-        assert!(load_by_hash(&conn, &saved.hash).unwrap().is_some());
+        assert!(load_reference(&conn, &saved.reference).unwrap().is_some());
+    }
+
+    #[test]
+    fn upgrade_keeps_preview_capture_offsets_and_installs_both_budgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RetrieverConfig {
+            compression: false,
+            ..temp_cfg(dir.path())
+        };
+        let stored = store_inner(&cfg, b"one\ntwo\n", "cmd", None, 2).unwrap();
+        let conn = open(&cfg).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER recall_stats_cap;
+            DROP TRIGGER recall_storage_insert;
+            DROP TRIGGER recall_storage_update;
+            DROP TRIGGER recall_storage_delete;
+            DROP TABLE recall_storage;
+            PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        drop(conn);
+        CONN_CACHE.set(None);
+        for _ in 0..2 {
+            let conn = open(&cfg).unwrap();
+            assert_eq!(user_version(&conn), SCHEMA_VERSION);
+            let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
+            assert_eq!(row.shown_upto, 2);
+            assert_eq!(decode(&row).unwrap(), b"one\ntwo\n");
+            assert_eq!(storage_totals(&conn), (1, 8));
+            assert!(db::schema_object_exists(
+                &conn,
+                "trigger",
+                "recall_stats_cap"
+            ));
+        }
     }
 
     #[test]

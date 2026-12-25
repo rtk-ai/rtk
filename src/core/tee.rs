@@ -321,14 +321,20 @@ mod tests {
                         } else {
                             "[full output: rtk recall "
                         };
-                        let hash = recovery
+                        let reference = recovery
                             .strip_prefix(prefix)
                             .expect("unchanged hint prefix");
-                        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+                        let id = reference.strip_prefix("c_").expect("capture reference");
+                        assert_eq!(id.len(), 32);
+                        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+                        let recovered = retriever::recalled_content(reference).unwrap();
                         assert_eq!(
-                            hash.len(),
-                            16,
-                            "keep the upstream recall identity length and runnable command"
+                            recovered,
+                            if index == 2 {
+                                "unfiltered captured output\n".repeat(10)
+                            } else {
+                                raw.clone()
+                            }
                         );
                     } else {
                         let prefix = if index == 2 {
@@ -382,7 +388,7 @@ mod tests {
             database_path: Some(dir.path().join("recall.db")),
             ..RetrieverConfig::default()
         };
-        let raw = "x".repeat(60);
+        let raw = "x".repeat(80);
         let hint = store_hint(&cfg, &raw, "budget", None).expect("recovery hint");
         let original_hint = hint.split_once(']').expect("bracketed hint").0.to_owned() + "]";
         let before = crate::core::runner::emit_guarded("short", Some(&original_hint), &raw);
