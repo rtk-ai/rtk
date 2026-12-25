@@ -157,12 +157,12 @@ fn gain_ratio_is_weighted_and_zero_input_and_negative_rows_are_preserved() {
         .expect("ratio");
     assert!((pct - 90000.0 / 1010.0).abs() < 0.0001);
     assert_eq!(descending["by_command"][2]["savings_pct"], 0.0);
-    assert_eq!(descending["by_command"][4]["saved_tokens"], 0);
+    assert_eq!(descending["by_command"][4]["saved_tokens"], -20);
     assert_eq!(descending["by_command"][4]["savings_pct"], -20.0);
     assert_eq!(
         names(&fixture.json(&["--filter", "loss", "--limit", "0"])),
         ["rtk z_loss", "rtk a_loss"],
-        "saved ordering uses signed sums before display clamps negatives"
+        "saved ordering uses signed sums including losses"
     );
     for sort in ["saved", "ratio"] {
         assert_eq!(
