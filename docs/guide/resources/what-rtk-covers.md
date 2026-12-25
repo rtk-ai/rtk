@@ -23,6 +23,7 @@ RTK reduces **bash output bytes** — the only thing it controls. Those bytes ar
 | `git show` | Same as diff |
 | `git stash list` | Compact one-line per entry |
 | `git ls-tree --name-only` / `--name-status` | Consecutive paths grouped by directory; other formats pass through unchanged |
+| `git rm` | Removed paths grouped by directory, none dropped |
 
 For `ls-tree`, read `src/ lib.rs main.rs` as `src/lib.rs` and `src/main.rs`.
 `./` means no directory part in Git's output; omit that prefix to rebuild the
@@ -30,6 +31,8 @@ original paths. Paths with spaces or Git C-quoting stand alone in
 double quotes; Git's escapes are preserved. Listings that would not shrink pass
 through unchanged. The hook keeps Git's original lines when you pipe a foldable
 listing into `head`, `tail`, or `cat`.
+
+For `git rm`, read `rm 'src/{lib.rs,main.rs}'` as `src/lib.rs` and `src/main.rs`.
 
 ## GitHub CLI
 
