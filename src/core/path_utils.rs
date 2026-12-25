@@ -1,134 +1,107 @@
-//! Cross-platform path utilities for Windows and Unix.
+//! Paths as other programs write them: `/` on Unix, `\`, drive letters and UNC
+//! prefixes on Windows. These read text, so they apply on every platform.
 
-/// Normalize a path to use forward slashes and handle Windows paths correctly.
-pub fn normalize_path(path: &str) -> String {
-    // First, replace backslashes with forward slashes for cross-platform handling
+/// `path` from the first of `roots` it goes through, with `/` separators:
+/// `/home/u/app/src/main.rs` and `C:\app\src\main.rs` both give `src/main.rs`.
+pub fn from_root(path: &str, roots: &[&str]) -> Option<String> {
     let path = path.replace('\\', "/");
-
-    // Handle Windows drive letters (e.g., "C:/Users/..." -> "C:/Users/...")
-    // This is already handled by the replace above
-
-    path
+    roots.iter().find_map(|root| {
+        let start = path.rfind(&format!("/{root}/"))? + 1;
+        Some(path[start..].to_string())
+    })
 }
 
-/// Extract the basename from a path (handles both / and \ separators).
-pub fn path_basename(path: &str) -> &str {
-    // Scan the caller's string for the last separator rather than building a
-    // normalized copy: the copy is a local, so returning a slice of it does not
-    // borrow-check, and the allocation bought nothing.
-    match path.rfind(['/', '\\']) {
-        Some(sep) => &path[sep + 1..],
-        None => path,
-    }
+/// [`from_root`], or the file name for a path that goes through none of `roots`.
+pub fn from_root_or_file_name(path: &str, roots: &[&str]) -> String {
+    from_root(path, roots).unwrap_or_else(|| file_name(path).to_string())
 }
 
-/// Strip absolute path prefix from a command, keeping only the binary name.
-/// Handles both Unix (/usr/bin/grep) and Windows (C:\Windows\System32\cmd.exe) paths.
-pub fn strip_absolute_path(cmd: &str) -> String {
-    let (program, rest) = split_program(cmd);
-    if !program.contains('/') && !program.contains('\\') {
-        return cmd.to_string();
-    }
-    let basename = path_basename(program);
-    if basename.is_empty() {
-        return cmd.to_string();
-    }
-    format!("{basename}{rest}")
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// Split a command into its program and the remainder, which keeps its leading
-/// whitespace so the two can simply be concatenated back together.
-fn split_program(cmd: &str) -> (&str, &str) {
-    // A quoted program is unambiguous: `"C:\Program Files\app.exe" --flag`.
-    if let Some(rest) = cmd.strip_prefix('"') {
-        if let Some(close) = rest.find('"') {
-            return (&rest[..close], &rest[close + 1..]);
-        }
-    }
-    match executable_token_end(cmd) {
-        Some(end) => cmd.split_at(end),
-        None => match cmd.find(' ') {
-            Some(pos) => cmd.split_at(pos),
-            None => (cmd, ""),
-        },
-    }
-}
-
-/// Byte offset just past a leading unquoted Windows program path that contains
-/// spaces, e.g. `C:\Program Files\Git\bin\git.exe`.
-///
-/// Splitting on the first space is right on Unix but cuts `C:\Program Files\…`
-/// in half. This only engages when the first token already looks like a path,
-/// so `ls /tmp/a.exe b` is not mistaken for a program named `ls /tmp/a.exe`.
-fn executable_token_end(cmd: &str) -> Option<usize> {
-    const EXTS: [&str; 5] = [".exe", ".bat", ".cmd", ".com", ".ps1"];
-    let first = cmd.split(' ').next()?;
-    if !first.contains('/') && !first.contains('\\') {
-        return None;
-    }
-
-    let ends_with_exe = |s: &str| {
-        let lower = s.to_ascii_lowercase();
-        EXTS.iter().any(|ext| lower.ends_with(ext))
-    };
-
-    let mut from = 0;
-    while let Some(rel) = cmd[from..].find(' ') {
-        let end = from + rel;
-        if ends_with_exe(&cmd[..end]) {
-            return Some(end);
-        }
-        from = end + 1;
-    }
-    ends_with_exe(cmd).then_some(cmd.len())
-}
-
-/// Compact a path for display, keeping only the most relevant parts.
-/// Handles both Unix and Windows paths.
-pub fn compact_path(path: &str, max_len: usize) -> String {
-    let path = normalize_path(path);
-
+/// Drop the middle directories of a path longer than `max_len`. `\` separates
+/// directories on Windows only: elsewhere it can be part of a file name.
+pub fn shorten(path: &str, max_len: usize) -> String {
     if path.len() <= max_len {
         return path.to_string();
     }
-
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.len() <= 3 {
-        return path.to_string();
-    }
-
-    // Try to keep the first part and last two parts
-    let compacted = format!(
-        "{}/.../{}/{}",
-        parts[0],
-        parts[parts.len() - 2],
-        parts[parts.len() - 1]
-    );
-
-    if compacted.len() <= max_len {
-        compacted
-    } else {
-        // Fallback: just show the last part
-        format!(".../{}", parts.last().unwrap_or(&""))
+    let parts: Vec<&str> = path.split(std::path::is_separator).collect();
+    match parts.as_slice() {
+        [first, _, .., parent, name] => format!("{first}/.../{parent}/{name}"),
+        _ => path.to_string(),
     }
 }
 
-/// Compact a file path for error/formatter output.
-/// Looks for common project directories (src, lib, tests) and strips everything before them.
-pub fn compact_file_path(path: &str) -> String {
-    let path = normalize_path(path);
-
-    if let Some(pos) = path.rfind("/src/") {
-        format!("src/{}", &path[pos + 5..])
-    } else if let Some(pos) = path.rfind("/lib/") {
-        format!("lib/{}", &path[pos + 5..])
-    } else if let Some(pos) = path.rfind("/tests/") {
-        format!("tests/{}", &path[pos + 7..])
-    } else if let Some(pos) = path.rfind('/') {
-        path[pos + 1..].to_string()
+/// Reduce the program a command starts with to its file name:
+/// `/usr/bin/grep -rn foo` → `grep -rn foo` (#485),
+/// `"C:\Program Files\Git\bin\git.exe" status` → `git.exe status`.
+pub fn strip_absolute_path(cmd: &str) -> String {
+    let (program, rest) = split_program(cmd);
+    let name = if is_windows_path(program) {
+        file_name(program)
     } else {
-        path
+        program.rsplit('/').next().unwrap_or(program)
+    };
+    if name.is_empty() || name.len() == program.len() {
+        return cmd.to_string();
     }
+    format!("{name}{rest}")
+}
+
+/// Drop the Windows extension of the program a command starts with:
+/// `git.exe status` → `git status`.
+pub fn strip_windows_extension(cmd: &str) -> String {
+    let (program, rest) = cmd.split_at(cmd.find(' ').unwrap_or(cmd.len()));
+    match windows_stem(program) {
+        Some(stem) if !stem.is_empty() => format!("{stem}{rest}"),
+        _ => cmd.to_string(),
+    }
+}
+
+fn windows_stem(program: &str) -> Option<&str> {
+    let (stem, extension) = program.rsplit_once('.')?;
+    ["exe", "cmd", "bat"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+        .then_some(stem)
+}
+
+/// Whether `word` starts with a drive letter (`C:\`, `C:/`) or is a UNC path.
+fn is_windows_path(word: &str) -> bool {
+    word.starts_with(r"\\")
+        || matches!(word.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+/// The program of a command, without its quotes, and the rest of the command,
+/// which keeps its leading space.
+fn split_program(cmd: &str) -> (&str, &str) {
+    for quote in ['"', '\''] {
+        if let Some((program, rest)) = cmd.strip_prefix(quote).and_then(|c| c.split_once(quote))
+            && (rest.is_empty() || rest.starts_with(' '))
+            && program.contains(['/', '\\'])
+        {
+            return (program, rest);
+        }
+    }
+    let first_word = cmd.find(' ').unwrap_or(cmd.len());
+    if !is_windows_path(&cmd[..first_word]) {
+        return cmd.split_at(first_word);
+    }
+    // `C:\Program Files\Git\bin\git.exe status`, as some logs record it: the
+    // path runs up to its extension, unless another argument starts before.
+    let mut end = 0;
+    for word in cmd.split(' ') {
+        if end > 0 && (word.starts_with(['-', '"', '\'']) || is_windows_path(word)) {
+            break;
+        }
+        end += word.len();
+        if windows_stem(word).is_some() {
+            return cmd.split_at(end);
+        }
+        end += 1;
+    }
+    cmd.split_at(first_word)
 }
 
 #[cfg(test)]
@@ -136,82 +109,77 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_normalize_path_unix() {
-        assert_eq!(normalize_path("/usr/bin/grep"), "/usr/bin/grep");
+    fn a_path_starts_at_the_first_root_it_goes_through() {
+        let roots = ["src", "lib"];
+        for (path, expected) in [
+            ("/home/user/project/src/main.rs", "src/main.rs"),
+            (r"C:\Users\foo\project\src\main.rs", "src/main.rs"),
+            (r"C:\Users\foo\project\lib\utils.py", "lib/utils.py"),
+            ("/a/lib/src/b/lib/c.py", "src/b/lib/c.py"),
+            ("/home/user/other/file.py", "file.py"),
+            (r"C:\other\file.py", "file.py"),
+            ("file.py", "file.py"),
+        ] {
+            assert_eq!(from_root_or_file_name(path, &roots), expected, "{path}");
+        }
+        assert_eq!(from_root("/home/user/other/file.py", &roots), None);
     }
 
     #[test]
-    fn test_normalize_path_windows() {
-        assert_eq!(
-            normalize_path(r"C:\Windows\System32\cmd.exe"),
-            "C:/Windows/System32/cmd.exe"
-        );
-        assert_eq!(
-            normalize_path(r"C:\Users\foo\project\src\main.rs"),
-            "C:/Users/foo/project/src/main.rs"
-        );
+    fn a_long_path_keeps_its_ends() {
+        let long = "/Users/someone/dev/project/src/components/forms/Button.tsx";
+        assert_eq!(shorten(long, 50), "/.../forms/Button.tsx");
+        assert_eq!(shorten("src/main.rs", 50), "src/main.rs");
+        let windows = r"C:\Users\someone\dev\project\src\components\forms\Button.tsx";
+        let expected = if cfg!(windows) {
+            "C:/.../forms/Button.tsx"
+        } else {
+            windows
+        };
+        assert_eq!(shorten(windows, 50), expected);
     }
 
     #[test]
-    fn test_path_basename() {
-        assert_eq!(path_basename("/usr/bin/grep"), "grep");
-        assert_eq!(path_basename(r"C:\Windows\System32\cmd.exe"), "cmd.exe");
-        assert_eq!(path_basename("relative/path/file.txt"), "file.txt");
+    fn a_program_is_reduced_to_its_file_name() {
+        for (cmd, expected) in [
+            ("/usr/bin/grep -rn foo", "grep -rn foo"),
+            ("/usr/local/bin/git", "git"),
+            ("grep -rn /tmp/foo", "grep -rn /tmp/foo"),
+            ("/tmp/", "/tmp/"),
+            (r"C:\Windows\System32\cmd.exe /c dir", "cmd.exe /c dir"),
+            (r"C:\tools\jq . a.json", "jq . a.json"),
+            (r"\\server\share\git.exe status", "git.exe status"),
+            (
+                r#""C:\Program Files\Git\bin\git.exe" status"#,
+                "git.exe status",
+            ),
+            (
+                r#""/c/Program Files/Git/bin/git.exe" status"#,
+                "git.exe status",
+            ),
+            (r"C:\Program Files\Git\bin\git.exe status", "git.exe status"),
+            // The `.exe` belongs to an argument, not to the program.
+            ("/usr/bin/jq . /tmp/a.exe", "jq . /tmp/a.exe"),
+            (r"C:\tools\jq . C:\tmp\a.exe", r"jq . C:\tmp\a.exe"),
+            // `\grep` is how a shell skips an alias, not a path.
+            (r"\grep foo", r"\grep foo"),
+            (r#""my tool" run"#, r#""my tool" run"#),
+        ] {
+            assert_eq!(strip_absolute_path(cmd), expected, "{cmd}");
+        }
     }
 
     #[test]
-    fn test_strip_absolute_path_unix() {
-        let result = strip_absolute_path("/usr/bin/grep -rn foo");
-        assert_eq!(result, "grep -rn foo");
-
-        let result = strip_absolute_path("/usr/bin/git status");
-        assert_eq!(result, "git status");
-    }
-
-    #[test]
-    fn test_strip_absolute_path_windows() {
-        let result = strip_absolute_path(r"C:\Windows\System32\cmd.exe /c dir");
-        assert_eq!(result, "cmd.exe /c dir");
-
-        let result = strip_absolute_path(r"C:\Program Files\Git\bin\git.exe status");
-        assert_eq!(result, "git.exe status");
-    }
-
-    #[test]
-    fn test_strip_absolute_path_no_path() {
-        let result = strip_absolute_path("grep -rn foo");
-        assert_eq!(result, "grep -rn foo");
-
-        let result = strip_absolute_path("git status");
-        assert_eq!(result, "git status");
-    }
-
-    #[test]
-    fn test_compact_path() {
-        let path = "/Users/patrick/dev/project/src/components/Button.tsx";
-        let compact = compact_path(path, 50);
-        assert!(compact.len() <= 50);
-        assert!(compact.contains("..."));
-
-        let path = r"C:\Users\foo\project\src\components\Button.tsx";
-        let compact = compact_path(path, 50);
-        assert!(compact.len() <= 50);
-    }
-
-    #[test]
-    fn test_compact_file_path() {
-        assert_eq!(
-            compact_file_path("/home/user/project/src/main.rs"),
-            "src/main.rs"
-        );
-        assert_eq!(
-            compact_file_path(r"C:\Users\foo\project\lib\utils.py"),
-            "lib/utils.py"
-        );
-        assert_eq!(
-            compact_file_path("/home/user/project/tests/test.py"),
-            "tests/test.py"
-        );
-        assert_eq!(compact_file_path("relative/file.py"), "file.py");
+    fn a_windows_extension_is_dropped_from_the_program_only() {
+        for (cmd, expected) in [
+            ("git.exe status", "git status"),
+            ("GREP.EXE -rn foo", "GREP -rn foo"),
+            ("npm.cmd test", "npm test"),
+            ("git status a.exe", "git status a.exe"),
+            ("python3.12 x.py", "python3.12 x.py"),
+            (".exe", ".exe"),
+        ] {
+            assert_eq!(strip_windows_extension(cmd), expected, "{cmd}");
+        }
     }
 }
