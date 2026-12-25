@@ -6,7 +6,7 @@
 
 The **lifecycle management** layer for LLM agent hooks: install, uninstall, verify integrity, audit usage, and manage trust. This component creates and maintains the hook artifacts that live in `hooks/` (root), but does **not** execute rewrite logic itself — that lives in `discover/registry`.
 
-Owns: `rtk init` installation flows (Claude Code by default, `--agent <AgentTarget>` for the other enum agents, `--gemini`, `--codex` and `--copilot` for the agents outside the enum, `-g --opencode` for the OpenCode plugin), SHA-256 integrity verification, hook version checking, audit log analysis, `rtk rewrite` CLI entry point, and TOML filter trust management.
+Owns: `rtk init` installation flows (the guided agent and pipeline menus in `init/guided.rs` for a bare run in a terminal; otherwise Claude Code by default, `--agent <AgentTarget>` for the other enum agents, `--gemini`, `--codex` and `--copilot` for the agents outside the enum, `-g --opencode` for the OpenCode plugin), SHA-256 integrity verification, hook version checking, audit log analysis, `rtk rewrite` CLI entry point, and TOML filter trust management.
 
 Does **not** own: the deployed hook scripts themselves (that's `hooks/`), the rewrite pattern registry (that's `discover/`), or command filtering (that's `cmds/`).
 
@@ -24,8 +24,10 @@ LLM agent integration layer that installs, validates, and executes command-rewri
 
 | Mode | Command | Creates | Patches |
 |------|---------|---------|----------|
-| Default (global) | `rtk init -g` | Hook, SHA-256 hash, RTK.md | settings.json, CLAUDE.md |
-| Hook only | `rtk init -g --hook-only` | Hook, SHA-256 hash | settings.json |
+| Guided (terminal, no agent named) | `rtk init -g` / `rtk init` | Whatever each picked agent's mode creates; with `-g`, the chosen reviewed pipeline in the user pipelines dir | Each picked agent's files |
+| Claude Code (global) | `rtk init -g --agent claude` (a bare `rtk init -g` without a terminal) | RTK.md | settings.json (`rtk hook claude`), CLAUDE.md (`@RTK.md`) |
+| Claude Code (project) | `rtk init --agent claude` | `.rtk/filters.toml` template | `./CLAUDE.md` (RTK block) |
+| Hook only | `rtk init -g --hook-only` | -- | settings.json |
 | Claude-MD (legacy) | `rtk init --claude-md` | 134-line RTK block | CLAUDE.md |
 | Windsurf | `rtk init -g --agent windsurf` | `.windsurfrules` | -- |
 | Cline | `rtk init --agent cline` | `.clinerules` | -- |
@@ -36,6 +38,8 @@ LLM agent integration layer that installs, validates, and executes command-rewri
 | Pi | `rtk init --agent pi` | `.pi/extensions/rtk.ts` | -- |
 | Oh My Pi (OMP) | `rtk init --agent omp` | `.omp/extensions/rtk.ts` (shared Pi extension) | -- |
 | Hermes | `rtk init --agent hermes` | Python plugin in `~/.hermes/plugins/rtk-rewrite/` | `config.yaml` `plugins.enabled` |
+
+Two questions close an interactive setup. A global Claude Code setup offers the RTK daemon (`init/mod.rs`, `offer_proxy_onramp`); when `rtk-proxy` is missing, a Yes first downloads the one of rtk's version into rtk's data folder (`core/proxy_download.rs`), and a later init offers to update that copy when rtk's version changed. After every picked agent, project or global, init asks the telemetry question (`ask_telemetry_consent`), while there is no answer. `session_start.rs` keeps the daemon alive for sessions routed through it and its `systemMessage` says when the downloaded `rtk-proxy` is older than rtk.
 
 
 ## Integrity Verification
@@ -242,4 +246,4 @@ rewrite`, since it is inherited by every child process. See `decision.rs`'s
 Hook processors in `hook_cmd.rs` must return `Ok(())` on every path — success, no-match, parse error, and unexpected input. Returning `Err` propagates to `main()` and exits non-zero, which blocks the agent's command from executing. This violates the non-blocking guarantee documented in `hooks/README.md`.
 
 ## Adding New Functionality
-To add support for a new AI coding agent: (1) add the hook installation logic to `src/hooks/init/` following the existing agent patterns, (2) if the agent requires a custom hook protocol (like Gemini's `BeforeTool` or Vibe's `pre_tool`), add a processor function in `hook_cmd.rs` and a matching `HookCommands::<Agent>` variant + `AgentTarget::<Agent>` enum entry in `main.rs`, (3) if the agent has installable permission surfaces (denylist / allowlist), wire them into `permissions.rs::check_command_for` via a new `Host::<Agent>` variant, and (4) update `integrity.rs` with the expected hash for the new hook file. Add an `is_configured()` probe to the agent's init module that covers every scope its `rtk init` writes (global and project), make it reachable from `hook_check` (the module is `pub(crate)` in `init/mod.rs`), and list it in `hook_check.rs::AGENT_PROBES`, so that `rtk gain` and the daily reminder stop reporting a missing hook for users of that agent. Only the Claude Code hook has an outdated-hook warning path. Test by running `rtk init` in a fresh environment and verifying the hook rewrites commands correctly in the target agent.
+To add support for a new AI coding agent: (1) add the hook installation logic to `src/hooks/init/` following the existing agent patterns, (2) if the agent requires a custom hook protocol (like Gemini's `BeforeTool` or Vibe's `pre_tool`), add a processor function in `hook_cmd.rs` and a matching `HookCommands::<Agent>` variant + `AgentTarget::<Agent>` enum entry in `main.rs`, (3) if the agent has installable permission surfaces (denylist / allowlist), wire them into `permissions.rs::check_command_for` via a new `Host::<Agent>` variant, and (4) update `integrity.rs` with the expected hash for the new hook file. Add an `is_configured()` probe to the agent's init module that covers every scope its `rtk init` writes (global and project), make it reachable from `hook_check` (the module is `pub(crate)` in `init/mod.rs`), and list it in `hook_check.rs::AGENT_PROBES` as a `(name, probe)` pair, so that `rtk gain` and the daily reminder stop reporting a missing hook for users of that agent. The same list, in its order after Claude Code, is what telemetry reports as `agents` and, for the first agent found, as `hook_type`: add the new name to `docs/TELEMETRY.md` and `docs/guide/resources/telemetry.md`. Only the Claude Code hook has an outdated-hook warning path. Test by running `rtk init` in a fresh environment and verifying the hook rewrites commands correctly in the target agent.
