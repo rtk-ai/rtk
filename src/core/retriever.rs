@@ -1386,12 +1386,15 @@ mod tests {
         };
         let entry = store_inner(&cfg, b"keep", "cmd", None, 1).unwrap();
         let conn = open(&cfg).unwrap();
-        conn.execute_batch("DROP TRIGGER recall_storage_insert; DROP TRIGGER recall_storage_update; DROP TRIGGER recall_storage_delete; DROP TABLE recall_storage; CREATE TABLE recall_storage (wrong INTEGER); PRAGMA user_version=2;").unwrap();
+        conn.execute_batch("DROP TRIGGER recall_storage_insert; DROP TRIGGER recall_storage_update; DROP TRIGGER recall_storage_delete; DROP TABLE recall_storage; CREATE TABLE recall_storage (wrong INTEGER); PRAGMA user_version=3;").unwrap();
         drop(conn);
         CONN_CACHE.set(None);
         let opened = open_path(&db_path(&cfg).unwrap()).unwrap();
         assert!(opened.behind.is_some());
-        assert_eq!(user_version(&opened.conn), 2);
+        assert_eq!(
+            user_version(&opened.conn),
+            RecallSchema::StatsRetention as i64
+        );
         assert!(load_by_hash(&opened.conn, &entry.hash).unwrap().is_some());
         opened
             .conn
