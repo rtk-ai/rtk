@@ -81,9 +81,8 @@ rtk gain --filter gradle --format csv   # export the selected command rows
   `--failures`, `--recalls`, `--reset`, `--watch`, or the attribution views.
   `--all` still means all time breakdowns
 
-**Impact** scales each bar to the largest absolute token change in the
-displayed rows. Sorting and exports retain the sign of each net change.
-These figures estimate command output reduction.
+**Impact** bar size scales relative to the largest absolute change in displayed rows,
+while sorting and exports preserve sign.
 
 ## Daily breakdown
 
