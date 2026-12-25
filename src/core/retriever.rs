@@ -1305,7 +1305,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let cfg = temp_cfg(dir.path());
             if !suffix.is_empty() {
-                drop(open(&cfg).unwrap());
+                // Start with a self-contained fixture even when a close retains the WAL.
+                open(&cfg)
+                    .unwrap()
+                    .execute_batch("PRAGMA journal_mode=DELETE;")
+                    .unwrap();
             }
             let target = dir.path().join("unrelated");
             std::fs::write(&target, "keep").unwrap();
