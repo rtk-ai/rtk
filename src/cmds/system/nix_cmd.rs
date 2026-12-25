@@ -244,8 +244,8 @@ fn normalize_entry_name(entry: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::tracking::estimate_tokens as count_tokens;
     use crate::core::arg_tokenizer::TokenKind;
+    use crate::core::tracking::estimate_tokens as count_tokens;
 
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| w.to_string()).collect()
