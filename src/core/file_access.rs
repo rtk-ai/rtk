@@ -444,6 +444,9 @@ mod macos {
 }
 
 #[cfg(windows)]
+pub(crate) use windows::missing_directory_rx;
+
+#[cfg(windows)]
 mod windows {
     use std::fs;
     use std::io;
@@ -451,17 +454,25 @@ mod windows {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
-    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
-    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS, LUID, LocalFree};
+    use windows_sys::Win32::NetworkManagement::NetManagement::{
+        NetApiBufferFree, NetUserGetInfo, USER_INFO_23,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        AUTHZ_ACCESS_REPLY, AUTHZ_ACCESS_REQUEST, AUTHZ_CLIENT_CONTEXT_HANDLE,
+        AUTHZ_RESOURCE_MANAGER_HANDLE, AUTHZ_RM_FLAG_NO_AUDIT, AuthzAccessCheck, AuthzFreeContext,
+        AuthzFreeResourceManager, AuthzInitializeContextFromSid, AuthzInitializeResourceManager,
+        GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, OBJECT_SECURITY_INFORMATION,
         OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_AUTO_INHERIT_REQ,
         SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SetKernelObjectSecurity,
         SetSecurityDescriptorControl,
     };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_EXECUTE, FILE_READ_DATA};
 
-    /// Standard access rights (winnt.h), named here rather than pulling in
-    /// windows-sys's file-system feature for them.
+    /// Standard access rights used when replacing a file (winnt.h).
     const WRITE_DAC: u32 = 0x0004_0000;
     const WRITE_OWNER: u32 = 0x0008_0000;
     /// FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE: the temp file is
@@ -489,6 +500,108 @@ mod windows {
 
     fn wide(path: &Path) -> Vec<u16> {
         path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    struct AccountAccess {
+        manager: AUTHZ_RESOURCE_MANAGER_HANDLE,
+        context: AUTHZ_CLIENT_CONTEXT_HANDLE,
+    }
+
+    impl Drop for AccountAccess {
+        fn drop(&mut self) {
+            #[allow(unsafe_code)]
+            // nosemgrep: unsafe-block — both handles belong to this instance, the context uses the manager
+            unsafe {
+                if !self.context.is_null() {
+                    AuthzFreeContext(self.context);
+                }
+                if !self.manager.is_null() {
+                    AuthzFreeResourceManager(self.manager);
+                }
+            }
+        }
+    }
+
+    impl AccountAccess {
+        fn local(name: &std::ffi::OsStr) -> Option<Self> {
+            let name: Vec<u16> = name.encode_wide().chain(Some(0)).collect();
+            let mut account = Self {
+                manager: std::ptr::null_mut(),
+                context: std::ptr::null_mut(),
+            };
+            let mut info = std::ptr::null_mut();
+            #[allow(unsafe_code)]
+            // nosemgrep: unsafe-block — the level-23 buffer owns the SID until Authz copies it
+            unsafe {
+                if NetUserGetInfo(std::ptr::null(), name.as_ptr(), 23, &mut info) != ERROR_SUCCESS {
+                    return None;
+                }
+                let initialized = AuthzInitializeResourceManager(
+                    AUTHZ_RM_FLAG_NO_AUDIT,
+                    None,
+                    None,
+                    None,
+                    std::ptr::null(),
+                    &mut account.manager,
+                ) != 0
+                    && AuthzInitializeContextFromSid(
+                        0,
+                        (*info.cast::<USER_INFO_23>()).usri23_user_sid,
+                        account.manager,
+                        std::ptr::null(),
+                        LUID::default(),
+                        std::ptr::null(),
+                        &mut account.context,
+                    ) != 0;
+                NetApiBufferFree(info.cast());
+                initialized.then_some(account)
+            }
+        }
+
+        fn grants_rx(&self, path: &Path) -> Option<bool> {
+            let security = read(path).ok()??;
+            let request = AUTHZ_ACCESS_REQUEST {
+                DesiredAccess: FILE_READ_DATA | FILE_EXECUTE,
+                ..Default::default()
+            };
+            let (mut granted, mut error) = (0, 0);
+            let mut reply = AUTHZ_ACCESS_REPLY {
+                ResultListLength: 1,
+                GrantedAccessMask: &mut granted,
+                Error: &mut error,
+                ..Default::default()
+            };
+            #[allow(unsafe_code)]
+            // nosemgrep: unsafe-block — security owns the descriptor and reply points to live locals
+            let checked = unsafe {
+                AuthzAccessCheck(
+                    0,
+                    self.context,
+                    &request,
+                    std::ptr::null_mut(),
+                    security.descriptor,
+                    std::ptr::null(),
+                    0,
+                    &mut reply,
+                    std::ptr::null_mut(),
+                )
+            };
+            match (checked != 0, error) {
+                (true, ERROR_SUCCESS) => Some(true),
+                (true, ERROR_ACCESS_DENIED) => Some(false),
+                _ => None,
+            }
+        }
+    }
+
+    /// Whether a local account lost the directory's read/execute access on this file.
+    /// Check the account with its groups, since a grant to Users can also make the file runnable.
+    pub(crate) fn missing_directory_rx(path: &Path, name: &std::ffi::OsStr) -> bool {
+        let Some(account) = AccountAccess::local(name) else {
+            return false;
+        };
+        account.grants_rx(path) == Some(false)
+            && path.parent().and_then(|dir| account.grants_rx(dir)) == Some(true)
     }
 
     /// ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED: a volume without NT
@@ -812,6 +925,67 @@ mod tests {
         };
 
         assert!(access.before_write(&dir.path().join("new"), &file).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_executable_loses_the_directory_execute_grant() {
+        use std::process::Command;
+
+        // Pick an existing local account even when the runner itself is a domain user.
+        let output = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); \
+                 $u = Get-LocalUser | Sort-Object Enabled -Descending | Select-Object -First 1; \
+                 $u.SID.Value; $u.Name",
+            ])
+            .output()
+            .expect("look up a local test account");
+        assert!(output.status.success());
+        let identity = String::from_utf8(output.stdout).expect("UTF-8 account information");
+        let (sid, username) = identity.trim().split_once('\n').expect("SID and name");
+        let account = format!("*{}", sid.trim_end());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("rtk.exe");
+        std::fs::write(&exe, b"fixture").expect("create test file");
+        let grant = |path: &std::path::Path, rights: &str| {
+            let entry = format!("{account}:({rights})");
+            assert!(
+                Command::new("icacls")
+                    .arg(path)
+                    .arg("/grant:r")
+                    .arg(entry)
+                    .arg("/Q")
+                    .status()
+                    .expect("set test ACL")
+                    .success()
+            );
+        };
+        grant(dir.path(), "RX");
+        grant(&exe, "R");
+        assert!(
+            Command::new("icacls")
+                .arg(&exe)
+                .args(["/inheritance:r", "/Q"])
+                .status()
+                .expect("remove inherited grants from the fixture")
+                .success()
+        );
+        assert!(super::missing_directory_rx(&exe, username.as_ref()));
+        // A broader group grant can make the executable runnable as well.
+        assert!(
+            Command::new("icacls")
+                .arg(&exe)
+                .args(["/grant", "*S-1-5-11:(RX)", "/Q"])
+                .status()
+                .expect("grant Authenticated Users read and execute")
+                .success()
+        );
+        assert!(!super::missing_directory_rx(&exe, username.as_ref()));
+        grant(&exe, "F");
     }
 
     #[cfg(windows)]
