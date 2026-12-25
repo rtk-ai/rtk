@@ -619,13 +619,18 @@ fn is_analytics_env_wrapper_token(value: &str) -> bool {
 /// which knows the wrappers the hook rewrites through, so no wrapper list is
 /// kept here. It is intentionally stricter than a full shell parse:
 /// - never looks past `|` / `&&` / other non-`Arg` tokens for `RTK_DISABLED=`
-/// - the hook, rewriting the line without the assignment, must keep every word
-///   before it in place (`nice rtk docker ps`); if `rtk` lands in front of them
-///   (`rtk docker run -e myimage …`, `rtk ssh host docker ps`) the assignment
-///   is an argument of the filtered command and the hook rewrites it as typed
+/// - the hook, if it rewrites the line without the assignment, must keep every
+///   word before the command in place and rewrite the command itself
+///   (`nice rtk docker ps`, `nice uv run rtk pytest`); if `rtk` lands in front
+///   of them (`rtk ssh host docker ps`), was typed there, or lands only in a
+///   later command (`export RTK_DISABLED=1`, then `git status` and `git diff`
+///   on lines of their own), the assignment bypassed nothing here
 /// - after `RTK_DISABLED=`, takes the first non-wrapper command word and
 ///   stops — no scanning into wrapper arguments (`ssh host docker …`)
-pub fn strip_disabled_prefix_for_analytics(cmd: &str) -> (&str, &str) {
+pub fn strip_disabled_prefix_for_analytics<'a>(
+    cmd: &'a str,
+    normalized_prefixes: &[String],
+) -> (&'a str, &'a str) {
     let trimmed = cmd.trim();
     let tokens = tokenize(trimmed);
     let (words, starts) = words_and_spans(trimmed);
@@ -653,16 +658,6 @@ pub fn strip_disabled_prefix_for_analytics(cmd: &str) -> (&str, &str) {
     let Some(disabled_index) = disabled_index else {
         return strip_disabled_prefix(trimmed);
     };
-    let before = &trimmed[..starts[disabled_index]];
-    let after = starts
-        .get(disabled_index + 1)
-        .map_or("", |&start| &trimmed[start..]);
-    let rewrites_as_typed = !before.is_empty()
-        && rewrite_command_precompiled(&format!("{before}{after}"), &[], &[])
-            .is_some_and(|rewritten| !rewritten.starts_with(before));
-    if rewrites_as_typed {
-        return strip_disabled_prefix(trimmed);
-    }
 
     // Walk past RTK_DISABLED= and any remaining wrapper tokens; the next word
     // is the command word. If it isn't Supported, give up — do not keep
@@ -682,7 +677,26 @@ pub fn strip_disabled_prefix_for_analytics(cmd: &str) -> (&str, &str) {
             classify_command(candidate),
             Classification::Supported { .. }
         ) {
-            return (&trimmed[..start], candidate);
+            let before = &trimmed[..starts[disabled_index]];
+            let kept = format!("{before}{}", &trimmed[starts[disabled_index + 1]..start]);
+            let own_command = candidate
+                .find(['\n', '&', '\\'])
+                .map_or(candidate, |end| &candidate[..end])
+                .trim_end();
+            let rewrites_elsewhere = !before.is_empty()
+                && rewrite_command_precompiled(
+                    &format!("{kept}{candidate}"),
+                    &[],
+                    normalized_prefixes,
+                )
+                .is_some_and(|rewritten| {
+                    rewritten
+                        .strip_prefix(kept.as_str())
+                        .is_none_or(|rest| rest.starts_with(own_command))
+                });
+            if !rewrites_elsewhere {
+                return (&trimmed[..start], candidate);
+            }
         }
         break;
     }
@@ -8356,7 +8370,7 @@ mod tests {
 
         assert!(!cmd_has_rtk_disabled_prefix(message));
         assert!(!prefix_contains_rtk_disabled(
-            strip_disabled_prefix_for_analytics(message).0
+            strip_disabled_prefix_for_analytics(message, &[]).0
         ));
         assert!(cmd_has_rtk_disabled_prefix(
             "MSG='use RTK_DISABLED=1' RTK_DISABLED=1 git status"
@@ -8565,7 +8579,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                strip_disabled_prefix_for_analytics(cmd),
+                strip_disabled_prefix_for_analytics(cmd, &[]),
                 (prefix, command),
                 "{cmd}"
             );
@@ -8575,19 +8589,19 @@ mod tests {
     #[test]
     fn test_strip_disabled_prefix_for_analytics() {
         assert_eq!(
-            strip_disabled_prefix_for_analytics("sudo RTK_DISABLED=1 docker ps"),
+            strip_disabled_prefix_for_analytics("sudo RTK_DISABLED=1 docker ps", &[]),
             ("sudo RTK_DISABLED=1 ", "docker ps")
         );
         assert_eq!(
-            strip_disabled_prefix_for_analytics("sudo -E RTK_DISABLED=1 docker ps"),
+            strip_disabled_prefix_for_analytics("sudo -E RTK_DISABLED=1 docker ps", &[]),
             ("sudo -E RTK_DISABLED=1 ", "docker ps")
         );
         assert_eq!(
-            strip_disabled_prefix_for_analytics("RTK_DISABLED=1 sudo docker ps"),
+            strip_disabled_prefix_for_analytics("RTK_DISABLED=1 sudo docker ps", &[]),
             ("RTK_DISABLED=1 sudo ", "docker ps")
         );
         assert_eq!(
-            strip_disabled_prefix_for_analytics("RTK_DISABLED=1 sudo -E docker ps"),
+            strip_disabled_prefix_for_analytics("RTK_DISABLED=1 sudo -E docker ps", &[]),
             ("RTK_DISABLED=1 sudo -E ", "docker ps")
         );
 
@@ -8598,7 +8612,7 @@ mod tests {
             "RTK_DISABLED=1 watch -n1 git status",
             "sudo -E RTK_DISABLED=1 ./deploy.sh docker ps",
         ] {
-            let (prefix, actual) = strip_disabled_prefix_for_analytics(cmd);
+            let (prefix, actual) = strip_disabled_prefix_for_analytics(cmd, &[]);
             assert_eq!((prefix, actual), strip_disabled_prefix(cmd), "{cmd}");
             assert!(
                 !actual.starts_with("docker") && !actual.starts_with("git "),
@@ -8608,29 +8622,31 @@ mod tests {
 
         // Every wrapper class is peeled: an assignment after `sudo`, and `env`.
         assert_eq!(
-            strip_disabled_prefix_for_analytics("sudo FOO=1 RTK_DISABLED=1 docker ps"),
+            strip_disabled_prefix_for_analytics("sudo FOO=1 RTK_DISABLED=1 docker ps", &[]),
             ("sudo FOO=1 RTK_DISABLED=1 ", "docker ps")
         );
         assert_eq!(
-            strip_disabled_prefix_for_analytics("sudo env RTK_DISABLED=1 docker ps"),
+            strip_disabled_prefix_for_analytics("sudo env RTK_DISABLED=1 docker ps", &[]),
             ("sudo env RTK_DISABLED=1 ", "docker ps")
         );
         // An operator ends the prefix even when only wrapper words precede it.
         assert_eq!(
-            strip_disabled_prefix_for_analytics("sudo -v && RTK_DISABLED=1 docker ps"),
+            strip_disabled_prefix_for_analytics("sudo -v && RTK_DISABLED=1 docker ps", &[]),
             ("", "sudo -v && RTK_DISABLED=1 docker ps")
         );
 
         // Buried -e / && cases fall back to the rewrite stripper (no sudo peel).
         assert_eq!(
             strip_disabled_prefix_for_analytics(
-                "sudo -E docker run -e RTK_DISABLED=1 myimage npm run build"
+                "sudo -E docker run -e RTK_DISABLED=1 myimage npm run build",
+                &[]
             ),
             strip_disabled_prefix("sudo -E docker run -e RTK_DISABLED=1 myimage npm run build")
         );
         assert_eq!(
             strip_disabled_prefix_for_analytics(
-                "sudo -E ls && docker run -e RTK_DISABLED=1 img git status"
+                "sudo -E ls && docker run -e RTK_DISABLED=1 img git status",
+                &[]
             ),
             strip_disabled_prefix("sudo -E ls && docker run -e RTK_DISABLED=1 img git status")
         );
@@ -8672,11 +8688,23 @@ mod tests {
                 ("nice RTK_DISABLED+=1 ", "docker ps"),
             ),
             (
+                "nice RTK_DISABLED=1 uv run pytest",
+                ("nice RTK_DISABLED=1 ", "uv run pytest"),
+            ),
+            (
+                "nice RTK_DISABLED=1 FOO=1 git status",
+                ("nice RTK_DISABLED=1 FOO=1 ", "git status"),
+            ),
+            (
                 "xargs -n1 RTK_DISABLED=1 git show",
                 ("xargs -n1 RTK_DISABLED=1 ", "git show"),
             ),
         ] {
-            assert_eq!(strip_disabled_prefix_for_analytics(cmd), expected, "{cmd}");
+            assert_eq!(
+                strip_disabled_prefix_for_analytics(cmd, &[]),
+                expected,
+                "{cmd}"
+            );
         }
     }
 
@@ -8690,11 +8718,73 @@ mod tests {
             "nice docker ps && RTK_DISABLED=1 docker ps",
         ] {
             assert_eq!(
-                strip_disabled_prefix_for_analytics(cmd),
+                strip_disabled_prefix_for_analytics(cmd, &[]),
                 strip_disabled_prefix(cmd),
                 "{cmd}"
             );
         }
+    }
+
+    #[test]
+    fn test_strip_disabled_prefix_for_analytics_keeps_a_line_already_run_through_rtk() {
+        for cmd in [
+            "rtk npx cross-env RTK_DISABLED=1 vitest run",
+            "rtk ssh host RTK_DISABLED=1 docker ps",
+            "rtk docker run -e RTK_DISABLED=1 git status",
+            "rtk proxy RTK_DISABLED=1 git status",
+        ] {
+            assert_eq!(
+                strip_disabled_prefix_for_analytics(cmd, &[]),
+                ("", cmd),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_strip_disabled_prefix_for_analytics_keeps_an_argument_behind_a_configured_prefix() {
+        let prefixes = ["direnv exec .", "mywrap", "sudo"].map(String::from);
+
+        for cmd in [
+            "direnv exec . npx cross-env RTK_DISABLED=1 vitest run",
+            "mywrap ssh host RTK_DISABLED=1 docker ps",
+            "sudo docker run -e RTK_DISABLED=1 git status",
+        ] {
+            assert_eq!(
+                strip_disabled_prefix_for_analytics(cmd, &prefixes),
+                ("", cmd),
+                "{cmd}"
+            );
+        }
+        assert_eq!(
+            strip_disabled_prefix_for_analytics("mywrap RTK_DISABLED=1 docker ps", &prefixes),
+            ("mywrap RTK_DISABLED=1 ", "docker ps")
+        );
+    }
+
+    #[test]
+    fn test_strip_disabled_prefix_for_analytics_ignores_a_rewrite_of_a_later_command() {
+        for cmd in [
+            "export RTK_DISABLED=1\ngit status\ngit diff",
+            "export RTK_DISABLED=1 git status & git diff",
+            "echo RTK_DISABLED=1 git status\ngit diff",
+            "echo RTK_DISABLED=1 git status & git diff",
+            "echo RTK_DISABLED=1 git status \\\n --short\ngit diff",
+            "nice RTK_DISABLED=1 gh pr list --json title\ngit diff",
+        ] {
+            assert_eq!(
+                strip_disabled_prefix_for_analytics(cmd, &[]),
+                ("", cmd),
+                "{cmd:?}"
+            );
+        }
+        assert_eq!(
+            strip_disabled_prefix_for_analytics(
+                "cd /repo\nRTK_DISABLED=1 git status\ngit diff",
+                &[]
+            ),
+            ("cd /repo\nRTK_DISABLED=1 ", "git status\ngit diff")
+        );
     }
 
     /// A quoted value is one word however many blanks it holds. Reading it with
