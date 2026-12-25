@@ -1502,6 +1502,8 @@ rtk recall <reference>            # Retained hidden output
 rtk recall <reference> --full     # All retained output
 rtk recall <reference> --grep RE  # Filter by regex
 rtk recall --list                 # List recent references
+rtk recall --gc                   # Apply retention and compact SQLite
+rtk recall --purge                # Remove retained output and compact SQLite
 rtk gain --recalls                # Retrieval rate per filter
 rtk config recall <mode>          # Change mode (sqlite|tee|disabled)
 ```
@@ -1519,9 +1521,20 @@ that hides output the agent comes back for.
 |---------|---------|-------------|
 | `retriever.mode` | `"sqlite"` | `"sqlite"`, `"tee"` (legacy files), `"disabled"` |
 | `retriever.max_entries` | `200` | FIFO eviction beyond this |
+| `retriever.max_total_bytes` | `0` | Combined encoded blob bytes (0 = no aggregate limit) |
 | `retriever.retention_days` | `30` | Old entries are purged |
 | `retriever.max_entry_bytes` | `10 MB` | Truncated beyond this (at the last complete line) |
 | Minimum size | 500 bytes | Failures that are too short are not saved |
+
+For example, `max_total_bytes = 104857600` limits gzip blobs (or raw blobs when
+compression is off) to 100 MiB, excluding SQLite pages, indexes and WAL files.
+An individual blob larger than the budget is rejected without a recovery hint.
+`--gc` applies retention without waiting for a write; `--purge` removes all stored
+output. Both compact the configured recall database (`RTK_RECALL_DB` takes
+precedence), even when capture is disabled, while preserving recall statistics,
+tracking history and tee files. Active readers can delay WAL compaction; retry
+`--gc` after they finish. Purging does not promise secure erasure from backups or
+filesystem snapshots.
 
 The `"tee"` mode keeps the legacy behavior (`.log` files in `~/.local/share/rtk/tee/`, rotation via `tee_max_files`). A legacy `[tee]` section in the config is mapped automatically (see above).
 
