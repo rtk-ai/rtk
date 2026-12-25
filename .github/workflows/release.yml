@@ -48,33 +48,26 @@ jobs:
             os: ubuntu-latest
             archive: tar.gz
             musl: true
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
             archive: tar.gz
-            cross: true
+            musl: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
           # Windows
           - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            archive: zip
-          - target: aarch64-pc-windows-msvc
             os: windows-latest
             archive: zip
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: ${{ matrix.target }}
-
-      - name: Install cross-compilation tools
-        if: matrix.cross
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
 
       - name: Install musl tools
         if: matrix.musl
@@ -82,167 +75,166 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools
 
-      - name: Build
+      - name: Install packaging tools
+        if: matrix.musl
+        run: |
+          cargo install cargo-deb --version 3.8.0 --locked
+          cargo install cargo-generate-rpm --version 0.21.1 --locked
+
+      - name: Build rtk
         run: cargo build --release --target ${{ matrix.target }}
         env:
           RTK_TELEMETRY_URL: ${{ vars.RTK_TELEMETRY_URL }}
           RTK_TELEMETRY_TOKEN: ${{ secrets.RTK_TELEMETRY_TOKEN }}
 
+      - name: Package deb and rpm
+        if: matrix.musl
+        run: |
+          cargo deb --no-build --target ${{ matrix.target }}
+          cargo generate-rpm --target ${{ matrix.target }} --payload-compress gzip
+
       - name: Package (Unix)
         if: matrix.os != 'windows-latest'
         run: |
+          # The binary links the BUSL-1.1 rtk-engine, so both texts travel
+          # with every artifact: LICENSE (Apache-2.0, the CLI sources) and
+          # LICENSE-ENGINE (BUSL-1.1, the linked engine).
+          cp LICENSE target/${{ matrix.target }}/release/LICENSE
+          cp engine/LICENSE target/${{ matrix.target }}/release/LICENSE-ENGINE
           cd target/${{ matrix.target }}/release
-          tar -czvf ../../../rtk-${{ matrix.target }}.${{ matrix.archive }} rtk
+          tar -czvf ../../../rtk-${{ matrix.target }}.${{ matrix.archive }} rtk LICENSE LICENSE-ENGINE
           cd ../../..
-
-      # --- Authenticode signing -------------------------------------------
-      # Unsigned rtk.exe trips SmartScreen on first run. Signing is optional:
-      # forks and secret-less runs skip it and still produce a working release.
-      - name: Detect signing method
-        id: signing
-        if: matrix.os == 'windows-latest'
-        shell: bash
-        env:
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_SIGNING_CLIENT_ID }}
-          PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
-        run: |
-          if [ -n "$AZURE_CLIENT_ID" ]; then
-            echo "method=azure" >> "$GITHUB_OUTPUT"
-          elif [ -n "$PFX_BASE64" ]; then
-            echo "method=pfx" >> "$GITHUB_OUTPUT"
-          else
-            echo "method=none" >> "$GITHUB_OUTPUT"
-            echo "::warning::No code-signing secrets configured; rtk.exe will ship unsigned."
-          fi
-
-      # Preferred path: certificate never leaves Azure, which is what modern
-      # OV/EV issuance requires (private keys must stay in an HSM).
-      - name: Sign with Azure Trusted Signing
-        if: steps.signing.outputs.method == 'azure'
-        uses: azure/trusted-signing-action@v0
-        with:
-          azure-tenant-id: ${{ secrets.AZURE_SIGNING_TENANT_ID }}
-          azure-client-id: ${{ secrets.AZURE_SIGNING_CLIENT_ID }}
-          azure-client-secret: ${{ secrets.AZURE_SIGNING_CLIENT_SECRET }}
-          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
-          trusted-signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ secrets.AZURE_SIGNING_CERT_PROFILE }}
-          files-folder: target/${{ matrix.target }}/release
-          files-folder-filter: exe
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
-
-      # Fallback for a self-managed .pfx (legacy or self-signed certificates).
-      - name: Sign with signtool
-        if: steps.signing.outputs.method == 'pfx'
-        shell: pwsh
-        env:
-          PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
-          PFX_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $pfx = Join-Path $env:RUNNER_TEMP 'rtk-signing.pfx'
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
-
-          # signtool is not on PATH on the hosted runner; take the newest SDK build.
-          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' |
-            Sort-Object { [version]$_.Directory.Parent.Name } |
-            Select-Object -Last 1
-          if (-not $signtool) { throw 'signtool.exe not found on the runner' }
-
-          try {
-            & $signtool.FullName sign `
-              /f $pfx /p $env:PFX_PASSWORD `
-              /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com `
-              "target/${{ matrix.target }}/release/rtk.exe"
-            if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
-          } finally {
-            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
-          }
-
-      - name: Verify signature
-        if: steps.signing.outputs.method != 'none' && matrix.os == 'windows-latest'
-        shell: pwsh
-        run: |
-          $sig = Get-AuthenticodeSignature "target/${{ matrix.target }}/release/rtk.exe"
-          Write-Host "Status: $($sig.Status) / Signer: $($sig.SignerCertificate.Subject)"
-          if ($sig.Status -ne 'Valid') { throw "Signature is $($sig.Status), expected Valid" }
 
       - name: Package (Windows)
         if: matrix.os == 'windows-latest'
         run: |
+          cp LICENSE target/${{ matrix.target }}/release/LICENSE
+          cp engine/LICENSE target/${{ matrix.target }}/release/LICENSE-ENGINE
           cd target/${{ matrix.target }}/release
-          7z a ../../../rtk-${{ matrix.target }}.${{ matrix.archive }} rtk.exe
+          7z a ../../../rtk-${{ matrix.target }}.${{ matrix.archive }} rtk.exe LICENSE LICENSE-ENGINE
           cd ../../..
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rtk-${{ matrix.target }}
           path: rtk-${{ matrix.target }}.${{ matrix.archive }}
 
-  build-deb:
-    name: Build DEB package
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install cargo-deb
-        run: cargo install cargo-deb
-
-      - name: Build DEB
-        run: cargo deb
+      # The Apache-2.0 edition: the same binary built without the BUSL engine,
+      # so only LICENSE travels with it. Same binary name `rtk` inside -- an
+      # installed hook command must keep working across editions.
+      - name: Build rtk (Apache-2.0 edition)
+        run: cargo build --release --no-default-features --target ${{ matrix.target }}
         env:
           RTK_TELEMETRY_URL: ${{ vars.RTK_TELEMETRY_URL }}
           RTK_TELEMETRY_TOKEN: ${{ secrets.RTK_TELEMETRY_TOKEN }}
 
-      - name: Upload DEB
-        uses: actions/upload-artifact@v4
-        with:
-          name: rtk-deb
-          path: target/debian/*.deb
-
-  build-rpm:
-    name: Build RPM package
-    runs-on: ubuntu-latest
-    container: fedora:latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install dependencies
+      - name: Package deb and rpm (Apache-2.0 edition)
+        if: matrix.musl
         run: |
-          dnf install -y rust cargo rpm-build
+          cargo deb --no-build --target ${{ matrix.target }} --variant oss
+          cargo generate-rpm --target ${{ matrix.target }} --variant oss --payload-compress gzip
 
-      - name: Install cargo-generate-rpm
-        run: cargo install cargo-generate-rpm
-
-      - name: Build release
-        run: cargo build --release
-        env:
-          RTK_TELEMETRY_URL: ${{ vars.RTK_TELEMETRY_URL }}
-          RTK_TELEMETRY_TOKEN: ${{ secrets.RTK_TELEMETRY_TOKEN }}
-
-      - name: Generate RPM
-        run: cargo generate-rpm
-
-      - name: Upload RPM
-        uses: actions/upload-artifact@v4
+      - name: Upload deb and rpm
+        if: matrix.musl
+        uses: actions/upload-artifact@v7
         with:
-          name: rtk-rpm
-          path: target/generate-rpm/*.rpm
+          name: packages-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/debian/*.deb
+            target/${{ matrix.target }}/generate-rpm/*.rpm
+
+      - name: Package rtk-oss (Unix)
+        if: matrix.os != 'windows-latest'
+        run: |
+          cp LICENSE target/${{ matrix.target }}/release/LICENSE
+          cd target/${{ matrix.target }}/release
+          tar -czvf ../../../rtk-oss-${{ matrix.target }}.${{ matrix.archive }} rtk LICENSE
+          cd ../../..
+
+      - name: Package rtk-oss (Windows)
+        if: matrix.os == 'windows-latest'
+        run: |
+          cp LICENSE target/${{ matrix.target }}/release/LICENSE
+          cd target/${{ matrix.target }}/release
+          7z a ../../../rtk-oss-${{ matrix.target }}.${{ matrix.archive }} rtk.exe LICENSE
+          cd ../../..
+
+      - name: Upload rtk-oss artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rtk-oss-${{ matrix.target }}
+          path: rtk-oss-${{ matrix.target }}.${{ matrix.archive }}
+
+      # The daemon ships as its own archive rather than inside the rtk one.
+      # It is licensed BUSL-1.1, not Apache-2.0, so bundling it would hand
+      # every rtk user a binary under different terms without them choosing
+      # it. The BSL requires its text to travel with the work, hence the
+      # LICENSE alongside the binary, plus LICENSE-ENGINE for the rtk-engine
+      # crate the daemon links.
+      #
+      # `--target-dir target` keeps the output where the packaging steps look:
+      # proxy/ is not a workspace member, so its default target dir would be
+      # proxy/target/.
+      - name: Build rtk-proxy
+        id: build_proxy
+        run: >
+          cargo build --release
+          --manifest-path proxy/Cargo.toml
+          --target-dir target
+          --target ${{ matrix.target }}
+        env:
+          CFLAGS_x86_64_unknown_linux_musl: "-Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int64_t=uint64_t"
+          CFLAGS_aarch64_unknown_linux_musl: "-Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int64_t=uint64_t"
+
+      - name: Package rtk-proxy (Unix)
+        if: matrix.os != 'windows-latest'
+        run: |
+          cp proxy/LICENSE target/${{ matrix.target }}/release/LICENSE
+          cp engine/LICENSE target/${{ matrix.target }}/release/LICENSE-ENGINE
+          cd target/${{ matrix.target }}/release
+          tar -czvf ../../../rtk-proxy-${{ matrix.target }}.${{ matrix.archive }} rtk-proxy LICENSE LICENSE-ENGINE
+          cd ../../..
+
+      - name: Check Linux binaries are static
+        if: matrix.musl
+        run: |
+          for a in rtk rtk-oss rtk-proxy; do
+            d=$(mktemp -d)
+            tar -xzf "$a-${{ matrix.target }}.tar.gz" -C "$d"
+            case "$a" in
+              rtk-proxy) b="$d/rtk-proxy" ;;
+              *) b="$d/rtk" ;;
+            esac
+            readelf -h "$b" > /dev/null
+            if readelf -lW "$b" | grep INTERP || readelf -dW "$b" | grep NEEDED; then
+              echo "::error::$a-${{ matrix.target }}.tar.gz is not statically linked"
+              exit 1
+            fi
+            "$b" --version
+          done
+
+      - name: Package rtk-proxy (Windows)
+        if: matrix.os == 'windows-latest'
+        run: |
+          cp proxy/LICENSE target/${{ matrix.target }}/release/LICENSE
+          cp engine/LICENSE target/${{ matrix.target }}/release/LICENSE-ENGINE
+          cd target/${{ matrix.target }}/release
+          7z a ../../../rtk-proxy-${{ matrix.target }}.${{ matrix.archive }} rtk-proxy.exe LICENSE LICENSE-ENGINE
+          cd ../../..
+
+      - name: Upload rtk-proxy artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rtk-proxy-${{ matrix.target }}
+          path: rtk-proxy-${{ matrix.target }}.${{ matrix.archive }}
 
   release:
     name: Create Release
-    needs: [build, build-deb, build-rpm]
+    needs: [build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/create-github-app-token@v3
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app-token
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
@@ -250,7 +242,7 @@ jobs:
           permission-contents: write
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -274,14 +266,18 @@ jobs:
           mkdir -p release
           find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" -o -name "*.deb" -o -name "*.rpm" \) -exec cp {} release/ \;
 
+      # Stable download names. Match each edition explicitly: a bare *.deb
+      # glob would copy both editions over one name and drop the other.
       - name: Create version-agnostic package names
         run: |
           cd release
-          for f in *.deb; do
-            [ -f "$f" ] && cp "$f" "rtk_amd64.deb"
+          for a in amd64 arm64; do
+            for f in rtk_*_"${a}".deb;     do [ -f "$f" ] && cp "$f" "rtk_${a}.deb"; done
+            for f in rtk-oss_*_"${a}".deb; do [ -f "$f" ] && cp "$f" "rtk-oss_${a}.deb"; done
           done
-          for f in *.rpm; do
-            [ -f "$f" ] && cp "$f" "rtk.x86_64.rpm"
+          for a in x86_64 aarch64; do
+            for f in rtk-[0-9]*."${a}".rpm;     do [ -f "$f" ] && cp "$f" "rtk.${a}.rpm"; done
+            for f in rtk-oss-[0-9]*."${a}".rpm; do [ -f "$f" ] && cp "$f" "rtk-oss.${a}.rpm"; done
           done
 
       - name: Create checksums
@@ -290,7 +286,7 @@ jobs:
           sha256sum * > checksums.txt
 
       - name: Upload Release Assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ steps.version.outputs.version }}
           files: release/*
@@ -365,10 +361,14 @@ jobs:
       - name: Parse checksums
         id: sha
         run: |
-          echo "mac_arm=$(grep aarch64-apple-darwin.tar.gz checksums.txt | head -1 | awk '{print $1}')" >> $GITHUB_OUTPUT
-          echo "mac_intel=$(grep x86_64-apple-darwin.tar.gz checksums.txt | head -1 | awk '{print $1}')" >> $GITHUB_OUTPUT
-          echo "linux_arm=$(grep aarch64-unknown-linux-gnu.tar.gz checksums.txt | head -1 | awk '{print $1}')" >> $GITHUB_OUTPUT
-          echo "linux_intel=$(grep x86_64-unknown-linux-musl.tar.gz checksums.txt | head -1 | awk '{print $1}')" >> $GITHUB_OUTPUT
+          echo "mac_arm=$(grep "[[:space:]]rtk-aarch64-apple-darwin.tar.gz\$" checksums.txt | awk '{print $1}')" >> $GITHUB_OUTPUT
+          echo "mac_intel=$(grep "[[:space:]]rtk-x86_64-apple-darwin.tar.gz\$" checksums.txt | awk '{print $1}')" >> $GITHUB_OUTPUT
+          echo "linux_arm=$(grep "[[:space:]]rtk-aarch64-unknown-linux-musl.tar.gz\$" checksums.txt | awk '{print $1}')" >> $GITHUB_OUTPUT
+          echo "linux_intel=$(grep "[[:space:]]rtk-x86_64-unknown-linux-musl.tar.gz\$" checksums.txt | awk '{print $1}')" >> $GITHUB_OUTPUT
+          echo "oss_mac_arm=$(grep "[[:space:]]rtk-oss-aarch64-apple-darwin.tar.gz\$" checksums.txt | awk '{print $1}')" >> $GITHUB_OUTPUT
+          echo "oss_mac_intel=$(grep "[[:space:]]rtk-oss-x86_64-apple-darwin.tar.gz\$" checksums.txt | awk '{print $1}')" >> $GITHUB_OUTPUT
+          echo "oss_linux_arm=$(grep "[[:space:]]rtk-oss-aarch64-unknown-linux-musl.tar.gz\$" checksums.txt | awk '{print $1}')" >> $GITHUB_OUTPUT
+          echo "oss_linux_intel=$(grep "[[:space:]]rtk-oss-x86_64-unknown-linux-musl.tar.gz\$" checksums.txt | awk '{print $1}')" >> $GITHUB_OUTPUT
 
       - name: Generate formula
         run: |
@@ -377,7 +377,9 @@ jobs:
             desc "Rust Token Killer - High-performance CLI proxy to minimize LLM token consumption"
             homepage "https://www.rtk-ai.app"
             version "VERSION_PLACEHOLDER"
-            license "Apache 2.0"
+            license all_of: ["Apache-2.0", "BUSL-1.1"]
+
+            conflicts_with "rtk-oss", because: "both install the rtk binary"
 
             if OS.mac? && Hardware::CPU.arm?
               url "https://github.com/rtk-ai/rtk/releases/download/TAG_PLACEHOLDER/rtk-aarch64-apple-darwin.tar.gz"
@@ -386,7 +388,7 @@ jobs:
               url "https://github.com/rtk-ai/rtk/releases/download/TAG_PLACEHOLDER/rtk-x86_64-apple-darwin.tar.gz"
               sha256 "SHA_MAC_INTEL_PLACEHOLDER"
             elsif OS.linux? && Hardware::CPU.arm?
-              url "https://github.com/rtk-ai/rtk/releases/download/TAG_PLACEHOLDER/rtk-aarch64-unknown-linux-gnu.tar.gz"
+              url "https://github.com/rtk-ai/rtk/releases/download/TAG_PLACEHOLDER/rtk-aarch64-unknown-linux-musl.tar.gz"
               sha256 "SHA_LINUX_ARM_PLACEHOLDER"
             elsif OS.linux? && Hardware::CPU.intel?
               url "https://github.com/rtk-ai/rtk/releases/download/TAG_PLACEHOLDER/rtk-x86_64-unknown-linux-musl.tar.gz"
@@ -429,28 +431,79 @@ jobs:
           # Remove leading spaces from heredoc
           sed -i 's/^          //' rtk.rb
 
+      # Second formula for the Apache-2.0 edition. Class name RtkOss maps to
+      # Formula/rtk-oss.rb, installed as `brew install rtk-ai/tap/rtk-oss`.
+      # It provides the same `rtk` binary, so it conflicts with the full one.
+      - name: Generate formula (Apache-2.0 edition)
+        run: |
+          cat > rtk-oss.rb << 'FORMULA'
+          class RtkOss < Formula
+            desc "Rust Token Killer - Apache-2.0 edition: hook rewrite and command filters"
+            homepage "https://www.rtk-ai.app"
+            version "VERSION_PLACEHOLDER"
+            license "Apache-2.0"
+
+            conflicts_with "rtk", because: "both install the rtk binary"
+
+            if OS.mac? && Hardware::CPU.arm?
+              url "https://github.com/rtk-ai/rtk/releases/download/TAG_PLACEHOLDER/rtk-oss-aarch64-apple-darwin.tar.gz"
+              sha256 "SHA_OSS_MAC_ARM_PLACEHOLDER"
+            elsif OS.mac? && Hardware::CPU.intel?
+              url "https://github.com/rtk-ai/rtk/releases/download/TAG_PLACEHOLDER/rtk-oss-x86_64-apple-darwin.tar.gz"
+              sha256 "SHA_OSS_MAC_INTEL_PLACEHOLDER"
+            elsif OS.linux? && Hardware::CPU.arm?
+              url "https://github.com/rtk-ai/rtk/releases/download/TAG_PLACEHOLDER/rtk-oss-aarch64-unknown-linux-musl.tar.gz"
+              sha256 "SHA_OSS_LINUX_ARM_PLACEHOLDER"
+            elsif OS.linux? && Hardware::CPU.intel?
+              url "https://github.com/rtk-ai/rtk/releases/download/TAG_PLACEHOLDER/rtk-oss-x86_64-unknown-linux-musl.tar.gz"
+              sha256 "SHA_OSS_LINUX_INTEL_PLACEHOLDER"
+            end
+
+            def install
+              bin.install "rtk"
+            end
+
+            test do
+              system "#{bin}/rtk", "--version"
+            end
+          end
+          FORMULA
+          sed -i "s/VERSION_PLACEHOLDER/${{ steps.version.outputs.version }}/g" rtk-oss.rb
+          sed -i "s/TAG_PLACEHOLDER/${{ steps.version.outputs.tag }}/g" rtk-oss.rb
+          sed -i "s/SHA_OSS_MAC_ARM_PLACEHOLDER/${{ steps.sha.outputs.oss_mac_arm }}/g" rtk-oss.rb
+          sed -i "s/SHA_OSS_MAC_INTEL_PLACEHOLDER/${{ steps.sha.outputs.oss_mac_intel }}/g" rtk-oss.rb
+          sed -i "s/SHA_OSS_LINUX_ARM_PLACEHOLDER/${{ steps.sha.outputs.oss_linux_arm }}/g" rtk-oss.rb
+          sed -i "s/SHA_OSS_LINUX_INTEL_PLACEHOLDER/${{ steps.sha.outputs.oss_linux_intel }}/g" rtk-oss.rb
+          sed -i 's/^          //' rtk-oss.rb
+
       - name: Push to homebrew-tap
         run: |
-          CONTENT=$(base64 -w 0 rtk.rb)
-          SHA=$(gh api repos/rtk-ai/homebrew-tap/contents/Formula/rtk.rb --jq '.sha' 2>/dev/null || echo "")
-          if [ -n "$SHA" ]; then
-            gh api -X PUT repos/rtk-ai/homebrew-tap/contents/Formula/rtk.rb \
-              -f message="rtk ${{ steps.version.outputs.version }}" \
-              -f content="$CONTENT" \
-              -f sha="$SHA"
-          else
-            gh api -X PUT repos/rtk-ai/homebrew-tap/contents/Formula/rtk.rb \
-              -f message="rtk ${{ steps.version.outputs.version }}" \
-              -f content="$CONTENT"
-          fi
+          for f in rtk rtk-oss; do
+            CONTENT=$(base64 -w 0 "$f.rb")
+            SHA=$(gh api "repos/rtk-ai/homebrew-tap/contents/Formula/$f.rb" --jq '.sha' 2>/dev/null || echo "")
+            if [ -n "$SHA" ]; then
+              gh api -X PUT "repos/rtk-ai/homebrew-tap/contents/Formula/$f.rb" \
+                -f message="$f ${{ steps.version.outputs.version }}" \
+                -f content="$CONTENT" \
+                -f sha="$SHA"
+            else
+              gh api -X PUT "repos/rtk-ai/homebrew-tap/contents/Formula/$f.rb" \
+                -f message="$f ${{ steps.version.outputs.version }}" \
+                -f content="$CONTENT"
+            fi
+          done
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
 
-  scoop:
-    name: Update Scoop manifest
+  winget:
+    name: Update winget manifest
     needs: [release]
     if: ${{ !inputs.prerelease }}
     runs-on: ubuntu-latest
+    # A failed submission must not fail the release workflow: cd.yml gates
+    # update-latest-tag on build-release, so a red job here would leave the
+    # 'latest' tag on the previous version.
+    continue-on-error: true
     steps:
       - name: Get version
         id: version
@@ -462,211 +515,16 @@ jobs:
           if [ -z "$TAG" ]; then
             TAG="$RELEASE_TAG"
           fi
+          VERSION="${TAG#v}"
           echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "version=${TAG#v}" >> $GITHUB_OUTPUT
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
 
-      - name: Download checksums
-        run: |
-          gh release download "${{ steps.version.outputs.tag }}" \
-            --repo rtk-ai/rtk \
-            --pattern checksums.txt
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Parse checksums
-        id: sha
-        run: |
-          echo "win_x64=$(grep x86_64-pc-windows-msvc.zip checksums.txt | head -1 | awk '{print $1}')" >> $GITHUB_OUTPUT
-          echo "win_arm=$(grep aarch64-pc-windows-msvc.zip checksums.txt | head -1 | awk '{print $1}')" >> $GITHUB_OUTPUT
-
-      - name: Generate manifest
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          TAG: ${{ steps.version.outputs.tag }}
-          SHA64: ${{ steps.sha.outputs.win_x64 }}
-          SHAARM: ${{ steps.sha.outputs.win_arm }}
-        run: |
-          set -euo pipefail
-          BASE="https://github.com/rtk-ai/rtk/releases/download/$TAG"
-          # $version in the autoupdate block is Scoop's own placeholder and must
-          # survive into the manifest, so it is written literally here.
-          AUTO="https://github.com/rtk-ai/rtk/releases/download/v\$version"
-          jq -n \
-            --arg version "$VERSION" \
-            --arg url64 "$BASE/rtk-x86_64-pc-windows-msvc.zip" \
-            --arg urlarm "$BASE/rtk-aarch64-pc-windows-msvc.zip" \
-            --arg sha64 "$SHA64" \
-            --arg shaarm "$SHAARM" \
-            --arg auto "$AUTO" \
-            '{
-              version: $version,
-              description: "Rust Token Killer - High-performance CLI proxy to minimize LLM token consumption",
-              homepage: "https://www.rtk-ai.app",
-              license: "Apache-2.0",
-              architecture: {
-                "64bit": { url: $url64, hash: $sha64 },
-                "arm64": { url: $urlarm, hash: $shaarm }
-              },
-              bin: "rtk.exe",
-              notes: [
-                "Get started:",
-                "  rtk init -g   # global hook-first setup (recommended)",
-                "  rtk --help    # all commands",
-                "  rtk gain      # measure your token savings"
-              ],
-              checkver: { github: "https://github.com/rtk-ai/rtk" },
-              autoupdate: {
-                architecture: {
-                  "64bit": { url: ($auto + "/rtk-x86_64-pc-windows-msvc.zip") },
-                  "arm64": { url: ($auto + "/rtk-aarch64-pc-windows-msvc.zip") }
-                },
-                hash: { url: ($auto + "/checksums.txt") }
-              }
-            }' > rtk.json
-          cat rtk.json
-
-      - name: Push to scoop-bucket
-        env:
-          GH_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
-        run: |
-          if [ -z "${GH_TOKEN:-}" ]; then
-            echo "::warning::SCOOP_BUCKET_TOKEN not set; skipping Scoop publish."
-            exit 0
-          fi
-          CONTENT=$(base64 -w 0 rtk.json)
-          SHA=$(gh api repos/rtk-ai/scoop-bucket/contents/bucket/rtk.json --jq '.sha' 2>/dev/null || echo "")
-          if [ -n "$SHA" ]; then
-            gh api -X PUT repos/rtk-ai/scoop-bucket/contents/bucket/rtk.json \
-              -f message="rtk ${{ steps.version.outputs.version }}" \
-              -f content="$CONTENT" \
-              -f sha="$SHA"
-          else
-            gh api -X PUT repos/rtk-ai/scoop-bucket/contents/bucket/rtk.json \
-              -f message="rtk ${{ steps.version.outputs.version }}" \
-              -f content="$CONTENT"
-          fi
-
-  winget:
-    name: Submit Winget manifest
-    needs: [release]
-    if: ${{ !inputs.prerelease }}
-    runs-on: windows-latest
-    steps:
-      - name: Get version
-        id: version
-        shell: bash
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          TAG="$INPUT_TAG"
-          if [ -z "$TAG" ]; then
-            TAG="$RELEASE_TAG"
-          fi
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "version=${TAG#v}" >> $GITHUB_OUTPUT
-
-      # wingetcreate opens a PR against microsoft/winget-pkgs from a fork owned
-      # by WINGET_TOKEN's account. The first submission must be made once by
-      # hand with `wingetcreate new` -- `update` only bumps an existing entry.
-      - name: Submit to winget-pkgs
-        shell: pwsh
-        env:
-          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
-          TAG: ${{ steps.version.outputs.tag }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          if (-not $env:WINGET_TOKEN) {
-            Write-Warning 'WINGET_TOKEN not set; skipping Winget submission.'
-            exit 0
-          }
-          $ErrorActionPreference = 'Stop'
-          $base = "https://github.com/rtk-ai/rtk/releases/download/$env:TAG"
-          Invoke-WebRequest -Uri https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
-          .\wingetcreate.exe update rtk-ai.rtk --version $env:VERSION --urls "$base/rtk-x86_64-pc-windows-msvc.zip|x64" "$base/rtk-aarch64-pc-windows-msvc.zip|arm64" --submit --token $env:WINGET_TOKEN
-          if ($LASTEXITCODE -ne 0) { throw "wingetcreate failed with exit code $LASTEXITCODE" }
-
-  chocolatey:
-    name: Publish Chocolatey package
-    needs: [release]
-    if: ${{ !inputs.prerelease }}
-    runs-on: windows-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Get version
-        id: version
-        shell: bash
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          TAG="$INPUT_TAG"
-          if [ -z "$TAG" ]; then
-            TAG="$RELEASE_TAG"
-          fi
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "version=${TAG#v}" >> $GITHUB_OUTPUT
-
-      - name: Download checksums
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release download "${{ steps.version.outputs.tag }}" \
-            --repo rtk-ai/rtk \
-            --pattern checksums.txt
-
-      # The package ships an install script, not the binary: it pulls the same
-      # signed release zip and verifies it against that release's checksums.
-      - name: Build package
-        shell: pwsh
-        env:
-          TAG: ${{ steps.version.outputs.tag }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $sums = Get-Content checksums.txt
-          function Get-Sum([string]$Name) {
-            $line = $sums | Where-Object { $_ -match [regex]::Escape($Name) } | Select-Object -First 1
-            if (-not $line) { throw "no checksum for $Name in checksums.txt" }
-            ($line -split '\s+')[0]
-          }
-          $base = "https://github.com/rtk-ai/rtk/releases/download/$env:TAG"
-
-          Copy-Item packaging/chocolatey -Destination choco -Recurse
-          $nuspec = 'choco/rtk.nuspec'
-          $script = 'choco/tools/chocolateyinstall.ps1'
-
-          (Get-Content $nuspec -Raw).Replace('__VERSION__', $env:VERSION) |
-            Set-Content $nuspec -Encoding utf8
-
-          (Get-Content $script -Raw).
-            Replace('__URL64__',  "$base/rtk-x86_64-pc-windows-msvc.zip").
-            Replace('__SHA64__',  (Get-Sum 'rtk-x86_64-pc-windows-msvc.zip')).
-            Replace('__URLARM__', "$base/rtk-aarch64-pc-windows-msvc.zip").
-            Replace('__SHAARM__', (Get-Sum 'rtk-aarch64-pc-windows-msvc.zip')) |
-            Set-Content $script -Encoding utf8
-
-          if (Select-String -Path $nuspec, $script -Pattern '__[A-Z0-9]+__' -Quiet) {
-            throw 'unsubstituted placeholder left in the Chocolatey package'
-          }
-
-          choco pack $nuspec --outputdirectory choco
-          if ($LASTEXITCODE -ne 0) { throw "choco pack failed with exit code $LASTEXITCODE" }
-
-      - name: Push to Chocolatey
-        shell: pwsh
-        env:
-          CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
-        run: |
-          if (-not $env:CHOCO_API_KEY) {
-            Write-Warning 'CHOCO_API_KEY not set; skipping Chocolatey publish.'
-            exit 0
-          }
-          $ErrorActionPreference = 'Stop'
-          $pkg = Get-ChildItem choco/*.nupkg | Select-Object -First 1
-          if (-not $pkg) { throw 'no .nupkg produced by choco pack' }
-          choco push $pkg.FullName --source https://push.chocolatey.org/ --api-key $env:CHOCO_API_KEY
-          if ($LASTEXITCODE -ne 0) { throw "choco push failed with exit code $LASTEXITCODE" }
+      # Pinned to a main commit, not the v2 tag: v2 has not moved since 2024-11-27
+      # and is four fixes behind, including cargo binstall on ubuntu-slim runners.
+      - uses: vedantmgoyal9/winget-releaser@a43926ed822e5a076ac8a81e0a794915cbad51d1 # 2026-03-14
+        with:
+          identifier: rtk-ai.rtk
+          version: ${{ steps.version.outputs.version }}
+          installers-regex: 'rtk-x86_64-pc-windows-msvc\.zip$'
+          token: ${{ secrets.WINGET_TOKEN }}
+          release-tag: ${{ steps.version.outputs.tag }}
