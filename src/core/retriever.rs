@@ -532,6 +532,11 @@ enum RecallSchema {
     StorageAccounting = 4,
     /// Immutable snapshots for individual captures, leaving legacy hashes untouched.
     ImmutableCaptures = 5,
+    // Keep the stamps used by the earlier integrated preview. Its v5 only
+    // had captures, and its v6 added the cap but lacked byte accounting.
+    PreviewStatsRetention = 6,
+    PreviewStorageAccounting = 7,
+    IntegratedPreviewSchema = 8,
     // New schema changes go directly above this line.
     Next,
 }
@@ -554,6 +559,15 @@ const MIGRATIONS: &[(RecallSchema, Migration)] = &[
     (RecallSchema::StatsRetention, init_stats_retention),
     (RecallSchema::StorageAccounting, migrate_storage_accounting),
     (RecallSchema::ImmutableCaptures, migrate_immutable_captures),
+    (RecallSchema::PreviewStatsRetention, init_stats_retention),
+    (
+        RecallSchema::PreviewStorageAccounting,
+        upgrade_preview_accounting,
+    ),
+    (
+        RecallSchema::IntegratedPreviewSchema,
+        migrate_immutable_captures,
+    ),
 ];
 
 const _: () = {
@@ -611,6 +625,14 @@ fn migrate_initial(conn: &Connection) -> Result<()> {
 
 fn migrate_recalled(conn: &Connection) -> Result<()> {
     db::add_column_if_missing(conn, "recall", "recalled", "INTEGER NOT NULL DEFAULT 0")
+}
+
+fn upgrade_preview_accounting(conn: &Connection) -> Result<()> {
+    // Avoid scanning payloads twice when the v4 migration already ran.
+    if !db::column_exists(conn, "recall_storage", "blob_bytes")? {
+        init_storage_accounting(conn)?;
+    }
+    Ok(())
 }
 
 fn migrate_storage_accounting(conn: &Connection) -> Result<()> {
@@ -2528,6 +2550,72 @@ mod tests {
                 "recall_stats_cap"
             ));
         }
+    }
+
+    #[test]
+    fn integrated_preview_upgrades_keep_bytes_and_never_invent_captures() {
+        for version in 5..=8 {
+            let conn = Connection::open_in_memory().unwrap();
+            migrate_initial(&conn).unwrap();
+            migrate_recalled(&conn).unwrap();
+            insert_row(&conn, "abc123def456", "legacy");
+            // Model the earlier integration order independently of MIGRATIONS.
+            conn.execute_batch(
+                "CREATE TABLE recall_captures (
+                capture_id TEXT PRIMARY KEY, invocation_id TEXT, hash TEXT, created_at INTEGER,
+                command TEXT, cwd TEXT, exit_code INTEGER, total_lines INTEGER,
+                shown_upto INTEGER, byte_size INTEGER, truncated INTEGER);",
+            )
+            .unwrap();
+            if version >= 6 {
+                init_stats_retention(&conn).unwrap();
+            }
+            if version >= 7 {
+                init_storage_accounting(&conn).unwrap();
+            }
+            conn.pragma_update(None, "application_id", DbKind::Recall.application_id())
+                .unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+            for _ in 0..2 {
+                db::apply_migrations(&conn, &SCHEMA, MigrationMode::GatedByVersion).unwrap();
+                assert_eq!(user_version(&conn), SCHEMA_VERSION);
+                assert_eq!(storage_totals(&conn), (1, 1));
+                let row = load_reference(&conn, "abc123").unwrap().unwrap();
+                assert_eq!(decode(&row).unwrap(), b"a");
+                assert!(row.capture_id.is_none());
+                assert!(db::schema_object_exists(
+                    &conn,
+                    "trigger",
+                    "recall_stats_cap"
+                ));
+                assert_eq!(
+                    conn.query_row("SELECT COUNT(*) FROM recall_captures", [], |r| r
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preview_accounting_failure_keeps_previous_stamp_for_retry() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate_initial(&conn).unwrap();
+        migrate_recalled(&conn).unwrap();
+        init_stats_retention(&conn).unwrap();
+        insert_row(&conn, "abc123def456", "legacy");
+        conn.pragma_update(None, "application_id", DbKind::Recall.application_id())
+            .unwrap();
+        conn.pragma_update(None, "user_version", 6).unwrap();
+        conn.execute_batch("CREATE TABLE recall_storage (wrong INTEGER)")
+            .unwrap();
+        assert!(db::apply_migrations(&conn, &SCHEMA, MigrationMode::GatedByVersion).is_err());
+        assert_eq!(user_version(&conn), 6);
+        conn.execute_batch("DROP TABLE recall_storage").unwrap();
+        db::apply_migrations(&conn, &SCHEMA, MigrationMode::GatedByVersion).unwrap();
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
+        assert_eq!(storage_totals(&conn), (1, 1));
     }
 
     #[test]
