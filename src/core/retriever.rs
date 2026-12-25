@@ -187,55 +187,6 @@ fn gunzip(data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn db_path(cfg: &RetrieverConfig) -> Result<PathBuf> {
-    if let Some(p) = user_env::var("RTK_RECALL_DB") {
-        return Ok(PathBuf::from(p));
-    }
-    if let Some(ref p) = cfg.database_path {
-        return Ok(p.clone());
-    }
-    // A test that names no store must never reach the developer's own: its rows
-    // would ship as real usage through the telemetry ping. `user_dirs::data` answers
-    // with a scratch directory in a test build.
-    let base = super::user_dirs::data()
-        .ok_or_else(|| anyhow::anyhow!("no local data directory available"))?;
-    Ok(base.join(RECALL_DB))
-}
-
-// Resolve an existing ancestor without creating or chmodding the database.
-// db::open_and_migrate must validate ownership before changing any file.
-fn writer_gate(path: &Path) -> Result<Arc<Mutex<()>>> {
-    static WRITERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-    let absolute = std::path::absolute(path).context("resolve recall writer path")?;
-    let key = absolute.canonicalize().unwrap_or_else(|_| {
-        let mut resolved = PathBuf::new();
-        for part in absolute.components() {
-            match part {
-                std::path::Component::ParentDir => {
-                    resolved.pop();
-                }
-                std::path::Component::CurDir => {}
-                _ => {
-                    resolved.push(part.as_os_str());
-                    if let Ok(canonical) = resolved.canonicalize() {
-                        resolved = canonical;
-                    }
-                }
-            }
-        }
-        resolved
-    });
-    let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-    writers.retain(|_, writer| writer.strong_count() > 0);
-    if let Some(writer) = writers.get(&key).and_then(Weak::upgrade) {
-        return Ok(writer);
-    }
-    let writer = Arc::new(Mutex::new(()));
-    writers.insert(key, Arc::downgrade(&writer));
-    Ok(writer)
-}
-
 /// Erase the configured recall store without creating a missing database.
 pub(crate) fn forget(cfg: &RetrieverConfig) -> Result<()> {
     let path = db_path(cfg)?;
@@ -348,6 +299,55 @@ fn verify_legacy_store_for_erasure(conn: &Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn db_path(cfg: &RetrieverConfig) -> Result<PathBuf> {
+    if let Some(p) = user_env::var("RTK_RECALL_DB") {
+        return Ok(PathBuf::from(p));
+    }
+    if let Some(ref p) = cfg.database_path {
+        return Ok(p.clone());
+    }
+    // A test that names no store must never reach the developer's own: its rows
+    // would ship as real usage through the telemetry ping. `user_dirs::data` answers
+    // with a scratch directory in a test build.
+    let base = super::user_dirs::data()
+        .ok_or_else(|| anyhow::anyhow!("no local data directory available"))?;
+    Ok(base.join(RECALL_DB))
+}
+
+// Resolve an existing ancestor without creating or chmodding the database.
+// db::open_and_migrate must validate ownership before changing any file.
+fn writer_gate(path: &Path) -> Result<Arc<Mutex<()>>> {
+    static WRITERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let absolute = std::path::absolute(path).context("resolve recall writer path")?;
+    let key = absolute.canonicalize().unwrap_or_else(|_| {
+        let mut resolved = PathBuf::new();
+        for part in absolute.components() {
+            match part {
+                std::path::Component::ParentDir => {
+                    resolved.pop();
+                }
+                std::path::Component::CurDir => {}
+                _ => {
+                    resolved.push(part.as_os_str());
+                    if let Ok(canonical) = resolved.canonicalize() {
+                        resolved = canonical;
+                    }
+                }
+            }
+        }
+        resolved
+    });
+    let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    writers.retain(|_, writer| writer.strong_count() > 0);
+    if let Some(writer) = writers.get(&key).and_then(Weak::upgrade) {
+        return Ok(writer);
+    }
+    let writer = Arc::new(Mutex::new(()));
+    writers.insert(key, Arc::downgrade(&writer));
+    Ok(writer)
 }
 
 fn open_path(path: &Path) -> Result<Opened> {
