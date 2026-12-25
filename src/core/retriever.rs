@@ -171,21 +171,6 @@ fn gunzip(data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn db_path(cfg: &RetrieverConfig) -> Result<PathBuf> {
-    if let Some(p) = user_env::var("RTK_RECALL_DB") {
-        return Ok(PathBuf::from(p));
-    }
-    if let Some(ref p) = cfg.database_path {
-        return Ok(p.clone());
-    }
-    // A test that names no store must never reach the developer's own: its rows
-    // would ship as real usage through the telemetry ping. `user_dirs::data` answers
-    // with a scratch directory in a test build.
-    let base = super::user_dirs::data()
-        .ok_or_else(|| anyhow::anyhow!("no local data directory available"))?;
-    Ok(base.join(RECALL_DB))
-}
-
 /// Erase the configured recall store without creating a missing database.
 pub(crate) fn forget(cfg: &RetrieverConfig) -> Result<()> {
     let path = db_path(cfg)?;
@@ -298,6 +283,21 @@ fn verify_legacy_store_for_erasure(conn: &Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn db_path(cfg: &RetrieverConfig) -> Result<PathBuf> {
+    if let Some(p) = user_env::var("RTK_RECALL_DB") {
+        return Ok(PathBuf::from(p));
+    }
+    if let Some(ref p) = cfg.database_path {
+        return Ok(p.clone());
+    }
+    // A test that names no store must never reach the developer's own: its rows
+    // would ship as real usage through the telemetry ping. `user_dirs::data` answers
+    // with a scratch directory in a test build.
+    let base = super::user_dirs::data()
+        .ok_or_else(|| anyhow::anyhow!("no local data directory available"))?;
+    Ok(base.join(RECALL_DB))
 }
 
 fn open_path(path: &Path) -> Result<Opened> {

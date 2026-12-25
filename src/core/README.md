@@ -235,6 +235,17 @@ argument instead of reconstructing it by joining parsed argv.
 
 Consumers must call `timer.track()` on **all** code paths — success, failure, and fallback. Calling `std::process::exit()` before `track()` loses metrics. The raw string passed to `track()` should include both stdout and stderr to produce accurate savings percentages.
 
+### Recovery data erasure
+
+`rtk telemetry forget` attempts both backends even when recovery is disabled.
+It uses the configured paths read before recording consent. If those paths cannot
+be resolved, it reports incomplete cleanup and leaves the default stores alone.
+
+Recall cleanup checks ownership without running migrations. It checks untagged
+legacy tables read-only and removes only the recall database and its sidecars.
+Tee cleanup removes RTK-shaped logs at the top level and directly inside
+`posthook`. It refuses symlinks and preserves unrelated files and directories.
+
 ### Output recovery (`tee_and_hint` + recall store)
 
 Consumers that parse structured output (JSON, NDJSON, state machines) should call `tee::tee_and_hint()` to persist raw output for LLM recovery on failure. It must be called before `std::process::exit()`.
@@ -242,8 +253,6 @@ Consumers that parse structured output (JSON, NDJSON, state machines) should cal
 For truncation recovery on **success** (e.g. a list capped at 20 items), use `tee::force_tee_hint()` (multi-line blocks) or `tee::force_tee_tail_hint(content, slug, offset)` (flat lists). All three persist the full output to the content-addressed recall store ([`retriever.rs`](retriever.rs)) and emit a runnable hint — `[full output: rtk recall <hash>]` or `[+N hidden: rtk recall <hash>]` — instead of burning tokens working around missing data.
 
 The agent runs `rtk recall <hash>` to get back exactly what was elided. For `force_tee_tail_hint`, `offset` is the 1-based first hidden line (`header_lines + MAX_CAP + 1`); it is stored so the default recall returns only the hidden tail. Storage is byte-faithful (`BLOB` + lossless gzip); tune limits via the `[retriever]` config section.
-
-`rtk telemetry forget` clears both recovery backends, including when recovery is disabled. Each backend owns its cleanup and reuses its write-path resolver: the recall database and SQLite sidecars are removed without opening a new store; tee cleanup removes top-level `<epoch>_<sanitized-slug>.log` files and `<epoch-ms>_<pid>-<sequence>_<sanitized-slug>.log` files directly inside `posthook`, preserving unrelated files and directories. Cleanup errors are reported as failures; file symlinks are not followed. Recall cleanup uses the shared database ownership checks without applying schema migrations, so foreign/tracking databases are refused. Untagged legacy stores must have the recognizable stable recall table shape (checked read-only before opening for erasure); tagged recall stores can be erased even when incomplete or newer than this binary.
 
 ### Truncation Caps (`truncate`)
 
