@@ -421,10 +421,29 @@ fn comma_value(cmdlet: &str, args: &[String], index: usize) -> CommaValue {
     }
 }
 
+/// Whether `args[index]` is the rest of `-Include *.rs, *.toml`: with a space after
+/// the comma, Windows PowerShell passes two words and no comma, so the second one
+/// would become the path to search.
+fn is_split_filter(args: &[String], index: usize) -> bool {
+    let is_wildcard = |arg: &str| !arg.starts_with('-') && arg.contains(['*', '?']);
+    index >= 2
+        && is_wildcard(&args[index])
+        && is_wildcard(&args[index - 1])
+        && ["-Include", "-Exclude"]
+            .iter()
+            .any(|flag| args[index - 2].eq_ignore_ascii_case(flag))
+}
+
 /// Refuse a value that could be a list or a text: guessing wrong gives an empty
 /// result and exit code 0, which reads as "nothing found".
 fn refuse_unclear_lists(cmdlet: &str, args: &[String]) -> Result<()> {
     for (index, arg) in args.iter().enumerate() {
+        if is_split_filter(args, index) {
+            anyhow::bail!(
+                "rtk powershell: '{arg}' would be read as the path to search; write the list \
+                 without a space after the comma, or run this {cmdlet} in PowerShell directly"
+            );
+        }
         if comma_value(cmdlet, args, index) == CommaValue::Unclear {
             anyhow::bail!(
                 "rtk powershell: '{arg}' could be one value or a list of several, and rtk cannot \
@@ -1300,6 +1319,10 @@ mod tests {
         assert!(refused("Select-String", &["-Pattern", "a,b", "f.txt"]));
         assert!(refused("Select-String", &["a,b", "f.txt"]));
         assert!(refused("Get-ChildItem", &["-Path", "a,,b"]));
+        // `-Include *.rs, *.toml`, as PowerShell 7 and Windows PowerShell pass it.
+        assert!(refused("Get-ChildItem", &["-Include", "*.rs,", "*.toml"]));
+        assert!(refused("Get-ChildItem", &["-Include", "*.rs", "*.toml"]));
+        assert!(!refused("Get-ChildItem", &["-Include", "*.rs", "src"]));
         assert!(!refused("Select-String", &["a", "f.txt,g.txt"]));
         assert!(!refused("Select-String", &["-Pattern", "a", "f.txt,g.txt"]));
         assert!(!refused("Get-ChildItem", &["-Recurse", "src"]));
