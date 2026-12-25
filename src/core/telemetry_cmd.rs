@@ -99,6 +99,18 @@ pub fn telemetry_disabled_by_env() -> bool {
     user_env::var(TELEMETRY_DISABLED_ENV).unwrap_or_default() == TELEMETRY_DISABLED_VALUE
 }
 
+pub(crate) const WHAT_IS_COLLECTED: [&str; 3] = [
+    "  What:    command names (not arguments), token savings, OS, version,",
+    "           installed agents, CI flag, hook and engine counts,",
+    "           LLM proxy tokens and estimated cost per provider",
+];
+
+pub fn print_what_is_collected() {
+    for line in WHAT_IS_COLLECTED {
+        eprintln!("{line}");
+    }
+}
+
 fn run_status() -> Result<()> {
     let config = crate::core::config::Config::load().unwrap_or_default();
 
@@ -161,7 +173,7 @@ fn run_enable() -> Result<()> {
 
     eprintln!("RTK collects anonymous usage metrics once per day to improve filters.");
     eprintln!();
-    eprintln!("  What:    command names (not arguments), token savings, OS, version");
+    print_what_is_collected();
     eprintln!("  Who:     RTK AI Labs, contact@rtk-ai.app");
     eprintln!("  Details: https://github.com/rtk-ai/rtk/blob/master/docs/TELEMETRY.md");
     eprintln!();
@@ -197,10 +209,14 @@ fn run_disable() -> Result<()> {
 }
 
 fn run_forget() -> Result<()> {
-    // Do not lose configured recovery paths by falling back to defaults when
-    // the config is unreadable or malformed.
-    let config = crate::core::config::Config::load().context("Load recovery paths for erasure")?;
-    crate::hooks::init::save_telemetry_consent(false)?;
+    // Snapshot the configured paths before editing consent. A failure to
+    // persist the opt-out must not prevent erasure of data we can locate.
+    let config = crate::core::config::Config::load();
+    let consent = crate::hooks::init::save_telemetry_consent(false);
+    if let Err(e) = &consent {
+        eprintln!("rtk: {e:#}");
+        eprintln!("  Fix config.toml, then run `rtk telemetry disable` to record the opt-out.");
+    }
 
     let salt_path = super::telemetry::salt_file_path();
     let marker_path = super::telemetry::telemetry_marker_path();
@@ -233,13 +249,22 @@ fn run_forget() -> Result<()> {
     // Try both stores even when one fails; neither mode nor write-disable
     // switches imply that previously captured output has already been erased.
     let mut recovery_errors = Vec::new();
-    for result in [
-        super::retriever::forget(&config.retriever),
-        super::tee_file::forget(&config.retriever),
-    ] {
-        if let Err(e) = result {
-            recovery_errors.push(format!("{e:#}"));
+    match config {
+        Ok(config) => {
+            for result in [
+                super::retriever::forget(&config.retriever),
+                super::tee_file::forget(&config.retriever),
+            ] {
+                if let Err(e) = result {
+                    recovery_errors.push(format!("{e:#}"));
+                }
+            }
         }
+        // Never guess the default paths. Report incomplete erasure only
+        // after attempting the server request with the original device hash.
+        Err(e) => recovery_errors.push(format!(
+            "Cannot determine recovery paths. Fix config.toml and rerun `rtk telemetry forget`: {e:#}"
+        )),
     }
 
     // Send server-side erasure request
@@ -258,11 +283,13 @@ fn run_forget() -> Result<()> {
 
     anyhow::ensure!(
         recovery_errors.is_empty(),
-        "Telemetry disabled, but recovery data cleanup failed: {}",
+        "Recovery data cleanup failed: {}",
         recovery_errors.join("; ")
     );
     println!("Local recall store and legacy tee logs deleted.");
-    println!("Local telemetry data deleted. Telemetry disabled.");
+    if consent.is_ok() {
+        println!("Local telemetry data deleted. Telemetry disabled.");
+    }
     Ok(())
 }
 
@@ -394,7 +421,15 @@ mod tests {
             std::fs::create_dir_all(&config_dir).unwrap();
             let path = config_dir.join("config.toml");
             std::fs::write(&path, "[retriever\n").unwrap();
-            assert!(run_forget().is_err());
+            // A broken config must not authorize deletion at default paths.
+            let cfg = crate::core::config::Config::default();
+            let tee_dir = crate::core::tee_file::get_tee_dir(&cfg.retriever).unwrap();
+            std::fs::create_dir_all(&tee_dir).unwrap();
+            let log = tee_dir.join("1700000000_cargo.log");
+            std::fs::write(&log, b"keep").unwrap();
+            let err = run_forget().unwrap_err();
+            assert!(err.to_string().contains("Cannot determine recovery paths"));
+            assert_eq!(std::fs::read(log).unwrap(), b"keep");
             assert_eq!(std::fs::read_to_string(path).unwrap(), "[retriever\n");
         });
     }
@@ -429,6 +464,33 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn test_forget_still_erases_when_the_config_cannot_be_saved() {
+        use crate::core::test_isolation;
+
+        let tmp = test_isolation::tempdir();
+        test_isolation::with_root(tmp.path(), || {
+            let path = crate::core::config::config_path().expect("config path");
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("config dir");
+            let broken = "[telemetry\nenabled = true\n";
+            std::fs::write(&path, broken).expect("seed config");
+            let marker = super::super::telemetry::telemetry_marker_path();
+            std::fs::create_dir_all(marker.parent().expect("parent")).expect("data dir");
+            std::fs::write(&marker, b"").expect("seed marker");
+
+            let history =
+                super::super::user_dirs::data_under(".").join(super::super::constants::HISTORY_DB);
+            std::fs::write(&history, b"test history").unwrap();
+
+            let err = run_forget().expect_err("recovery cleanup was incomplete");
+            assert!(err.to_string().contains("rtk telemetry forget"));
+            assert!(!history.exists());
+
+            assert!(!marker.exists());
+            assert_eq!(std::fs::read_to_string(&path).expect("read config"), broken);
+        });
     }
 
     // A canned 64-hex-char hash for deterministic `device_hash_line` assertions.
