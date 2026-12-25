@@ -1,26 +1,15 @@
 #![cfg(windows)]
 //! Windows-only end-to-end coverage.
 //!
-//! The rest of `tests/` is gated `#![cfg(unix)]`, so before this file the
-//! Windows CI target compiled the binary and then exercised none of it. These
-//! are smoke tests, not exhaustive ones: they pin the behaviours that are
-//! genuinely different on Windows — CRLF line endings, backslash paths, paths
-//! containing spaces, and which shell `rtk summary` hands a command to.
+//! Much of `tests/` is gated `#![cfg(unix)]`. These are smoke tests, not
+//! exhaustive ones: they pin the behaviours that are genuinely different on
+//! Windows — CRLF line endings, backslash paths, paths containing spaces, and
+//! which shell `rtk summary` hands a command to.
+
+mod common;
 
 use std::io::Write;
-use std::path::Path;
 use std::process::{Command, Output, Stdio};
-
-/// Run rtk with its tracking DB redirected into `dir` and telemetry off, so a
-/// test run never writes to the developer's own history. (`RTK_DATA_DIR` is a
-/// compile-time constant, not an environment variable, so the config file
-/// location cannot be redirected — these tests only ever read it.)
-fn rtk_in(dir: &Path) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_rtk"));
-    c.env("RTK_DB_PATH", dir.join("history.db"))
-        .env("RTK_TELEMETRY_DISABLED", "1");
-    c
-}
 
 fn stdout_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
@@ -46,8 +35,7 @@ fn run_with_stdin(command: &mut Command, input: &[u8]) -> Output {
 
 #[test]
 fn version_runs_on_windows() {
-    let dir = tempfile::tempdir().unwrap();
-    let out = rtk_in(dir.path()).arg("--version").output().unwrap();
+    let out = common::rtk_command().arg("--version").output().unwrap();
     assert!(out.status.success(), "rtk --version failed");
     assert!(
         stdout_of(&out).contains(env!("CARGO_PKG_VERSION")),
@@ -60,8 +48,10 @@ fn version_runs_on_windows() {
 
 #[test]
 fn wc_counts_crlf_lines_from_stdin() {
-    let dir = tempfile::tempdir().unwrap();
-    let out = run_with_stdin(rtk_in(dir.path()).args(["wc", "-l"]), b"alpha\r\nbeta\r\n");
+    let out = run_with_stdin(
+        common::rtk_command().args(["wc", "-l"]),
+        b"alpha\r\nbeta\r\n",
+    );
     assert!(out.status.success(), "rtk wc -l failed");
     assert_eq!(stdout_of(&out).trim(), "2");
 }
@@ -72,7 +62,7 @@ fn read_does_not_drop_crlf_content() {
     let file = dir.path().join("crlf.txt");
     std::fs::write(&file, "first\r\nsecond\r\nthird\r\n").unwrap();
 
-    let out = rtk_in(dir.path())
+    let out = common::rtk_command()
         .args(["read", file.to_str().unwrap()])
         .output()
         .unwrap();
@@ -97,7 +87,7 @@ fn ls_handles_backslash_path_with_spaces() {
     let arg = spaced.to_str().unwrap();
     assert!(arg.contains('\\'), "temp path was not a backslash path");
 
-    let out = rtk_in(dir.path()).args(["ls", arg]).output().unwrap();
+    let out = common::rtk_command().args(["ls", arg]).output().unwrap();
     assert!(out.status.success(), "rtk ls failed on {arg}");
 
     let text = stdout_of(&out);
@@ -109,8 +99,7 @@ fn ls_handles_backslash_path_with_spaces() {
 
 #[test]
 fn summary_runs_cmd_builtins() {
-    let dir = tempfile::tempdir().unwrap();
-    let out = rtk_in(dir.path())
+    let out = common::rtk_command()
         .args(["summary", "echo RTK_CMD_OK"])
         .output()
         .unwrap();
@@ -127,10 +116,8 @@ fn summary_runs_cmd_builtins() {
 #[test]
 fn init_show_reports_configuration_without_writing() {
     let dir = tempfile::tempdir().unwrap();
-    let out = rtk_in(dir.path())
+    let out = common::rtk_command()
         .current_dir(dir.path())
-        // Report on a throwaway config dir rather than the developer's own.
-        .env("CLAUDE_CONFIG_DIR", dir.path().join(".claude"))
         .args(["init", "--show"])
         .output()
         .unwrap();

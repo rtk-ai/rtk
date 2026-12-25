@@ -12,16 +12,6 @@ mod common;
 fn rtk(args: &[&str]) -> std::process::Output {
     common::rtk_command()
         .env("LC_ALL", "C")
-        // Point the hook check at a directory that does not exist, so it reports
-        // "no Claude Code here" and stays silent. Without this, a developer who
-        // has Claude Code installed but not the rtk hook gets rtk's once-a-day
-        // "No hook installed" nag on stderr, and every assertion below that
-        // requires empty stderr fails. CI passes either way only because a
-        // fresh runner has no `~/.claude` at all.
-        .env(
-            "CLAUDE_CONFIG_DIR",
-            concat!(env!("CARGO_TARGET_TMPDIR"), "/absent-claude-config"),
-        )
         .args(args)
         .output()
         .expect("rtk")
