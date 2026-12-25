@@ -11,13 +11,13 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use tempfile::NamedTempFile;
 
 use crate::core::utils::{from_json_str, strip_leading_bom};
 
 use super::integrity;
-use super::is_claude_hook_command;
+use super::{is_claude_hook_command, is_legacy_rewrite_hook};
 use crate::core::config::AwarenessLevel;
+use crate::core::file_access::FileAccess;
 #[cfg(test)]
 use crate::core::test_isolation;
 use crate::core::user_dirs;
@@ -26,14 +26,19 @@ mod agents_md;
 pub(crate) mod antigravity;
 pub(crate) mod claude;
 pub(crate) mod codex;
-mod copilot;
+pub(crate) mod copilot;
 pub(crate) mod cursor;
+#[cfg(feature = "engine")]
+mod dependency;
 pub(crate) mod droid;
 pub(crate) mod gemini;
+mod guided;
 pub(crate) mod hermes;
-mod instructions_agents;
+pub(crate) mod instructions_agents;
 pub(crate) mod opencode;
+mod personal;
 pub(crate) mod pi;
+mod project_setups;
 pub(crate) mod trae;
 pub(crate) mod vibe;
 
@@ -45,6 +50,7 @@ use claude::{
     hook_already_present, hook_gaps, remove_settings_entries, run_claude_md_mode, run_default_mode,
     run_hook_only_mode,
 };
+pub use codex::UninstallCodexOutcome;
 use codex::{run_codex_mode, show_codex_config, uninstall_codex};
 use cursor::{
     cursor_hook_already_present, install_cursor_hooks, remove_cursor_hooks, resolve_cursor_dir,
@@ -62,8 +68,14 @@ pub(crate) use copilot::{COPILOT_HOOK_JSON, copilot_user_dir};
 pub use copilot::{run_copilot, run_copilot_global, uninstall_copilot, uninstall_copilot_global};
 pub use droid::{run_droid_mode, uninstall_droid};
 pub use gemini::run_gemini;
+#[cfg(feature = "engine")]
+pub use guided::pipeline_step_or_warn;
+pub use guided::{guided_allowed, print_default_agent_hint, run_guided};
 pub use hermes::{run_hermes_mode, uninstall_hermes};
-pub use instructions_agents::{run_kilocode_mode, run_kimi_mode};
+pub use instructions_agents::{
+    run_kilocode_mode, run_kimi_mode, uninstall_cline, uninstall_kilocode, uninstall_kimi,
+    uninstall_windsurf,
+};
 pub use pi::{run_omp_mode_with_patch_mode, run_pi_mode_with_patch_mode};
 pub use trae::{run_trae_mode, uninstall_trae_mode};
 pub use vibe::{run_vibe_mode, uninstall_vibe};
@@ -119,9 +131,10 @@ pub(super) const RTK_BLOCK_END: &str = "<!-- /rtk-instructions -->";
 /// Control flow for settings.json patching
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PatchMode {
-    Ask,  // Default: prompt user [y/N]
-    Auto, // --auto-patch: no prompt
-    Skip, // --no-patch: manual instructions
+    Ask,
+    Auto,
+    Skip,
+    Picked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -284,7 +297,12 @@ pub(super) const RTK_INSTRUCTIONS: &str = r##"<!-- rtk-instructions v2 -->
 
 ## Golden Rule
 
-**Always prefix commands with `rtk`**. If RTK has a dedicated filter, it uses it. If not, it passes through unchanged. This means RTK is always safe to use.
+**Prefix external programs with `rtk`**. If RTK has a dedicated filter, it uses it. If not, it passes the program through unchanged. This is safe for programs you would run from `PATH`.
+
+Do not prefix shell builtins or keywords — `test`, `[`, `read`, `cd`, `echo`,
+`export`, `eval`, `source`, `printf`. Commands such as `test`, `read`, and
+`env` also have RTK subcommands with different meanings; invoke the native
+command directly when you need it.
 
 **Important**: Even in command chains with `&&`, use `rtk`:
 ```bash
@@ -472,39 +490,64 @@ pub fn run(
             anyhow::bail!("Windsurf support is global-only. Use: rtk init -g --agent windsurf");
         }
 
-        if install_windsurf {
-            run_windsurf_mode(ctx)?;
-        } else if install_cline {
-            run_cline_mode(ctx)?;
-        } else {
-            // Mode selection (Claude Code / OpenCode)
-            match (install_claude, install_opencode, claude_md, hook_only) {
-                (false, true, _, _) => run_opencode_only_mode(ctx)?,
-                (true, opencode, true, _) => run_claude_md_mode(global, opencode, ctx)?,
-                (true, opencode, false, true) => {
-                    run_hook_only_mode(global, patch_mode, opencode, ctx)?
-                }
-                (true, opencode, false, false) => {
-                    run_default_mode(global, patch_mode, opencode, ctx)?
-                }
-                (false, false, _, _) => {
-                    if !install_cursor {
-                        anyhow::bail!(
-                            "at least one of install_claude or install_opencode must be true"
-                        )
+        // The OpenCode plugin is an independent target: install it before any
+        // agent so a Claude/Cursor failure cannot leave it missing, and vice
+        // versa. Its error is reported after the agent's.
+        let opencode_result = install_opencode.then(|| run_opencode_only_mode(ctx));
+        let opencode_plugin = opencode_result
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|path| path.as_deref());
+
+        let agent_result = (|| -> Result<()> {
+            if install_windsurf {
+                run_windsurf_mode(ctx)?;
+            } else if install_cline {
+                run_cline_mode(ctx)?;
+            } else {
+                // Mode selection (Claude Code / OpenCode)
+                match (install_claude, install_opencode, claude_md, hook_only) {
+                    // The plugin was installed above, independently.
+                    (false, true, _, _) => {}
+                    (true, _, true, _) => run_claude_md_mode(global, ctx)?,
+                    (true, _, false, true) => {
+                        run_hook_only_mode(global, patch_mode, opencode_plugin, ctx)?
+                    }
+                    (true, _, false, false) => {
+                        run_default_mode(global, patch_mode, opencode_plugin, ctx)?
+                    }
+                    (false, false, _, _) => {
+                        if !install_cursor {
+                            anyhow::bail!(
+                                "at least one of install_claude or install_opencode must be true"
+                            )
+                        }
                     }
                 }
-            }
 
-            // Cursor hooks: on their own, or next to the OpenCode plugin with --opencode
-            if install_cursor {
-                install_cursor_hooks(ctx)?;
+                // Cursor hooks: on their own, or next to the OpenCode plugin with --opencode
+                if install_cursor {
+                    install_cursor_hooks(ctx)?;
+                }
             }
+            Ok(())
+        })();
+
+        match (opencode_result, agent_result) {
+            (Some(Err(opencode_error)), Err(agent_error)) => {
+                return Err(anyhow::anyhow!(
+                    "OpenCode install failed: {opencode_error:#}\nAgent install failed: {agent_error:#}"
+                ));
+            }
+            (Some(Err(error)), Ok(())) => {
+                return Err(error.context("OpenCode install failed"));
+            }
+            (_, Err(error)) => return Err(error),
+            _ => {}
         }
     }
 
     if !dry_run {
-        prompt_telemetry_consent()?;
         // Best-effort: unconditionally re-run tracking-DB schema migrations during
         // install/upgrade (bypassing the `user_version` gate `Tracker::new()` uses
         // on its hot path). This both pre-warms the schema so the first PreToolUse
@@ -513,13 +556,19 @@ pub fn run(
         // out-of-band (see `tracking::warn_if_missing_table`) — `rtk init` is
         // already the natural "something's wrong, reinstall" move, so no separate
         // repair flag is needed. `CREATE TABLE IF NOT EXISTS`/`ALTER TABLE` are
-        // additive, so existing history is left untouched. Never fail `rtk init`
+        // additive, so existing history is left untouched; a newer build's
+        // `user_version` is stamped back to this build's. Never fail `rtk init`
         // over a tracking-DB hiccup — but still tell the user something's wrong,
         // consistent with every other best-effort warning in this function
         // (rust-patterns.md's anti-pattern rule: a silent `Err(_) => {}` leaves
         // the user with zero indication anything went wrong).
         if let Err(e) = crate::core::tracking::ensure_schema_fresh() {
-            eprintln!("  [warn] Failed to prepare tracking database: {e}");
+            eprintln!("  [warn] Failed to prepare tracking database: {e:#}");
+        }
+        // The recall store gets the same treatment, but only an existing one:
+        // `rtk init` never creates it.
+        if let Err(e) = crate::core::retriever::ensure_schema_fresh() {
+            eprintln!("  [warn] Failed to prepare recall database: {e:#}");
         }
     }
 
@@ -556,8 +605,8 @@ pub(super) fn write_if_changed(
     write_if_changed_internal(path, content, name, ctx, false)
 }
 
-/// Variant used for protected RTK files. A file that cannot be decoded is
-/// still replaceable after the caller's policy allows it (for example,
+/// Variant used for protected RTK files. A file that cannot be read or decoded
+/// is still replaceable after the caller's policy allows it (for example,
 /// `--auto-patch`), so a read error is treated like differing content instead
 /// of preventing recovery.
 pub(super) fn write_if_changed_allow_read_error(
@@ -662,9 +711,26 @@ fn resolve_atomic_target(path: &Path) -> PathBuf {
 
 /// Atomic write using tempfile + rename
 /// Prevents corruption on crash/interrupt
+/// Flushed to disk before the rename where the filesystem can sync; a sync that
+/// reports lost data fails the write.
 /// Follows symlinks so the link itself is preserved.
-pub(super) fn atomic_write(path: &Path, content: &str) -> Result<()> {
+/// An existing file keeps who can reach it (see [`FileAccess`]): on Unix, when
+/// RTK and its owner can read it, its rwx bits, group and ACL (Linux, macOS);
+/// on Windows its DACL; its owner where the process may set it. It stays as it
+/// was when the group, ACL or DACL cannot be copied, and a refused chmod never
+/// leaves it wider.
+/// On Unix any other existing file is left owner-only, and a new file gets the
+/// mode `fs::write` would create it with.
+pub(crate) fn atomic_write(path: &Path, content: &str) -> Result<()> {
     let target = resolve_atomic_target(path);
+    let access = FileAccess::for_replaced(&target)
+        .with_context(|| format!("Failed to read who can access {}", target.display()))?;
+    write_via_temp(&target, content.as_bytes(), access.as_ref())
+}
+
+/// Write `content` to a temp file beside `target`, give it `access` (a new file's
+/// mode when there is none), and rename it over `target`.
+fn write_via_temp(target: &Path, content: &[u8], access: Option<&FileAccess>) -> Result<()> {
     let parent = target.parent().with_context(|| {
         format!(
             "Cannot write to {}: path has no parent directory",
@@ -672,24 +738,82 @@ pub(super) fn atomic_write(path: &Path, content: &str) -> Result<()> {
         )
     })?;
 
-    // Create temp file in same directory (ensures same filesystem for atomic rename)
-    let mut temp_file = NamedTempFile::new_in(parent)
-        .with_context(|| format!("Failed to create temp file in {}", parent.display()))?;
+    // Create temp file in same directory (ensures same filesystem for atomic rename).
+    // Not with tempfile's own Windows file, marked temporary: clearing that mark
+    // reopens the file by name, which the replaced file's DACL may not allow.
+    let builder = &mut tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(FileAccess::temp_permissions(access.is_some()));
+    #[cfg(unix)]
+    let temp_file = builder.tempfile_in(parent);
+    #[cfg(not(unix))]
+    let temp_file = builder.make_in(parent, |path| {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+    });
+    let mut temp_file =
+        temp_file.with_context(|| format!("Failed to create temp file in {}", parent.display()))?;
+
+    let access_context = || format!("Failed to give {} its access", target.display());
+    if let Some(access) = access {
+        access
+            .before_write(temp_file.path(), temp_file.as_file())
+            .with_context(access_context)?;
+    }
 
     // Write content
     temp_file
-        .write_all(content.as_bytes())
+        .write_all(content)
         .with_context(|| format!("Failed to write {} bytes to temp file", content.len()))?;
 
-    // Atomic rename
-    temp_file.persist(&target).with_context(|| {
-        format!(
-            "Failed to atomically replace {} (disk full?)",
-            target.display()
-        )
-    })?;
+    // On disk before the rename where the filesystem can sync, so a crash
+    // cannot leave the target empty
+    sync_to_disk(temp_file.as_file()).context("Failed to flush temp file to disk")?;
+
+    if let Some(access) = access {
+        access
+            .after_write(temp_file.as_file())
+            .with_context(access_context)?;
+    }
+
+    // Atomic rename, as the OS renames: allowed by the directory, refused for a
+    // file the OS marks as not to be replaced (Windows read-only attribute,
+    // immutable flags). tempfile's persist would first clear its temporary mark.
+    let (file, mut temp_path) = temp_file.into_parts();
+    drop(file);
+    fs::rename(&temp_path, target)
+        .with_context(|| format!("Failed to atomically replace {}", target.display()))?;
+    temp_path.disable_cleanup(true);
 
     Ok(())
+}
+
+/// `sync_all`, failing only when the content did not reach the disk: some network
+/// filesystems report a failed write only when it is synced. Any other failure,
+/// such as a filesystem that cannot sync, is no error.
+fn sync_to_disk(file: &fs::File) -> std::io::Result<()> {
+    match file.sync_all() {
+        Err(error) if lost_write(&error) => Err(error),
+        _ => Ok(()),
+    }
+}
+
+fn lost_write(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    let lost = matches!(
+        error.kind(),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::StaleNetworkFileHandle
+    );
+    #[cfg(unix)]
+    let lost = lost || error.raw_os_error() == Some(libc::EIO);
+    // ERROR_NETNAME_DELETED, ERROR_LOST_WRITEBEHIND_DATA and ERROR_IO_DEVICE,
+    // which std files under no `ErrorKind`.
+    #[cfg(windows)]
+    let lost = lost || matches!(error.raw_os_error(), Some(64 | 596 | 1117));
+    lost
 }
 
 /// Read a JSON file with path-aware errors. Missing files return `None` and
@@ -744,10 +868,45 @@ pub(super) fn canonicalize_path_for_comparison(path: &Path) -> PathBuf {
     }
 }
 
-/// Where [`backup_and_atomic_write`] puts the copy it takes before overwriting `path`. Named
-/// so a caller that has to vouch for where it writes can vouch for this one too.
+/// Where [`backup_and_atomic_write`] puts the copy it takes before overwriting `path`.
 pub(super) fn backup_path_for(path: &Path) -> PathBuf {
+    if path
+        .file_name()
+        .is_some_and(|name| name == crate::hooks::constants::SETTINGS_LOCAL_JSON)
+        && let Some(dir) = personal_backup_dir(path)
+    {
+        return dir.join("settings.local.json.bak");
+    }
     path.with_extension("json.bak")
+}
+
+fn personal_backup_dir(path: &Path) -> Option<PathBuf> {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        user_dirs::current_dir().ok()?.join(path)
+    };
+    let project = path.parent()?.parent()?;
+    let project = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let hash = integrity::compute_hash_bytes(project.to_string_lossy().as_bytes());
+    let name: String = project
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Some(
+        user_dirs::data()?
+            .join("backups")
+            .join(format!("{name}-{}", &hash[..12])),
+    )
 }
 
 /// What to say on stderr, under `-v`, once [`update_json_file`] has written a file.
@@ -797,7 +956,7 @@ pub(super) fn update_json_file(
 fn backup_and_atomic_write(path: &Path, content: &str) -> Result<Option<PathBuf>> {
     let backup_path = if path.exists() {
         let backup_path = backup_path_for(path);
-        fs::copy(path, &backup_path).with_context(|| {
+        replace_backup(path, &backup_path).with_context(|| {
             format!(
                 "Failed to backup {} to {}",
                 path.display(),
@@ -814,11 +973,61 @@ fn backup_and_atomic_write(path: &Path, content: &str) -> Result<Option<PathBuf>
     Ok(backup_path)
 }
 
+/// Back `path` up to `backup_path` the way [`atomic_write`] writes a file: a new
+/// file with `path`'s access (mode, group and ACL or DACL, and owner where the
+/// process may set it), renamed into place, so a refused copy leaves an earlier
+/// backup as it was and a read-only one is replaced. A symlink there is replaced
+/// rather than followed, so a planted link never sends the copy elsewhere, except
+/// a link to `/dev/null`, which keeps no backups and is left as it is. Any other
+/// backup path that is no regular file is refused.
+fn replace_backup(path: &Path, backup_path: &Path) -> Result<()> {
+    match fs::symlink_metadata(backup_path) {
+        Ok(meta)
+            if meta.file_type().is_symlink()
+                && fs::canonicalize(backup_path).is_ok_and(|to| to == Path::new("/dev/null")) =>
+        {
+            return Ok(());
+        }
+        Ok(meta) if !meta.is_file() && !meta.file_type().is_symlink() => {
+            anyhow::bail!("The backup path is no regular file");
+        }
+        _ => {}
+    }
+    if let Some(parent) = backup_path.parent() {
+        fs::create_dir_all(parent).context("Failed to create the backup directory")?;
+    }
+    let content = fs::read(path).context("Failed to read the file to back up")?;
+    let access = FileAccess::for_replaced(path)
+        .context("Failed to read who can access the file to back up")?
+        .context("The file to back up is gone")?;
+    write_via_temp(backup_path, &content, Some(&access))
+}
+
 /// Prompt user for confirmation.
-/// Prints to stderr (stdout may be piped), reads from stdin, and defaults to
-/// No in non-interactive environments.
-pub(super) fn prompt_user_confirmation(prompt: &str) -> Result<bool> {
+pub(super) fn prompt_user_confirmation(
+    prompt: &str,
+    yes_hint: &str,
+    no_hint: &str,
+) -> Result<bool> {
+    confirm_in_terminal(prompt, yes_hint, no_hint, false)
+}
+
+fn confirm_in_terminal(
+    prompt: &str,
+    yes_hint: &str,
+    no_hint: &str,
+    yes_first: bool,
+) -> Result<bool> {
     use std::io::{self, BufRead, IsTerminal};
+
+    if crate::core::ask::interactive() {
+        println!();
+        return if yes_first {
+            crate::core::ask::confirm_yes(prompt, yes_hint, no_hint)
+        } else {
+            crate::core::ask::confirm(prompt, yes_hint, no_hint)
+        };
+    }
 
     eprint!("\n{} [y/N] ", prompt);
     io::stderr().flush().context("Failed to flush prompt")?;
@@ -869,20 +1078,84 @@ fn report_pipeline_health() {
 /// history/cache layers. Claude Code is the one agent with a confirmed
 /// config channel (settings.json `env`); everyone else keeps the manual
 /// export line from `rtk llm-proxy start --env`.
-/// The base URL the global settings point Claude Code at, if any.
-fn proxy_env_target() -> Option<String> {
-    let dir = resolve_claude_dir().ok()?;
-    let content = fs::read_to_string(dir.join(SETTINGS_JSON)).ok()?;
-    let root: serde_json::Value = from_json_str(strip_leading_bom(&content)).ok()?;
-    root.pointer("/env/ANTHROPIC_BASE_URL")?
-        .as_str()
-        .map(str::to_string)
+/// The base URL Claude Code is pointed at, if any: this project's
+/// `.claude/settings.local.json` first, then the global settings.
+#[cfg(feature = "engine")]
+pub(super) fn proxy_env_target() -> Option<String> {
+    let global = resolve_claude_dir().ok().map(|dir| dir.join(SETTINGS_JSON));
+    [Some(claude::project_local_settings()), global]
+        .into_iter()
+        .flatten()
+        .find_map(|path| {
+            let content = fs::read_to_string(path).ok()?;
+            let root: serde_json::Value = from_json_str(strip_leading_bom(&content)).ok()?;
+            root.pointer("/env/ANTHROPIC_BASE_URL")?
+                .as_str()
+                .map(str::to_string)
+        })
 }
 
 #[cfg(feature = "engine")]
-fn verify_proxy_setup(base_url: &str, persistence: Option<&str>) {
+static DAEMON_DECLINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "engine")]
+fn decline_daemon() {
+    DAEMON_DECLINED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "engine")]
+fn daemon_declined() -> bool {
+    DAEMON_DECLINED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(feature = "engine")]
+#[derive(Clone)]
+pub(super) struct DaemonTarget {
+    settings: Option<PathBuf>,
+    rerun: &'static str,
+}
+
+#[cfg(feature = "engine")]
+impl DaemonTarget {
+    pub(super) fn claude(global: bool) -> Result<Self> {
+        Ok(if global {
+            Self {
+                settings: Some(resolve_claude_dir()?.join(SETTINGS_JSON)),
+                rerun: "rtk init -g",
+            }
+        } else {
+            Self {
+                settings: Some(claude::project_local_settings()),
+                rerun: "rtk init",
+            }
+        })
+    }
+}
+
+#[cfg(feature = "engine")]
+pub(crate) fn keep_project_pipelines_out_of_commits(file: &Path) {
+    personal::keep_out_of_commits(file, personal::PROJECT_PIPELINES, false);
+}
+
+#[cfg(feature = "engine")]
+pub(super) fn offer_daemon_without_claude(global: bool, patch_mode: PatchMode, ctx: InitContext) {
+    if !matches!(patch_mode, PatchMode::Ask | PatchMode::Picked)
+        || ctx.dry_run
+        || crate::core::user_env::var("RTK_ONRAMP_DISABLED").as_deref() == Some("1")
+    {
+        return;
+    }
+    let rerun = if global { "rtk init -g" } else { "rtk init" };
+    println!(
+        "\n  RTK daemon: not set up, since only Claude Code can send its requests through it today (`{rerun} --agent claude`)."
+    );
+}
+
+#[cfg(feature = "engine")]
+fn verify_proxy_setup(base_url: &str, file: &str, persistence: Option<&str>) {
     for line in proxy_verification_lines(
         base_url,
+        file,
         crate::llm_proxy::is_reachable(),
         proxy_env_target().as_deref(),
         persistence,
@@ -900,6 +1173,7 @@ fn verify_proxy_setup(base_url: &str, persistence: Option<&str>) {
 /// to the provider during `init`, and the two failures worth catching are here.
 fn proxy_verification_lines(
     base_url: &str,
+    file: &str,
     reachable: bool,
     target: Option<&str>,
     persistence: Option<&str>,
@@ -911,11 +1185,11 @@ fn proxy_verification_lines(
             if reachable {
                 "responding".to_string()
             } else {
-                format!("NOT responding on {}", crate::llm_proxy::DEFAULT_BIND)
+                format!("NOT responding on {}", crate::llm_proxy::daemon_bind())
             }
         ),
         format!(
-            "  verify: settings.json {}",
+            "  verify: {file} {}",
             match target {
                 Some(t) if aimed_here => format!("env.ANTHROPIC_BASE_URL = {t}"),
                 Some(t) => format!("env.ANTHROPIC_BASE_URL = {t} (not this daemon)"),
@@ -949,47 +1223,134 @@ fn proxy_verification_lines(
 /// cloned is the trust boundary `rtk trust` exists to hold, so that stays with
 /// `-g`. Report the global state rather than leaving the user to discover that
 /// `-g` does more — a bare `rtk init` otherwise looks like the whole setup.
-fn print_project_scope_footer() {
-    for line in project_scope_footer_lines(
-        crate::hooks::hook_check::status(),
-        proxy_env_target().is_some(),
-        crate::llm_proxy::is_reachable(),
-    ) {
-        println!("{line}");
-    }
-}
-
-fn project_scope_footer_lines(
-    hooks: crate::hooks::hook_check::HookStatus,
-    proxy_aimed: bool,
-    proxy_reachable: bool,
-) -> Vec<String> {
-    use crate::hooks::hook_check::HookStatus;
-    let hooks = match hooks {
-        HookStatus::Ok => "registered globally",
-        HookStatus::Outdated => "registered globally (outdated — run `rtk init -g`)",
-        HookStatus::Missing => "NOT registered — run `rtk init -g`",
-    };
-    let proxy = match (proxy_aimed, proxy_reachable) {
-        (true, true) => "configured and running",
-        (true, false) => "configured, daemon not running — `rtk llm-proxy start`",
-        (false, true) => "daemon running but nothing routed to it — `rtk init -g`",
-        (false, false) => "not set up — `rtk init -g`",
-    };
-    vec![
-        format!("  hooks:     {hooks}"),
-        format!("  proxy:     {proxy}"),
-    ]
+#[cfg(feature = "engine")]
+fn proxy_download_dir() -> String {
+    crate::core::proxy_download::managed_binary()
+        .and_then(|bin| bin.parent().map(|dir| dir.display().to_string()))
+        .unwrap_or_else(|| "rtk's data folder".to_string())
 }
 
 #[cfg(feature = "engine")]
-fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitContext) -> Result<()> {
+fn ask_yes(menu: bool, question: &str, yes: &str, no: &str) -> Result<bool> {
+    use std::io::BufRead;
+    if menu {
+        return crate::core::ask::confirm_yes(question, yes, no);
+    }
+    eprint!("{question} [Y/n] ");
+    let mut line = String::new();
+    let n = std::io::stdin().lock().read_line(&mut line)?;
+    Ok(answered_yes_by_default(n, &line))
+}
+
+fn answered_yes_by_default(read: usize, line: &str) -> bool {
+    read > 0 && matches!(line.trim().to_lowercase().as_str(), "" | "y" | "yes")
+}
+
+#[cfg(feature = "engine")]
+fn ask_proxy_download(menu: bool) -> Result<bool> {
+    ask_yes(
+        menu,
+        &format!(
+            "  Download rtk-proxy {} (BUSL-1.1) from github.com/rtk-ai/rtk?",
+            crate::core::proxy_download::version()
+        ),
+        &format!("into {}", proxy_download_dir()),
+        "nothing changes",
+    )
+}
+
+#[cfg(feature = "engine")]
+fn fetch_proxy() -> bool {
+    use colored::Colorize;
+    let version = crate::core::proxy_download::version();
+    println!("  Downloading rtk-proxy {version} from github.com/rtk-ai/rtk…");
+    match crate::core::proxy_download::install() {
+        Ok(path) => {
+            println!("  rtk-proxy {version}: installed at {}", path.display());
+            true
+        }
+        Err(e) => {
+            eprintln!(
+                "{}",
+                format!(
+                    "  rtk-proxy {version} could not be downloaded: {e:#}. Nothing was changed; run `rtk init -g` again to retry."
+                )
+                .yellow()
+            );
+            false
+        }
+    }
+}
+
+#[cfg(feature = "engine")]
+fn offer_proxy_update(menu: bool) -> Result<()> {
+    let Some(bin) = crate::llm_proxy::located_binary() else {
+        return Ok(());
+    };
+    if !crate::core::proxy_download::is_managed(&bin) {
+        return Ok(());
+    }
+    let ours = crate::core::proxy_download::version();
+    let theirs = crate::core::proxy_download::reported_version(&bin);
+    if theirs.as_deref() == Some(ours) {
+        return Ok(());
+    }
+    eprintln!();
+    match theirs.as_deref() {
+        Some(theirs) => {
+            eprintln!("  The rtk-proxy rtk downloaded is version {theirs}; this rtk is {ours}.")
+        }
+        None => eprintln!(
+            "  The rtk-proxy rtk downloaded ({}) does not run.",
+            bin.display()
+        ),
+    }
+    let question = format!("  Update rtk-proxy to {ours}?");
+    if !ask_yes(
+        menu,
+        &question,
+        "download it from github.com/rtk-ai/rtk",
+        "keep the current one",
+    )? {
+        return Ok(());
+    }
+    if fetch_proxy() && crate::llm_proxy::is_reachable() {
+        println!(
+            "  The running daemon keeps the previous version until it restarts: rtk llm-proxy stop && rtk llm-proxy start"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "engine")]
+fn global_settings_route_to(base_url: &str) -> bool {
+    let Ok(dir) = resolve_claude_dir() else {
+        return false;
+    };
+    let Ok(content) = fs::read_to_string(dir.join(SETTINGS_JSON)) else {
+        return false;
+    };
+    let Ok(root) = from_json_str::<serde_json::Value>(strip_leading_bom(&content)) else {
+        return false;
+    };
+    root.pointer("/env/ANTHROPIC_BASE_URL")
+        .and_then(|v| v.as_str())
+        == Some(base_url)
+        && session_start_entry_present(&root)
+}
+
+#[cfg(feature = "engine")]
+fn offer_proxy_onramp(
+    target: &DaemonTarget,
+    patch_mode: PatchMode,
+    ctx: InitContext,
+) -> Result<()> {
     use std::io::{BufRead, IsTerminal};
     // Only `PatchMode::Ask` may prompt. `--auto-patch` exists to run without a
     // terminal, and neither it nor `--no-patch` may adopt the proxy on the
     // user's behalf: routing an agent's traffic through a daemon is not a
     // "supported init change", it is a feature the user has to choose.
-    if !matches!(patch_mode, PatchMode::Ask) {
+    if !matches!(patch_mode, PatchMode::Ask | PatchMode::Picked) {
         return Ok(());
     }
     if ctx.dry_run || !std::io::stdin().is_terminal() {
@@ -998,36 +1359,86 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
     if crate::core::user_env::var("RTK_ONRAMP_DISABLED").as_deref() == Some("1") {
         return Ok(());
     }
-    let base_url = format!("http://{}", crate::llm_proxy::DEFAULT_BIND);
+    if daemon_declined() {
+        return Ok(());
+    }
+    let project_local = target
+        .settings
+        .as_deref()
+        .and_then(Path::file_name)
+        .is_some_and(|n| n == crate::hooks::constants::SETTINGS_LOCAL_JSON);
+    if crate::core::ask::in_ci() {
+        return Ok(());
+    }
+    let bind = crate::llm_proxy::daemon_bind();
+    let base_url = format!("http://{bind}");
+    let menu = crate::core::ask::interactive();
+    offer_proxy_update(menu)?;
+    let settings_path = target.settings.as_deref();
+    let file = settings_path.and_then(Path::file_name).map_or_else(
+        || SETTINGS_JSON.to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let rerun = target.rerun;
 
-    let mut root: serde_json::Value = if settings_path.exists() {
-        let content = fs::read_to_string(settings_path)?;
-        let content = strip_leading_bom(&content);
-        if content.trim().is_empty() {
-            serde_json::json!({})
+    let mut root: serde_json::Value =
+        if let Some(settings_path) = settings_path.filter(|p| p.exists()) {
+            let content = fs::read_to_string(settings_path)?;
+            let content = strip_leading_bom(&content);
+            if content.trim().is_empty() {
+                serde_json::json!({})
+            } else {
+                from_json_str(content)?
+            }
         } else {
-            from_json_str(content)?
-        }
-    } else {
-        serde_json::json!({})
-    };
+            serde_json::json!({})
+        };
     let already = root
         .pointer("/env/ANTHROPIC_BASE_URL")
         .and_then(|v| v.as_str().map(str::to_string));
     let aimed_here = already.as_deref() == Some(base_url.as_str());
     let autostart_present = session_start_entry_present(&root);
-    if aimed_here && autostart_present {
+    let missing = !crate::llm_proxy::binary_available();
+    if !missing && already.is_none() && project_local && global_settings_route_to(&base_url) {
+        println!(
+            "  RTK daemon: already set up in your global settings.json, which this project uses."
+        );
+        return Ok(());
+    }
+    if (aimed_here && autostart_present
+        || settings_path.is_none() && crate::llm_proxy::is_reachable())
+        && !missing
+    {
         return Ok(());
     }
     // Routing Claude Code at a daemon that cannot be started breaks every
     // session (#4604): only offer the proxy when its binary is installed, so
     // the SessionStart hook can start it again after a reboot. A daemon that
     // merely answers on the port today may not be startable tomorrow.
-    if !crate::llm_proxy::binary_available() {
+    if missing && crate::core::proxy_download::asset().is_none() {
         eprintln!();
         eprintln!(
-            "  RTK proxy not offered: rtk-proxy is not installed (`rtk llm-proxy start` says where to get it)."
+            "  RTK daemon not offered: rtk-proxy is not installed, and none is published for this computer."
         );
+        return Ok(());
+    }
+
+    if aimed_here && autostart_present {
+        eprintln!();
+        eprintln!(
+            "  {file} routes Claude Code through the RTK daemon, but rtk-proxy is not installed, so the daemon cannot start."
+        );
+        if !ask_proxy_download(menu)? {
+            println!("  Skipped — run `{rerun}` again to download it.");
+            decline_daemon();
+            return Ok(());
+        }
+        if fetch_proxy() {
+            match crate::llm_proxy::ensure_running(&bind) {
+                Ok(_) => println!("  rtk-proxy: running"),
+                Err(e) => println!("  [warn] rtk-proxy not started: {e}"),
+            }
+        }
         return Ok(());
     }
 
@@ -1037,79 +1448,188 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
         // daemon back after a reboot — offer only the persistence question.
         eprintln!();
         eprintln!(
-            "  The RTK proxy is configured in settings.json, but nothing restarts the daemon after a reboot."
+            "  The RTK proxy is configured in {file}, but nothing restarts the daemon after a reboot."
         );
+        if missing {
+            if !ask_proxy_download(menu)? {
+                println!("  Skipped — run `{rerun}` again to download it.");
+                decline_daemon();
+                return Ok(());
+            }
+            if !fetch_proxy() {
+                return Ok(());
+            }
+        }
     } else {
         eprintln!();
-        if let Some(foreign) = already.as_deref() {
+        if settings_path.is_some() {
             eprintln!(
-                "  settings.json already routes Claude Code through {foreign} — another proxy or gateway."
+                "  Note: the RTK proxy disables Claude Code Remote Control for proxied sessions."
             );
-            eprint!("  Replace it with the RTK proxy? Your current routing stops working. [y/N] ");
-        } else {
-            eprint!(
-                "  Set up the RTK proxy (routes Claude Code's API traffic through a local daemon)? [y/N] "
+            eprintln!(
+                "  For Remote Control in plain `claude` sessions, leave ANTHROPIC_BASE_URL unset"
+            );
+            eprintln!("  in {file} and your shell; use `rtk claude` only for proxied sessions.");
+        }
+        if missing {
+            eprintln!(
+                "  rtk-proxy is not installed: Yes downloads rtk-proxy {} (BUSL-1.1) from github.com/rtk-ai/rtk into {}.",
+                crate::core::proxy_download::version(),
+                proxy_download_dir()
             );
         }
-        let mut line = String::new();
-        let n = std::io::stdin().lock().read_line(&mut line)?;
-        if n == 0 || !matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
-            println!("  Skipped — enable later with `rtk init -g` or `rtk llm-proxy start --env`.");
+        let read_yes = || -> Result<bool> {
+            let mut line = String::new();
+            let n = std::io::stdin().lock().read_line(&mut line)?;
+            Ok(n > 0 && matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
+        };
+        let sender = if settings_path.is_some() {
+            "Claude Code sends"
+        } else {
+            "your agent sends"
+        };
+        let setup_question = format!(
+            "  Set up the RTK daemon? It runs your pipeline on the requests {sender} to the model (model routing, tool-result compression and more)."
+        );
+        let accepted = if let Some(foreign) = already.as_deref() {
+            eprintln!(
+                "  {file} already routes Claude Code through {foreign} — another proxy or gateway."
+            );
+            if menu {
+                crate::core::ask::confirm(
+                    "  Replace it with the RTK daemon?",
+                    "your current routing stops working",
+                    "keep your current routing",
+                )?
+            } else {
+                eprint!(
+                    "  Replace it with the RTK daemon? Your current routing stops working. [y/N] "
+                );
+                read_yes()?
+            }
+        } else if menu {
+            crate::core::ask::confirm_yes(
+                &setup_question,
+                if missing {
+                    "download rtk-proxy, then choose how it comes back after a reboot"
+                } else {
+                    "next, choose how it comes back after a reboot"
+                },
+                "nothing changes",
+            )?
+        } else {
+            eprint!("{setup_question} [Y/n] ");
+            let mut line = String::new();
+            let n = std::io::stdin().lock().read_line(&mut line)?;
+            answered_yes_by_default(n, &line)
+        };
+        if !accepted {
+            println!("  Skipped — enable later with `{rerun}` or `rtk llm-proxy start --env`.");
+            decline_daemon();
+            return Ok(());
+        }
+        if missing && !fetch_proxy() {
             return Ok(());
         }
     }
 
-    eprintln!("  How should the daemon come back after a reboot?");
-    eprintln!(
-        "    1) SessionStart hook — start it automatically when a Claude session begins (recommended)"
-    );
-    eprintln!("    2) Background service — `rtk llm-proxy service install`");
-    eprintln!("    3) Neither — print the export line; settings.json is not touched");
-    eprint!("  [1/2/3, default 1] ");
-    let mut choice_line = String::new();
-    let n = std::io::stdin().lock().read_line(&mut choice_line)?;
-    if n == 0 {
-        println!("  No answer — nothing changed. Re-run `rtk init -g` to decide later.");
-        return Ok(());
+    let neither = if settings_path.is_some() {
+        format!("print the export line; {file} is not touched")
+    } else {
+        "start it yourself with `rtk llm-proxy start`".to_string()
+    };
+    let mut choices: Vec<(usize, &str, &str)> = Vec::new();
+    if settings_path.is_some() {
+        choices.push((
+            1,
+            "SessionStart hook",
+            "start it automatically when a Claude session begins (recommended)",
+        ));
     }
-    let choice = match choice_line.trim() {
-        "" | "1" => 1,
-        "2" => 2,
-        "3" => 3,
-        other => {
-            println!("  Unrecognized `{other}` — nothing changed.");
+    choices.push((
+        2,
+        "Background service",
+        if settings_path.is_some() {
+            "`rtk llm-proxy service install`"
+        } else {
+            "`rtk llm-proxy service install` (recommended)"
+        },
+    ));
+    choices.push((3, "Neither", neither.as_str()));
+    let choice = if menu {
+        let items: Vec<(&str, &str)> = choices.iter().map(|(_, l, h)| (*l, *h)).collect();
+        match crate::core::ask::choose(
+            "  How should the daemon come back after a reboot?",
+            &items,
+            0,
+        )? {
+            Some(i) => choices[i].0,
+            None => {
+                println!("  No answer — nothing changed. Re-run `{rerun}` to decide later.");
+                decline_daemon();
+                return Ok(());
+            }
+        }
+    } else {
+        eprintln!("  How should the daemon come back after a reboot?");
+        for (i, (_, label, hint)) in choices.iter().enumerate() {
+            eprintln!("    {}) {label} — {hint}", i + 1);
+        }
+        let numbers: Vec<String> = (1..=choices.len()).map(|n| n.to_string()).collect();
+        eprint!("  [{}, default 1] ", numbers.join("/"));
+        let mut choice_line = String::new();
+        let n = std::io::stdin().lock().read_line(&mut choice_line)?;
+        if n == 0 {
+            println!("  No answer — nothing changed. Re-run `{rerun}` to decide later.");
             return Ok(());
+        }
+        let picked = match choice_line.trim() {
+            "" => Some(0),
+            other => other.parse::<usize>().ok().and_then(|n| n.checked_sub(1)),
+        };
+        match picked.and_then(|i| choices.get(i)) {
+            Some((choice, _, _)) => *choice,
+            None => {
+                println!("  Unrecognized `{}` — nothing changed.", choice_line.trim());
+                return Ok(());
+            }
         }
     };
 
     if choice == 3 {
-        println!("  settings.json left untouched. Point a session at the daemon with:");
-        println!("    export ANTHROPIC_BASE_URL={base_url}");
-    } else {
+        if settings_path.is_some() {
+            println!("  {file} left untouched. Point a session at the daemon with:");
+            println!("    export ANTHROPIC_BASE_URL={base_url}");
+        }
+    } else if let Some(settings_path) = settings_path {
         {
             let obj = root
                 .as_object_mut()
-                .context("settings.json root is not an object")?;
+                .with_context(|| format!("{file} root is not an object"))?;
             let env = obj
                 .entry("env")
                 .or_insert_with(|| serde_json::json!({}))
                 .as_object_mut()
-                .context("settings.json `env` is not an object")?;
+                .with_context(|| format!("{file} `env` is not an object"))?;
             env.insert("ANTHROPIC_BASE_URL".into(), serde_json::json!(base_url));
         }
         if choice == 1 && !autostart_present {
             insert_session_start_entry(&mut root)?;
         }
         let serialized = serde_json::to_string_pretty(&root)?;
+        if let Some(parent) = settings_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
         let backup = backup_and_atomic_write(settings_path, &serialized)?;
-        println!("  settings.json: env.ANTHROPIC_BASE_URL = {base_url}");
+        println!("  {file}: env.ANTHROPIC_BASE_URL = {base_url}");
         if let Some(path) = backup {
             println!("  Backup: {}", path.display());
         }
         if choice == 1 {
-            println!(
-                "  settings.json: SessionStart hook registered — the proxy starts with each session"
-            );
+            println!("  {file}: SessionStart hook registered — the proxy starts with each session");
         }
     }
 
@@ -1120,13 +1640,13 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
         PipelineChange::AlreadyActive => {}
         PipelineChange::ManualNeeded => {
             println!(
-                "  Add `extends = \"rtk:proxy\"` to [pipeline] in your pipeline.toml — \
-                 without it the daemon forwards unchanged."
+                "  The daemon runs your current pipeline. `extends = \"rtk:proxy\"` in it would add only \
+                 cache-breakpoint alignment, a no-op for Claude Code."
             );
         }
     }
 
-    match crate::llm_proxy::ensure_running(crate::llm_proxy::DEFAULT_BIND) {
+    match crate::llm_proxy::ensure_running(&bind) {
         Ok(_) => println!("  rtk-proxy: running"),
         Err(e) => {
             println!("  [warn] rtk-proxy not started: {e}");
@@ -1144,9 +1664,18 @@ fn offer_proxy_onramp(settings_path: &Path, patch_mode: PatchMode, ctx: InitCont
             Err(e) => println!("  [warn] service install failed: {e}"),
         }
     }
+    if settings_path.is_none() {
+        if choice == 3 {
+            println!("  Keep it across logins: rtk llm-proxy service install");
+        }
+        println!(
+            "  The agents you picked cannot send their requests through the daemon yet; Claude Code can (`{rerun} --agent claude`)."
+        );
+        return Ok(());
+    }
     match choice {
-        1 => verify_proxy_setup(&base_url, Some("SessionStart autostart")),
-        2 => verify_proxy_setup(&base_url, Some("background service")),
+        1 => verify_proxy_setup(&base_url, &file, Some("SessionStart autostart")),
+        2 => verify_proxy_setup(&base_url, &file, Some("background service")),
         _ => println!("  Keep it across logins: rtk llm-proxy service install"),
     }
     Ok(())
@@ -1231,89 +1760,89 @@ fn ensure_pipeline_extends(builtin: &str, extra_body: &str) -> PipelineChange {
     }
 }
 
-#[cfg(feature = "engine")]
-/// Delegation on-ramp: offer delegated reads. Writes the
-/// adoption block only into a fresh pipeline.toml; an existing file gets the
-/// block printed for the user to merge by hand.
-fn offer_delegation_onramp(patch_mode: PatchMode, ctx: InitContext) -> Result<()> {
-    use std::io::{BufRead, IsTerminal};
-    if !matches!(patch_mode, PatchMode::Ask) {
-        return Ok(());
-    }
-    if ctx.dry_run || !std::io::stdin().is_terminal() {
-        return Ok(());
-    }
-    if crate::core::user_env::var("RTK_ONRAMP_DISABLED").as_deref() == Some("1") {
-        return Ok(());
-    }
-    let loaded = crate::core::pipeline_config::load();
-    if loaded
-        .resolved
-        .tasks
-        .values()
-        .any(|(task, _)| task.upstream.is_some())
-    {
-        return Ok(());
-    }
-
-    eprintln!();
-    eprint!("  Delegate oversize reads to a cheaper model (needs a model API key)? [y/N] ");
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
-    if !matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
-        println!(
-            "  Skipped — adopt later with `extends = \"rtk:delegate-reads\"` (see `rtk pipeline show rtk:delegate-reads`)."
-        );
-        return Ok(());
-    }
-
-    const ADOPTION_BODY: &str = "\n[upstream.flash]\nprovider    = \"google\"\nmodel       = \"gemini-2.5-flash\"\napi_key_env = \"GEMINI_API_KEY\"\n\n[task.bulk-read]\nupstream = \"flash\"\n\n[task.code-write]\nupstream = \"flash\"\n";
-    match ensure_pipeline_extends("rtk:delegate-reads", ADOPTION_BODY) {
-        PipelineChange::Created(path) => {
-            println!("  {path}: created with the rtk:delegate-reads adoption block");
-            crate::core::pipeline_cmd::print_auth_guidance(
-                &crate::core::pipeline_config::load().resolved,
-            );
-            println!(
-                "  Set GEMINI_API_KEY (or edit the [upstream.flash] block), then re-run `rtk init -g`."
-            );
-        }
-        PipelineChange::AlreadyActive => {}
-        PipelineChange::ManualNeeded => {
-            println!("  Merge this into your pipeline.toml:");
-            println!("    [pipeline]");
-            println!("    extends = \"rtk:delegate-reads\"");
-            for body_line in ADOPTION_BODY.lines().filter(|l| !l.is_empty()) {
-                println!("    {body_line}");
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Prompt user for consent to patch settings.json.
 pub(super) fn prompt_user_consent(settings_path: &Path) -> Result<bool> {
-    prompt_user_confirmation(&format!("Patch existing {}?", settings_path.display()))
+    let (question, yes) = if settings_path.exists() {
+        (
+            format!("Patch existing {}?", settings_path.display()),
+            "add the RTK hook entries to it",
+        )
+    } else {
+        (
+            format!("Create {}?", settings_path.display()),
+            "create it with the RTK hook entries",
+        )
+    };
+    confirm_in_terminal(
+        &question,
+        yes,
+        "leave it alone and print the lines to add by hand",
+        true,
+    )
 }
 
 pub fn save_telemetry_consent(accepted: bool) -> Result<()> {
-    let mut config = crate::core::config::Config::load().unwrap_or_default();
-    config.telemetry.consent_given = Some(accepted);
-    config.telemetry.enabled = accepted;
-    config.telemetry.consent_date = Some(chrono::Utc::now().to_rfc3339());
-    config
-        .save()
-        .context("Failed to save telemetry consent to config.toml")
+    let path = crate::core::config::config_path()?;
+    let failed = || format!("Failed to save telemetry consent to {}", path.display());
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(failed),
+    };
+    let date = chrono::Utc::now().to_rfc3339();
+    let updated = crate::core::config::apply_telemetry_consent(&content, accepted, &date)
+        .with_context(failed)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(failed)?;
+    }
+    fs::write(&path, updated).with_context(failed)
+}
+
+fn explicit_consent_answer(line: &str) -> Option<bool> {
+    match line.trim().to_lowercase().as_str() {
+        "y" | "yes" => Some(true),
+        "n" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn read_consent_answer(
+    input: &mut impl std::io::BufRead,
+    question: crate::core::config::ConsentQuestion,
+) -> Result<Option<bool>> {
+    loop {
+        let mut line = String::new();
+        let read = input
+            .read_line(&mut line)
+            .context("Failed to read user input")?;
+        let answer = explicit_consent_answer(&line);
+        if question != crate::core::config::ConsentQuestion::Again {
+            return Ok(Some(answered_yes_by_default(read, &line)));
+        }
+        if answer.is_some() || read == 0 {
+            return Ok(answer);
+        }
+        eprint!("Please answer y or n: ");
+    }
+}
+
+pub fn ask_telemetry_consent(dry_run: bool) -> Result<()> {
+    if dry_run {
+        return Ok(());
+    }
+    prompt_telemetry_consent()
 }
 
 fn prompt_telemetry_consent() -> Result<()> {
-    use std::io::{self, BufRead, IsTerminal};
+    use std::io::{self, IsTerminal};
 
-    let config = crate::core::config::Config::load().unwrap_or_default();
-    match config.telemetry.consent_given {
-        Some(true) => return Ok(()),
-        Some(false) => return Ok(()),
-        None => {}
+    use crate::core::config::ConsentQuestion;
+
+    let loaded = crate::core::config::Config::load();
+    if loaded
+        .as_ref()
+        .is_ok_and(|config| config.telemetry.consent_question() == ConsentQuestion::NotNeeded)
+    {
+        return Ok(());
     }
 
     // Explicit opt-out must short-circuit before the TTY heuristic: some
@@ -1326,50 +1855,87 @@ fn prompt_telemetry_consent() -> Result<()> {
         return Ok(());
     }
 
-    if !io::stdin().is_terminal() {
+    if !io::stdin().is_terminal() || crate::core::ask::in_ci() {
         return Ok(());
     }
 
-    eprintln!();
-    eprintln!("--- Telemetry ---");
-    eprintln!("RTK collects anonymous usage metrics once per day to improve filters.");
-    eprintln!();
-    eprintln!("  What:    command names (not arguments), token savings, OS, version");
-    eprintln!("  Why:     prioritize filter development for the most-used commands");
-    eprintln!("  Who:     RTK AI Labs, contact@rtk-ai.app");
-    eprintln!("  Rights:  disable anytime with `rtk telemetry disable`,");
-    eprintln!("           request erasure with `rtk telemetry forget`");
-    eprintln!("  Details: https://github.com/rtk-ai/rtk/blob/master/docs/TELEMETRY.md");
-    eprintln!();
-    eprint!("Enable anonymous telemetry? [y/N] ");
+    let menu = crate::core::ask::interactive();
+    let explain = |line: &str| {
+        if menu {
+            println!("{line}");
+        } else {
+            eprintln!("{line}");
+        }
+    };
+    explain("");
+    explain("--- Telemetry ---");
+    let question = match loaded {
+        Ok(config) => config.telemetry.consent_question(),
+        Err(e) => {
+            explain(&format!("  config.toml could not be read: {e:#}"));
+            explain("  Telemetry question skipped: fix the file, then run `rtk init` again.");
+            return Ok(());
+        }
+    };
+    if question == ConsentQuestion::Again {
+        explain("You enabled telemetry earlier. It now reports more usage counts,");
+        explain("so RTK asks once more.");
+        explain("");
+    }
+    explain("RTK collects anonymous usage metrics once per day to improve filters.");
+    explain("");
+    for line in crate::core::telemetry_cmd::WHAT_IS_COLLECTED {
+        explain(line);
+    }
+    explain("  Why:     prioritize filter development for the most-used commands");
+    explain("  Who:     RTK AI Labs, contact@rtk-ai.app");
+    explain("  Rights:  disable anytime with `rtk telemetry disable`,");
+    explain("           request erasure with `rtk telemetry forget`");
+    explain("  Details: https://github.com/rtk-ai/rtk/blob/master/docs/TELEMETRY.md");
+    explain("");
 
-    let stdin = io::stdin();
-    let mut line = String::new();
-    stdin
-        .lock()
-        .read_line(&mut line)
-        .context("Failed to read user input")?;
-
-    let accepted = {
-        let response = line.trim().to_lowercase();
-        response == "y" || response == "yes"
+    let answer = match (menu, question) {
+        (true, ConsentQuestion::Again) => crate::core::ask::confirm_explicit(
+            "Enable anonymous telemetry?",
+            "send the daily metrics described above",
+            "send nothing",
+        )?,
+        (true, _) => Some(crate::core::ask::confirm_yes(
+            "Enable anonymous telemetry?",
+            "send the daily metrics described above",
+            "send nothing",
+        )?),
+        (false, ConsentQuestion::Again) => {
+            eprint!("Enable anonymous telemetry? [y/n] ");
+            read_consent_answer(&mut io::stdin().lock(), question)?
+        }
+        (false, _) => {
+            eprint!("Enable anonymous telemetry? [Y/n] ");
+            read_consent_answer(&mut io::stdin().lock(), question)?
+        }
+    };
+    let Some(accepted) = answer else {
+        explain("");
+        explain("  No answer: your earlier choice stays. `rtk init` will ask again.");
+        return Ok(());
     };
 
     save_telemetry_consent(accepted)?;
 
     if accepted {
-        eprintln!("  Telemetry enabled. Disable anytime: rtk telemetry disable");
+        explain("  Telemetry enabled. Disable anytime: rtk telemetry disable");
     } else {
-        eprintln!("  Telemetry disabled.");
+        explain("  Telemetry disabled.");
     }
 
     Ok(())
 }
 
-pub(super) fn print_manual_instructions(hook_command: &str, include_opencode: bool) {
-    let settings_path = resolve_claude_dir()
-        .unwrap_or_else(|_| PathBuf::from(format!("~/{}", CLAUDE_DIR)))
-        .join(SETTINGS_JSON);
+pub(super) fn print_manual_instructions(
+    settings_path: &Path,
+    hook_command: &str,
+    include_opencode: bool,
+) {
     println!("\n  MANUAL STEP: Add this to {}:", settings_path.display());
     println!("  {{");
     println!("    \"hooks\": {{ \"PreToolUse\": [{{");
@@ -1386,6 +1952,105 @@ pub(super) fn print_manual_instructions(hook_command: &str, include_opencode: bo
     }
 }
 
+fn tracked_change_lines(files: &[(PathBuf, Option<Vec<u8>>)], ctx: InitContext) -> Vec<String> {
+    if ctx.dry_run {
+        return Vec::new();
+    }
+    files
+        .iter()
+        .filter(|(path, before)| fs::read(path).ok() != *before && personal::tracked_by_git(path))
+        .map(|(path, _)| {
+            format!(
+                "{}: git tracks this file, so the change shows in `git status`",
+                path.display()
+            )
+        })
+        .collect()
+}
+
+fn uninstall_project_claude(ctx: InitContext) -> Result<i32> {
+    let settings = claude::project_local_settings();
+    let claude_md = user_dirs::in_working_dir(CLAUDE_MD);
+    let before: Vec<(PathBuf, Option<Vec<u8>>)> = [settings.clone(), claude_md.clone()]
+        .into_iter()
+        .map(|path| {
+            let bytes = fs::read(&path).ok();
+            (path, bytes)
+        })
+        .collect();
+    let mut removed: Vec<String> = Vec::new();
+    let removal = match claude::remove_settings_entries_at(&settings, ctx) {
+        Ok(removal) => Some(removal),
+        Err(e) => {
+            eprintln!(
+                "  [warn] {} was not cleaned: {e:#}. Remove the `rtk hook claude` entries and an env.ANTHROPIC_BASE_URL aimed at the RTK daemon from it by hand.",
+                settings.display()
+            );
+            None
+        }
+    };
+    let settings_left = removal.is_none();
+    let removal = removal.unwrap_or_default();
+    if removal.hook {
+        removed.push(format!("Hook: {}", settings.display()));
+    }
+    if removal.proxy_base_url {
+        removed.push(format!(
+            "env.ANTHROPIC_BASE_URL (RTK daemon): {}",
+            settings.display()
+        ));
+    }
+    #[cfg(feature = "engine")]
+    match dependency::remove_key_envs(&settings, &crate::core::deps::recorded_key_envs(), ctx) {
+        Ok(keys) if !keys.is_empty() => {
+            removed.push(format!("env {}: {}", keys.join(", "), settings.display()))
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("  [warn] {} was not cleaned: {e:#}", settings.display()),
+    }
+    if let Ok(content) = fs::read_to_string(&claude_md) {
+        let (cleaned, did_remove) = agents_md::remove_rtk_block(&content);
+        if did_remove {
+            if !ctx.dry_run {
+                atomic_write(&claude_md, &cleaned)
+                    .with_context(|| format!("Failed to write {}", claude_md.display()))?;
+            }
+            removed.push(format!(
+                "{}: removed rtk-instructions block",
+                claude_md.display()
+            ));
+        }
+    }
+    removed.extend(tracked_change_lines(&before, ctx));
+    if removed.is_empty() && !settings_left {
+        println!("RTK was not set up in this project for Claude Code (nothing to remove)");
+    } else if !removed.is_empty() {
+        println!(
+            "{}",
+            if ctx.dry_run {
+                "[dry-run] would uninstall RTK from this project (Claude Code):"
+            } else {
+                "RTK uninstalled from this project (Claude Code):"
+            }
+        );
+        for item in &removed {
+            println!("  - {item}");
+        }
+    }
+    #[cfg(feature = "engine")]
+    if std::fs::read_dir(crate::core::pipeline_config::project_pipelines_dir())
+        .is_ok_and(|mut dir| dir.next().is_some())
+    {
+        println!(
+            "  Kept: .rtk/pipelines/ (run `rtk init` and pick \"Use my global setup\" to turn them off)"
+        );
+    }
+    if ctx.dry_run {
+        print_dry_run_footer();
+    }
+    Ok(if settings_left { 1 } else { 0 })
+}
+
 /// Full uninstall for Claude, Gemini, Codex, Cursor, Pi, or OMP artifacts.
 #[allow(dead_code)] // Kept as the default-policy API for in-crate callers and tests.
 pub fn uninstall(
@@ -1396,7 +2061,7 @@ pub fn uninstall(
     pi: bool,
     omp: bool,
     ctx: InitContext,
-) -> Result<()> {
+) -> Result<i32> {
     uninstall_with_patch_mode(global, gemini, codex, cursor, pi, omp, PatchMode::Ask, ctx)
 }
 
@@ -1412,16 +2077,20 @@ pub fn uninstall_with_patch_mode(
     omp: bool,
     patch_mode: PatchMode,
     ctx: InitContext,
-) -> Result<()> {
+) -> Result<i32> {
     let InitContext {
         verbose, dry_run, ..
     } = ctx;
     if codex {
-        uninstall_codex(global, ctx)?;
+        let outcome = uninstall_codex(global, ctx)?;
         if dry_run {
             print_dry_run_footer();
         }
-        return Ok(());
+        let code = match outcome {
+            UninstallCodexOutcome::Clean => 0,
+            UninstallCodexOutcome::HookRefused => 2,
+        };
+        return Ok(code);
     }
 
     if cursor {
@@ -1448,19 +2117,22 @@ pub fn uninstall_with_patch_mode(
         if dry_run {
             print_dry_run_footer();
         }
-        return Ok(());
+        return Ok(0);
     }
 
     if pi {
         uninstall_pi_with_patch_mode(global, patch_mode, ctx)?;
-        return Ok(());
+        return Ok(0);
     }
 
     if omp {
         uninstall_omp_with_patch_mode(global, patch_mode, ctx)?;
-        return Ok(());
+        return Ok(0);
     }
 
+    if !global && !gemini {
+        return uninstall_project_claude(ctx);
+    }
     if !global {
         anyhow::bail!(
             "Uninstall only works with --global flag. For local projects, manually remove RTK from CLAUDE.md"
@@ -1493,7 +2165,7 @@ pub fn uninstall_with_patch_mode(
         if dry_run {
             print_dry_run_footer();
         }
-        return Ok(());
+        return Ok(0);
     }
 
     // 1. Remove legacy hook file (if exists from old installation)
@@ -1548,7 +2220,7 @@ pub fn uninstall_with_patch_mode(
         if has_rtk_reference(&working_content, &[RTK_MD_REF]) {
             let new_content = working_content
                 .lines()
-                .filter(|line| line.trim() != RTK_MD_REF)
+                .filter(|line| normalize_reference_line(line) != RTK_MD_REF)
                 .collect::<Vec<_>>()
                 .join("\n");
 
@@ -1620,6 +2292,50 @@ pub fn uninstall_with_patch_mode(
     let cursor_removed = remove_cursor_hooks(ctx)?;
     removed.extend(cursor_removed);
 
+    let projects = project_setups::settings_to_clean();
+    let mut projects_left = projects.unreadable;
+    let projects = projects.settings;
+    let before: Vec<(PathBuf, Option<Vec<u8>>)> = projects
+        .iter()
+        .map(|path| (path.clone(), fs::read(path).ok()))
+        .collect();
+    for settings in &projects {
+        match claude::remove_settings_entries_at(settings, ctx) {
+            Ok(removal) => {
+                if removal.hook {
+                    removed.push(format!("Project hook: {}", settings.display()));
+                }
+                if removal.proxy_base_url {
+                    removed.push(format!(
+                        "env.ANTHROPIC_BASE_URL (RTK daemon): {}",
+                        settings.display()
+                    ));
+                }
+            }
+            Err(e) => {
+                projects_left = true;
+                eprintln!("  [warn] {} was not cleaned: {e:#}", settings.display());
+            }
+        }
+    }
+
+    #[cfg(feature = "engine")]
+    match crate::core::proxy_download::remove(dry_run) {
+        Ok(lines) => removed.extend(lines),
+        Err(e) => eprintln!("  [warn] the rtk-proxy rtk downloaded was not removed: {e:#}"),
+    }
+
+    #[cfg(feature = "engine")]
+    {
+        let mut key_files = vec![claude_dir.join(SETTINGS_JSON)];
+        key_files.extend(projects.iter().cloned());
+        removed.extend(dependency::uninstall_lines(&key_files, ctx));
+    }
+    removed.extend(tracked_change_lines(&before, ctx));
+    if !dry_run && !projects_left {
+        project_setups::forget(&projects);
+    }
+
     // Report results
     if removed.is_empty() {
         println!("RTK was not installed (nothing to remove)");
@@ -1646,7 +2362,7 @@ pub fn uninstall_with_patch_mode(
         print_dry_run_footer();
     }
 
-    Ok(())
+    Ok(0)
 }
 
 /// Clean up consecutive blank lines (collapse 3+ to 2)
@@ -1820,13 +2536,15 @@ pub(super) fn insert_hook_entry(
         .as_array_mut()
         .with_context(|| format!("{event_key} value is not an array"))?;
 
-    event_array.push(serde_json::json!({
-        "matcher": matcher,
-        "hooks": [{
-            "type": "command",
-            "command": hook_command
-        }]
-    }));
+    let hooks = serde_json::json!([{
+        "type": "command",
+        "command": hook_command
+    }]);
+    event_array.push(if matcher.is_empty() {
+        serde_json::json!({ "hooks": hooks })
+    } else {
+        serde_json::json!({ "matcher": matcher, "hooks": hooks })
+    });
     Ok(())
 }
 
@@ -2002,6 +2720,92 @@ pub(super) fn resolve_claude_dir_from(
     )
 }
 
+pub fn warn_if_rtk_missing(dry_run: bool) {
+    if dry_run {
+        return;
+    }
+    let line = match rtk_path_problem() {
+        Some(PathProblem::Missing(warning)) => format!(
+            "[warn] {warning}; until it is, the hooks and instructions RTK wrote do nothing."
+        ),
+        Some(PathProblem::Other(warning)) => format!("[warn] {warning}."),
+        None => return,
+    };
+    use colored::Colorize;
+    eprintln!("\n{}", line.yellow());
+}
+
+enum PathProblem {
+    Missing(String),
+    Other(String),
+}
+
+fn rtk_path_problem() -> Option<PathProblem> {
+    let program = CLAUDE_HOOK_COMMAND.split_whitespace().next()?;
+    let exe = std::env::current_exe().ok();
+    let dir = exe
+        .as_deref()
+        .and_then(Path::parent)
+        .map(|d| d.display().to_string());
+    let Ok(found) = which::which(program) else {
+        return Some(PathProblem::Missing(match dir {
+            Some(dir) => format!(
+                "`{program}` is not on your PATH (it is in {dir}), so a hook calling it exits 127; add that folder to PATH and restart your agent"
+            ),
+            None => format!(
+                "`{program}` is not on your PATH, so a hook calling it exits 127; add its folder to PATH and restart your agent"
+            ),
+        }));
+    };
+    let exe = exe?;
+    if same_file(&found, &exe) {
+        return None;
+    }
+    other_rtk(
+        program,
+        &found,
+        &exe,
+        version_line(&found).as_deref(),
+        version_line(&exe).as_deref(),
+    )
+    .map(PathProblem::Other)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn other_rtk(
+    program: &str,
+    found: &Path,
+    exe: &Path,
+    theirs: Option<&str>,
+    ours: Option<&str>,
+) -> Option<String> {
+    if theirs.is_some() && theirs == ours {
+        return None;
+    }
+    let what = theirs.unwrap_or("it does not answer `--version`");
+    let folder = exe
+        .parent()
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|| exe.display().to_string());
+    Some(format!(
+        "the `{program}` on your PATH is {} ({what}), not this rtk ({}), and the hooks RTK wrote run that one; put {folder} first on your PATH or remove the other copy, then restart your agent",
+        found.display(),
+        ours.unwrap_or("this build")
+    ))
+}
+
+fn version_line(program: &Path) -> Option<String> {
+    let mut command = crate::core::utils::resolved_command(program.to_str()?);
+    command.arg("--version");
+    crate::core::utils::first_line_within(command, std::time::Duration::from_secs(2))
+}
+
 /// Show current rtk configuration
 pub fn show_config(codex: bool, omp: bool) -> Result<()> {
     if omp {
@@ -2037,7 +2841,17 @@ fn show_claude_config() -> Result<()> {
     };
 
     if binary_hook_registered {
-        println!("[ok] Hook: {} (native binary command)", CLAUDE_HOOK_COMMAND);
+        match rtk_path_problem() {
+            Some(PathProblem::Missing(warning)) => println!(
+                "[warn] Hook: {} is registered, but cannot run: {warning}",
+                CLAUDE_HOOK_COMMAND
+            ),
+            Some(PathProblem::Other(warning)) => println!(
+                "[warn] Hook: {} is registered, but {warning}",
+                CLAUDE_HOOK_COMMAND
+            ),
+            None => println!("[ok] Hook: {} (native binary command)", CLAUDE_HOOK_COMMAND),
+        }
     } else if hook_path.exists() {
         #[cfg(unix)]
         {
@@ -2119,6 +2933,7 @@ fn show_claude_config() -> Result<()> {
     // Check global CLAUDE.md
     if global_claude_md.exists() {
         let content = fs::read_to_string(&global_claude_md)?;
+        // Substring, as in patch_claude_md: Claude Code imports @RTK.md inside a sentence too.
         if content.contains(RTK_MD_REF) {
             println!("[ok] Global (~/.claude/CLAUDE.md): @RTK.md reference");
         } else if content.contains(RTK_BLOCK_START) {
@@ -2182,6 +2997,12 @@ fn show_claude_config() -> Result<()> {
         }
     } else {
         println!("[--] settings.json: not found");
+    }
+    if let Some(local) = claude::project_settings_with_hook() {
+        println!(
+            "[ok] This project ({}): RTK hook configured",
+            local.display()
+        );
     }
 
     // Check OpenCode plugin
@@ -2292,6 +3113,42 @@ pub(super) fn with_missing_claude_dir_override<F: FnOnce(&Path)>(tmp: &TempDir, 
     });
 }
 
+/// Write `content` to `path` and make it read-only. False, with a notice, when a
+/// read-only file can still be opened for writing here (as root), so the caller skips.
+#[cfg(all(test, unix))]
+pub(super) fn seed_read_only(path: &Path, content: &str) -> bool {
+    fs::write(path, content).expect("seed file");
+    let mut permissions = fs::metadata(path).expect("stat seed").permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions).expect("make seed read-only");
+    let refused = fs::OpenOptions::new().write(true).open(path).is_err();
+    if !refused {
+        eprintln!("skipping: a read-only file is writable here (running as root?)");
+    }
+    refused
+}
+
+/// The permission bits of `path`, setuid, setgid and sticky included.
+#[cfg(all(test, unix))]
+pub(super) fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).expect("stat file").permissions().mode() & 0o7777
+}
+
+/// Write `content` to `path` with `mode`. False, with a notice, when the
+/// filesystem does not keep the mode, so the caller skips.
+#[cfg(all(test, unix))]
+pub(super) fn seed_with_mode(path: &Path, content: &[u8], mode: u32) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, content).expect("seed file");
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod seed");
+    let kept = mode_of(path) == mode;
+    if !kept {
+        eprintln!("skipping: this filesystem does not keep mode {mode:o}");
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use crate::hooks::constants::POST_TOOL_USE_KEY;
@@ -2302,6 +3159,33 @@ mod tests {
 
     fn rtk_entry(matcher: &str) -> serde_json::Value {
         serde_json::json!([{ "matcher": matcher, "hooks": [{ "type": "command", "command": "rtk hook claude" }] }])
+    }
+
+    /// A SessionStart entry that names the rtk binary in any case is RTK's
+    /// own: Windows file names are case-insensitive, so `RTK.EXE` is
+    /// `rtk.exe` (#4898).
+    #[test]
+    #[cfg(feature = "engine")]
+    fn session_start_entry_present_matches_a_case_insensitive_rtk_binary() {
+        let entry = |command: &str| serde_json::json!([{ "hooks": [{ "type": "command", "command": command }] }]);
+        for command in [
+            r#""C:\tools\RTK.EXE" hook claude"#,
+            "C:/tools/RTK.EXE hook claude",
+            "C:/tools/Rtk.exe hook claude",
+            "C:/tools/rtk.exe hook claude",
+            "rtk hook claude",
+        ] {
+            let root = settings_with(serde_json::json!({
+                crate::hooks::constants::SESSION_START_KEY: entry(command)
+            }));
+            assert!(session_start_entry_present(&root), "{command}");
+        }
+
+        // The subcommand words stay exact.
+        let root = settings_with(serde_json::json!({
+            crate::hooks::constants::SESSION_START_KEY: entry("C:/tools/RTK.EXE hook cursor")
+        }));
+        assert!(!session_start_entry_present(&root));
     }
 
     #[test]
@@ -2350,6 +3234,30 @@ mod tests {
         insert_trae_hook_entry, remove_trae_hook_from_json, trae_hook_already_present,
     };
     use super::*;
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn the_daemon_check_names_the_moved_address() {
+        crate::core::user_env::with_vars(&[("RTK_PROXY_BIND", Some("127.0.0.1:8580"))], || {
+            let lines = proxy_verification_lines(
+                "http://127.0.0.1:8580",
+                "settings.json",
+                false,
+                Some("http://127.0.0.1:8580"),
+                None,
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("NOT responding on 127.0.0.1:8580")),
+                "{lines:?}"
+            );
+            assert!(
+                lines.iter().any(|l| l.contains("NOT fully configured")),
+                "{lines:?}"
+            );
+        });
+    }
     use crate::hooks::constants::{
         CLAUDE_PRE_MATCHER, CODEX_HOOK_COMMAND, CURSOR_HOOK_COMMAND, TRAE_HOOK_COMMAND,
         TRAE_RUN_COMMAND_MATCHER,
@@ -2444,10 +3352,64 @@ level = "high"
 
     #[test]
     fn test_awareness_activation_rule_only_in_full() {
-        const ACTIVATION: &str = "Prefix every shell command with `rtk`";
+        const ACTIVATION: &str = "Prefix external programs with `rtk`";
         assert!(!RTK_AWARENESS_DEFAULT.contains(ACTIVATION));
         assert!(!RTK_AWARENESS_HIGH.contains(ACTIVATION));
         assert!(RTK_AWARENESS_FULL.contains(ACTIVATION));
+    }
+
+    /// The prefix rule every payload that teaches it must carry: scoped to external programs,
+    /// naming the same builtins and RTK-shadowed names, and without the old promise that the
+    /// prefix is safe on anything. Shared with the Copilot payload's test so the three stay in
+    /// sync.
+    pub(super) fn assert_prefix_rule_spares_builtins(name: &str, content: &str) {
+        assert!(
+            content.contains("Prefix external programs with `rtk`"),
+            "{name} must scope the prefix rule to external programs"
+        );
+        let start = content
+            .find("Do not prefix shell builtins or keywords")
+            .unwrap_or_else(|| panic!("{name} must exclude shell builtins from the prefix rule"));
+        let paragraph = &content[start..];
+        let paragraph = &paragraph[..paragraph.find("\n\n").unwrap_or_else(|| {
+            panic!("{name}: the exclusion paragraph must end with a blank line")
+        })];
+        // The list itself is the first sentence; `env` is named in it or in the next one.
+        let list = &paragraph[..paragraph.find('.').unwrap_or(paragraph.len())];
+        for builtin in [
+            "test", "[", "read", "cd", "echo", "export", "eval", "source", "printf",
+        ] {
+            assert!(
+                list.contains(&format!("`{builtin}`")),
+                "{name} must list `{builtin}` among the commands left unprefixed"
+            );
+        }
+        assert!(
+            paragraph.contains("`env`"),
+            "{name} must name `env` in the paragraph that leaves commands unprefixed"
+        );
+        let words = content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        for promise in [
+            "always prefix shell commands with `rtk`",
+            "always prefix commands with `rtk`",
+            "prefix every shell command with `rtk`",
+            "always safe",
+        ] {
+            assert!(
+                !words.contains(promise),
+                "{name} must not promise that every shell command is safe to prefix: {promise:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_agent_guidance_excludes_shell_builtins_from_prefix_rule() {
+        assert_prefix_rule_spares_builtins("awareness-full", RTK_AWARENESS_FULL);
+        assert_prefix_rule_spares_builtins("legacy", RTK_INSTRUCTIONS);
     }
 
     #[test]
@@ -2746,6 +3708,922 @@ level = "high"
         assert!(file_path.exists());
         let written = fs::read_to_string(&file_path).unwrap();
         assert_eq!(written, content);
+    }
+
+    /// The mode `fs::write` gives a new file in `dir` under the current umask,
+    /// which a default ACL on `dir` can change.
+    #[cfg(unix)]
+    fn new_file_mode_in(dir: &Path) -> u32 {
+        let probe = dir.join("mode-probe");
+        fs::write(&probe, "").expect("create probe");
+        let mode = mode_of(&probe);
+        fs::remove_file(&probe).expect("remove probe");
+        mode
+    }
+
+    // The keep-mode tests pick a umask under which neither a new file nor a temp
+    // file created with the kept mode would come out with the expected mode.
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_write_keeps_existing_mode() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("rules.md");
+        if !seed_with_mode(&path, b"user content\n", 0o640) {
+            return;
+        }
+
+        test_isolation::with_umask(0o077, || atomic_write(&path, "user content\nrtk block\n"))
+            .expect("rewrite file");
+
+        assert_eq!(mode_of(&path), 0o640, "rewrite must keep the file's mode");
+        assert_eq!(
+            fs::read_to_string(&path).expect("read rewritten file"),
+            "user content\nrtk block\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_write_keeps_mode_of_symlink_target() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("create temp dir");
+        let target_path = temp.path().join("real-settings.json");
+        let link_path = temp.path().join("settings.json");
+        if !seed_with_mode(&target_path, b"{}", 0o640) {
+            return;
+        }
+        symlink(&target_path, &link_path).expect("create symlink");
+
+        test_isolation::with_umask(0o077, || atomic_write(&link_path, "{\"hooks\":{}}"))
+            .expect("rewrite through symlink");
+
+        let link = fs::symlink_metadata(&link_path).expect("lstat link");
+        assert!(link.file_type().is_symlink(), "symlink must survive");
+        assert_eq!(
+            fs::read_to_string(&target_path).expect("read target"),
+            "{\"hooks\":{}}"
+        );
+        assert_eq!(
+            mode_of(&target_path),
+            0o640,
+            "rewrite must keep the target's mode"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_write_keeps_read_only_mode() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("AGENTS.md");
+        if !seed_with_mode(&path, b"old", 0o444) {
+            return;
+        }
+
+        test_isolation::with_umask(0o077, || atomic_write(&path, "new")).expect("rewrite file");
+
+        assert_eq!(
+            fs::read_to_string(&path).expect("read rewritten file"),
+            "new"
+        );
+        assert_eq!(
+            mode_of(&path),
+            0o444,
+            "rewrite must keep the file read-only"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_write_does_not_widen_owner_only_file() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("settings.json");
+        if !seed_with_mode(&path, b"{}", 0o600) {
+            return;
+        }
+
+        test_isolation::with_umask(0o000, || atomic_write(&path, "{\"hooks\":{}}"))
+            .expect("rewrite file");
+
+        assert_eq!(
+            mode_of(&path),
+            0o600,
+            "rewrite must keep the file owner-only"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_write_leaves_an_owner_unreadable_file_owner_only() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("plugin.json");
+        if !seed_with_mode(&path, b"{}", 0o200) {
+            return;
+        }
+
+        test_isolation::with_umask(0o022, || atomic_write(&path, "{\"rtk\":true}"))
+            .expect("rewrite file");
+
+        assert_eq!(
+            mode_of(&path),
+            0o600,
+            "a file its owner could not read is no wider afterwards"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).expect("read rewritten file"),
+            "{\"rtk\":true}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_read_error_rewrite_keeps_a_readable_mode() {
+        let temp = TempDir::new().expect("create temp dir");
+        let undecodable = temp.path().join("undecodable.ts");
+        let denied = temp.path().join("denied.ts");
+        if !seed_with_mode(&undecodable, &[0xff, 0xfe, 0xfd], 0o640)
+            || !seed_with_mode(&denied, b"old", 0o200)
+        {
+            return;
+        }
+        let (new_mode, results) = test_isolation::with_umask(0o000, || {
+            let rewrite = |path: &Path| {
+                write_if_changed_allow_read_error(
+                    path,
+                    "new",
+                    "Pi extension",
+                    InitContext::default(),
+                )
+            };
+            (
+                new_file_mode_in(temp.path()),
+                [rewrite(&undecodable), rewrite(&denied)],
+            )
+        });
+        for result in results {
+            assert!(result.expect("replace unreadable file"));
+        }
+
+        for path in [&undecodable, &denied] {
+            assert_eq!(
+                fs::read_to_string(path).expect("read rewritten file"),
+                "new"
+            );
+        }
+        // A check proves nothing where a new file would come out the same.
+        if new_mode == 0o640 {
+            eprintln!("skipping the kept-mode check: a new file here is 0640 too");
+        } else {
+            assert_eq!(
+                mode_of(&undecodable),
+                0o640,
+                "an undecodable file RTK can read keeps its mode"
+            );
+        }
+        if new_mode == 0o600 {
+            eprintln!("skipping the owner-only check: a new file here is 0600 too");
+        } else {
+            assert_eq!(
+                mode_of(&denied),
+                0o600,
+                "an unreadable file is left owner-only"
+            );
+        }
+    }
+
+    // Linux only: BSD refuses the sticky bit on a regular file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_atomic_write_drops_special_mode_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("hook.sh");
+        fs::write(&path, "old").expect("seed file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o5755)).expect("chmod 5755");
+        // Some sandboxed filesystems drop setuid from an unprivileged chmod;
+        // the sticky bit still holds there.
+        if mode_of(&path) & 0o7000 == 0 {
+            eprintln!("skipping: this filesystem drops special bits from chmod");
+            return;
+        }
+
+        test_isolation::with_umask(0o077, || atomic_write(&path, "new")).expect("rewrite file");
+
+        assert_eq!(
+            mode_of(&path),
+            0o755,
+            "special bits must not survive a rewrite"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_write_replaces_symlink_loop() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("create temp dir");
+        let a = temp.path().join("a.json");
+        let b = temp.path().join("b.json");
+        symlink(&b, &a).expect("link a -> b");
+        symlink(&a, &b).expect("link b -> a");
+
+        let (expected, written) = test_isolation::with_umask(0o022, || {
+            (new_file_mode_in(temp.path()), atomic_write(&a, "{}"))
+        });
+        written.expect("replace the looping link");
+
+        assert!(fs::symlink_metadata(&a).expect("lstat a.json").is_file());
+        let b_meta = fs::symlink_metadata(&b).expect("lstat b.json");
+        assert!(b_meta.file_type().is_symlink(), "b.json must stay a link");
+
+        assert_eq!(fs::read_to_string(&a).expect("read a.json"), "{}");
+        assert_eq!(
+            mode_of(&a),
+            expected,
+            "an unstat-able path gets a new file's mode"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_write_new_file_follows_umask() {
+        let temp = TempDir::new().expect("create temp dir");
+        let shared = temp.path().join("shared.json");
+        let private = temp.path().join("private.json");
+
+        for (mask, path) in [(0o022, &shared), (0o077, &private)] {
+            let (expected, written) = test_isolation::with_umask(mask, || {
+                (new_file_mode_in(temp.path()), atomic_write(path, "{}"))
+            });
+            written.expect("create file");
+            assert_eq!(mode_of(path), expected, "umask {mask:o}");
+        }
+    }
+
+    /// A group the process belongs to besides its primary one, if any.
+    #[cfg(unix)]
+    fn supplementary_gid() -> Option<u32> {
+        let id = test_isolation::id;
+        let primary: u32 = id("-g")?.trim().parse().ok()?;
+        id("-G")?
+            .split_whitespace()
+            .filter_map(|gid| gid.parse().ok())
+            .find(|&gid| gid != primary)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_write_keeps_the_owning_group() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("AGENTS.md");
+        if !seed_with_mode(&path, b"old", 0o640) {
+            return;
+        }
+        let Some(gid) = supplementary_gid() else {
+            eprintln!("skipping: the process belongs to no supplementary group");
+            return;
+        };
+        if let Err(error) = std::os::unix::fs::chown(&path, None, Some(gid)) {
+            eprintln!("skipping: cannot give the seed group {gid}: {error}");
+            return;
+        }
+
+        atomic_write(&path, "new").expect("rewrite file");
+
+        let meta = fs::metadata(&path).expect("stat rewritten file");
+        assert_eq!(meta.gid(), gid, "the replaced file's group must stay");
+        assert_eq!(mode_of(&path), 0o640);
+        assert_eq!(fs::read_to_string(&path).expect("read file"), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_write_as_root_gives_the_file_back_to_its_owner() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("settings.json");
+        if !seed_with_mode(&path, b"old", 0o640) {
+            return;
+        }
+        // A user's file as `sudo rtk init` finds it: an owner and group that are
+        // not the process's.
+        if std::os::unix::fs::chown(&path, Some(4242), Some(4243)).is_err() {
+            eprintln!("skipping: only root may give a file away");
+            return;
+        }
+
+        atomic_write(&path, "new").expect("rewrite file");
+
+        let meta = fs::metadata(&path).expect("stat rewritten file");
+        assert_eq!(
+            (meta.uid(), meta.gid()),
+            (4242, 4243),
+            "owner and group stay"
+        );
+        assert_eq!(mode_of(&path), 0o640);
+        assert_eq!(fs::read_to_string(&path).expect("read file"), "new");
+    }
+
+    /// Raw POSIX ACL xattrs, set and read without `setfacl`, which a runner
+    /// may not have.
+    #[cfg(target_os = "linux")]
+    mod posix_acl {
+        use crate::core::file_access::acl_wire::*;
+        use std::ffi::{CStr, CString};
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
+
+        pub(super) use crate::core::file_access::acl_wire::ACCESS_ACL as ACCESS;
+        pub const DEFAULT: &CStr = c"system.posix_acl_default";
+        const UNDEFINED_ID: u32 = u32::MAX;
+
+        /// rw for the owner, r for the named user `uid` and the group, nothing for
+        /// others. `uid` is one the process's user namespace maps, which an
+        /// arbitrary id need not be.
+        pub fn user_reads(uid: u32) -> Vec<u8> {
+            encode(&[
+                (USER_OBJ, 6, UNDEFINED_ID),
+                (USER, 4, uid),
+                (GROUP_OBJ, 4, UNDEFINED_ID),
+                (MASK, 4, UNDEFINED_ID),
+                (OTHER, 0, UNDEFINED_ID),
+            ])
+        }
+
+        /// A default ACL handing the named user `uid` rw on every new file.
+        pub fn user_inherits(uid: u32) -> Vec<u8> {
+            encode(&[
+                (USER_OBJ, 7, UNDEFINED_ID),
+                (USER, 6, uid),
+                (GROUP_OBJ, 5, UNDEFINED_ID),
+                (MASK, 7, UNDEFINED_ID),
+                (OTHER, 5, UNDEFINED_ID),
+            ])
+        }
+
+        fn c_path(path: &Path) -> CString {
+            CString::new(path.as_os_str().as_bytes()).expect("path without NUL")
+        }
+
+        /// False when the filesystem has no ACLs, so the caller skips.
+        pub fn set(path: &Path, name: &CStr, acl: &[u8]) -> bool {
+            let path = c_path(path);
+            #[allow(unsafe_code)]
+            // nosemgrep: unsafe-block — test helper, `acl` is a live slice
+            let result = unsafe {
+                libc::setxattr(
+                    path.as_ptr(),
+                    name.as_ptr(),
+                    acl.as_ptr().cast(),
+                    acl.len(),
+                    0,
+                )
+            };
+            if result == 0 {
+                return true;
+            }
+            let error = std::io::Error::last_os_error();
+            eprintln!("skipping: ACLs cannot be set here: {error}");
+            false
+        }
+
+        pub fn remove_access(path: &Path) {
+            let path = c_path(path);
+            #[allow(unsafe_code)]
+            // nosemgrep: unsafe-block — test helper on a NUL-terminated path
+            unsafe {
+                libc::removexattr(path.as_ptr(), ACCESS.as_ptr());
+            }
+        }
+
+        pub fn access(path: &Path) -> Option<Vec<u8>> {
+            read_acl(path).expect("read access ACL")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_atomic_write_keeps_the_access_acl() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("settings.json");
+        fs::write(&path, "{}").expect("seed file");
+        let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&path).expect("stat seed"));
+        if !posix_acl::set(&path, posix_acl::ACCESS, &posix_acl::user_reads(uid)) {
+            return;
+        }
+        let before = posix_acl::access(&path);
+
+        atomic_write(&path, "{\"rtk\":true}").expect("rewrite file");
+
+        assert!(before.is_some());
+        assert_eq!(
+            posix_acl::access(&path),
+            before,
+            "the replaced file's ACL must stay"
+        );
+        assert_eq!(mode_of(&path), 0o640);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_atomic_write_drops_an_acl_the_directory_hands_down() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().expect("create temp dir");
+        let dir = temp.path().join("shared");
+        fs::create_dir(&dir).expect("create dir");
+        let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&dir).expect("stat dir"));
+        if !posix_acl::set(&dir, posix_acl::DEFAULT, &posix_acl::user_inherits(uid)) {
+            return;
+        }
+        let path = dir.join("settings.json");
+        fs::write(&path, "{}").expect("seed file");
+        posix_acl::remove_access(&path);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("chmod seed");
+        assert_eq!(posix_acl::access(&path), None);
+
+        atomic_write(&path, "{\"rtk\":true}").expect("rewrite file");
+
+        assert_eq!(
+            posix_acl::access(&path),
+            None,
+            "a file without an ACL must not gain the directory's"
+        );
+        assert_eq!(mode_of(&path), 0o640);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_an_owner_unreadable_file_drops_the_acl_the_directory_hands_down() {
+        let temp = TempDir::new().expect("create temp dir");
+        let dir = temp.path().join("shared");
+        fs::create_dir(&dir).expect("create dir");
+        let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&dir).expect("stat dir"));
+        if !posix_acl::set(&dir, posix_acl::DEFAULT, &posix_acl::user_inherits(uid)) {
+            return;
+        }
+        let path = dir.join("plugin.json");
+        fs::write(&path, "{}").expect("seed file");
+        posix_acl::remove_access(&path);
+        if !seed_with_mode(&path, b"{}", 0o200) {
+            return;
+        }
+
+        atomic_write(&path, "{\"rtk\":true}").expect("rewrite file");
+
+        assert_eq!(posix_acl::access(&path), None, "no ACL from the directory");
+        assert_eq!(mode_of(&path), 0o600);
+    }
+
+    /// The ACL entries `ls -le` lists for `path`, one per line.
+    #[cfg(target_os = "macos")]
+    fn macos_acl(path: &Path) -> Vec<String> {
+        let out = std::process::Command::new("ls")
+            .arg("-led")
+            .arg(path)
+            .output()
+            .expect("run ls -le");
+        assert!(out.status.success(), "ls -le failed");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .skip(1)
+            .map(|line| line.trim().to_string())
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_chmod(args: &[&str], path: &Path) {
+        let status = std::process::Command::new("chmod")
+            .args(args)
+            .arg(path)
+            .status()
+            .expect("run chmod");
+        assert!(status.success(), "chmod {args:?} failed");
+    }
+
+    #[test]
+    fn test_the_repeated_question_takes_only_an_explicit_answer() {
+        use crate::core::config::ConsentQuestion;
+
+        for (typed, answer) in [
+            ("y\n", Some(true)),
+            ("YES\n", Some(true)),
+            ("n\n", Some(false)),
+            ("no\n", Some(false)),
+            ("\n\ny\n", Some(true)),
+            ("\nn\n", Some(false)),
+            ("maybe\nno\n", Some(false)),
+            ("\n", None),
+            ("\n\n\n", None),
+            ("", None),
+        ] {
+            let mut input = std::io::Cursor::new(typed);
+            assert_eq!(
+                read_consent_answer(&mut input, ConsentQuestion::Again).expect("read"),
+                answer,
+                "{typed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_the_first_question_takes_enter_as_yes_and_no_answer_as_no() {
+        use crate::core::config::ConsentQuestion;
+
+        for (typed, answer) in [
+            ("y\n", true),
+            ("yes\n", true),
+            ("\n", true),
+            ("n\n", false),
+            ("maybe\n", false),
+            ("", false),
+        ] {
+            let mut input = std::io::Cursor::new(typed);
+            assert_eq!(
+                read_consent_answer(&mut input, ConsentQuestion::First).expect("read"),
+                Some(answer),
+                "{typed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_saved_consent_answers_the_current_question() {
+        use crate::core::config::{Config, ConsentQuestion, TELEMETRY_CONSENT_VERSION};
+        use crate::core::test_isolation;
+
+        let tmp = test_isolation::tempdir();
+        test_isolation::with_root(tmp.path(), || {
+            let never_asked = Config::load().unwrap_or_default();
+            assert_eq!(
+                never_asked.telemetry.consent_question(),
+                ConsentQuestion::First
+            );
+
+            save_telemetry_consent(true).expect("save the consent");
+            let agreed = Config::load().expect("load the saved config");
+            assert!(agreed.telemetry.enabled);
+            assert_eq!(
+                agreed.telemetry.consent_version,
+                Some(TELEMETRY_CONSENT_VERSION)
+            );
+            assert_eq!(
+                agreed.telemetry.consent_question(),
+                ConsentQuestion::NotNeeded
+            );
+
+            let mut earlier = agreed;
+            earlier.telemetry.consent_version = None;
+            earlier.save().expect("save an earlier consent");
+            let earlier = Config::load().expect("load the earlier consent");
+            assert!(earlier.telemetry.enabled);
+            assert_eq!(earlier.telemetry.consent_question(), ConsentQuestion::Again);
+
+            save_telemetry_consent(false).expect("save the refusal");
+            let refused = Config::load().expect("load the refusal");
+            assert!(!refused.telemetry.enabled);
+            assert_eq!(
+                refused.telemetry.consent_question(),
+                ConsentQuestion::NotNeeded
+            );
+        });
+    }
+
+    #[test]
+    fn another_rtk_on_path_is_named_unless_it_is_the_same_version() {
+        let found = Path::new("/opt/homebrew/bin/rtk");
+        let exe = Path::new("/home/me/.local/bin/rtk");
+        assert!(other_rtk("rtk", found, exe, Some("rtk 1.3.0"), Some("rtk 1.3.0")).is_none());
+        let warning = other_rtk("rtk", found, exe, Some("rtk 0.21.1"), Some("rtk 1.3.0"))
+            .expect("an older copy is named");
+        assert!(
+            warning.contains("/opt/homebrew/bin/rtk (rtk 0.21.1)"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("put /home/me/.local/bin first"),
+            "{warning}"
+        );
+        let silent = other_rtk("rtk", found, exe, None, Some("rtk 1.3.0")).expect("named");
+        assert!(silent.contains("does not answer `--version`"), "{silent}");
+    }
+
+    #[test]
+    fn test_saved_consent_keeps_the_rest_of_the_user_config() {
+        use crate::core::config::{Config, ConsentQuestion, config_path};
+        use crate::core::test_isolation;
+
+        let tmp = test_isolation::tempdir();
+        test_isolation::with_root(tmp.path(), || {
+            let path = config_path().expect("config path");
+            fs::create_dir_all(path.parent().expect("parent")).expect("config dir");
+            let user = "# my rtk settings\n[display]\ncolors = false # no colours in CI logs\nemoji = true\nmax_width = 120\n\n[telemetry]\nenabled = true\nconsent_given = true\n";
+            fs::write(&path, user).expect("seed config");
+            let earlier = Config::load().expect("load the earlier consent");
+            assert_eq!(earlier.telemetry.consent_question(), ConsentQuestion::Again);
+
+            save_telemetry_consent(true).expect("save the consent");
+
+            let saved = fs::read_to_string(&path).expect("read config");
+            assert!(saved.starts_with(user), "{saved}");
+            assert!(!saved.contains("[tracking]"), "{saved}");
+            let agreed = Config::load().expect("load the saved config");
+            assert!(!agreed.display.colors);
+            assert_eq!(
+                agreed.telemetry.consent_question(),
+                ConsentQuestion::NotNeeded
+            );
+        });
+    }
+
+    #[test]
+    fn test_saved_consent_leaves_a_broken_config_untouched() {
+        use crate::core::config::config_path;
+        use crate::core::test_isolation;
+
+        let tmp = test_isolation::tempdir();
+        test_isolation::with_root(tmp.path(), || {
+            let path = config_path().expect("config path");
+            fs::create_dir_all(path.parent().expect("parent")).expect("config dir");
+            let broken = "# keep me\n[display]\ncolors = false\n[telemetry\nenabled = true\n";
+            fs::write(&path, broken).expect("seed config");
+
+            let err = save_telemetry_consent(false).expect_err("refused");
+
+            assert!(format!("{err:#}").contains("not valid TOML"), "{err:#}");
+            assert_eq!(fs::read_to_string(&path).expect("read config"), broken);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_this_rtk_is_the_same_file() {
+        let temp = TempDir::new().expect("create temp dir");
+        let real = temp.path().join("rtk");
+        fs::write(&real, "bin").expect("write");
+        let link = temp.path().join("shim");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        assert!(same_file(&link, &real));
+        assert!(!same_file(&link, &temp.path().join("missing")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_saved_consent_respects_a_read_only_config() {
+        use crate::core::config::config_path;
+        use crate::core::test_isolation;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = test_isolation::tempdir();
+        test_isolation::with_root(tmp.path(), || {
+            let path = config_path().expect("config path");
+            fs::create_dir_all(path.parent().expect("parent")).expect("config dir");
+            let user = "# mine\n[telemetry]\nenabled = true\nconsent_given = true\n";
+            fs::write(&path, user).expect("seed config");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).expect("read-only");
+            if fs::OpenOptions::new().write(true).open(&path).is_ok() {
+                return;
+            }
+
+            assert!(save_telemetry_consent(false).is_err());
+
+            assert_eq!(fs::read_to_string(&path).expect("read config"), user);
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_atomic_write_keeps_the_acl() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("settings.json");
+        fs::write(&path, "{}").expect("seed file");
+        macos_chmod(&["+a", "user:nobody allow read"], &path);
+        let before = macos_acl(&path);
+        assert!(!before.is_empty(), "the seed must carry an ACL");
+
+        atomic_write(&path, "{\"rtk\":true}").expect("rewrite file");
+
+        assert_eq!(
+            macos_acl(&path),
+            before,
+            "the replaced file's ACL must stay"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_atomic_write_drops_an_acl_the_directory_hands_down() {
+        let temp = TempDir::new().expect("create temp dir");
+        let dir = temp.path().join("shared");
+        fs::create_dir(&dir).expect("create dir");
+        macos_chmod(&["+a", "user:nobody allow read,file_inherit"], &dir);
+        let path = dir.join("settings.json");
+        fs::write(&path, "{}").expect("seed file");
+        macos_chmod(&["-N"], &path);
+        assert!(macos_acl(&path).is_empty());
+
+        atomic_write(&path, "{\"rtk\":true}").expect("rewrite file");
+
+        assert!(
+            macos_acl(&path).is_empty(),
+            "a file without an ACL must not gain the directory's"
+        );
+    }
+
+    /// The DACL of `path` in SDDL, as `icacls /save` writes it.
+    #[cfg(windows)]
+    fn windows_dacl(path: &Path) -> String {
+        let saved = path.with_extension("acl");
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .arg("/save")
+            .arg(&saved)
+            .arg("/Q")
+            .status()
+            .expect("run icacls /save");
+        assert!(status.success(), "icacls /save failed");
+        let bytes = fs::read(&saved).expect("read saved ACL");
+        fs::remove_file(&saved).expect("remove saved ACL");
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        String::from_utf16_lossy(&units)
+            .lines()
+            .nth(1)
+            .expect("an SDDL line")
+            .trim()
+            .to_string()
+    }
+
+    #[cfg(windows)]
+    fn icacls(path: &Path, args: &[&str]) {
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .arg("/Q")
+            .status()
+            .expect("run icacls");
+        assert!(status.success(), "icacls {args:?} failed");
+    }
+
+    /// Give `path` exactly the DACL `sddl`, through `icacls /restore`.
+    #[cfg(windows)]
+    fn seed_windows_dacl(path: &Path, sddl: &str) {
+        let name = path.file_name().expect("a file name").to_string_lossy();
+        let bytes: Vec<u8> = format!("{name}\r\n{sddl}\r\n")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let saved = path.with_extension("acl");
+        fs::write(&saved, bytes).expect("write ACL file");
+        let status = std::process::Command::new("icacls")
+            .arg(path.parent().expect("a parent directory"))
+            .arg("/restore")
+            .arg(&saved)
+            .arg("/Q")
+            .status()
+            .expect("run icacls /restore");
+        fs::remove_file(&saved).expect("remove ACL file");
+        assert!(status.success(), "icacls /restore failed");
+    }
+
+    /// A DACL that lets the user only read the file does not stop its directory
+    /// from replacing it, as with a 0444 file on Unix.
+    #[cfg(windows)]
+    #[test]
+    fn test_atomic_write_replaces_a_file_whose_dacl_is_read_only() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("settings.json");
+        fs::write(&path, "{}").expect("seed file");
+        // Read only, for whoever owns the file, by the OWNER RIGHTS SID so no user name
+        // is needed; nothing else is granted, so without a privilege the owner cannot
+        // change the DACL once it is on the file. On CI the owner is Administrators.
+        seed_windows_dacl(&path, "D:PAI(A;;FR;;;OW)");
+        let before = windows_dacl(&path);
+        assert_eq!(
+            before, "D:PAI(A;;FR;;;OW)",
+            "the seed must grant only OW read"
+        );
+
+        atomic_write(&path, "{\"rtk\":true}").expect("rewrite file");
+
+        assert_eq!(
+            fs::read_to_string(&path).expect("read file"),
+            "{\"rtk\":true}"
+        );
+        assert_eq!(windows_dacl(&path), before, "the read-only DACL must stay");
+    }
+
+    /// Windows refuses to replace a file with the read-only attribute, and so does
+    /// RTK, leaving it as it was.
+    #[cfg(windows)]
+    #[test]
+    fn test_atomic_write_leaves_a_read_only_attribute_file_alone() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("settings.json");
+        fs::write(&path, "{}").expect("seed file");
+        let mut permissions = fs::metadata(&path).expect("stat").permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).expect("set read-only");
+
+        atomic_write(&path, "{\"rtk\":true}").expect_err("a read-only file is not replaced");
+
+        assert_eq!(fs::read_to_string(&path).expect("read file"), "{}");
+        assert_eq!(
+            fs::read_dir(temp.path()).expect("list dir").count(),
+            1,
+            "no temp file is left behind"
+        );
+        let mut permissions = fs::metadata(&path).expect("stat").permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&path, permissions).expect("clear read-only for cleanup");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_atomic_write_keeps_the_dacl() {
+        for protected in [false, true] {
+            let temp = TempDir::new().expect("create temp dir");
+            let path = temp.path().join("settings.json");
+            fs::write(&path, "{}").expect("seed file");
+            // Read access for the built-in Guests group, by SID so the name's
+            // language does not matter.
+            icacls(&path, &["/grant", "*S-1-5-32-546:(R)"]);
+            if protected {
+                icacls(&path, &["/inheritance:d"]);
+            }
+            let before = windows_dacl(&path);
+            assert!(
+                before.contains(";BG)"),
+                "the seed must grant Guests: {before}"
+            );
+
+            atomic_write(&path, "{\"rtk\":true}").expect("rewrite file");
+
+            assert_eq!(
+                windows_dacl(&path),
+                before,
+                "protected={protected}: the replaced file's DACL must stay"
+            );
+        }
+    }
+
+    /// A file moved in from a stricter directory keeps the entries it inherited
+    /// there, unprotected, and gains none from its new directory.
+    #[cfg(windows)]
+    #[test]
+    fn test_atomic_write_keeps_the_dacl_of_a_file_moved_from_a_stricter_directory() {
+        let temp = TempDir::new().expect("create temp dir");
+        let (strict, open) = (temp.path().join("strict"), temp.path().join("open"));
+        fs::create_dir(&strict).expect("create strict dir");
+        fs::create_dir(&open).expect("create open dir");
+        // In `strict` only a file's owner has access; `open` also lets
+        // the built-in Guests group read what it holds. By SID, so no name's
+        // language matters.
+        icacls(
+            &strict,
+            &["/inheritance:r", "/grant:r", "*S-1-3-4:(OI)(CI)(F)"],
+        );
+        icacls(&open, &["/grant", "*S-1-5-32-546:(OI)(CI)(R)"]);
+        fs::write(strict.join("settings.json"), "{}").expect("seed file");
+        let path = open.join("settings.json");
+        fs::rename(strict.join("settings.json"), &path).expect("move file");
+        let before = windows_dacl(&path);
+        assert!(
+            !before.starts_with("D:P") && before.contains("(A;ID;FA;;;OW)"),
+            "the moved file must keep what it inherited in strict, unprotected: {before}"
+        );
+        assert!(
+            !before.contains(";BG)"),
+            "the move must not give the file open's entries: {before}"
+        );
+
+        let backup = backup_and_atomic_write(&path, "{\"rtk\":true}")
+            .expect("back up and rewrite file")
+            .expect("an existing file is backed up");
+
+        assert_eq!(
+            fs::read_to_string(&path).expect("read file"),
+            "{\"rtk\":true}"
+        );
+        assert_eq!(
+            windows_dacl(&path),
+            before,
+            "the replaced file must not gain open's entries"
+        );
+        assert_eq!(
+            windows_dacl(&backup),
+            before,
+            "the backup must not gain open's entries"
+        );
     }
 
     #[cfg(unix)]
@@ -3062,6 +4940,34 @@ level = "high"
     }
 
     #[test]
+    fn test_uninstall_removes_bom_prefixed_rtk_reference() {
+        // #5206: has_rtk_reference is BOM-aware, so the uninstall filter must be too.
+        let temp = TempDir::new().expect("create isolated home");
+        with_claude_dir_override(&temp, |claude_dir| {
+            let claude_md = claude_dir.join(CLAUDE_MD);
+            let content =
+                format!("# Config\n\n\u{feff}@RTK.md\n\n{RTK_INSTRUCTIONS}\n\nMore stuff\n");
+            fs::write(&claude_md, &content).expect("write instructions");
+
+            uninstall(
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                InitContext::default(),
+            )
+            .expect("uninstall RTK");
+
+            assert_eq!(
+                fs::read_to_string(&claude_md).expect("read retained instructions"),
+                "# Config\n\nMore stuff"
+            );
+        });
+    }
+
+    #[test]
     fn test_uninstall_preserves_prose_without_exact_rtk_reference() {
         let temp = TempDir::new().expect("create isolated home");
         with_claude_dir_override(&temp, |claude_dir| {
@@ -3169,6 +5075,23 @@ level = "high"
     }
 
     #[test]
+    fn a_personal_settings_backup_lands_outside_the_project_one_folder_per_project() {
+        let tmp = test_isolation::tempdir();
+        let mut seen = Vec::new();
+        for name in ["alpha", "beta"] {
+            let project = tmp.path().join(name);
+            fs::create_dir_all(project.join(".claude")).unwrap();
+            let _entered = test_isolation::enter(&project);
+            let backup = backup_path_for(Path::new(".claude/settings.local.json"));
+            assert!(!backup.starts_with(&project), "{}", backup.display());
+            let folder = backup.parent().unwrap().file_name().unwrap();
+            assert!(folder.to_string_lossy().starts_with(&format!("{name}-")));
+            seen.push(backup);
+        }
+        assert_ne!(seen[0], seen[1]);
+    }
+
+    #[test]
     fn test_backup_and_atomic_write_preserves_previous_content() {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("hooks.json");
@@ -3192,5 +5115,441 @@ level = "high"
 
         assert!(format!("{err:#}").contains("backup"));
         assert_eq!(fs::read_to_string(path).unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_backup_and_atomic_write_replaces_read_only_backup() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("hooks.json");
+        let backup = backup_path_for(&path);
+        fs::write(&path, "current").expect("seed file");
+        if !seed_read_only(&backup, "older") {
+            return;
+        }
+
+        backup_and_atomic_write(&path, "new").expect("replace the read-only backup");
+
+        assert_eq!(fs::read_to_string(&path).expect("read file"), "new");
+        assert_eq!(fs::read_to_string(&backup).expect("read backup"), "current");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_backup_leaves_its_other_names_alone() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("hooks.json");
+        let archived = temp.path().join("archived.json");
+        fs::write(&path, "current").expect("seed file");
+        if !seed_read_only(&archived, "archived") {
+            return;
+        }
+        fs::hard_link(&archived, backup_path_for(&path)).expect("link the backup");
+
+        backup_and_atomic_write(&path, "new").expect("back up and rewrite");
+
+        assert_eq!(
+            fs::read_to_string(&archived).expect("read archived file"),
+            "archived"
+        );
+        assert_eq!(
+            fs::read_to_string(backup_path_for(&path)).expect("read backup"),
+            "current"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_backup_of_an_unreadable_file_leaves_the_earlier_one() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("hooks.json");
+        let backup = backup_path_for(&path);
+        if !seed_with_mode(&path, b"unreadable", 0o200) || !seed_read_only(&backup, "older") {
+            return;
+        }
+        let read_only = mode_of(&backup);
+
+        backup_and_atomic_write(&path, "new").expect_err("the file cannot be read");
+
+        assert_eq!(mode_of(&backup), read_only, "the backup is left as it was");
+        assert_eq!(fs::read_to_string(&backup).expect("read backup"), "older");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_backup_keeps_the_files_group() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("settings.json");
+        let backup = backup_path_for(&path);
+        if !seed_with_mode(&path, b"current", 0o640) {
+            return;
+        }
+        let Some(gid) = supplementary_gid() else {
+            eprintln!("skipping: the process belongs to no supplementary group");
+            return;
+        };
+        if let Err(error) = std::os::unix::fs::chown(&path, None, Some(gid)) {
+            eprintln!("skipping: cannot give the seed group {gid}: {error}");
+            return;
+        }
+
+        backup_and_atomic_write(&path, "new").expect("back up and rewrite");
+
+        assert_eq!(fs::read_to_string(&backup).expect("read backup"), "current");
+        assert_eq!(fs::metadata(&backup).expect("stat backup").gid(), gid);
+        assert_eq!(mode_of(&backup), 0o640);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_backup_keeps_the_files_acl() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("settings.json");
+        fs::write(&path, "{}").expect("seed file");
+        let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&path).expect("stat seed"));
+        if !posix_acl::set(&path, posix_acl::ACCESS, &posix_acl::user_reads(uid)) {
+            return;
+        }
+
+        backup_and_atomic_write(&path, "{\"rtk\":true}").expect("back up and rewrite");
+
+        let backup = backup_path_for(&path);
+        assert!(posix_acl::access(&path).is_some());
+        assert_eq!(posix_acl::access(&backup), posix_acl::access(&path));
+        assert_eq!(mode_of(&backup), 0o640);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_new_backup_drops_the_acl_its_directory_hands_down() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().expect("create temp dir");
+        let dir = temp.path().join("shared");
+        fs::create_dir(&dir).expect("create dir");
+        let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&dir).expect("stat dir"));
+        if !posix_acl::set(&dir, posix_acl::DEFAULT, &posix_acl::user_inherits(uid)) {
+            return;
+        }
+        let path = dir.join("settings.json");
+        fs::write(&path, "{}").expect("seed file");
+        posix_acl::remove_access(&path);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("chmod seed");
+
+        backup_and_atomic_write(&path, "{\"rtk\":true}").expect("back up and rewrite");
+
+        let backup = backup_path_for(&path);
+        assert_eq!(
+            posix_acl::access(&backup),
+            None,
+            "no ACL from the directory"
+        );
+        assert_eq!(mode_of(&backup), 0o640);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_an_existing_backup_wider_than_the_file_is_narrowed() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("settings.json");
+        let backup = backup_path_for(&path);
+        if !seed_with_mode(&path, b"current", 0o600) || !seed_with_mode(&backup, b"older", 0o644) {
+            return;
+        }
+
+        backup_and_atomic_write(&path, "new").expect("back up and rewrite");
+
+        assert_eq!(fs::read_to_string(&backup).expect("read backup"), "current");
+        assert_eq!(
+            mode_of(&backup),
+            0o600,
+            "the backup is no wider than the file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_backup_link_to_dev_null_is_kept() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("settings.json");
+        fs::write(&path, "current").expect("seed file");
+        symlink("/dev/null", backup_path_for(&path)).expect("link the backup to /dev/null");
+        let null_mode = mode_of(Path::new("/dev/null"));
+
+        backup_and_atomic_write(&path, "new").expect("back up into /dev/null");
+
+        assert_eq!(fs::read_to_string(&path).expect("read file"), "new");
+        assert_eq!(mode_of(Path::new("/dev/null")), null_mode);
+        let link = fs::symlink_metadata(backup_path_for(&path)).expect("lstat backup");
+        assert!(
+            link.file_type().is_symlink(),
+            "the /dev/null link must stay"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_backup_that_is_the_file_itself_never_empties_it() {
+        use std::os::unix::fs::symlink;
+
+        for shared in ["hard link", "symlinked file"] {
+            let temp = TempDir::new().expect("create temp dir");
+            let path = temp.path().join("hooks.json");
+            let backup = backup_path_for(&path);
+            fs::write(&backup, "current").expect("seed backup");
+            if shared == "hard link" {
+                fs::hard_link(&backup, &path).expect("link the file to its backup");
+            } else {
+                symlink(&backup, &path).expect("link the file to its backup");
+            }
+
+            backup_and_atomic_write(&path, "new").expect("back up and rewrite");
+
+            assert_eq!(
+                fs::read_to_string(&path).expect("read file"),
+                "new",
+                "{shared}: the file is rewritten, never emptied"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_backup_link_to_no_regular_file_is_replaced_unopened() {
+        use std::os::unix::fs::{FileTypeExt, symlink};
+
+        let temp = TempDir::new().expect("create temp dir");
+        let fifo = temp.path().join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|status| status.success());
+        let dir = temp.path().join("dir");
+        fs::create_dir(&dir).expect("create dir");
+        let mut targets = vec![dir.clone()];
+        if made {
+            targets.push(fifo.clone());
+        } else {
+            eprintln!("skipping the FIFO case: mkfifo failed");
+        }
+        for target in targets {
+            let path = temp.path().join("hooks.json");
+            let backup = backup_path_for(&path);
+            fs::write(&path, "current").expect("seed file");
+            let _ = fs::remove_file(&backup);
+            symlink(&target, &backup).expect("link the backup");
+
+            backup_and_atomic_write(&path, "new").expect("back up and rewrite");
+
+            let meta = fs::symlink_metadata(&backup).expect("lstat backup");
+            assert!(meta.is_file(), "{}: the link is replaced", target.display());
+            assert_eq!(fs::read_to_string(&backup).expect("read backup"), "current");
+        }
+        assert!(dir.is_dir());
+        if made {
+            assert!(
+                fs::metadata(&fifo)
+                    .expect("stat fifo")
+                    .file_type()
+                    .is_fifo()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_dangling_backup_link_is_replaced() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("hooks.json");
+        let backup = backup_path_for(&path);
+        let missing = temp.path().join("dotfiles").join("hooks.json.bak");
+        fs::write(&path, "current").expect("seed file");
+        symlink(&missing, &backup).expect("link the backup");
+
+        backup_and_atomic_write(&path, "new").expect("back up and rewrite");
+
+        assert!(
+            fs::symlink_metadata(&backup)
+                .expect("lstat backup")
+                .is_file()
+        );
+        assert_eq!(fs::read_to_string(&backup).expect("read backup"), "current");
+        assert!(!missing.exists(), "the link's target is not created");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_fifo_backup_is_not_waited_on() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("hooks.json");
+        fs::write(&path, "current").expect("seed file");
+        let made = std::process::Command::new("mkfifo")
+            .arg(backup_path_for(&path))
+            .status()
+            .is_ok_and(|status| status.success());
+        if !made {
+            eprintln!("skipping: mkfifo failed");
+            return;
+        }
+        let (done, finished) = std::sync::mpsc::channel();
+        let written = path.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(backup_and_atomic_write(&written, "new").is_err());
+        });
+
+        let refused = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a FIFO backup must not block rtk init");
+        assert!(refused, "a FIFO with no reader is no backup");
+        assert_eq!(fs::read_to_string(&path).expect("read file"), "current");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_file_root_left_world_readable_is_backed_up() {
+        use std::os::unix::fs::MetadataExt;
+
+        // A file anyone may read, in a group RTK's user is not in, as one an
+        // earlier `sudo rtk init` leaves: its group carries no access of its own.
+        let source = Path::new("/etc/passwd");
+        let Ok(meta) = fs::metadata(source) else {
+            eprintln!("skipping: no /etc/passwd");
+            return;
+        };
+        let groups = std::process::Command::new("id")
+            .arg("-G")
+            .output()
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+        let member = groups.is_none_or(|groups| {
+            groups
+                .split_whitespace()
+                .any(|gid| gid == meta.gid().to_string())
+        });
+        let mode = meta.mode() & 0o777;
+        if member || crate::core::file_access::group_carries_access(mode, false) {
+            eprintln!("skipping: /etc/passwd's group is RTK's, or gets other access than others");
+            return;
+        }
+        let temp = TempDir::new().expect("create temp dir");
+        let backup = temp.path().join("passwd.bak");
+        fs::write(&backup, "older").expect("seed backup");
+
+        replace_backup(source, &backup).expect("back up a world-readable file");
+
+        assert_eq!(
+            fs::read(&backup).expect("read backup"),
+            fs::read(source).expect("read source")
+        );
+        assert_eq!(mode_of(&backup), mode);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_refused_backup_keeps_the_earlier_one() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("settings.json");
+        fs::write(&path, "current").expect("seed file");
+        let dir = temp.path().join("backups");
+        fs::create_dir(&dir).expect("create backup dir");
+        let backup = dir.join("settings.json.bak");
+        fs::write(&backup, "older").expect("seed backup");
+        // No new file can be made next to the backup; the backup itself stays
+        // writable, so only a write into it could replace its content.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("lock dir");
+        let writable = fs::File::create(dir.join("probe")).is_ok();
+        let result = (!writable).then(|| replace_backup(&path, &backup));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("unlock dir");
+        let Some(result) = result else {
+            eprintln!("skipping: a read-only directory is writable here (running as root?)");
+            return;
+        };
+
+        result.expect_err("no temp file can be made");
+        assert_eq!(fs::read_to_string(&backup).expect("read backup"), "older");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_a_backup_keeps_the_files_dacl() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("settings.json");
+        fs::write(&path, "{}").expect("seed file");
+        icacls(&path, &["/grant", "*S-1-5-32-546:(R)"]);
+        icacls(&path, &["/inheritance:d"]);
+        let before = windows_dacl(&path);
+
+        backup_and_atomic_write(&path, "{\"rtk\":true}").expect("back up and rewrite");
+
+        assert_eq!(windows_dacl(&backup_path_for(&path)), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_symlinked_backup_is_replaced_not_followed() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("hooks.json");
+        let elsewhere = temp.path().join("elsewhere");
+        fs::write(&path, "current").expect("seed file");
+        fs::write(&elsewhere, "not a backup").expect("seed the link's target");
+        symlink(&elsewhere, backup_path_for(&path)).expect("link the backup");
+
+        backup_and_atomic_write(&path, "new").expect("back up and rewrite");
+
+        assert_eq!(
+            fs::read_to_string(&elsewhere).expect("read target"),
+            "not a backup"
+        );
+        let backup = backup_path_for(&path);
+        assert!(
+            fs::symlink_metadata(&backup)
+                .expect("lstat backup")
+                .is_file()
+        );
+        assert_eq!(fs::read_to_string(&backup).expect("read backup"), "current");
+        assert_eq!(fs::read_to_string(&path).expect("read file"), "new");
+    }
+
+    #[test]
+    fn test_only_a_lost_write_fails_the_sync() {
+        use std::io::{Error, ErrorKind};
+
+        assert!(lost_write(&Error::from(ErrorKind::StorageFull)));
+        assert!(lost_write(&Error::from(ErrorKind::QuotaExceeded)));
+        assert!(lost_write(&Error::from(ErrorKind::StaleNetworkFileHandle)));
+        assert!(!lost_write(&Error::from(ErrorKind::Unsupported)));
+        assert!(!lost_write(&Error::from(ErrorKind::InvalidInput)));
+        #[cfg(unix)]
+        let (lost, excused) = (
+            [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::ESTALE],
+            [
+                libc::ENOTSUP,
+                libc::EOPNOTSUPP,
+                libc::ENOTTY,
+                libc::ENOSYS,
+                libc::EINVAL,
+            ],
+        );
+        // ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL, ERROR_DISK_QUOTA_EXCEEDED,
+        // ERROR_NETNAME_DELETED, ERROR_LOST_WRITEBEHIND_DATA, ERROR_IO_DEVICE;
+        // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER.
+        #[cfg(windows)]
+        let (lost, excused) = ([112, 39, 1295, 64, 596, 1117], [1, 50, 87]);
+        for code in lost {
+            assert!(lost_write(&Error::from_raw_os_error(code)), "{code}");
+        }
+        for code in excused {
+            assert!(!lost_write(&Error::from_raw_os_error(code)), "{code}");
+        }
     }
 }
