@@ -502,9 +502,7 @@ fn migrate_recalled(conn: &Connection) -> Result<()> {
 fn migrate_storage_accounting(conn: &Connection) -> Result<()> {
     // Independent previews used stamp 3 for other features. Their stores may
     // lack the statistics trigger even though SQLite reports version 3.
-    if !db::schema_object_exists(conn, "trigger", "recall_stats_cap") {
-        init_stats_retention(conn)?;
-    }
+    init_stats_retention(conn)?;
     init_storage_accounting(conn)
 }
 
