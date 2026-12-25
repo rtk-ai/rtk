@@ -244,6 +244,7 @@ fn normalize_entry_name(entry: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::tracking::estimate_tokens as count_tokens;
     use crate::core::arg_tokenizer::TokenKind;
 
     fn args(words: &[&str]) -> Vec<String> {
@@ -585,10 +586,6 @@ mod tests {
             assert_eq!(shown + hidden, printed, "{name}:\n{filtered}");
         }
         assert_eq!(checked, JSON_COUNTS.len(), "a listed fixture is missing");
-    }
-
-    fn count_tokens(text: &str) -> usize {
-        text.split_whitespace().count()
     }
 
     /// Savings on a broad search (`nix search nixpkgs jq`, 64 results). Narrow
