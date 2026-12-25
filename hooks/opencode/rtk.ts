@@ -62,9 +62,6 @@ function reachableAsRtk(bin: string, exts: string[]): boolean {
 }
 
 /**
- * Resolves the rtk binary that OpenCode's shell will run.
-
-/**
  * Reads an environment variable by name. An exact match always wins. Only on
  * Windows does a differently-cased key count, which is how Windows itself
  * resolves `Path` vs `PATH`; POSIX environments are case-sensitive, so there
@@ -86,7 +83,7 @@ export function envVar(
 }
 
 /**
- * Resolves the rtk binary from the system PATH.
+ * Resolves the rtk binary that OpenCode's shell will run.
  *
  * The rewrite stays a bare `rtk …` and the shell hooks only append rtk's
  * directory to the shell's PATH, so an rtk already on PATH is the one every
@@ -100,9 +97,6 @@ export function envVar(
  * Dock, a Linux desktop entry) that does not source the shell profile (#4462).
  *
  * A directory named `rtk` is skipped rather than returned.
- *
- * Windows still probes PATHEXT, which is the #1993 fix: `which` does not exist
- * there.
  *
  * On Windows, PATH, PATHEXT and RTK_BIN are read case-insensitively (#4625):
  * Windows stores them with its own casing (`Path`, `PathExt`), and OpenCode's
