@@ -20,6 +20,9 @@ struct PlaywrightJsonOutput {
     stats: PlaywrightStats,
     #[serde(default)]
     suites: Vec<PlaywrightSuite>,
+    /// Run-level errors, such as a failed webServer startup or config load.
+    #[serde(default)]
+    errors: Vec<PlaywrightError>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,6 +97,14 @@ impl OutputParser for PlaywrightParser {
             Ok(json) => {
                 let mut failures = Vec::new();
                 let mut total = 0;
+                for error in &json.errors {
+                    failures.push(TestFailure {
+                        test_name: "ERROR".to_string(),
+                        file_path: String::new(),
+                        error_message: error.message.clone(),
+                        stack_trace: None,
+                    });
+                }
                 collect_test_results(&json.suites, &mut total, &mut failures);
 
                 let result = TestResult {
@@ -463,6 +474,45 @@ mod tests {
         assert_eq!(data.failures.len(), 1);
         assert_eq!(data.failures[0].test_name, "should work");
         assert_eq!(data.failures[0].error_message, "Expected true to be false");
+    }
+
+    #[test]
+    fn test_playwright_parser_json_with_top_level_errors() {
+        let json = r#"{
+            "config": {},
+            "suites": [],
+            "errors": [{
+                "message": "Error: http://localhost:3000 is already used, make sure that nothing is running on the port/url or set reuseExistingServer:true in config.webServer."
+            }],
+            "stats": {
+                "startTime": "2026-01-01T00:00:00.000Z",
+                "duration": 12,
+                "expected": 0,
+                "skipped": 0,
+                "unexpected": 0,
+                "flaky": 0
+            }
+        }"#;
+
+        let result = PlaywrightParser::parse(json);
+        assert_eq!(result.tier(), 1);
+        assert!(result.is_ok());
+
+        let data = result.unwrap();
+        assert_eq!(data.total, 0);
+        assert_eq!(data.passed, 0);
+        assert_eq!(data.failed, 0);
+        assert_eq!(data.failures.len(), 1);
+        assert_eq!(data.failures[0].test_name, "ERROR");
+        assert!(
+            data.failures[0]
+                .error_message
+                .contains("http://localhost:3000 is already used")
+        );
+        assert!(
+            data.format_compact()
+                .contains("http://localhost:3000 is already used")
+        );
     }
 
     #[test]
