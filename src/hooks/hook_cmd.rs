@@ -704,6 +704,16 @@ fn pre_tool_use_rewrite_output(
     json!({ "hookSpecificOutput": hook_output })
 }
 
+// In Code Mode, a script consumes the Bash output before the model sees it.
+// The observed inner-call prefix alone isn't a stable host contract.
+fn is_code_mode_bash(v: &Value) -> bool {
+    v["tool_name"] == "Bash"
+        && v["tool_use_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("toolu_cc_"))
+        && user_env::var("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE").as_deref() == Some("1")
+}
+
 fn process_claude_payload(v: &Value) -> PayloadAction {
     let cmd = match v
         .pointer("/tool_input/command")
@@ -713,6 +723,14 @@ fn process_claude_payload(v: &Value) -> PayloadAction {
         Some(c) => c,
         None => return PayloadAction::Ignore,
     };
+
+    if is_code_mode_bash(v) {
+        return PayloadAction::Skip {
+            decision: HookOutcome::Defer,
+            reason: "skip:code_mode",
+            cmd: cmd.to_string(),
+        };
+    }
 
     let cwd = v.get("cwd").and_then(Value::as_str);
     process_claude_payload_from_decision(v, cmd, decide_claude_hook_action(cmd, cwd))
