@@ -96,6 +96,7 @@ since the agent must type `rtk` itself. `rtk init` prints a note when it does th
 | `RTK_RECALL_DB` | Override the recall database path |
 | `RTK_TEE=0` | Legacy alias of `RTK_RECALL=0` (still honored) |
 | `RTK_TEE_DIR` | Override the tee directory (tee mode) |
+| `RTK_INIT_PROJECTS` | Override the file where `rtk init` lists the projects it set up, which `rtk init -g --uninstall` cleans |
 | `RTK_TELEMETRY_DISABLED=1` | Disable telemetry |
 | `RTK_HOOK_AUDIT=1` | Enable hook audit logging |
 | `RTK_SUPPRESS_HOOK_WARNING=1` | Suppress the missing-hook warning only (not the outdated-hook upgrade prompt); `true`, `yes`, `on` also accepted |
@@ -104,18 +105,18 @@ since the agent must type `rtk` itself. `rtk init` prints a note when it does th
 
 ## Recall system
 
-When a command fails — or a filter trims a long list — RTK persists the full output to an embedded database and prints a recall hint:
+When a command fails or a filter trims a long list, RTK saves output up to the configured cap in an embedded database and prints a recall hint.
 
 ```
 FAILED: 2/15 tests
-[full output: rtk recall c_7d16363b493245f9857c323349f42ba0] (unfiltered; may contain sensitive data)
+[full output: rtk recall c_7d16363b493245f9857c323349f42ba0] (unfiltered; potentially sensitive)
 ```
 
-Your AI assistant runs `rtk recall <reference>` exactly as printed in the hint — that is the whole agent interface. For humans inspecting the store: `rtk recall <reference> --full | --from N | --lines N | --grep PAT` and `rtk recall --list`. Storage is byte-faithful (`BLOB` + lossless gzip); the stored input is the captured command text, as with the previous tee files.
+Run `rtk recall <reference>` exactly as printed in the hint. To inspect the saved output, use `--full`, `--from N`, `--lines N` or `--grep PAT`. Use `rtk recall --list` to see recent references. Storage is byte-faithful (`BLOB` and lossless gzip).
 
-New hints identify one immutable capture: repeating the same command output cannot change an earlier hint’s saved bytes, starting line, working directory, exit status or truncation metadata. Identical retained payloads are deduplicated. Use the complete `c_...` reference; capture prefixes are not accepted. Existing legacy hashes and their unique prefixes remain readable.
+Each new `c_...` reference identifies one capture and preserves its saved bytes, starting line, working directory, exit status and truncation metadata. RTK deduplicates identical retained payloads from the same command. Use the complete `c_...` reference. Existing hashes and their unique prefixes remain readable.
 
-References expire when their payload is evicted or their capture record ages out of the bounded 1,000-record history. Expired references fail rather than pointing at a later run, even if that run saves identical bytes. Caps apply when capturing: `--full` returns all bytes saved for that capture, which may be less than the original command output.
+References expire when their payload is evicted or their capture record falls outside the latest 1,000 records. Repeating a command creates a fresh reference even if it saves identical bytes. `--full` returns all bytes saved under the cap in effect at capture time.
 
 Both SQLite recall and legacy tee files keep the payload supplied by a filter without secret redaction. This may be raw captured output or reconstructed recovery text. A summary that omits a sensitive field does not remove it from stored recovery output. Review recovered content before copying it into a transcript or bug report. The same notice follows full-output and hidden-tail hints; the command or shell-quoted path inside the brackets remains unchanged.
 
@@ -147,6 +148,7 @@ To see how often your assistant actually goes back for elided output — and whi
 | `retriever.tee_max_files` | `20` | tee mode: how many files are kept before rotation |
 | `retriever.tee_max_file_size` | `1048576` | tee mode: per-file cap (1 MiB) |
 | `retriever.tee_on_success` | `false` | tee mode: also archive successful runs — the legacy `[tee] mode = "always"` |
+| Max file size | 1 MB | Truncated above this |
 
 For example, `max_total_bytes = 104857600` limits gzip blobs (or raw blobs when
 compression is off) to 100 MiB, excluding SQLite pages, indexes and WAL files.
@@ -177,11 +179,10 @@ of it. Before matching, RTK peels those off the command and matches what is left
 alike; `"pytest"` also covers `python3 -m pytest tests/`, and `"phpunit"` covers
 `vendor/bin/phpunit` and `php vendor/bin/phpunit`.
 
-Three spellings are not peeled, and still rewrite despite a matching entry:
+Two spellings are not peeled, and still rewrite despite a matching entry:
 
 | Entry | Command | Why |
 |---|---|---|
-| `"head"`, `"tail"` | `head -20 f`, `tail -n 5 f` | The line-range form takes a fast path that returns before the exclusion is consulted. Without a line range, `head f` is excluded normally. |
 | `"gradlew"`, `"mvn"` | `gradlew.bat build`, `mvnw.cmd test` | Path stripping splits on `/`, so a `.bat`/`.cmd` spelling never reduces to the tool name. `./gradlew` and `gradlew` are both excluded. |
 | `"golangci-lint"` | `golangci run ./...` | `golangci run` is one of the rule's own aliases and is kept whole, so it does not match the `golangci-lint` entry. Exclude `"golangci"` as well to cover it. |
 
@@ -212,7 +213,7 @@ RTK_DISABLED=1 git rebase main
 
 ## Telemetry
 
-Telemetry is **off by default** and only runs after you opt in — `rtk init` asks once (`[y/N]`, default no), or run `rtk telemetry enable`. Once enabled, RTK sends at most one anonymous ping per day. No personal data, no file paths, no command content.
+Telemetry is **off by default** and only runs after you opt in — `rtk init` asks, or run `rtk telemetry enable`. Once enabled, RTK sends at most one anonymous ping per day. No personal data, no file paths, no command content.
 
 Data sent: device hash, version, OS, architecture, command count/24h, top commands, savings %.
 

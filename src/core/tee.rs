@@ -5,7 +5,7 @@ pub(crate) use crate::core::retriever::MIN_FAILURE_BYTES as MIN_TEE_SIZE;
 use crate::core::retriever::{self, MIN_FAILURE_BYTES, RecoveryMode, RetrieverConfig, Stored};
 
 // Keep the notice outside the brackets so recovery commands and paths stay intact.
-pub(super) const RECOVERY_OUTPUT_NOTICE: &str = " (unfiltered; may contain sensitive data)";
+pub(super) const RECOVERY_OUTPUT_NOTICE: &str = " (unfiltered; potentially sensitive)";
 
 fn active() -> Option<(RecoveryMode, RetrieverConfig)> {
     if retriever::recovery_disabled_by_env() {
@@ -85,81 +85,29 @@ pub fn force_tee_hint(content: &str, command_slug: &str) -> Option<String> {
     }
 }
 
-/// A tail to recover independently, even when several tails share one write.
-pub struct TailHint<'a> {
-    pub content: &'a str,
-    pub command_slug: &'a str,
-    pub line_offset: usize,
-}
-
 pub fn force_tee_tail_hint(
     content: &str,
     command_slug: &str,
     line_offset: usize,
 ) -> Option<String> {
-    force_tee_tail_hints(&[TailHint {
-        content,
-        command_slug,
-        line_offset,
-    }])
-    .pop()
-    .flatten()
-}
-
-/// Resolve configuration once, batch SQLite writes, then format only committed
-/// references. Tee mode retains its existing per-file storage semantics.
-pub fn force_tee_tail_hints(tails: &[TailHint<'_>]) -> Vec<Option<String>> {
-    if tails.iter().all(|tail| tail.content.is_empty()) {
-        return tails.iter().map(|_| None).collect();
+    if content.is_empty() {
+        return None;
     }
-    let Some((mode, cfg)) = active() else {
-        return tails.iter().map(|_| None).collect();
-    };
-    force_tee_tail_hints_with(mode, &cfg, tails)
-}
-
-fn force_tee_tail_hints_with(
-    mode: RecoveryMode,
-    cfg: &RetrieverConfig,
-    tails: &[TailHint<'_>],
-) -> Vec<Option<String>> {
+    let (mode, cfg) = active()?;
     match mode {
-        RecoveryMode::Disabled => tails.iter().map(|_| None).collect(),
-        RecoveryMode::Tee => tails
-            .iter()
-            .map(|tail| {
-                if tail.content.is_empty() {
-                    return None;
-                }
-                super::tee_file::force_tee_tail_hint(
-                    cfg,
-                    tail.content,
-                    tail.command_slug,
-                    tail.line_offset,
-                )
-                .inspect(|_| retriever::record_tee_elision(cfg, tail.command_slug))
-            })
-            .collect(),
+        RecoveryMode::Disabled => None,
+        RecoveryMode::Tee => {
+            super::tee_file::force_tee_tail_hint(&cfg, content, command_slug, line_offset)
+                .inspect(|_| retriever::record_tee_elision(&cfg, command_slug))
+        }
         RecoveryMode::Sqlite => {
-            let inputs: Vec<_> = tails
-                .iter()
-                .map(|tail| retriever::StoreInput {
-                    content: tail.content.as_bytes(),
-                    command: tail.command_slug,
-                    exit_code: None,
-                    shown_upto: tail.line_offset,
-                })
-                .collect();
-            retriever::store_batch(cfg, &inputs)
-                .into_iter()
-                .map(|stored| match stored {
-                    Stored::Saved(s) if s.hidden_lines > 0 => Some(format!(
-                        "[+{} hidden: rtk recall {}]{RECOVERY_OUTPUT_NOTICE}",
-                        s.hidden_lines, s.reference
-                    )),
-                    Stored::Saved(_) | Stored::Unavailable | Stored::Empty => None,
-                })
-                .collect()
+            match retriever::store(&cfg, content.as_bytes(), command_slug, None, line_offset) {
+                Stored::Saved(s) if s.hidden_lines > 0 => Some(format!(
+                    "[+{} hidden: rtk recall {}]{RECOVERY_OUTPUT_NOTICE}",
+                    s.hidden_lines, s.reference
+                )),
+                Stored::Saved(_) | Stored::Unavailable | Stored::Empty => None,
+            }
         }
     }
 }
@@ -269,7 +217,7 @@ mod tests {
         let hint = posthook_tee_hint(&config, &"x".repeat(600), "read_data_json")
             .expect("tee mode writes a file");
         assert!(hint.starts_with("[full output: "));
-        assert!(hint.ends_with(RECOVERY_OUTPUT_NOTICE));
+        assert!(hint.ends_with(RECOVERY_OUTPUT_NOTICE), "{hint}");
         assert!(tmp.path().join(POSTHOOK_SUBDIR).exists());
     }
 
@@ -284,7 +232,7 @@ mod tests {
         let hint = posthook_tee_hint(&config, &"x".repeat(600), "bash_cargo")
             .expect("sqlite mode stores the output");
         assert!(hint.starts_with("[full output: rtk recall c_"), "{hint}");
-        assert!(hint.ends_with(RECOVERY_OUTPUT_NOTICE));
+        assert!(hint.ends_with(RECOVERY_OUTPUT_NOTICE), "{hint}");
         assert!(
             !tmp.path().join("tee").exists(),
             "sqlite mode must not write tee files"
@@ -364,7 +312,7 @@ mod tests {
                 ];
                 for (index, hint) in hints.iter().enumerate() {
                     let (recovery, notice) = hint.split_once(']').expect("bracketed recovery");
-                    assert_eq!(notice, " (unfiltered; may contain sensitive data)");
+                    assert_eq!(notice, " (unfiltered; potentially sensitive)");
                     assert_eq!(hint.lines().count(), 1, "keep prefix-based hint filtering");
                     if mode == RecoveryMode::Sqlite {
                         let prefix = if index == 2 {
@@ -372,16 +320,20 @@ mod tests {
                         } else {
                             "[full output: rtk recall "
                         };
-                        let hash = recovery
+                        let reference = recovery
                             .strip_prefix(prefix)
                             .expect("unchanged hint prefix");
-                        assert!(
-                            hash.strip_prefix("c_")
-                                .is_some_and(crate::core::invocation::valid_id)
-                        );
-                        assert!(
-                            !hash.is_empty(),
-                            "keep the recall command directly runnable"
+                        let id = reference.strip_prefix("c_").expect("capture reference");
+                        assert_eq!(id.len(), 32);
+                        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+                        let recovered = retriever::recalled_content(reference).unwrap();
+                        assert_eq!(
+                            recovered,
+                            if index == 2 {
+                                "unfiltered captured output\n".repeat(10)
+                            } else {
+                                raw.clone()
+                            }
                         );
                     } else {
                         let prefix = if index == 2 {
@@ -435,7 +387,7 @@ mod tests {
             database_path: Some(dir.path().join("recall.db")),
             ..RetrieverConfig::default()
         };
-        let raw = "x".repeat(90);
+        let raw = "x".repeat(80);
         let hint = store_hint(&cfg, &raw, "budget", None).expect("recovery hint");
         let original_hint = hint.split_once(']').expect("bracketed hint").0.to_owned() + "]";
         let before = crate::core::runner::emit_guarded("short", Some(&original_hint), &raw);

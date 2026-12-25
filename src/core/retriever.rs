@@ -1,4 +1,4 @@
-//! Content-addressed recall store backing `rtk recall`.
+//! Recall store with immutable capture references and deduplicated payloads.
 
 use super::constants::RECALL_DB;
 use crate::core::config::Config;
@@ -14,20 +14,20 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 mod retention;
 use retention::{evict, init_storage_accounting, maintain_store};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_MAX_ENTRY_BYTES: usize = 10 * 1024 * 1024;
 const DEFAULT_MAX_ENTRIES: usize = 200;
 const DEFAULT_RETENTION_DAYS: u32 = 30;
 pub const MIN_FAILURE_BYTES: usize = 500;
-#[cfg(test)]
-const HASH_HEX_LEN: usize = 16;
 const DEFAULT_TEE_MAX_FILES: usize = 20;
+const DEFAULT_TEE_MAX_FILE_SIZE: usize = 1_048_576;
 // Capture metadata is independent of deduplicated payloads and always bounded.
 const MAX_CAPTURE_RECORDS: i64 = 1000;
-const DEFAULT_TEE_MAX_FILE_SIZE: usize = 1_048_576;
 // Fixed independently of retained output: dynamic command names must not grow
 // the statistics indefinitely. This leaves room for both modes' usual filters.
 const MAX_STATS_ROWS: usize = 500;
@@ -100,19 +100,8 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-#[cfg(test)]
-fn content_hash(command: &str, content: &[u8]) -> String {
-    use base16ct::HexDisplay;
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(command.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(content);
-    format!("{:x}", HexDisplay(&hasher.finalize()[..HASH_HEX_LEN / 2]))
-}
-
-/// A separate namespace from legacy source hashes: only retained bytes belong
-/// to this identity. Compression is an encoding detail, not part of the key.
+/// Key retained bytes within a command, separately from legacy hashes.
+/// The same retained bytes reuse a payload regardless of compression settings.
 fn payload_hash(command: &str, payload: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -211,6 +200,40 @@ fn db_path(cfg: &RetrieverConfig) -> Result<PathBuf> {
     let base = super::user_dirs::data()
         .ok_or_else(|| anyhow::anyhow!("no local data directory available"))?;
     Ok(base.join(RECALL_DB))
+}
+
+// Resolve an existing ancestor without creating or chmodding the database.
+// db::open_and_migrate must validate ownership before changing any file.
+fn writer_gate(path: &Path) -> Result<Arc<Mutex<()>>> {
+    static WRITERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let absolute = std::path::absolute(path).context("resolve recall writer path")?;
+    let key = absolute.canonicalize().unwrap_or_else(|_| {
+        let mut resolved = PathBuf::new();
+        for part in absolute.components() {
+            match part {
+                std::path::Component::ParentDir => {
+                    resolved.pop();
+                }
+                std::path::Component::CurDir => {}
+                _ => {
+                    resolved.push(part.as_os_str());
+                    if let Ok(canonical) = resolved.canonicalize() {
+                        resolved = canonical;
+                    }
+                }
+            }
+        }
+        resolved
+    });
+    let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    writers.retain(|_, writer| writer.strong_count() > 0);
+    if let Some(writer) = writers.get(&key).and_then(Weak::upgrade) {
+        return Ok(writer);
+    }
+    let writer = Arc::new(Mutex::new(()));
+    writers.insert(key, Arc::downgrade(&writer));
+    Ok(writer)
 }
 
 /// Erase the configured recall store without creating a missing database.
@@ -404,6 +427,10 @@ fn with_cached<T>(
     open: impl FnOnce(&Path) -> Result<Option<Opened>>,
     f: impl FnOnce(&Connection) -> Result<T>,
 ) -> Result<Option<T>> {
+    // Queue same-process writers before either migration or a cached write.
+    // SQLite still coordinates processes; the gate never touches the file.
+    let writer = writer_gate(&path)?;
+    let _guard = writer.lock().unwrap_or_else(|e| e.into_inner());
     CONN_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let before = file_id(&path);
@@ -431,9 +458,19 @@ fn with_cached<T>(
     })
 }
 
-fn with_open<T>(cfg: &RetrieverConfig, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    with_cached(db_path(cfg)?, |path| open_path(path).map(Some), f)?
-        .ok_or_else(|| anyhow::anyhow!("the recall store did not open"))
+fn with_open<T>(cfg: &RetrieverConfig, f: impl Fn(&Connection) -> Result<T>) -> Result<T> {
+    let write = || {
+        with_cached(db_path(cfg)?, |path| open_path(path).map(Some), &f)?
+            .context("the recall store did not open")
+    };
+    match write() {
+        Err(err) if db::lacks_what_was_not_upgraded(&err) => {
+            // A write may have waited out the lock that blocked the migration.
+            CONN_CACHE.set(None);
+            write()
+        }
+        result => result,
+    }
 }
 
 /// `f` on the per-thread connection to the store, or `None` when there is no
@@ -489,13 +526,12 @@ enum RecallSchema {
     Initial = 1,
     /// `recall.recalled`, for databases created before the column existed.
     Recalled = 2,
-    CaptureIds = 3,
-    CaptureIdsRecheck = 4,
+    /// Bound retained per-filter statistics with an atomic insertion trigger.
+    StatsRetention = 3,
+    /// Retained payload totals and their accounting triggers.
+    StorageAccounting = 4,
+    /// Immutable snapshots for individual captures, leaving legacy hashes untouched.
     ImmutableCaptures = 5,
-    StatsRetention = 6,
-    StorageAccounting = 7,
-    /// Reconcile preview builds whose independent feature migrations shared stamps.
-    IntegratedPreviewSchema = 8,
     // New schema changes go directly above this line.
     Next,
 }
@@ -515,15 +551,9 @@ impl Version for RecallSchema {
 const MIGRATIONS: &[(RecallSchema, Migration)] = &[
     (RecallSchema::Initial, migrate_initial),
     (RecallSchema::Recalled, migrate_recalled),
-    (RecallSchema::CaptureIds, migrate_capture_ids),
-    (RecallSchema::CaptureIdsRecheck, migrate_capture_ids),
-    (RecallSchema::ImmutableCaptures, migrate_immutable_captures),
     (RecallSchema::StatsRetention, init_stats_retention),
-    (RecallSchema::StorageAccounting, init_storage_accounting),
-    (
-        RecallSchema::IntegratedPreviewSchema,
-        migrate_integrated_preview_schema,
-    ),
+    (RecallSchema::StorageAccounting, migrate_storage_accounting),
+    (RecallSchema::ImmutableCaptures, migrate_immutable_captures),
 ];
 
 const _: () = {
@@ -583,45 +613,11 @@ fn migrate_recalled(conn: &Connection) -> Result<()> {
     db::add_column_if_missing(conn, "recall", "recalled", "INTEGER NOT NULL DEFAULT 0")
 }
 
-fn migrate_capture_ids(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS recall_captures (
-        capture_id TEXT PRIMARY KEY,
-        invocation_id TEXT,
-        hash TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-    ); CREATE INDEX IF NOT EXISTS idx_recall_captures_hash ON recall_captures(hash);",
-    )?;
-    Ok(())
-}
-fn migrate_immutable_captures(conn: &Connection) -> Result<()> {
-    migrate_capture_ids(conn)?;
-    for (name, kind) in [
-        ("command", "TEXT"),
-        ("cwd", "TEXT"),
-        ("exit_code", "INTEGER"),
-        ("total_lines", "INTEGER"),
-        ("shown_upto", "INTEGER"),
-        ("byte_size", "INTEGER"),
-        ("truncated", "INTEGER"),
-    ] {
-        db::add_column_if_missing(conn, "recall_captures", name, kind)?;
-    }
-    Ok(())
-}
-// Independent companion PR previews stamped their different additive schemas
-// with the same next version. A stamp alone cannot identify those schemas.
-// Reapply the integrated additions once, without inferring capture associations.
-fn migrate_integrated_preview_schema(conn: &Connection) -> Result<()> {
-    migrate_capture_ids(conn)?;
-    migrate_immutable_captures(conn)?;
+fn migrate_storage_accounting(conn: &Connection) -> Result<()> {
+    // Independent previews used stamp 3 for other features. Their stores may
+    // lack the statistics trigger even though SQLite reports version 3.
     init_stats_retention(conn)?;
     init_storage_accounting(conn)
-}
-
-#[cfg(test)]
-fn init_schema(conn: &Connection) -> Result<()> {
-    db::apply_migrations(conn, &SCHEMA, MigrationMode::Always)
 }
 
 fn init_stats_retention(conn: &Connection) -> Result<()> {
@@ -646,6 +642,26 @@ fn init_stats_retention(conn: &Connection) -> Result<()> {
          );"
     ))
     .context("bound recall statistics")
+}
+
+fn migrate_immutable_captures(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS recall_captures (
+            capture_id TEXT PRIMARY KEY NOT NULL,
+            invocation_id TEXT,
+            hash TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            command TEXT NOT NULL,
+            cwd TEXT,
+            exit_code INTEGER,
+            total_lines INTEGER NOT NULL,
+            shown_upto INTEGER NOT NULL,
+            byte_size INTEGER NOT NULL,
+            truncated INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_recall_captures_hash ON recall_captures(hash);",
+    )
+    .context("Failed to create immutable recall captures")
 }
 
 fn stat_family(slug: &str) -> &str {
@@ -848,283 +864,10 @@ pub fn record_tee_recall(slug: &str, path: &str) {
     record_tee_recall_with(&cfg, slug, path);
 }
 
-/// One independently recoverable output in a batch. Offsets remain per entry;
-/// batching never combines files into an opaque, run-wide recovery blob.
-pub struct StoreInput<'a> {
-    pub content: &'a [u8],
-    pub command: &'a str,
-    pub exit_code: Option<i32>,
-    pub shown_upto: usize,
-}
-
-struct PreparedEntry<'a> {
-    input: StoreInput<'a>,
-    hash: String,
-    capture_id: String,
-    total_lines: usize,
-    shown_upto: usize,
-    truncated: bool,
-    codec: &'static str,
-    blob: Vec<u8>,
-}
-
-fn prepare_entry<'a>(cfg: &RetrieverConfig, input: StoreInput<'a>) -> Result<PreparedEntry<'a>> {
-    let content = input.content;
-    let shown_upto = input.shown_upto.max(1);
-    let cap = cfg.max_entry_bytes;
-    let cut_at_line = |slice: &[u8]| {
-        slice[..cap]
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map(|i| i + 1)
-            .unwrap_or(cap)
-    };
-    // Keep the hidden tail when the cap cannot hold the already-shown prefix.
-    let (payload, shown_upto, truncated) = if content.len() <= cap {
-        (content, shown_upto, false)
-    } else if shown_upto > 1 {
-        let hidden = slice_from_line(content, shown_upto);
-        if hidden.len() > cap {
-            (&hidden[..cut_at_line(hidden)], 1, true)
-        } else {
-            (hidden, 1, true)
-        }
-    } else {
-        (&content[..cut_at_line(content)], 1, true)
-    };
-    let (blob, codec) = if cfg.compression {
-        match gzip(payload) {
-            Ok(z) => (z, "gzip"),
-            Err(_) => (payload.to_vec(), "raw"),
-        }
-    } else {
-        (payload.to_vec(), "raw")
-    };
-    Ok(PreparedEntry {
-        hash: payload_hash(input.command, payload),
-        capture_id: super::invocation::new_id().context("generate immutable recall capture ID")?,
-        total_lines: count_lines(payload),
-        input,
-        shown_upto,
-        truncated,
-        codec,
-        blob,
-    })
-}
-
-enum PreparedSlot<'a> {
-    Empty,
-    Unavailable,
-    Entry(PreparedEntry<'a>),
-}
-
-impl PreparedSlot<'_> {
-    fn entry(&self) -> Option<&PreparedEntry<'_>> {
-        match self {
-            Self::Entry(entry) => Some(entry),
-            Self::Empty | Self::Unavailable => None,
-        }
-    }
-
-    fn unavailable_result(&self) -> Stored {
-        match self {
-            Self::Empty => Stored::Empty,
-            Self::Unavailable | Self::Entry(_) => Stored::Unavailable,
-        }
-    }
-}
-
-const INSERT_RECALL: &str =
-    "INSERT INTO recall
-     (hash, command, cwd, exit_code, created_at, total_lines, shown_upto, byte_size, truncated, codec, blob)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-     ON CONFLICT(hash) DO UPDATE SET created_at = excluded.created_at";
-
-/// Store a run's outputs in one transaction, with one retention pass. Only
-/// committed rows surviving that pass are eligible for recovery hints.
-pub fn store_batch(cfg: &RetrieverConfig, inputs: &[StoreInput<'_>]) -> Vec<Stored> {
-    store_batch_inner(cfg, inputs).unwrap_or_else(|error| {
-        hint_missing_table(cfg, &error);
-        inputs
-            .iter()
-            .map(|input| {
-                if input.content.is_empty() {
-                    Stored::Empty
-                } else {
-                    Stored::Unavailable
-                }
-            })
-            .collect()
-    })
-}
-
-fn store_batch_inner(cfg: &RetrieverConfig, inputs: &[StoreInput<'_>]) -> Result<Vec<Stored>> {
-    // Hashing/compression and eligibility run before BEGIN so oversized entries
-    // do not block other processes or suppress eligible per-file recovery.
-    let entries: Vec<_> = inputs
-        .iter()
-        .map(|input| {
-            if input.content.is_empty() {
-                return PreparedSlot::Empty;
-            }
-            match prepare_entry(
-                cfg,
-                StoreInput {
-                    content: input.content,
-                    command: input.command,
-                    exit_code: input.exit_code,
-                    shown_upto: input.shown_upto,
-                },
-            ) {
-                Ok(entry)
-                    if cfg.max_total_bytes == 0 || entry.blob.len() <= cfg.max_total_bytes =>
-                {
-                    PreparedSlot::Entry(entry)
-                }
-                Ok(_) | Err(_) => PreparedSlot::Unavailable,
-            }
-        })
-        .collect();
-    write_batch(cfg, &entries)
-}
-
-fn write_batch(cfg: &RetrieverConfig, entries: &[PreparedSlot<'_>]) -> Result<Vec<Stored>> {
-    if !entries.iter().any(|slot| slot.entry().is_some()) {
-        return Ok(entries
-            .iter()
-            .map(PreparedSlot::unavailable_result)
-            .collect());
-    }
-    let cwd = user_dirs::current_dir()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned());
-    let invocation = super::invocation::current();
-    with_open(cfg, |conn| {
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
-            .context("begin recall batch")?;
-        // Deduplicated payloads retain their first encoding. A smaller newly
-        // prepared blob must not make an oversized existing payload eligible.
-        let mut existing_size =
-            tx.prepare_cached("SELECT length(blob) FROM recall WHERE hash = ?1")?;
-        let eligible = entries
-            .iter()
-            .filter_map(PreparedSlot::entry)
-            .map(|entry| {
-                let fits = if cfg.max_total_bytes == 0 {
-                    true
-                } else {
-                    let retained: Option<i64> = existing_size
-                        .query_row([&entry.hash], |r| r.get(0))
-                        .optional()?;
-                    retained.map_or(entry.blob.len() <= cfg.max_total_bytes, |bytes| {
-                        bytes as u64 <= cfg.max_total_bytes as u64
-                    })
-                };
-                Ok(fits.then_some(entry))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        drop(existing_size);
-        let eligible: Vec<_> = eligible.into_iter().flatten().collect();
-        let Some(last) = eligible.last() else {
-            return Ok(entries
-                .iter()
-                .map(PreparedSlot::unavailable_result)
-                .collect());
-        };
-        // Remove old references while their payloads are still absent, before an
-        // identical payload can be recaptured during this transaction.
-        prune_captures(&tx)?;
-        {
-            let mut insert = tx
-                .prepare_cached(INSERT_RECALL)
-                .context("prepare recall insert")?;
-            let mut capture = tx
-                .prepare_cached(
-                    "INSERT INTO recall_captures
-                 (capture_id, invocation_id, hash, created_at, command, cwd, exit_code,
-                  total_lines, shown_upto, byte_size, truncated)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                )
-                .context("prepare recall capture")?;
-            let created_at = now_secs();
-            for entry in &eligible {
-                insert
-                    .execute(params![
-                        entry.hash,
-                        entry.input.command,
-                        cwd,
-                        entry.input.exit_code,
-                        created_at,
-                        entry.total_lines as i64,
-                        entry.shown_upto as i64,
-                        entry.input.content.len() as i64,
-                        entry.truncated as i64,
-                        entry.codec,
-                        entry.blob,
-                    ])
-                    .context("insert recall payload")?;
-                capture
-                    .execute(params![
-                        entry.capture_id,
-                        invocation.id,
-                        entry.hash,
-                        created_at,
-                        entry.input.command,
-                        cwd,
-                        entry.input.exit_code,
-                        entry.total_lines as i64,
-                        entry.shown_upto as i64,
-                        entry.input.content.len() as i64,
-                        entry.truncated as i64,
-                    ])
-                    .context("record immutable recall capture")?;
-                bump_stat(&tx, entry.input.command, "sqlite", "elisions");
-            }
-        }
-        evict(&tx, cfg, &[&last.hash])?;
-        prune_captures(&tx)?;
-        let results = {
-            // Both caps matter: a payload can survive while this particular
-            // capture expires. Each duplicate also keeps its own exact offset.
-            let mut retained = tx
-                .prepare_cached(
-                    "SELECT c.total_lines, c.shown_upto FROM recall_captures c
-                 JOIN recall p ON p.hash = c.hash WHERE c.capture_id = ?1",
-                )
-                .context("prepare retained capture lookup")?;
-            entries
-                .iter()
-                .map(|slot| {
-                    let Some(entry) = slot.entry() else {
-                        return Ok(slot.unavailable_result());
-                    };
-                    let counts: Option<(i64, i64)> = retained
-                        .query_row([&entry.capture_id], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .optional()
-                        .context("verify retained recall capture")?;
-                    Ok(match counts {
-                        Some((total, shown)) => Stored::Saved(StoredRef {
-                            reference: format!("c_{}", entry.capture_id),
-                            #[cfg(test)]
-                            hash: entry.hash.clone(),
-                            hidden_lines: total.saturating_sub(shown.saturating_sub(1)).max(0)
-                                as usize,
-                        }),
-                        None => Stored::Unavailable,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?
-        };
-        tx.commit().context("commit recall batch")?;
-        Ok(results)
-    })
-}
-
 #[cfg(feature = "engine")]
 pub fn trim_family(cfg: &RetrieverConfig, prefix: &str, keep: usize) {
     let _ = with_open(cfg, |conn| {
-        let tx =
-            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM recall WHERE rowid IN (
                 SELECT rowid FROM recall WHERE command LIKE ?1 || '%'
@@ -1147,7 +890,7 @@ pub fn store(
     if content.is_empty() {
         return Stored::Empty;
     }
-    match store_inner(cfg, content, command, exit_code, shown_upto) {
+    match store_inner(cfg, content, command, exit_code, shown_upto.max(1)) {
         Ok(r) => Stored::Saved(r),
         Err(e) => {
             hint_missing_table(cfg, &e);
@@ -1163,21 +906,102 @@ fn store_inner(
     exit_code: Option<i32>,
     shown_upto: usize,
 ) -> Result<StoredRef> {
-    let input = StoreInput {
-        content,
-        command,
-        exit_code,
-        shown_upto,
+    let cap = cfg.max_entry_bytes;
+    let cut_at_line = |slice: &[u8]| {
+        slice[..cap]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map(|i| i + 1)
+            .unwrap_or(cap)
     };
-    match store_batch_inner(cfg, &[input])?.pop() {
-        Some(Stored::Saved(stored)) => Ok(stored),
-        _ => anyhow::bail!("recall entry was not retained"),
-    }
+    // Over the cap the store keeps the hidden tail rather than the prefix the
+    // agent already saw, so the hint can never promise more than recall returns.
+    let (payload, stored_shown_upto, truncated) = if content.len() <= cap {
+        (content, shown_upto, false)
+    } else if shown_upto > 1 {
+        let hidden = slice_from_line(content, shown_upto);
+        if hidden.len() > cap {
+            (&hidden[..cut_at_line(hidden)], 1, true)
+        } else {
+            (hidden, 1, true)
+        }
+    } else {
+        (&content[..cut_at_line(content)], 1, true)
+    };
+    let total_lines = count_lines(payload);
+    let shown_upto = stored_shown_upto;
+    let hash = payload_hash(command, payload);
+    let capture_id = super::invocation::new_id().context("generate immutable recall capture ID")?;
+    let (blob, codec): (Vec<u8>, &str) = if cfg.compression {
+        match gzip(payload) {
+            Ok(z) => (z, "gzip"),
+            Err(_) => (payload.to_vec(), "raw"),
+        }
+    } else {
+        (payload.to_vec(), "raw")
+    };
+    anyhow::ensure!(
+        cfg.max_total_bytes == 0 || blob.len() <= cfg.max_total_bytes,
+        "encoded recall entry exceeds the total storage budget"
+    );
+    let cwd = user_dirs::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+
+    with_open(cfg, |conn| {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+            .context("begin recall capture")?;
+        // Maintenance may have evicted payloads since the last capture. Remove
+        // their references before an identical payload can be inserted again.
+        prune_captures(&tx)?;
+        let created_at = now_secs();
+        // Reusing a payload refreshes its retention timestamp.
+        tx.execute(
+            "INSERT INTO recall
+             (hash, command, cwd, exit_code, created_at, total_lines, shown_upto, byte_size, truncated, codec, blob)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(hash) DO UPDATE SET created_at = excluded.created_at",
+            params![hash, command, cwd, exit_code, created_at, total_lines as i64,
+                shown_upto as i64, content.len() as i64, truncated as i64, codec, blob],
+        ).context("insert recall payload")?;
+        tx.execute(
+            "INSERT INTO recall_captures
+             (capture_id, invocation_id, hash, created_at, command, cwd, exit_code,
+              total_lines, shown_upto, byte_size, truncated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                capture_id,
+                super::invocation::current(),
+                hash,
+                created_at,
+                command,
+                cwd,
+                exit_code,
+                total_lines as i64,
+                shown_upto as i64,
+                content.len() as i64,
+                truncated as i64
+            ],
+        )
+        .context("record immutable recall capture")?;
+        evict(&tx, cfg, &[&hash]).context("evict recall payloads")?;
+        prune_captures(&tx)?;
+        bump_stat(&tx, command, "sqlite", "elisions");
+        tx.commit().context("commit recall capture")?;
+
+        Ok(StoredRef {
+            reference: format!("c_{capture_id}"),
+            #[cfg(test)]
+            hash: hash.clone(),
+            hidden_lines: total_lines.saturating_sub(shown_upto.saturating_sub(1)),
+        })
+    })
 }
 
 fn prune_captures(conn: &Connection) -> Result<()> {
     conn.execute(
-        "DELETE FROM recall_captures WHERE hash NOT IN (SELECT hash FROM recall)",
+        "DELETE FROM recall_captures
+         WHERE NOT EXISTS (SELECT 1 FROM recall WHERE recall.hash = recall_captures.hash)",
         [],
     )?;
     conn.execute(
@@ -1231,12 +1055,15 @@ fn map_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
 const SELECT_COLS: &str = "shown_upto, truncated, codec, blob, command, hash";
 
 fn load_by_hash(conn: &Connection, hash: &str) -> Result<Option<Row>> {
-    let exact = format!("SELECT {SELECT_COLS} FROM recall WHERE hash = ?1");
+    let exact =
+        format!("SELECT {SELECT_COLS} FROM recall WHERE hash = ?1 AND substr(hash, 1, 2) != 'p_'");
     if let Some(row) = conn.query_row(&exact, params![hash], map_row).optional()? {
         return Ok(Some(row));
     }
     let mut stmt = conn.prepare(
-        "SELECT hash FROM recall WHERE substr(hash, 1, length(?1)) = ?1 ORDER BY hash ASC",
+        "SELECT hash FROM recall
+         WHERE substr(hash, 1, length(?1)) = ?1 AND substr(hash, 1, 2) != 'p_'
+         ORDER BY hash ASC",
     )?;
     let candidates: Vec<String> = stmt
         .query_map(params![hash], |r| r.get(0))?
@@ -1244,10 +1071,7 @@ fn load_by_hash(conn: &Connection, hash: &str) -> Result<Option<Row>> {
         .collect();
     match candidates.as_slice() {
         [] => Ok(None),
-        [only] => {
-            let sql = format!("SELECT {SELECT_COLS} FROM recall WHERE hash = ?1");
-            Ok(conn.query_row(&sql, params![only], map_row).optional()?)
-        }
+        [only] => Ok(conn.query_row(&exact, params![only], map_row).optional()?),
         many => anyhow::bail!(
             "ambiguous hash prefix '{hash}': matches {}",
             many.join(", ")
@@ -1261,15 +1085,18 @@ fn load_reference(conn: &Connection, reference: &str) -> Result<Option<Row>> {
         // guess which source invocation owns an ambiguous content identity.
         return load_by_hash(conn, reference);
     };
-    if !super::invocation::valid_id(capture_id) {
+    if capture_id.len() != 32
+        || !capture_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
         anyhow::bail!("use the complete c_<capture-id> from the recovery hint");
     }
     conn.query_row(
         "SELECT c.shown_upto, c.truncated, p.codec, p.blob, c.command, p.hash,
                 c.capture_id, c.invocation_id
          FROM recall_captures c JOIN recall p ON p.hash = c.hash
-         WHERE c.capture_id = ?1 AND c.shown_upto IS NOT NULL
-           AND c.truncated IS NOT NULL AND c.command IS NOT NULL",
+         WHERE c.capture_id = ?1",
         [capture_id],
         |r| {
             let mut row = map_row(r)?;
@@ -1289,14 +1116,14 @@ fn decode(row: &Row) -> Result<Vec<u8>> {
     }
 }
 
-/// What `rtk recall <hash>` would print, without the printing: a test that
+/// What `rtk recall <reference>` would print, without the printing: a test that
 /// follows a recovery hint sees what a caller following it sees, down to the
 /// entry's own `shown_upto`, which is where the command starts reading.
 #[cfg(test)]
-pub(crate) fn recalled_content(hash: &str) -> Option<String> {
+pub(crate) fn recalled_content(reference: &str) -> Option<String> {
     let cfg = Config::load().unwrap_or_default().retriever;
     with_existing(&cfg, |conn| {
-        let row = load_reference(conn, hash)?.context("no matching entry")?;
+        let row = load_reference(conn, reference)?.context("no matching entry")?;
         let full = decode(&row)?;
         Ok(String::from_utf8(
             slice_from_line(&full, row.shown_upto).to_vec(),
@@ -1316,12 +1143,12 @@ pub struct RecallArgs<'a> {
 }
 
 pub fn run_maintenance(purge: bool) -> Result<i32> {
-    // A broken config must not fall back to purging a different default store.
     let cfg = Config::load()?.retriever;
     let removed = maintain_store(&cfg, purge)?;
     println!("rtk recall: removed {removed} stored output(s); recall statistics preserved");
     Ok(0)
 }
+
 /// What a failure to reach the store is reported as, unlike a failure on an entry
 /// in a store that is there.
 const UNAVAILABLE: &str = "store unavailable";
@@ -1336,7 +1163,7 @@ pub fn run_recall(args: RecallArgs) -> Result<i32> {
         with_cached(
             path,
             |path| open_existing_path(path).context(UNAVAILABLE),
-            |conn| recall_from(conn, &args),
+            |conn| recall_from(conn, &args, &mut std::io::stdout().lock()),
         )
     });
     match recalled {
@@ -1357,18 +1184,16 @@ pub fn run_recall(args: RecallArgs) -> Result<i32> {
     }
 }
 
-fn recall_from(conn: &Connection, args: &RecallArgs) -> Result<i32> {
+fn recall_from(conn: &Connection, args: &RecallArgs, writer: &mut impl Write) -> Result<i32> {
     if args.list {
         return list_entries(conn);
     }
 
-    // `args.list` returned above and the usage guard rejected a missing hash,
-    // so a hash is present here.
-    let Some(hash) = args.hash.as_ref() else {
+    let Some(reference) = args.hash.as_ref() else {
         return Ok(2);
     };
-    let Some(row) = load_reference(conn, hash)? else {
-        if hash.starts_with("c_") {
+    let Some(row) = load_reference(conn, reference)? else {
+        if reference.starts_with("c_") {
             eprintln!("rtk recall: capture unavailable or expired (try `rtk recall --list`)");
         } else {
             eprintln!("rtk recall: no matching entry (try `rtk recall --list`)");
@@ -1404,8 +1229,7 @@ fn recall_from(conn: &Connection, args: &RecallArgs) -> Result<i32> {
         );
         return Ok(1);
     }
-    let stdout = std::io::stdout();
-    let (emitted, result) = emit_recall(&mut stdout.lock(), &out);
+    let (emitted, result) = emit_recall(writer, &out);
     if (result.is_ok() || emitted > 0)
         && let Ok(tracker) = super::tracking::Tracker::new()
     {
@@ -1427,18 +1251,26 @@ fn recall_from(conn: &Connection, args: &RecallArgs) -> Result<i32> {
 }
 
 fn list_entries(conn: &Connection) -> Result<i32> {
-    let mut stmt = conn.prepare(
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let sql = if version < RecallSchema::ImmutableCaptures as i64 {
+        // Legacy rows are still readable if the capture migration could not run.
+        "SELECT hash, command, total_lines, shown_upto, exit_code, truncated, byte_size
+         FROM recall WHERE substr(hash, 1, 2) != 'p_'
+         ORDER BY created_at DESC, rowid DESC LIMIT 50"
+    } else {
         "SELECT reference, command, total_lines, shown_upto, exit_code, truncated, byte_size
          FROM (
              SELECT 'c_' || c.capture_id AS reference, c.command, c.total_lines,
-                    c.shown_upto, c.exit_code, c.truncated, c.byte_size, c.created_at
+                    c.shown_upto, c.exit_code, c.truncated, c.byte_size, c.created_at,
+                    1 AS is_capture, c.rowid AS sequence
              FROM recall_captures c JOIN recall p ON p.hash = c.hash
-             WHERE c.command IS NOT NULL
              UNION ALL
              SELECT hash, command, total_lines, shown_upto, exit_code, truncated,
-                    byte_size, created_at FROM recall WHERE substr(hash, 1, 2) != 'p_'
-         ) ORDER BY created_at DESC, reference DESC LIMIT 50",
-    )?;
+                    byte_size, created_at, 0, rowid
+             FROM recall WHERE substr(hash, 1, 2) != 'p_'
+         ) ORDER BY created_at DESC, is_capture DESC, sequence DESC LIMIT 50"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -1457,7 +1289,7 @@ fn list_entries(conn: &Connection) -> Result<i32> {
     );
     let mut n = 0;
     for row in rows {
-        let (hash, command, total, shown, exit, truncated, byte_size) = row?;
+        let (reference, command, total, shown, exit, truncated, byte_size) = row?;
         let hidden = total.saturating_sub(shown.saturating_sub(1)).max(0);
         let cmd = if command.chars().count() > 26 {
             let head: String = command.chars().take(25).collect();
@@ -1467,7 +1299,7 @@ fn list_entries(conn: &Connection) -> Result<i32> {
         };
         println!(
             "{:<34} {:<26} {:>7} {:>7} {:>9} {:>5} {}",
-            hash,
+            reference,
             cmd,
             total,
             hidden,
@@ -1488,182 +1320,6 @@ mod tests {
     use super::*;
     use crate::core::db::testing::{application_id, user_version};
     use crate::core::tracking;
-
-    #[test]
-    fn version_three_captures_upgrade_without_inventing_snapshots() {
-        let conn = Connection::open_in_memory().expect("db");
-        migrate_initial(&conn).expect("initial");
-        migrate_recalled(&conn).expect("recalled");
-        migrate_capture_ids(&conn).expect("captures");
-        conn.execute(
-            "INSERT INTO recall_captures VALUES ('old', 'source', 'hash', 1)",
-            [],
-        )
-        .expect("old capture");
-        conn.pragma_update(None, "application_id", DbKind::Recall.application_id())
-            .expect("tag");
-        conn.pragma_update(None, "user_version", RecallSchema::CaptureIds.number())
-            .expect("stamp");
-        for _ in 0..2 {
-            db::apply_migrations(&conn, &SCHEMA, MigrationMode::GatedByVersion).expect("upgrade");
-            assert_eq!(user_version(&conn), SCHEMA_VERSION);
-            let (source, command, shown): (String, Option<String>, Option<i64>) = conn.query_row(
-                "SELECT invocation_id, command, shown_upto FROM recall_captures WHERE capture_id='old'",
-                [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).expect("capture");
-            assert_eq!(source, "source");
-            assert_eq!(command, None);
-            assert_eq!(shown, None);
-        }
-    }
-
-    #[test]
-    fn integration_upgrades_versioned_develop_and_accounting_stores() {
-        for old_version in [2, 3, 4, 5, 6, 7] {
-            let conn = Connection::open_in_memory().unwrap();
-            for (_, migrate) in MIGRATIONS.iter().take(old_version as usize) {
-                migrate(&conn).unwrap();
-            }
-            conn.pragma_update(None, "application_id", DbKind::Recall.application_id())
-                .unwrap();
-            conn.pragma_update(None, "user_version", old_version)
-                .unwrap();
-            insert_row(&conn, "abc123def456", "legacy");
-            db::apply_migrations(&conn, &SCHEMA, MigrationMode::GatedByVersion).unwrap();
-            assert_eq!(user_version(&conn), SCHEMA_VERSION);
-            assert_eq!(storage_totals(&conn), (1, 1));
-            assert!(load_reference(&conn, "abc123").unwrap().is_some());
-            let snapshots: i64 = conn
-                .query_row("SELECT COUNT(*) FROM recall_captures", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(snapshots, 0, "migration never invents captures");
-            conn.execute("DELETE FROM recall WHERE hash = 'abc123def456'", [])
-                .unwrap();
-            assert_eq!(storage_totals(&conn), (0, 0));
-        }
-    }
-
-    #[test]
-    fn integration_accepts_companion_preview_version_collisions() {
-        for preview in ["stats", "storage", "capture", "immutable4", "immutable5"] {
-            let conn = Connection::open_in_memory().unwrap();
-            migrate_initial(&conn).unwrap();
-            migrate_recalled(&conn).unwrap();
-            insert_row(&conn, "abc123def456", "legacy");
-            let version = match preview {
-                "stats" => {
-                    init_stats_retention(&conn).unwrap();
-                    3
-                }
-                "storage" => {
-                    init_storage_accounting(&conn).unwrap();
-                    3
-                }
-                "capture" => {
-                    migrate_capture_ids(&conn).unwrap();
-                    3
-                }
-                _ => {
-                    migrate_capture_ids(&conn).unwrap();
-                    migrate_immutable_captures(&conn).unwrap();
-                    conn.execute("INSERT INTO recall_captures (capture_id,invocation_id,hash,created_at,command,shown_upto) VALUES ('legacy_capture','source','abc123def456',1,'old command',9)", []).unwrap();
-                    if preview == "immutable4" { 4 } else { 5 }
-                }
-            };
-            conn.pragma_update(None, "application_id", DbKind::Recall.application_id())
-                .unwrap();
-            conn.pragma_update(None, "user_version", version).unwrap();
-            db::apply_migrations(&conn, &SCHEMA, MigrationMode::GatedByVersion).unwrap();
-            assert_eq!(user_version(&conn), SCHEMA_VERSION, "{preview}");
-            assert_eq!(storage_totals(&conn), (1, 1));
-            assert!(load_reference(&conn, "abc123").unwrap().is_some());
-            let captures: i64 = conn
-                .query_row("SELECT COUNT(*) FROM recall_captures", [], |r| r.get(0))
-                .unwrap();
-            let immutable = preview.starts_with("immutable");
-            assert_eq!(
-                captures,
-                i64::from(immutable),
-                "{preview}: no inferred captures"
-            );
-            if immutable {
-                let snapshot: (String, String, i64) = conn.query_row("SELECT invocation_id,command,shown_upto FROM recall_captures WHERE capture_id='legacy_capture'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
-                assert_eq!(snapshot, ("source".into(), "old command".into(), 9));
-            }
-        }
-    }
-
-    #[test]
-    fn integrated_preview_migration_rolls_back_and_retries() {
-        for previous in [3, RecallSchema::StorageAccounting.number()] {
-            let conn = Connection::open_in_memory().unwrap();
-            migrate_initial(&conn).unwrap();
-            migrate_recalled(&conn).unwrap();
-            if previous == 3 {
-                init_stats_retention(&conn).unwrap();
-            }
-            insert_row(&conn, "abc123def456", "legacy");
-            conn.pragma_update(None, "application_id", DbKind::Recall.application_id())
-                .unwrap();
-            conn.pragma_update(None, "user_version", previous).unwrap();
-            conn.execute_batch(
-                "CREATE VIEW recall_storage AS SELECT 1 AS id, 0 AS entries, 0 AS blob_bytes",
-            )
-            .unwrap();
-            assert!(db::apply_migrations(&conn, &SCHEMA, MigrationMode::GatedByVersion).is_err());
-            assert_eq!(
-                user_version(&conn),
-                if previous == 3 {
-                    RecallSchema::StatsRetention.number()
-                } else {
-                    previous
-                }
-            );
-            let captures: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_schema WHERE name='recall_captures'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(
-                captures,
-                i64::from(previous == 3),
-                "only successful migration steps remain committed"
-            );
-            let cap_trigger: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger' AND name='recall_stats_cap'", [], |r| r.get(0)).unwrap();
-            assert_eq!(cap_trigger, i64::from(previous == 3));
-            assert_eq!(
-                decode(&load_by_hash(&conn, "abc123def456").unwrap().unwrap()).unwrap(),
-                b"a"
-            );
-            conn.execute_batch("DROP VIEW recall_storage").unwrap();
-            db::apply_migrations(&conn, &SCHEMA, MigrationMode::GatedByVersion).unwrap();
-            assert_eq!(user_version(&conn), SCHEMA_VERSION);
-            assert_eq!(storage_totals(&conn), (1, 1));
-        }
-    }
-
-    #[cfg(feature = "engine")]
-    #[test]
-    fn test_posthook_family_trim_updates_payload_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = RetrieverConfig {
-            compression: false,
-            max_total_bytes: 16,
-            ..temp_cfg(dir.path())
-        };
-        let failure = store_inner(&cfg, b"err\n", "cargo test", Some(1), 1).unwrap();
-        store_inner(&cfg, b"old\n", "posthook:bash_ls", None, 1).unwrap();
-        let newest = store_inner(&cfg, b"new\n", "posthook:bash_ls", None, 1).unwrap();
-        trim_family(&cfg, "posthook:", 1);
-        let conn = open(&cfg).unwrap();
-        assert_eq!(storage_totals(&conn), (2, 8));
-        assert!(load_by_hash(&conn, &failure.hash).unwrap().is_some());
-        assert!(load_by_hash(&conn, &newest.hash).unwrap().is_some());
-        store_inner(&cfg, b"next log", "cargo build", Some(1), 1).unwrap();
-        assert_eq!(storage_totals(&conn), (3, 16));
-        assert!(load_by_hash(&conn, &failure.hash).unwrap().is_some());
-    }
 
     #[test]
     fn test_forget_rejects_an_empty_database_path() {
@@ -1871,6 +1527,114 @@ mod tests {
     }
 
     #[test]
+    fn test_writer_gate_reuses_canonical_paths_and_releases_unused_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recall.db");
+        open_path(&path).unwrap();
+        let writer = writer_gate(&path).unwrap();
+        let canonical = writer_gate(&path.canonicalize().unwrap()).unwrap();
+        let dotted = writer_gate(&dir.path().join(".").join("recall.db")).unwrap();
+        assert!(Arc::ptr_eq(&writer, &canonical));
+        assert!(Arc::ptr_eq(&writer, &dotted));
+        let weak = Arc::downgrade(&writer);
+        drop((writer, canonical, dotted));
+        assert!(weak.upgrade().is_none());
+        assert!(writer_gate(&path).unwrap().try_lock().is_ok());
+    }
+
+    #[test]
+    fn test_writer_gate_for_first_open_does_not_create_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("recall.db");
+        let before = writer_gate(&path).unwrap();
+        assert!(!path.parent().unwrap().exists());
+        open_path(&path).unwrap();
+        let after = writer_gate(&path).unwrap();
+        assert!(Arc::ptr_eq(&before, &after));
+    }
+
+    #[test]
+    fn test_writer_gate_keeps_missing_parent_dotdot_alias_stable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new/sub/../recall.db");
+        let direct = dir.path().join("new/recall.db");
+        let before = writer_gate(&path).unwrap();
+        assert!(Arc::ptr_eq(&before, &writer_gate(&direct).unwrap()));
+        assert!(!dir.path().join("new").exists());
+        open_path(&path).unwrap();
+        assert!(Arc::ptr_eq(&before, &writer_gate(&path).unwrap()));
+        assert!(Arc::ptr_eq(&before, &writer_gate(&direct).unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_writer_gate_reuses_symlink_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recall.db");
+        let alias = dir.path().join("alias.db");
+        open_path(&path).unwrap();
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        assert!(Arc::ptr_eq(
+            &writer_gate(&path).unwrap(),
+            &writer_gate(&alias).unwrap()
+        ));
+    }
+
+    #[test]
+    fn test_writer_gate_does_not_block_a_different_database() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.db");
+        open_path(&first).unwrap();
+        let writer = writer_gate(&first).unwrap();
+        let guard = writer.lock().unwrap();
+        let cfg = RetrieverConfig {
+            database_path: Some(dir.path().join("nested").join("second.db")),
+            ..RetrieverConfig::default()
+        };
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            done_tx
+                .send(store_inner(&cfg, b"stored\n", "cmd", None, 1).is_ok())
+                .unwrap();
+        });
+        let result = done_rx.recv_timeout(Duration::from_secs(10));
+        drop(guard);
+        worker.join().unwrap();
+        assert!(result.expect("an unrelated database must not wait for this writer"));
+    }
+
+    #[test]
+    fn test_writer_gate_recovers_after_transaction_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RetrieverConfig {
+            max_total_bytes: 4,
+            compression: false,
+            ..temp_cfg(dir.path())
+        };
+        let old = store_inner(&cfg, b"old\n", "cmd", None, 1).unwrap();
+        let panic = std::panic::catch_unwind(|| {
+            let _ = with_open(&cfg, |conn| -> Result<()> {
+                let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+                tx.execute("DELETE FROM recall", [])?;
+                panic!("fixture panic inside a recall transaction");
+            });
+        });
+        assert!(panic.is_err());
+        let conn = open(&cfg).unwrap();
+        assert!(load_reference(&conn, &old.reference).unwrap().is_some());
+        assert_eq!(storage_totals(&conn), (1, 4));
+
+        let new = store_inner(&cfg, b"new\n", "cmd", None, 1).unwrap();
+        assert!(load_reference(&conn, &old.reference).unwrap().is_none());
+        assert!(load_reference(&conn, &new.reference).unwrap().is_some());
+        assert_eq!(storage_totals(&conn), (1, 4));
+        assert_eq!(stats_snapshot_with(&cfg).unwrap()[0].elisions, 2);
+    }
+
+    #[test]
     fn test_total_budget_defaults_to_legacy_unlimited() {
         let cfg: RetrieverConfig = toml::from_str("max_entries = 12").unwrap();
         assert_eq!(cfg.max_total_bytes, 0);
@@ -1878,7 +1642,7 @@ mod tests {
     }
 
     #[test]
-    fn test_total_budget_evicts_oldest_and_keeps_returned_hash() {
+    fn test_total_budget_evicts_oldest_and_keeps_returned_reference() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = RetrieverConfig {
             max_total_bytes: 8,
@@ -1889,10 +1653,10 @@ mod tests {
         let second = store_inner(&cfg, b"bbb\n", "cmd", None, 1).unwrap();
         let newest = store_inner(&cfg, b"ccc\n", "cmd", None, 1).unwrap();
         let conn = open(&cfg).unwrap();
-        assert!(load_by_hash(&conn, &first.hash).unwrap().is_none());
-        assert!(load_by_hash(&conn, &second.hash).unwrap().is_some());
+        assert!(load_reference(&conn, &first.reference).unwrap().is_none());
+        assert!(load_reference(&conn, &second.reference).unwrap().is_some());
         assert_eq!(
-            decode(&load_by_hash(&conn, &newest.hash).unwrap().unwrap()).unwrap(),
+            decode(&load_reference(&conn, &newest.reference).unwrap().unwrap()).unwrap(),
             b"ccc\n"
         );
         assert_eq!(storage_totals(&conn), (2, 8));
@@ -1918,32 +1682,8 @@ mod tests {
         ));
         let conn = open(&cfg).unwrap();
         assert_eq!(storage_totals(&conn), (1, bytes as i64));
-        assert!(load_by_hash(&conn, &saved.hash).unwrap().is_some());
+        assert!(load_reference(&conn, &saved.reference).unwrap().is_some());
         assert_eq!(stats_snapshot_with(&cfg).unwrap()[0].elisions, 1);
-    }
-
-    #[test]
-    fn explicit_replay_repairs_storage_counter_after_trigger_loss() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = temp_cfg(dir.path());
-        let conn = open(&cfg).unwrap();
-        conn.execute_batch("DROP TRIGGER recall_storage_insert")
-            .unwrap();
-        insert_row(&conn, "abc123def456", "legacy");
-        assert_eq!(storage_totals(&conn), (0, 0));
-        drop(conn);
-        let conn = open(&cfg).unwrap();
-        assert_eq!(
-            storage_totals(&conn),
-            (0, 0),
-            "ordinary open does not replay migrations"
-        );
-        drop(conn);
-        ensure_schema_fresh_with(&cfg).unwrap();
-        let conn = open(&cfg).unwrap();
-        assert_eq!(storage_totals(&conn), (1, 1));
-        insert_row(&conn, "bbb123def456", "new");
-        assert_eq!(storage_totals(&conn), (2, 2));
     }
 
     #[test]
@@ -1951,27 +1691,175 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = temp_cfg(dir.path());
         let content = vec![b'a'; 100];
+        let encoded = gzip(&content).unwrap();
         let stored = store_inner(&cfg, &content, "cmd", None, 1).unwrap();
         let raw = RetrieverConfig {
             compression: false,
             ..cfg.clone()
         };
-        store_inner(&raw, &content, "cmd", None, 1).unwrap();
+        let second = store_inner(&raw, &content, "cmd", None, 1).unwrap();
         let conn = open(&cfg).unwrap();
+        // Deduplication retains the first encoding even if compression changes.
+        assert_ne!(stored.reference, second.reference);
         assert_eq!(
-            storage_totals(&conn),
-            (1, gzip(&content).unwrap().len() as i64)
+            load_reference(&conn, &second.reference)
+                .unwrap()
+                .unwrap()
+                .blob,
+            encoded
         );
+        assert_eq!(storage_totals(&conn), (1, encoded.len() as i64));
         conn.execute_batch("DROP TRIGGER recall_storage_insert; DROP TRIGGER recall_storage_update; DROP TRIGGER recall_storage_delete; DROP TABLE recall_storage;").unwrap();
-        init_schema(&conn).unwrap();
-        init_schema(&conn).unwrap();
-        assert_eq!(
-            storage_totals(&conn),
-            (1, gzip(&content).unwrap().len() as i64)
-        );
+        db::apply_migrations(&conn, &SCHEMA, MigrationMode::Always).unwrap();
+        db::apply_migrations(&conn, &SCHEMA, MigrationMode::Always).unwrap();
+        assert_eq!(storage_totals(&conn), (1, encoded.len() as i64));
         conn.execute("DELETE FROM recall WHERE hash = ?1", [&stored.hash])
             .unwrap();
         assert_eq!(storage_totals(&conn), (0, 0));
+    }
+
+    #[test]
+    fn version_three_previews_gain_both_retention_and_accounting() {
+        for stats_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = temp_cfg(dir.path());
+            let conn = Connection::open(db_path(&cfg).unwrap()).unwrap();
+            db::apply_migrations(
+                &conn,
+                &Schema {
+                    steps: &MIGRATIONS[..2],
+                    ..SCHEMA
+                },
+                MigrationMode::GatedByVersion,
+            )
+            .unwrap();
+            insert_row(&conn, "aaa111111111", "cargo_test");
+            if stats_first {
+                init_stats_retention(&conn).unwrap();
+            } else {
+                init_storage_accounting(&conn).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 3).unwrap();
+            drop(conn);
+
+            for _ in 0..2 {
+                let conn = open(&cfg).unwrap();
+                assert_eq!(user_version(&conn), SCHEMA_VERSION);
+                assert!(db::schema_object_exists(
+                    &conn,
+                    "trigger",
+                    "recall_stats_cap"
+                ));
+                assert_eq!(storage_totals(&conn).0, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn test_version_two_store_migrates_payload_accounting_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RetrieverConfig {
+            compression: false,
+            ..temp_cfg(dir.path())
+        };
+        store_inner(&cfg, b"old bytes", "cmd", None, 1).unwrap();
+        let conn = open(&cfg).unwrap();
+        conn.execute_batch("DROP TRIGGER recall_storage_insert; DROP TRIGGER recall_storage_update; DROP TRIGGER recall_storage_delete; DROP TABLE recall_storage; PRAGMA user_version=2;").unwrap();
+        drop(conn);
+        CONN_CACHE.set(None);
+        let conn = open(&cfg).unwrap();
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
+        assert_eq!(storage_totals(&conn), (1, 9));
+        conn.execute_batch(
+            "DROP TRIGGER recall_storage_insert;
+            INSERT INTO recall SELECT 'second', command, cwd, exit_code, created_at,
+                total_lines, shown_upto, byte_size, truncated, codec, blob, recalled
+            FROM recall LIMIT 1;",
+        )
+        .unwrap();
+        drop(conn);
+        // A current version is not implicitly repaired on every open.
+        let conn = open(&cfg).unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name='recall_storage_insert'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        drop(conn);
+        ensure_schema_fresh_with(&cfg).unwrap();
+        let conn = open(&cfg).unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name='recall_storage_insert'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(storage_totals(&conn), (2, 18));
+        conn.execute("DELETE FROM recall WHERE hash = 'second'", [])
+            .unwrap();
+        assert_eq!(storage_totals(&conn), (1, 9));
+    }
+
+    #[test]
+    fn test_failed_accounting_upgrade_preserves_stamp_and_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RetrieverConfig {
+            compression: false,
+            ..temp_cfg(dir.path())
+        };
+        let entry = store_inner(&cfg, b"keep", "cmd", None, 1).unwrap();
+        let conn = open(&cfg).unwrap();
+        conn.execute_batch("DROP TRIGGER recall_storage_insert; DROP TRIGGER recall_storage_update; DROP TRIGGER recall_storage_delete; DROP TABLE recall_storage; CREATE TABLE recall_storage (wrong INTEGER); PRAGMA user_version=3;").unwrap();
+        drop(conn);
+        CONN_CACHE.set(None);
+        let opened = open_path(&db_path(&cfg).unwrap()).unwrap();
+        assert!(opened.behind.is_some());
+        assert_eq!(
+            user_version(&opened.conn),
+            RecallSchema::StatsRetention as i64
+        );
+        assert!(
+            load_reference(&opened.conn, &entry.reference)
+                .unwrap()
+                .is_some()
+        );
+        opened
+            .conn
+            .execute_batch("DROP TABLE recall_storage")
+            .unwrap();
+        drop(opened);
+        let conn = open(&cfg).unwrap();
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
+        assert_eq!(storage_totals(&conn), (1, 4));
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn test_posthook_family_trim_updates_payload_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RetrieverConfig {
+            compression: false,
+            max_total_bytes: 16,
+            ..temp_cfg(dir.path())
+        };
+        let failure = store_inner(&cfg, b"err\n", "cargo test", Some(1), 1).unwrap();
+        store_inner(&cfg, b"old\n", "posthook:bash_ls", None, 1).unwrap();
+        let newest = store_inner(&cfg, b"new\n", "posthook:bash_ls", None, 1).unwrap();
+        trim_family(&cfg, "posthook:", 1);
+        let conn = open(&cfg).unwrap();
+        assert_eq!(storage_totals(&conn), (2, 8));
+        assert!(load_reference(&conn, &failure.reference).unwrap().is_some());
+        assert!(load_reference(&conn, &newest.reference).unwrap().is_some());
+        store_inner(&cfg, b"next log", "cargo build", Some(1), 1).unwrap();
+        assert_eq!(storage_totals(&conn), (3, 16));
+        assert!(load_reference(&conn, &failure.reference).unwrap().is_some());
     }
 
     #[test]
@@ -1989,7 +1877,7 @@ mod tests {
             store(&cfg, b"new\n", "cmd", None, 1),
             Stored::Unavailable
         ));
-        assert!(load_by_hash(&conn, &old.hash).unwrap().is_some());
+        assert!(load_reference(&conn, &old.reference).unwrap().is_some());
         assert_eq!(storage_totals(&conn), (1, 4));
         assert_eq!(stats_snapshot_with(&cfg).unwrap()[0].elisions, 1);
     }
@@ -2014,7 +1902,7 @@ mod tests {
             ..cfg.clone()
         };
         assert_eq!(maintain_store(&bounded, false).unwrap(), 1);
-        assert!(load_by_hash(&conn, &keep.hash).unwrap().is_some());
+        assert!(load_reference(&conn, &keep.reference).unwrap().is_some());
         assert_eq!(storage_totals(&conn), (1, 4));
     }
 
@@ -2062,6 +1950,146 @@ mod tests {
     }
 
     #[test]
+    fn test_store_waits_for_an_observed_writer_then_commits_atomically() {
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        thread_local! {
+            static BUSY: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+        }
+        fn observe_busy(attempt: i32) -> bool {
+            BUSY.with(|sender| {
+                if let Some(sender) = sender.borrow_mut().take() {
+                    let _ = sender.send(());
+                }
+            });
+            std::thread::sleep(Duration::from_millis(1));
+            attempt < 5000
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RetrieverConfig {
+            max_total_bytes: 4,
+            compression: false,
+            ..temp_cfg(dir.path())
+        };
+        store_inner(&cfg, b"old\n", "cmd", None, 1).unwrap();
+        let holder = open(&cfg).unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (start_tx, start_rx) = mpsc::channel();
+        let (busy_tx, busy_rx) = mpsc::channel();
+        let worker_cfg = cfg.clone();
+        let worker = std::thread::spawn(move || {
+            with_open(&worker_cfg, |_| Ok(())).unwrap();
+            CONN_CACHE.with_borrow_mut(|cache| {
+                let (_, _, opened) = cache.as_mut().expect("worker connection cached");
+                opened.conn.busy_handler(Some(observe_busy)).unwrap();
+            });
+            BUSY.with(|sender| *sender.borrow_mut() = Some(busy_tx));
+            ready_tx.send(()).unwrap();
+            start_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            store_inner(&worker_cfg, b"new\n", "cmd", None, 1)
+        });
+        ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let tx = Transaction::new_unchecked(&holder, TransactionBehavior::Immediate).unwrap();
+        start_tx.send(()).unwrap();
+
+        // Release only after SQLite has actually encountered the writer lock.
+        // Sleeping before release would let an unscheduled worker miss the lock.
+        let observed = busy_rx.recv_timeout(Duration::from_secs(10));
+        tx.commit().unwrap();
+        let stored = worker.join().unwrap().unwrap();
+        observed.expect("worker must exercise SQLite's busy path");
+        assert_eq!(
+            load_reference(&holder, &stored.reference)
+                .unwrap()
+                .unwrap()
+                .blob,
+            b"new\n"
+        );
+        assert_eq!(storage_totals(&holder), (1, 4));
+        let actual: (i64, i64) = holder
+            .query_row(
+                "SELECT COUNT(*), SUM(length(blob)) FROM recall",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(actual, (1, 4));
+        assert_eq!(stats_snapshot_with(&cfg).unwrap()[0].elisions, 2);
+    }
+
+    #[test]
+    fn test_busy_store_is_unavailable_without_partial_writes_and_can_retry() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RetrieverConfig {
+            max_total_bytes: 4,
+            compression: false,
+            ..temp_cfg(dir.path())
+        };
+        let old = store_inner(&cfg, b"old\n", "cmd", None, 1).unwrap();
+        with_open(&cfg, |conn| {
+            // Fail immediately under the deliberately retained fixture lock.
+            // The production timeout and the concurrent-writer test are unchanged.
+            conn.busy_timeout(Duration::ZERO)?;
+            Ok(())
+        })
+        .unwrap();
+        let holder = open(&cfg).unwrap();
+        let tx = Transaction::new_unchecked(&holder, TransactionBehavior::Immediate).unwrap();
+        let error = store_inner(&cfg, b"new\n", "cmd", None, 1)
+            .err()
+            .expect("held writer must reject a no-wait store");
+        assert!(matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(code, _))
+                if code.code == rusqlite::ErrorCode::DatabaseBusy
+        ));
+        assert!(matches!(
+            store(&cfg, b"new\n", "cmd", None, 1),
+            Stored::Unavailable
+        ));
+        assert_eq!(storage_totals(&holder), (1, 4));
+        let actual: (i64, i64) = holder
+            .query_row(
+                "SELECT COUNT(*), SUM(length(blob)) FROM recall",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(actual, (1, 4));
+        assert!(load_reference(&holder, &old.reference).unwrap().is_some());
+        assert_eq!(stats_snapshot_with(&cfg).unwrap()[0].elisions, 1);
+        with_open(&cfg, |conn| {
+            assert!(
+                conn.is_autocommit(),
+                "failed store must not retain a transaction"
+            );
+            conn.busy_timeout(Duration::from_secs(5))?;
+            Ok(())
+        })
+        .unwrap();
+        tx.commit().unwrap();
+
+        let new = store_inner(&cfg, b"new\n", "cmd", None, 1).unwrap();
+        assert!(load_reference(&holder, &old.reference).unwrap().is_none());
+        assert!(load_reference(&holder, &new.reference).unwrap().is_some());
+        assert_eq!(storage_totals(&holder), (1, 4));
+        let actual: (i64, i64) = holder
+            .query_row(
+                "SELECT COUNT(*), SUM(length(blob)) FROM recall",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(actual, (1, 4));
+        assert_eq!(stats_snapshot_with(&cfg).unwrap()[0].elisions, 2);
+    }
+
+    #[test]
     fn test_concurrent_stores_obey_total_budget() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = RetrieverConfig {
@@ -2092,6 +2120,81 @@ mod tests {
             .unwrap();
         assert_eq!(bytes, actual);
         assert_eq!(stats_snapshot_with(&cfg).unwrap()[0].elisions, 80);
+    }
+
+    #[test]
+    fn test_concurrent_stores_do_not_spend_sqlite_timeout_on_local_writers() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RetrieverConfig {
+            max_total_bytes: 40,
+            compression: false,
+            ..temp_cfg(dir.path())
+        };
+        drop(open(&cfg).unwrap());
+        let ready = Arc::new(Barrier::new(8));
+        let workers: Vec<_> = (0..8)
+            .map(|i| {
+                let cfg = cfg.clone();
+                let ready = Arc::clone(&ready);
+                std::thread::spawn(move || {
+                    let initialized = with_open(&cfg, |conn| {
+                        conn.busy_timeout(Duration::ZERO)?;
+                        Ok(())
+                    });
+                    ready.wait();
+                    initialized.unwrap();
+                    for j in 0..10 {
+                        store_inner(&cfg, format!("{i}:{j}\n").as_bytes(), "cmd", None, 1).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let conn = open(&cfg).unwrap();
+        let (entries, bytes) = storage_totals(&conn);
+        assert!(entries <= 10);
+        assert!(bytes <= 40);
+        let actual: (i64, i64) = conn
+            .query_row("SELECT COUNT(*), SUM(length(blob)) FROM recall", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((entries, bytes), actual);
+        assert_eq!(stats_snapshot_with(&cfg).unwrap()[0].elisions, 80);
+    }
+
+    #[test]
+    fn test_concurrent_first_stores_initialize_one_database() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RetrieverConfig {
+            database_path: Some(dir.path().join("nested").join("recall.db")),
+            max_total_bytes: 40,
+            compression: false,
+            ..RetrieverConfig::default()
+        };
+        let ready = Arc::new(Barrier::new(8));
+        let workers: Vec<_> = (0..8)
+            .map(|i| {
+                let cfg = cfg.clone();
+                let ready = Arc::clone(&ready);
+                std::thread::spawn(move || {
+                    ready.wait();
+                    store_inner(&cfg, format!("{i}:0\n").as_bytes(), "cmd", None, 1).unwrap();
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(storage_totals(&open(&cfg).unwrap()), (8, 32));
+        assert_eq!(stats_snapshot_with(&cfg).unwrap()[0].elisions, 8);
     }
 
     #[test]
@@ -2176,544 +2279,265 @@ mod tests {
             .unwrap();
         let protected = vec![saved.hash.as_str(); 40_000];
         evict(&conn, &cfg, &protected).unwrap();
-        assert!(load_by_hash(&conn, &saved.hash).unwrap().is_some());
+        assert!(load_reference(&conn, &saved.reference).unwrap().is_some());
     }
 
     #[test]
-    fn test_batch_budget_rejects_only_oversized_slots_without_opening_empty_store() {
-        let dir = tempfile::tempdir().expect("directory");
+    fn upgrade_keeps_preview_capture_offsets_and_installs_both_budgets() {
+        let dir = tempfile::tempdir().unwrap();
         let cfg = RetrieverConfig {
-            max_total_bytes: 8,
             compression: false,
             ..temp_cfg(dir.path())
         };
-        let rejected = store_batch(
-            &cfg,
-            &[
-                batch_input(b"oversized", "large", 1),
-                batch_input(b"", "empty", 1),
-            ],
-        );
-        assert!(matches!(rejected[0], Stored::Unavailable));
-        assert!(matches!(rejected[1], Stored::Empty));
-        assert!(!db_path(&cfg).expect("path").exists());
-        let results = store_batch(
-            &cfg,
-            &[
-                batch_input(b"oversized", "first", 1),
-                batch_input(b"one\n", "accepted", 1),
-                batch_input(b"", "empty", 1),
-                batch_input(b"oversized", "last", 1),
-            ],
-        );
-        assert!(matches!(results[0], Stored::Unavailable));
-        assert!(matches!(results[2], Stored::Empty));
-        assert!(matches!(results[3], Stored::Unavailable));
-        let Stored::Saved(ref saved) = results[1] else {
-            panic!("eligible capture");
-        };
-        let conn = open(&cfg).expect("db");
-        let row = load_reference(&conn, &saved.reference)
-            .expect("lookup")
-            .expect("capture");
-        assert_eq!(decode(&row).expect("decode"), b"one\n");
-        assert_eq!(storage_totals(&conn), (1, 4));
-        assert_eq!(
-            stats_snapshot_with(&cfg)
-                .expect("stats")
-                .iter()
-                .map(|s| s.elisions)
-                .sum::<i64>(),
-            1
-        );
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM recall_captures", [], |r| r
-                .get::<_, i64>(0))
-                .expect("captures"),
-            1
-        );
-        let rejected = store_batch(&cfg, &[batch_input(b"oversized", "large", 1)]);
-        assert!(matches!(rejected[0], Stored::Unavailable));
-        assert_eq!(storage_totals(&conn), (1, 4));
-        assert!(
-            load_reference(&conn, &saved.reference)
-                .expect("lookup")
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn test_batch_total_budget_evicts_payloads_captures_and_keeps_exact_totals() {
-        let dir = tempfile::tempdir().expect("directory");
-        let cfg = RetrieverConfig {
-            max_entries: 0,
-            max_total_bytes: 8,
-            compression: false,
-            ..temp_cfg(dir.path())
-        };
-        let results = store_batch(
-            &cfg,
-            &[
-                batch_input(b"one\n", "one", 1),
-                batch_input(b"two\n", "two", 1),
-                batch_input(b"tri\n", "three", 1),
-            ],
-        );
-        assert!(matches!(results[0], Stored::Unavailable));
-        let conn = open(&cfg).expect("db");
-        assert_eq!(storage_totals(&conn), (2, 8));
-        for result in &results[1..] {
-            let Stored::Saved(saved) = result else {
-                panic!("retained capture");
-            };
-            assert!(
-                load_reference(&conn, &saved.reference)
-                    .expect("lookup")
-                    .is_some()
-            );
+        let stored = store_inner(&cfg, b"one\ntwo\n", "cmd", None, 2).unwrap();
+        let conn = open(&cfg).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER recall_stats_cap;
+            DROP TRIGGER recall_storage_insert;
+            DROP TRIGGER recall_storage_update;
+            DROP TRIGGER recall_storage_delete;
+            DROP TABLE recall_storage;
+            PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        drop(conn);
+        CONN_CACHE.set(None);
+        for _ in 0..2 {
+            let conn = open(&cfg).unwrap();
+            assert_eq!(user_version(&conn), SCHEMA_VERSION);
+            let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
+            assert_eq!(row.shown_upto, 2);
+            assert_eq!(decode(&row).unwrap(), b"one\ntwo\n");
+            assert_eq!(storage_totals(&conn), (1, 8));
+            assert!(db::schema_object_exists(
+                &conn,
+                "trigger",
+                "recall_stats_cap"
+            ));
         }
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM recall_captures", [], |r| r
-                .get::<_, i64>(0))
-                .expect("captures"),
-            2
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM recall_captures WHERE hash NOT IN (SELECT hash FROM recall)",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .expect("orphans"),
-            0
-        );
     }
 
     #[test]
-    fn test_batch_capture_cap_does_not_advertise_expired_duplicate_references() {
-        let dir = tempfile::tempdir().expect("directory");
-        let cfg = RetrieverConfig {
-            max_entries: 0,
-            ..temp_cfg(dir.path())
-        };
-        let inputs: Vec<_> = (0..MAX_CAPTURE_RECORDS + 5)
-            .map(|_| batch_input(b"same\npayload\n", "same", 2))
-            .collect();
-        let results = store_batch(&cfg, &inputs);
-        assert!(
-            results[..5]
-                .iter()
-                .all(|s| matches!(s, Stored::Unavailable))
-        );
-        let conn = open(&cfg).expect("db");
-        for result in &results[5..] {
-            let Stored::Saved(saved) = result else {
-                panic!("retained capture");
-            };
-            let row = load_reference(&conn, &saved.reference)
-                .expect("lookup")
-                .expect("capture");
-            assert_eq!(saved.hidden_lines, 1);
+    fn version_two_recall_adds_final_capture_schema_without_altering_legacy_rows() {
+        let conn = Connection::open_in_memory().expect("db");
+        migrate_initial(&conn).expect("initial");
+        migrate_recalled(&conn).expect("recalled");
+        conn.execute_batch(
+            "INSERT INTO recall (hash, command, created_at, total_lines, shown_upto, byte_size,
+             truncated, codec, blob, recalled)
+             VALUES ('legacy-hash','legacy command',0,1,1,3,0,'raw',X'616263',1);",
+        )
+        .expect("legacy row");
+        conn.pragma_update(None, "application_id", DbKind::Recall.application_id())
+            .expect("tag");
+        conn.pragma_update(None, "user_version", RecallSchema::Recalled.number())
+            .expect("stamp");
+        assert_eq!(list_entries(&conn).expect("list before the upgrade"), 0);
+        for _ in 0..2 {
+            db::apply_migrations(&conn, &SCHEMA, MigrationMode::GatedByVersion).expect("upgrade");
+            assert_eq!(user_version(&conn), SCHEMA_VERSION);
+            let row = load_reference(&conn, "legacy-hash")
+                .expect("legacy lookup")
+                .unwrap();
+            assert_eq!(decode(&row).unwrap(), b"abc");
+            assert!(row.capture_id.is_none());
+            assert!(row.invocation_id.is_none());
+            assert_eq!(row.shown_upto, 1);
             assert_eq!(
-                slice_from_line(&decode(&row).expect("decode"), row.shown_upto),
-                b"payload\n"
-            );
-        }
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM recall_captures", [], |r| r
-                .get::<_, i64>(0))
-                .expect("captures"),
-            MAX_CAPTURE_RECORDS
-        );
-        assert_eq!(storage_totals(&conn).0, 1);
-    }
-
-    #[test]
-    fn test_batch_capture_insert_failure_rolls_back_payload_stats_and_totals() {
-        let dir = tempfile::tempdir().expect("directory");
-        let cfg = temp_cfg(dir.path());
-        let conn = open(&cfg).expect("db");
-        conn.execute_batch("CREATE TRIGGER reject_capture BEFORE INSERT ON recall_captures WHEN NEW.command = 'second' BEGIN SELECT RAISE(ABORT, 'test failure'); END;").expect("trigger");
-        let results = store_batch(
-            &cfg,
-            &[
-                batch_input(b"first\n", "first", 1),
-                batch_input(b"second\n", "second", 1),
-            ],
-        );
-        assert!(results.iter().all(|s| matches!(s, Stored::Unavailable)));
-        assert_eq!(storage_totals(&conn), (0, 0));
-        assert!(stats_snapshot_with(&cfg).expect("stats").is_empty());
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM recall_captures", [], |r| r
-                .get::<_, i64>(0))
-                .expect("captures"),
-            0
-        );
-    }
-
-    #[test]
-    fn test_maintenance_prunes_capture_metadata_without_resurrecting_old_hints() {
-        for purge in [false, true] {
-            let dir = tempfile::tempdir().expect("directory");
-            let cfg = temp_cfg(dir.path());
-            let old = store_inner(&cfg, b"private\n", "private", None, 1).expect("capture");
-            let conn = open(&cfg).expect("db");
-            if !purge {
-                conn.execute("UPDATE recall SET created_at = 0", [])
-                    .expect("age");
-            }
-            assert_eq!(maintain_store(&cfg, purge).expect("maintenance"), 1);
-            assert_eq!(storage_totals(&conn), (0, 0));
-            assert_eq!(
-                conn.query_row("SELECT COUNT(*) FROM recall_captures", [], |r| r
+                conn.query_row("SELECT COUNT(*) FROM recall_captures", [], |row| row
                     .get::<_, i64>(0))
-                    .expect("captures"),
+                    .expect("capture table"),
                 0
             );
-            let new = store_inner(&cfg, b"private\n", "private", None, 1).expect("recapture");
-            assert!(
-                load_reference(&conn, &old.reference)
-                    .expect("old lookup")
-                    .is_none()
-            );
-            assert!(
-                load_reference(&conn, &new.reference)
-                    .expect("new lookup")
-                    .is_some()
-            );
         }
     }
 
     #[test]
-    fn test_batched_stats_cap_composes_with_payload_and_capture_accounting() {
-        let dir = tempfile::tempdir().expect("directory");
-        let cfg = RetrieverConfig {
-            max_entries: 0,
-            ..temp_cfg(dir.path())
-        };
-        let commands: Vec<_> = (0..MAX_STATS_ROWS + 5)
-            .map(|i| format!("dynamic{i}"))
-            .collect();
-        let inputs: Vec<_> = commands
-            .iter()
-            .map(|command| batch_input(b"row\n", command, 1))
-            .collect();
-        let results = store_batch(&cfg, &inputs);
-        assert!(results.iter().all(|s| matches!(s, Stored::Saved(_))));
-        let conn = open(&cfg).expect("db");
-        assert_eq!(
-            stats_snapshot_with(&cfg).expect("stats").len(),
-            MAX_STATS_ROWS
-        );
-        assert_eq!(storage_totals(&conn).0, (MAX_STATS_ROWS + 5) as i64);
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM recall_captures", [], |r| r
-                .get::<_, i64>(0))
-                .expect("captures"),
-            (MAX_STATS_ROWS + 5) as i64
-        );
-    }
-
-    #[test]
-    fn test_batch_budget_checks_immutable_retained_encoding_and_keeps_valid_peers() {
-        let dir = tempfile::tempdir().expect("directory");
-        let original = RetrieverConfig {
-            compression: false,
-            ..temp_cfg(dir.path())
-        };
-        let large = vec![b'x'; 4096];
-        let old = store_inner(&original, &large, "same", None, 1).expect("raw capture");
-        let bounded = RetrieverConfig {
-            compression: true,
-            max_total_bytes: 100,
-            ..original
-        };
-        assert!(gzip(&large).expect("gzip").len() < bounded.max_total_bytes);
-        let results = store_batch(
-            &bounded,
-            &[
-                batch_input(b"valid\n", "valid", 1),
-                batch_input(&large, "same", 1),
-            ],
-        );
-        let Stored::Saved(ref valid) = results[0] else {
-            panic!("valid peer must survive rejected duplicate");
-        };
-        assert!(matches!(results[1], Stored::Unavailable));
-        let conn = open(&bounded).expect("db");
-        assert!(
-            load_reference(&conn, &valid.reference)
-                .expect("valid lookup")
-                .is_some()
-        );
-        assert!(
-            load_reference(&conn, &old.reference)
-                .expect("old lookup")
-                .is_none()
-        );
-        assert!(storage_totals(&conn).1 <= bounded.max_total_bytes as i64);
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM recall_captures", [], |r| r
-                .get::<_, i64>(0))
-                .expect("captures"),
-            1
-        );
-    }
-
-    fn batch_input<'a>(content: &'a [u8], command: &'a str, shown_upto: usize) -> StoreInput<'a> {
-        StoreInput {
-            content,
-            command,
-            exit_code: None,
-            shown_upto,
+    fn recall_writer_retries_interrupted_and_reports_write_zero_and_flush_errors() {
+        struct Writer {
+            written: Vec<u8>,
+            interrupt: bool,
+            zero: bool,
+            fail_flush: bool,
         }
-    }
+        impl Write for Writer {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.interrupt) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                if self.zero {
+                    return Ok(0);
+                }
+                self.written.extend_from_slice(data);
+                Ok(data.len())
+            }
 
-    #[test]
-    fn test_batch_empty_never_creates_database() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = temp_cfg(dir.path());
-        assert!(store_batch(&cfg, &[]).is_empty());
-        assert!(matches!(
-            store_batch(&cfg, &[batch_input(b"", "empty", 1)])[0],
-            Stored::Empty
-        ));
-        assert!(!cfg.database_path.expect("path").exists());
-    }
-
-    #[test]
-    fn test_batch_rolls_back_every_row_on_insert_failure() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = temp_cfg(dir.path());
-        let conn = open(&cfg).expect("open");
-        conn.execute_batch(
-            "CREATE TRIGGER reject_second BEFORE INSERT ON recall
-            WHEN NEW.command = 'second' BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
-        )
-        .expect("trigger");
-        let stored = store_batch(
-            &cfg,
-            &[
-                batch_input(b"first\n", "first", 1),
-                batch_input(b"second\n", "second", 1),
-            ],
-        );
-        assert!(stored.iter().all(|s| matches!(s, Stored::Unavailable)));
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM recall", [], |r| r.get::<_, i64>(0))
-                .expect("count"),
-            0
-        );
-        assert!(stats_snapshot_with(&cfg).expect("stats").is_empty());
-        conn.execute_batch("DROP TRIGGER reject_second;")
-            .expect("drop trigger");
-        assert!(
-            matches!(store(&cfg, b"next\n", "next", None, 1), Stored::Saved(_)),
-            "failed batch must release its transaction"
-        );
-    }
-
-    #[test]
-    fn test_batch_rolls_back_when_retention_cannot_run() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = RetrieverConfig {
-            max_entries: 1,
-            ..temp_cfg(dir.path())
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_flush {
+                    Err(std::io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let mut writer = Writer {
+            written: Vec::new(),
+            interrupt: true,
+            zero: false,
+            fail_flush: false,
         };
-        let conn = open(&cfg).expect("open");
-        conn.execute_batch(
-            "CREATE TRIGGER reject_delete BEFORE DELETE ON recall
-            BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
-        )
-        .expect("trigger");
-        let stored = store_batch(
-            &cfg,
-            &[
-                batch_input(b"first\n", "first", 1),
-                batch_input(b"second\n", "second", 1),
-            ],
-        );
-        assert!(stored.iter().all(|s| matches!(s, Stored::Unavailable)));
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM recall", [], |r| r.get::<_, i64>(0))
-                .expect("count"),
-            0
-        );
-        assert!(stats_snapshot_with(&cfg).expect("stats").is_empty());
+        let output = b"a\xff\n";
+        let (emitted, outcome) = emit_recall(&mut writer, output);
+        outcome.expect("retry interrupted write");
+        assert_eq!(emitted, output.len());
+        assert_eq!(writer.written, output);
+
+        writer.zero = true;
+        let (emitted, outcome) = emit_recall(&mut writer, b"not written");
+        assert_eq!(emitted, 0);
+        assert_eq!(outcome.unwrap_err().kind(), std::io::ErrorKind::WriteZero);
+
+        writer.zero = false;
+        writer.fail_flush = true;
+        let (emitted, outcome) = emit_recall(&mut writer, b"flush fails");
+        assert_eq!(emitted, 11);
+        assert_eq!(outcome.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
     }
 
     #[test]
-    fn test_batch_returns_only_retained_captures_with_original_offsets() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = RetrieverConfig {
-            max_entries: 2,
-            ..temp_cfg(dir.path())
+    fn recall_records_only_the_partial_output_and_propagates_the_write_error() {
+        struct PartialWriter(usize);
+
+        impl Write for PartialWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                let accepted = self.0.min(data.len());
+                self.0 -= accepted;
+                Ok(accepted)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("a failed write should not flush")
+            }
+        }
+
+        let dir = crate::core::test_isolation::tempdir();
+        let cfg = temp_cfg(dir.path());
+        let stored = store_inner(&cfg, b"first\nsecond\n", "test", Some(0), 1)
+            .expect("the entry should be stored");
+        let conn = open(&cfg).expect("the store should open");
+        let args = RecallArgs {
+            hash: Some(&stored.reference),
+            full: true,
+            from: None,
+            lines: None,
+            grep: None,
+            list: false,
         };
-        let stored = store_batch(
-            &cfg,
-            &[
-                batch_input(b"old\n", "old", 1),
-                batch_input(b"shown\nhidden\ntail\n", "duplicate", 1),
-                batch_input(b"new\n", "new", 1),
-                batch_input(b"shown\nhidden\ntail\n", "duplicate", 3),
-            ],
-        );
-        assert!(matches!(stored[0], Stored::Unavailable));
-        let conn = open(&cfg).expect("open");
-        for (index, expected) in [(1, 3), (2, 1), (3, 1)] {
-            let Stored::Saved(ref saved) = stored[index] else {
-                panic!("retained entry");
-            };
-            let row = load_reference(&conn, &saved.reference)
-                .expect("read")
-                .expect("row");
-            assert_eq!(saved.hidden_lines, expected);
+        user_env::with_path("RTK_DB_PATH", Some(dir.path().join("tracking.db")), || {
+            let error =
+                recall_from(&conn, &args, &mut PartialWriter(5)).expect_err("partial write");
             assert_eq!(
-                count_lines(slice_from_line(
-                    &decode(&row).expect("decode"),
-                    row.shown_upto
-                )),
-                expected
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .expect("the write error should be propagated")
+                    .kind(),
+                std::io::ErrorKind::BrokenPipe
             );
-        }
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM recall", [], |r| r.get::<_, i64>(0))
-                .expect("count"),
-            2
-        );
+            let tracker = tracking::Tracker::new().expect("tracking");
+            let events = tracker
+                .recall_event_history(10, None)
+                .expect("events should be readable");
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].emitted_bytes, 5);
+            assert_eq!(events[0].output_tokens, 2);
+            assert!(events[0].invoking_id.is_some());
+            assert_eq!(
+                events[0].source_capture_id.as_deref(),
+                stored.reference.strip_prefix("c_")
+            );
+            assert_eq!(
+                events[0].source_invocation_id.as_deref(),
+                super::super::invocation::current()
+            );
+        });
+        let recalled: i64 = conn
+            .query_row(
+                "SELECT recalled FROM recall WHERE hash = ?1",
+                params![stored.hash],
+                |row| row.get(0),
+            )
+            .expect("the entry should still exist");
+        assert_eq!(recalled, 0, "a failed write must not count as a recall");
     }
 
     #[test]
-    fn test_batch_preserves_caps_codecs_offsets_and_bytes() {
-        for compression in [false, true] {
-            for cap in [0, 5, 12, 1024] {
-                let dir = tempfile::tempdir().expect("tempdir");
-                let cfg = RetrieverConfig {
-                    compression,
-                    max_entry_bytes: cap,
-                    ..temp_cfg(dir.path())
-                };
-                let inputs = [
-                    batch_input(b"seen\nhidden\n\xff\x00tail\n", "one", 2),
-                    batch_input(b"hello\r\nno-eol", "two", 0),
-                    batch_input(b"", "empty", 1),
-                ];
-                let stored = store_batch(&cfg, &inputs);
-                assert!(matches!(stored[2], Stored::Empty));
-                let conn = open(&cfg).expect("open");
-                for (input, result) in inputs.iter().zip(stored).take(2) {
-                    let Stored::Saved(saved) = result else {
-                        panic!("stored");
-                    };
-                    let row = load_reference(&conn, &saved.reference)
-                        .expect("read")
-                        .expect("row");
-                    let bytes = decode(&row).expect("decode");
-                    assert!(bytes.len() <= cap);
-                    assert_eq!(
-                        saved.hidden_lines,
-                        count_lines(slice_from_line(&bytes, row.shown_upto))
-                    );
-                    assert_eq!(row.codec, if compression { "gzip" } else { "raw" });
-                    if cap >= input.content.len() {
-                        assert_eq!(bytes, input.content);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_batch_concurrent_writers_commit_complete_batches() {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn recall_still_emits_when_tracking_is_unavailable_or_rejects_the_event() {
+        let dir = crate::core::test_isolation::tempdir();
         let cfg = temp_cfg(dir.path());
-        // Initialize before racing writers so this exercises writer transactions
-        // independently of schema creation.
-        drop(open(&cfg).expect("initialize"));
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-        let handles: Vec<_> = (0..4)
-            .map(|writer| {
-                let cfg = cfg.clone();
-                let barrier = barrier.clone();
-                std::thread::spawn(move || {
-                    let commands: Vec<_> = (0..20).map(|i| format!("grep_{writer}_{i}")).collect();
-                    let inputs: Vec<_> = commands
-                        .iter()
-                        .map(|c| batch_input(b"seen\nhidden\n", c, 2))
-                        .collect();
-                    barrier.wait();
-                    let results = store_batch(&cfg, &inputs);
-                    assert!(results.iter().all(|s| matches!(s, Stored::Saved(_))));
-                })
-            })
-            .collect();
-        for handle in handles {
-            handle.join().expect("writer");
-        }
-        let conn = open(&cfg).expect("open");
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM recall", [], |r| r.get::<_, i64>(0))
-                .expect("count"),
-            80
-        );
-        assert_eq!(
-            stats_snapshot_with(&cfg)
-                .expect("stats")
-                .iter()
-                .map(|s| s.elisions)
-                .sum::<i64>(),
-            80
-        );
-    }
+        let stored = store_inner(&cfg, b"first\nsecond\n", "test", Some(0), 1)
+            .expect("the entry should be stored");
+        let conn = open(&cfg).expect("the store should open");
+        let args = RecallArgs {
+            hash: Some(&stored.reference),
+            full: true,
+            from: None,
+            lines: None,
+            grep: None,
+            list: false,
+        };
 
-    #[test]
-    #[ignore = "manual timing: cargo test --release --lib test_benchmark_recall_batch_phases -- --ignored --nocapture"]
-    fn test_benchmark_recall_batch_phases() {
-        let payloads: Vec<_> = (0..100).map(|file| (0..80)
-            .map(|line| format!("corpus/file_{file:04}.txt:{line}:needle file={file:04} line={line:04} deterministic search benchmark payload\n"))
-            .collect::<String>()).collect();
-        let commands: Vec<_> = (0..100).map(|i| format!("grep_{i}_file")).collect();
-        for compression in [false, true] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let cfg = RetrieverConfig {
-                compression,
-                ..temp_cfg(dir.path())
-            };
-            let mut prepare_us = Vec::new();
-            let mut write_us = Vec::new();
-            for iteration in 0..23 {
-                let start = std::time::Instant::now();
-                let entries: Vec<_> = payloads
-                    .iter()
-                    .zip(&commands)
-                    .map(|(body, command)| {
-                        PreparedSlot::Entry(
-                            prepare_entry(&cfg, batch_input(body.as_bytes(), command, 26))
-                                .expect("prepare"),
-                        )
-                    })
-                    .collect();
-                let prepared = start.elapsed().as_micros();
-                let start = std::time::Instant::now();
-                assert!(
-                    write_batch(&cfg, &entries)
-                        .expect("batch")
-                        .iter()
-                        .all(|s| matches!(s, Stored::Saved(_)))
-                );
-                if iteration >= 3 {
-                    prepare_us.push(prepared);
-                    write_us.push(start.elapsed().as_micros());
-                }
-            }
-            prepare_us.sort_unstable();
-            write_us.sort_unstable();
-            eprintln!(
-                "100-file batch compression={compression}: preparation median={} us; transaction median={} us",
-                prepare_us[10], write_us[10]
+        // A tracking path whose parent is a regular file cannot be created.
+        let not_a_dir = dir.path().join("not-a-dir");
+        std::fs::write(&not_a_dir, b"").expect("file should be written");
+        user_env::with_path("RTK_DB_PATH", Some(not_a_dir.join("history.db")), || {
+            assert!(tracking::Tracker::new().is_err());
+            let mut out = Vec::new();
+            assert_eq!(
+                recall_from(&conn, &args, &mut out).expect("recall without tracking"),
+                0
             );
-        }
+            assert_eq!(out, b"first\nsecond\n");
+        });
+        let recalled: i64 = conn
+            .query_row(
+                "SELECT recalled FROM recall WHERE hash = ?1",
+                params![stored.hash],
+                |row| row.get(0),
+            )
+            .expect("the entry should still exist");
+        assert_eq!(recalled, 1, "a delivered recall counts");
+
+        // A tracking database that refuses the recall event. That recall_from
+        // attempts the insert after a successful write is pinned by
+        // `repeated_filtered_reads_count_actual_stdout_and_stay_unattributed`.
+        let tracking_db = dir.path().join("tracking.db");
+        user_env::with_path("RTK_DB_PATH", Some(tracking_db.clone()), || {
+            drop(tracking::Tracker::new().expect("tracking should initialize"));
+            Connection::open(&tracking_db)
+                .expect("tracking should open")
+                .execute_batch(
+                    "CREATE TRIGGER reject_recall_events BEFORE INSERT ON recall_events
+                     BEGIN SELECT RAISE(ABORT, 'rejected'); END;",
+                )
+                .expect("trigger should be created");
+            tracking::Tracker::new()
+                .expect("tracking should open")
+                .record_recall_event(1, None, None)
+                .expect_err("the trigger should reject a recall event");
+            let mut out = Vec::new();
+            assert_eq!(
+                recall_from(&conn, &args, &mut out).expect("recall despite a rejected event"),
+                0
+            );
+            assert_eq!(out, b"first\nsecond\n");
+            let events: i64 = Connection::open(&tracking_db)
+                .expect("tracking should open")
+                .query_row("SELECT COUNT(*) FROM recall_events", [], |row| row.get(0))
+                .expect("events should be countable");
+            assert_eq!(events, 0, "the trigger must have rejected the event");
+        });
     }
 
     #[test]
@@ -2751,7 +2575,7 @@ mod tests {
         reset_stats_with(&cfg).unwrap();
         let conn = open(&cfg).unwrap();
         assert!(
-            load_by_hash(&conn, &stored.hash).unwrap().is_some(),
+            load_reference(&conn, &stored.reference).unwrap().is_some(),
             "reset clears counters, never the recoverable output"
         );
     }
@@ -2823,13 +2647,13 @@ mod tests {
                 |r| r.get(0),
             )
             .expect("capture source");
-        assert_eq!(source, super::super::invocation::current().id);
+        assert_eq!(source.as_deref(), super::super::invocation::current());
     }
 
     #[test]
     fn capture_metadata_is_bounded_and_prunes_payload_orphans() {
         let conn = Connection::open_in_memory().expect("db");
-        init_schema(&conn).expect("schema");
+        db::apply_migrations(&conn, &SCHEMA, MigrationMode::Always).expect("schema");
         conn.execute(
             "INSERT INTO recall VALUES ('hash','cmd','',0,0,1,1,1,0,'raw',X'61',0)",
             [],
@@ -2837,7 +2661,8 @@ mod tests {
         .expect("payload");
         for i in 0..MAX_CAPTURE_RECORDS + 5 {
             conn.execute(
-                "INSERT INTO recall_captures (capture_id, invocation_id, hash, created_at) VALUES (?1,NULL,'hash',0)",
+                "INSERT INTO recall_captures (capture_id, hash, created_at, command, total_lines, shown_upto, byte_size, truncated)
+                 VALUES (?1,'hash',0,'cmd',1,1,1,0)",
                 [i.to_string()],
             )
             .expect("capture");
@@ -2854,34 +2679,6 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM recall_captures", [], |r| r.get(0))
             .expect("count");
         assert_eq!(count, 0);
-    }
-
-    #[test]
-    fn emission_counts_partial_and_non_utf8_bytes() {
-        struct FailsAfterThree {
-            written: usize,
-        }
-        impl Write for FailsAfterThree {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                if self.written == 3 {
-                    return Err(std::io::ErrorKind::BrokenPipe.into());
-                }
-                let n = bytes.len().min(3 - self.written);
-                self.written += n;
-                Ok(n)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let (bytes, result) = emit_recall(&mut FailsAfterThree { written: 0 }, b"abcdef");
-        assert_eq!(bytes, 3);
-        assert!(result.is_err());
-        let mut out = Vec::new();
-        let (bytes, result) = emit_recall(&mut out, b"a\xff\n");
-        assert_eq!(bytes, 3);
-        assert!(result.is_ok());
-        assert_eq!(out, b"a\xff\n");
     }
 
     #[test]
@@ -2925,13 +2722,11 @@ mod tests {
         let cwd_b = super::super::test_isolation::tempdir();
         let first = {
             let _cwd = super::super::test_isolation::enter(cwd_a.path());
-            super::super::invocation::initialize(None);
             store_inner(&cfg, b"a\nb\nc\n", "same", Some(1), 2).expect("first")
         };
-        let first_invocation = super::super::invocation::current().id;
+        let first_invocation = super::super::invocation::current();
         let second = {
             let _cwd = super::super::test_isolation::enter(cwd_b.path());
-            super::super::invocation::initialize(None);
             store_inner(&cfg, b"a\nb\nc\n", "same", Some(2), 3).expect("second")
         };
         assert_eq!(first.hash, second.hash);
@@ -2940,7 +2735,7 @@ mod tests {
         let row = load_reference(&conn, &first.reference)
             .expect("lookup")
             .expect("first");
-        assert_eq!(row.invocation_id, first_invocation);
+        assert_eq!(row.invocation_id.as_deref(), first_invocation);
         assert_eq!(row.shown_upto, 2);
         let metadata: (String, i32, i64, i64, bool) = conn
             .query_row(
@@ -3053,85 +2848,75 @@ mod tests {
 
     #[test]
     fn capture_failure_rolls_back_payload_and_stats() {
-        let dir = tempfile::tempdir().expect("directory");
-        let cfg = temp_cfg(dir.path());
-        let conn = open(&cfg).expect("db");
-        conn.execute_batch(
-            "CREATE TRIGGER reject_capture BEFORE INSERT ON recall_captures
-                            BEGIN SELECT RAISE(FAIL, 'capture failure'); END;",
-        )
-        .expect("trigger");
-        assert!(matches!(
-            store(&cfg, b"data\n", "cmd", None, 1),
-            Stored::Unavailable
-        ));
-        let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM recall", [], |r| r.get(0))
-            .expect("count");
-        assert_eq!(count, 0);
-        assert!(stats_snapshot_with(&cfg).expect("stats").is_empty());
+        for (operation, table) in [("INSERT", "recall_captures"), ("DELETE", "recall")] {
+            let dir = tempfile::tempdir().expect("directory");
+            let cfg = RetrieverConfig {
+                max_entries: 1,
+                ..temp_cfg(dir.path())
+            };
+            let original = store_inner(&cfg, b"original\n", "cmd", None, 1).expect("first capture");
+            let conn = open(&cfg).expect("db");
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER reject_write BEFORE {operation} ON {table}
+                 BEGIN SELECT RAISE(FAIL, 'capture failure'); END;"
+            ))
+            .expect("trigger");
+            assert!(
+                matches!(store(&cfg, b"new\n", "cmd", None, 1), Stored::Unavailable),
+                "{operation} failure must suppress the hint"
+            );
+            for table in ["recall", "recall_captures"] {
+                let count: i64 = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                    .expect("count");
+                assert_eq!(count, 1, "{table} after {operation} failure");
+            }
+            assert!(
+                load_reference(&conn, &original.reference)
+                    .expect("lookup")
+                    .is_some()
+            );
+            let stats = stats_snapshot_with(&cfg).expect("stats");
+            assert_eq!(stats[0].elisions, 1);
+        }
     }
 
     #[test]
-    fn migration_preserves_legacy_rows_and_does_not_invent_capture_snapshots() {
+    fn capture_retries_after_a_blocked_upgrade() {
         let dir = tempfile::tempdir().expect("directory");
-        let cfg = RetrieverConfig {
-            retention_days: 0,
-            ..temp_cfg(dir.path())
+        let cfg = temp_cfg(dir.path());
+        let path = db_path(&cfg).expect("path");
+        let conn = open(&cfg).expect("db");
+        conn.execute("DROP TABLE recall_captures", [])
+            .expect("before capture migration");
+        conn.pragma_update(None, "user_version", RecallSchema::Recalled.number())
+            .expect("previous stamp");
+        let file = file_id(&path).expect("file id");
+        let opened = Opened {
+            conn,
+            behind: Some("database is locked".into()),
         };
-        let conn = open(&cfg).expect("db");
-        insert_row(&conn, "abc123def456", "legacy");
-        conn.execute_batch(
-            "DROP TABLE recall_captures;
-            CREATE TABLE recall_captures (capture_id TEXT PRIMARY KEY, invocation_id TEXT,
-                                         hash TEXT NOT NULL, created_at INTEGER NOT NULL);",
-        )
-        .expect("old schema");
-        let id = "0123456789abcdef0123456789abcdef";
-        conn.execute(
-            "INSERT INTO recall_captures VALUES (?1, NULL, 'abc123def456', 0)",
-            [id],
-        )
-        .expect("old capture");
-        init_schema(&conn).expect("migrate");
-        init_schema(&conn).expect("idempotent migration");
+        CONN_CACHE.set(Some((path, file, opened)));
+
+        let capture = store_inner(&cfg, b"output\n", "cmd", None, 1).expect("retry capture");
+        let conn = open(&cfg).expect("open after retry");
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
         assert!(
-            load_reference(&conn, &format!("c_{id}"))
+            load_reference(&conn, &capture.reference)
                 .expect("lookup")
-                .is_none()
+                .is_some()
         );
-        let legacy = load_reference(&conn, "abc123")
-            .expect("lookup")
-            .expect("legacy");
-        assert_eq!(decode(&legacy).expect("decode"), b"a");
-        assert!(legacy.capture_id.is_none());
-        assert!(legacy.invocation_id.is_none());
-        store_inner(&cfg, b"a", "legacy", None, 1).expect("new capture");
-        let legacy = load_reference(&conn, "abc123def456")
-            .expect("lookup")
-            .expect("legacy");
-        assert_eq!(decode(&legacy).expect("decode"), b"a");
-        let old_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM recall_captures WHERE capture_id = ?1 AND command IS NULL",
-                [id],
-                |r| r.get(0),
-            )
-            .expect("old capture");
-        assert_eq!(old_count, 1);
     }
 
     #[test]
-    fn migration_serializes_concurrent_accounting_schema_openers() {
+    fn migration_serializes_concurrent_capture_schema_openers() {
         let dir = tempfile::tempdir().expect("directory");
         let cfg = temp_cfg(dir.path());
         let conn = open(&cfg).expect("db");
-        conn.execute_batch(
-            "DROP TABLE recall_captures;
-            CREATE TABLE recall_captures (capture_id TEXT PRIMARY KEY, invocation_id TEXT,
-                                         hash TEXT NOT NULL, created_at INTEGER NOT NULL);",
-        )
-        .expect("old schema");
+        conn.execute("DROP TABLE recall_captures", [])
+            .expect("before capture migration");
+        conn.pragma_update(None, "user_version", RecallSchema::Recalled.number())
+            .expect("previous stamp");
         drop(conn);
         let path = cfg.database_path.expect("path");
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(12));
@@ -3144,15 +2929,22 @@ mod tests {
                     conn.busy_timeout(std::time::Duration::from_secs(5))
                         .expect("busy timeout");
                     barrier.wait();
-                    init_schema(&conn).map_err(|error| format!("{error:#}"))
+                    db::apply_migrations(&conn, &SCHEMA, MigrationMode::GatedByVersion)
+                        .expect("concurrent migration");
+                    assert_eq!(user_version(&conn), SCHEMA_VERSION);
+                    let captures: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM recall_captures WHERE shown_upto IS NOT NULL",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .expect("final table");
+                    assert_eq!(captures, 0);
                 })
             })
             .collect();
         for thread in threads {
-            thread
-                .join()
-                .expect("thread")
-                .unwrap_or_else(|error| panic!("simultaneous migration must succeed: {error}"));
+            thread.join().expect("simultaneous migration must succeed");
         }
     }
 
@@ -3185,12 +2977,12 @@ mod tests {
     }
 
     #[test]
-    fn test_content_hash_deterministic() {
-        let a = content_hash("cmd", b"output");
-        assert_eq!(a, content_hash("cmd", b"output"));
-        assert_eq!(a.len(), HASH_HEX_LEN);
-        assert_ne!(a, content_hash("cmd2", b"output"));
-        assert_ne!(a, content_hash("cmd", b"output2"));
+    fn test_payload_hash_deterministic() {
+        let a = payload_hash("cmd", b"output");
+        assert_eq!(a, payload_hash("cmd", b"output"));
+        assert_eq!(a.len(), 2 + 64);
+        assert_ne!(a, payload_hash("cmd2", b"output"));
+        assert_ne!(a, payload_hash("cmd", b"output2"));
     }
 
     #[test]
@@ -3201,39 +2993,40 @@ mod tests {
         let cfg = temp_cfg(dir.path());
         let first = store_inner(&cfg, b"out-25833387", "cmd", Some(1), 1).unwrap();
         let second = store_inner(&cfg, b"out-36334097", "cmd", Some(1), 1).unwrap();
-        assert_eq!(&content_hash("cmd", b"out-25833387")[..12], "4ce95baf880e");
-        assert_eq!(&content_hash("cmd", b"out-36334097")[..12], "4ce95baf880e");
+        assert_eq!(&first.hash[..14], "p_4ce95baf880e");
+        assert_eq!(&second.hash[..14], "p_4ce95baf880e");
         assert_ne!(first.hash, second.hash);
         assert_ne!(first.reference, second.reference);
 
         let conn = open(&cfg).unwrap();
         for (stored, content) in [(&first, b"out-25833387"), (&second, b"out-36334097")] {
-            let row = load_by_hash(&conn, &stored.hash).unwrap().expect("row");
+            let row = load_reference(&conn, &stored.reference)
+                .unwrap()
+                .expect("row");
             assert_eq!(decode(&row).unwrap(), content);
         }
     }
 
     #[test]
     fn test_12_char_hint_resolves_after_the_same_output_is_stored_again() {
-        // A row stored before the key was widened keeps its 12-char key; the
-        // same output stored again gets the 16-char key that starts with it.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("directory");
         let cfg = temp_cfg(dir.path());
-        let stored = store_inner(&cfg, b"same output", "cmd", Some(1), 1).unwrap();
-        let conn = open(&cfg).unwrap();
-        let old = &stored.hash[..12];
+        let conn = open(&cfg).expect("store");
+        let legacy_hash = "995bf0c4409f"; // SHA-256(cmd\0same output), shortened as in old hints.
         conn.execute(
-            "UPDATE recall SET hash = ?1 WHERE hash = ?2",
-            params![old, stored.hash],
+            "INSERT INTO recall VALUES (?1, 'cmd', '', 0, ?2, 1, 1, 11, 0, 'raw', ?3, 0)",
+            params![legacy_hash, now_secs(), b"same output".as_slice()],
         )
-        .unwrap();
-        let again = store_inner(&cfg, b"same output", "cmd", Some(1), 1).unwrap();
-        assert_ne!(again.hash, old);
+        .expect("seed legacy row");
+        let capture = store_inner(&cfg, b"same output", "cmd", Some(1), 1).expect("recapture");
 
-        for hint in [old, again.hash.as_str()] {
-            let row = load_by_hash(&conn, hint).unwrap().expect("row");
-            assert_eq!(row.hash, hint);
-            assert_eq!(decode(&row).unwrap(), b"same output");
+        for hint in [legacy_hash, &legacy_hash[..8], capture.reference.as_str()] {
+            let row = load_reference(&conn, hint).expect("lookup").expect("row");
+            assert_eq!(decode(&row).expect("decode"), b"same output");
+            if hint != capture.reference {
+                assert_eq!(row.hash, legacy_hash);
+                assert!(row.capture_id.is_none());
+            }
         }
     }
 
@@ -3281,7 +3074,9 @@ mod tests {
 
         let stored = store_inner(&cfg, &nasty, "nasty-cmd", Some(0), 1).expect("store");
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().expect("row");
+        let row = load_reference(&conn, &stored.reference)
+            .unwrap()
+            .expect("row");
         assert_eq!(
             decode(&row).unwrap(),
             nasty,
@@ -3299,7 +3094,7 @@ mod tests {
         let data = vec![0u8, 1, 2, 255, b'\n', b'x'];
         let stored = store_inner(&cfg, &data, "c", Some(0), 1).unwrap();
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         assert_eq!(row.codec, "raw");
         assert_eq!(decode(&row).unwrap(), data);
     }
@@ -3312,7 +3107,7 @@ mod tests {
         let stored = store_inner(&cfg, content, "list", Some(0), 3).unwrap();
         assert_eq!(stored.hidden_lines, 3);
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         let full = decode(&row).unwrap();
         assert_eq!(slice_from_line(&full, row.shown_upto), b"i3\ni4\ni5\n");
     }
@@ -3327,7 +3122,7 @@ mod tests {
         let big = vec![b'a'; 100];
         let stored = store_inner(&cfg, &big, "big", Some(0), 1).unwrap();
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         assert!(row.truncated);
         assert_eq!(decode(&row).unwrap().len(), 10);
     }
@@ -3344,7 +3139,7 @@ mod tests {
             .collect();
         let stored = store_inner(&cfg, &content, "cmd", None, 5).unwrap();
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         let recallable = count_lines(slice_from_line(&decode(&row).unwrap(), row.shown_upto));
         assert_eq!(
             stored.hidden_lines, recallable,
@@ -3368,7 +3163,7 @@ mod tests {
             "a cap that cannot hold the shown prefix must still store the hidden tail"
         );
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         let delta = slice_from_line(&decode(&row).unwrap(), row.shown_upto).to_vec();
         assert_eq!(
             count_lines(&delta),
@@ -3424,7 +3219,7 @@ mod tests {
             "even a tiny cap keeps hidden content, so callers never see a None hint"
         );
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         let delta = slice_from_line(&decode(&row).unwrap(), row.shown_upto).to_vec();
         assert_eq!(count_lines(&delta), stored.hidden_lines);
     }
@@ -3438,7 +3233,7 @@ mod tests {
         };
         let stored = store_inner(&cfg, b"aaaa\nbbbb\ncccc\n", "cmd", Some(0), 1).unwrap();
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         assert!(row.truncated);
         assert_eq!(decode(&row).unwrap(), b"aaaa\nbbbb\n");
     }
@@ -3453,7 +3248,7 @@ mod tests {
         let big = vec![b'a'; 100];
         let stored = store_inner(&cfg, &big, "big", Some(0), 1).unwrap();
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         assert!(row.truncated);
         assert_eq!(decode(&row).unwrap().len(), 10);
     }
@@ -3472,7 +3267,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stored_hash_always_resolves_immediately() {
+    fn test_stored_reference_resolves_immediately() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = RetrieverConfig {
             max_entries: 10,
@@ -3486,8 +3281,8 @@ mod tests {
         let stored = store_inner(&cfg, b"o0\n", "cmd", Some(1), 1).expect("re-store");
         let conn = open(&cfg).unwrap();
         assert!(
-            load_by_hash(&conn, &stored.hash).unwrap().is_some(),
-            "a hash returned by store() must resolve immediately"
+            load_reference(&conn, &stored.reference).unwrap().is_some(),
+            "a reference returned by store() must resolve immediately"
         );
     }
 
@@ -3518,7 +3313,7 @@ mod tests {
         store_inner(&cfg, b"newest\n", "cmd", Some(1), 1).unwrap();
         let conn = open(&cfg).unwrap();
         assert!(
-            load_by_hash(&conn, &old.hash).unwrap().is_some(),
+            load_reference(&conn, &old.reference).unwrap().is_some(),
             "a refreshed (recent created_at) entry must not be evicted before stale ones"
         );
     }
@@ -3619,8 +3414,10 @@ mod tests {
     }
 
     fn stats_count(conn: &Connection) -> usize {
-        conn.query_row("SELECT COUNT(*) FROM recall_stats", [], |r| r.get(0))
-            .expect("count statistics")
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM recall_stats", [], |r| r.get(0))
+            .expect("count statistics");
+        usize::try_from(count).expect("statistics count fits usize")
     }
 
     fn stats_counts(conn: &Connection, slug: &str, mode: &str) -> Option<(i64, i64)> {
@@ -3659,7 +3456,8 @@ mod tests {
     #[test]
     fn test_stats_cap_preserves_frequent_filters_and_separate_modes() {
         let conn = Connection::open_in_memory().expect("open store");
-        init_schema(&conn).expect("initialize schema");
+        db::apply_migrations(&conn, &SCHEMA, MigrationMode::GatedByVersion)
+            .expect("initialize schema");
         for mode in ["sqlite", "tee"] {
             for _ in 0..5 {
                 bump_stat(&conn, "cargo_test", mode, "elisions");
@@ -3684,7 +3482,8 @@ mod tests {
     #[test]
     fn test_stats_cap_keeps_new_filter_even_when_existing_counts_are_higher() {
         let conn = Connection::open_in_memory().expect("open store");
-        init_schema(&conn).expect("initialize schema");
+        db::apply_migrations(&conn, &SCHEMA, MigrationMode::GatedByVersion)
+            .expect("initialize schema");
         for i in 0..MAX_STATS_ROWS {
             let slug = format!("deno_task{i}");
             bump_stat(&conn, &slug, "sqlite", "elisions");
@@ -3703,23 +3502,18 @@ mod tests {
         let cfg = temp_cfg(dir.path());
         let conn = open(&cfg).expect("open store");
         insert_row(&conn, "aaa111111111", "cargo_test");
-        conn.execute_batch("DROP TRIGGER recall_stats_cap")
+        conn.execute_batch("DROP TRIGGER recall_stats_cap; PRAGMA user_version = 2;")
             .expect("simulate schema before stats cap");
         for i in 0..MAX_STATS_ROWS + 20 {
             bump_stat(&conn, &format!("cargo_task{i}"), "sqlite", "elisions");
         }
         bump_stat(&conn, "cargo_task0", "sqlite", "recalls");
-        conn.pragma_update(
-            None,
-            "user_version",
-            RecallSchema::ImmutableCaptures.number(),
-        )
-        .expect("pre-cap schema stamp");
         drop(conn);
 
         let stats = stats_snapshot_with(&cfg).expect("open existing store for snapshot");
         assert_eq!(stats.len(), MAX_STATS_ROWS);
         let conn = open(&cfg).expect("reopen store");
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
         assert_eq!(stats_counts(&conn, "cargo_task0", "sqlite"), Some((1, 1)));
         assert!(stats_counts(&conn, "cargo_task20", "sqlite").is_none());
         assert_eq!(stats_counts(&conn, "cargo_task21", "sqlite"), Some((1, 0)));
@@ -3737,9 +3531,72 @@ mod tests {
     }
 
     #[test]
+    fn test_current_stats_trigger_is_restored_only_by_explicit_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = temp_cfg(dir.path());
+        let conn = open(&cfg).unwrap();
+        conn.execute_batch("DROP TRIGGER recall_stats_cap").unwrap();
+        drop(open(&cfg).unwrap());
+        assert!(!db::schema_object_exists(
+            &conn,
+            "trigger",
+            "recall_stats_cap"
+        ));
+        ensure_schema_fresh_with(&cfg).unwrap();
+        assert!(db::schema_object_exists(
+            &conn,
+            "trigger",
+            "recall_stats_cap"
+        ));
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn test_stats_retention_migration_rolls_back_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = temp_cfg(dir.path());
+        let path = db_path(&cfg).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        db::apply_migrations(
+            &conn,
+            &Schema {
+                steps: &MIGRATIONS[..2],
+                ..SCHEMA
+            },
+            MigrationMode::GatedByVersion,
+        )
+        .unwrap();
+        for i in 0..MAX_STATS_ROWS + 1 {
+            bump_stat(&conn, &format!("task{i}"), "sqlite", "elisions");
+        }
+        conn.execute_batch("CREATE TRIGGER reject_trim BEFORE DELETE ON recall_stats BEGIN SELECT RAISE(ABORT, 'blocked trim'); END;").unwrap();
+        let opened = open_existing_path(&path).unwrap().unwrap();
+        assert!(opened.behind.is_some());
+        assert_eq!(user_version(&conn), RecallSchema::Recalled as i64);
+        assert_eq!(stats_count(&conn), MAX_STATS_ROWS + 1);
+        assert!(!db::schema_object_exists(
+            &conn,
+            "trigger",
+            "recall_stats_cap"
+        ));
+        drop(opened);
+        conn.execute_batch("DROP TRIGGER reject_trim").unwrap();
+        let opened = open_existing_path(&path).unwrap().unwrap();
+        assert!(opened.behind.is_none());
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
+        assert_eq!(stats_count(&conn), MAX_STATS_ROWS);
+        assert!(db::schema_object_exists(
+            &conn,
+            "trigger",
+            "recall_stats_cap"
+        ));
+    }
+
+    #[test]
     fn test_stats_cap_rolls_back_with_callers_transaction() {
         let conn = Connection::open_in_memory().expect("open store");
-        init_schema(&conn).expect("initialize schema");
+        db::apply_migrations(&conn, &SCHEMA, MigrationMode::GatedByVersion)
+            .expect("initialize schema");
         for i in 0..MAX_STATS_ROWS {
             bump_stat(&conn, &format!("cargo_task{i}"), "sqlite", "elisions");
         }
@@ -3903,7 +3760,7 @@ mod tests {
         let cfg = temp_cfg(dir.path());
         let stored = store_inner(&cfg, b"a\nb\nc\n", "gh-prs", Some(0), 2).unwrap();
         let conn = open(&cfg).unwrap();
-        let row = load_by_hash(&conn, &stored.hash).unwrap().unwrap();
+        let row = load_reference(&conn, &stored.reference).unwrap().unwrap();
         bump_stat(&conn, &row.command, "sqlite", "recalls");
         let stats = stats_snapshot_with(&cfg).unwrap();
         let s = stats
@@ -4028,7 +3885,7 @@ mod tests {
 
         assert_eq!(user_version(&conn), SCHEMA_VERSION);
         assert_eq!(application_id(&conn), DbKind::Recall.application_id());
-        for table in ["recall", "tee_reads", "recall_stats"] {
+        for table in ["recall", "tee_reads", "recall_stats", "recall_storage"] {
             assert!(db::table_exists(&conn, table), "{table} should exist");
         }
         assert!(db::column_exists(&conn, "recall", "recalled").expect("columns are readable"));
@@ -4056,6 +3913,7 @@ mod tests {
             })
             .expect("the stored row should survive with the new column");
         assert_eq!((command.as_str(), recalled), ("vitest", 0));
+        assert_eq!(storage_totals(&conn), (1, 4));
     }
 
     #[test]
@@ -4106,11 +3964,12 @@ mod tests {
         assert!(opened.behind.is_some());
         assert_eq!(user_version(&conn), RecallSchema::Initial as i64);
 
-        conn.execute_batch("DROP VIEW recall;")
-            .expect("drop blocking view");
-        migrate_initial(&conn).expect("restore the full original recall schema");
-        conn.execute_batch("ALTER TABLE recall DROP COLUMN recalled;")
-            .expect("the Recalled migration is still needed");
+        // Include blob for the following StorageAccounting migration, while
+        // deliberately omitting recalled so this still exercises its retry.
+        conn.execute_batch(
+            "DROP VIEW recall; CREATE TABLE recall (hash TEXT PRIMARY KEY, blob BLOB NOT NULL);",
+        )
+        .expect("table should replace the view");
         let reopened = open_existing(&cfg)
             .expect("the retry should succeed")
             .expect("database exists");
@@ -4875,12 +4734,13 @@ mod tests {
     }
 
     #[test]
-    fn test_load_by_hash_prefix() {
-        let dir = tempfile::tempdir().unwrap();
+    fn test_payload_keys_are_not_recall_references() {
+        let dir = tempfile::tempdir().expect("directory");
         let cfg = temp_cfg(dir.path());
-        let stored = store_inner(&cfg, b"hello world\n", "cmd", Some(0), 1).unwrap();
-        let conn = open(&cfg).unwrap();
-        let prefix = &stored.hash[..6];
-        assert!(load_by_hash(&conn, prefix).unwrap().is_some());
+        let stored = store_inner(&cfg, b"hello world\n", "cmd", Some(0), 1).expect("store");
+        let conn = open(&cfg).expect("open");
+        for reference in [stored.hash.as_str(), &stored.hash[..6], "p", ""] {
+            assert!(load_reference(&conn, reference).expect("lookup").is_none());
+        }
     }
 }

@@ -70,14 +70,15 @@ This is the full lifecycle of a command through RTK, from LLM agent to filtered 
 
 ### 3.1 Hook Installation (`rtk init`)
 
-The user runs `rtk init` to set up hooks for their LLM agent. This:
+The user runs `rtk init` to set up hooks for their LLM agents. In a terminal with no agent named, `src/hooks/init/guided.rs` first shows a checkbox menu of the agents the scope supports (the ones whose config directory exists are ticked), then, with `-g`, the menu of reviewed pipelines from the catalog (`src/core/pipeline_catalog.rs`), which installs the chosen one pinned to its reviewed commit. Naming an agent (`--agent <name>`, `--gemini`, `--codex`, `--copilot`, `--opencode`) or running without a terminal skips both menus; a bare run then sets up Claude Code, and `--pipeline <name>` picks a reviewed pipeline. For each agent, init:
 
-1. Writes a thin shell hook script (e.g., `~/.claude/hooks/rtk-rewrite.sh`)
-2. Stores its SHA-256 hash for integrity verification
-3. Patches the agent's settings file (e.g., `settings.json`) to register the hook
-4. Writes RTK awareness instructions (e.g., `RTK.md`) for prompt-level guidance
+1. Registers the hook in the agent's own configuration. For Claude Code that is the native `rtk hook claude` command in `settings.json`, for the events the active pipeline uses, after a consent prompt (`--auto-patch` skips it) and with a `.bak` backup. Other agents get their plugin, extension or rules file
+2. Writes RTK awareness instructions (e.g., `~/.claude/RTK.md`, referenced from `CLAUDE.md` as `@RTK.md`) for prompt-level guidance
+3. On a global Claude Code setup, offers the RTK daemon; when `rtk-proxy` is missing, a Yes first downloads the one of rtk's version into rtk's data folder (`src/core/proxy_download.rs`)
 
-RTK supports 7 agents, each with its own installation mode. The hook scripts are embedded in the binary and written at install time.
+Once every agent is set up, init asks the telemetry question, in a terminal, while there is no answer.
+
+`rtk init` sets up 17 agents, each with its own installation mode. Plugins, extensions and rules files are embedded in the binary and written at install time.
 
 > **Details**: [`src/hooks/README.md`](../../src/hooks/README.md) covers all installation modes, configuration files, and the uninstall flow.
 
@@ -87,7 +88,7 @@ When an LLM agent runs a command (e.g., `git status`):
 
 1. The agent fires a `PreToolUse` event (or equivalent) containing the command as JSON
 2. The hook script reads the JSON, extracts the command string
-3. The hook calls `rtk rewrite "git status"` as a subprocess
+3. The hook calls `rtk rewrite -- "git status"` as a subprocess
 4. `rtk rewrite` consults the command registry and returns `rtk git status`
 5. The hook sends a response telling the agent to use the rewritten command
 6. If anything fails (jq missing, rtk not found, no match), the hook exits silently -- the raw command runs unchanged
@@ -110,7 +111,7 @@ Traced step by step for `cargo fmt --all && cargo test 2>&1 | tail -20`:
 LLM Agent: "cargo fmt --all && cargo test 2>&1 | tail -20"
   |
   |  Hook shell (hooks/claude/rtk-rewrite.sh)
-  |  Reads JSON from agent, extracts command, calls `rtk rewrite "$CMD"`
+  |  Reads JSON from agent, extracts command, calls `rtk rewrite -- "$CMD"`
   |  On failure (jq missing, rtk missing, old version): exit 0 (passthrough)
   |
   v
@@ -187,9 +188,9 @@ rewrite_segment(seg, excluded)                     [src/discover/registry.rs]
   |
   |  Step 7 — Build rewritten command
   |  a. Find matching rule from rules.rs
-  |  b. Extract env prefix (ENV_PREFIX regex, second pass — first was in classify)
+  |  b. Extract env prefix (split_env_prefix, second pass — first was in classify)
   |     e.g. "GIT_SSH_COMMAND=\"ssh -o ...\" git push" → prefix="GIT_SSH_COMMAND=..."
-  |  c. Guard: RTK_DISABLED=1 in prefix → None
+  |  c. Guard: RTK_DISABLED=1 in the prefix of a command that has one behind it → None
   |  d. Guard: gh with --json/--jq/--template → None
   |  e. Apply rule's rewrite_prefixes: "cargo fmt" → "rtk cargo fmt"
   |  f. Reassemble: env_prefix + rtk_cmd + args + redirect_suffix
@@ -198,7 +199,7 @@ rewrite_segment(seg, excluded)                     [src/discover/registry.rs]
 classify_command(cmd)                              [src/discover/registry.rs]
   |  1. Check IGNORED_EXACT (cd, echo, fi, done, ...)
   |  2. Check IGNORED_PREFIXES (rtk, mkdir, mv, ...)
-  |  3. Strip env prefix with ENV_PREFIX regex (for pattern matching only)
+  |  3. Strip env prefix with split_env_prefix (for pattern matching only)
   |  4. Normalize absolute paths: /usr/bin/grep → grep
   |  5. Strip git global opts: git -C /tmp status → git status
   |  6. Guard: cat/head/tail with redirect (>, >>) → Unsupported (write, not read)
@@ -298,9 +299,9 @@ Analytics commands (`rtk gain`, `rtk cc-economics`, `rtk session`) query this da
 
 On command failure (non-zero exit code) — or when a filter truncates a long list:
 
-1. Raw unfiltered output is stored in a content-addressed sqlite database (`~/.local/share/rtk/recall.db`, gzip, byte-faithful)
-2. A hint line is printed: `[full output: rtk recall c_7d16363b493245f9857c323349f42ba0] (unfiltered; may contain sensitive data)` (failures) or `[+N hidden: rtk recall <reference>] (unfiltered; may contain sensitive data)` (truncated lists)
-3. LLM agents run `rtk recall <reference>` to get back exactly what was elided instead of re-running the command
+1. RTK stores output up to the configured cap in `~/.local/share/rtk/recall.db`.
+2. RTK prints a hint with an immutable capture reference, such as `[full output: rtk recall c_7d16363b493245f9857c323349f42ba0] (unfiltered; potentially sensitive)` or `[+N hidden: rtk recall <reference>] (unfiltered; potentially sensitive)`.
+3. LLM agents run `rtk recall <reference>` to retrieve the saved output.
 
 The notice also follows legacy tee hints, outside the brackets so the recovery command or shell-quoted path stays intact. Recovery storage does not redact sensitive values, including fields omitted from a summary; review recovered output before sharing it.
 

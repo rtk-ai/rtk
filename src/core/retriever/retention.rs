@@ -1,11 +1,13 @@
 //! Retention policy and explicit maintenance for the configured recall store.
 
-use super::{RetrieverConfig, db_path, now_secs, open_existing_path, prune_captures};
+use super::{RetrieverConfig, db_path, now_secs, open_existing_path, query, writer_gate};
 use anyhow::{Context, Result};
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use std::collections::HashSet;
 
 pub(super) fn init_storage_accounting(conn: &Connection) -> Result<()> {
+    // db's migration engine owns the transaction and version stamp. Keep this
+    // step idempotent so `rtk init` also restores a dropped accounting trigger.
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS recall_storage (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -107,24 +109,28 @@ fn open_for_maintenance(cfg: &RetrieverConfig) -> Result<Option<Connection>> {
     if !path.try_exists()? {
         return Ok(None);
     }
-    // Maintenance must not adopt an unrelated untagged SQLite database.
-    let probe = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .with_context(|| format!("open recall store {}", path.display()))?;
-    probe
-        .prepare(
-            "SELECT hash, command, cwd, exit_code, created_at, total_lines, shown_upto,
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.prepare(
+        "SELECT hash, command, cwd, exit_code, created_at, total_lines, shown_upto,
                 byte_size, truncated, codec, blob FROM recall LIMIT 0",
-        )
-        .context("configured database is not a recall store")?;
-    drop(probe);
+    )
+    .context("configured database is not a recall store")?;
+    drop(conn);
     let Some(opened) = open_existing_path(&path)? else {
         return Ok(None);
     };
-    let conn = opened.conn;
-    Ok(Some(conn))
+    query(&opened, |conn| {
+        totals(conn)?;
+        Ok(())
+    })?;
+    Ok(Some(opened.conn))
 }
 
 pub(super) fn maintain_store(cfg: &RetrieverConfig, purge: bool) -> Result<usize> {
+    let writer = writer_gate(&db_path(cfg)?)?;
+    let _guard = writer.lock().unwrap_or_else(|e| e.into_inner());
     let Some(conn) = open_for_maintenance(cfg)? else {
         return Ok(0);
     };
@@ -135,7 +141,7 @@ pub(super) fn maintain_store(cfg: &RetrieverConfig, purge: bool) -> Result<usize
     } else {
         evict(&tx, cfg, &[])?;
     }
-    prune_captures(&tx)?;
+    super::prune_captures(&tx)?;
     let removed = before - totals(&tx)?.0;
     tx.commit().context("apply recall retention")?;
 

@@ -519,7 +519,7 @@ rtk git pull [args...]
 rtk git branch [args...]    # Supports -d, -D, -m, etc.
 ```
 
-Shows the current branch, local branches and remote branches compactly.
+Shows the current branch and the local branches. `-a` adds the remote branches, compacted, and `-r` lists only the remote branches.
 
 ---
 
@@ -1259,10 +1259,10 @@ Claude Code "git status"
 settings.json -> PreToolUse hook
     |
     v
-rtk-rewrite.sh (bash)
+rtk hook claude (native binary command, no shell or jq)
     |
     v
-rtk rewrite "git status"  ->  "rtk git status"
+rewrite registry: "git status"  ->  "rtk git status"
     |
     v
 Claude Code runs "rtk git status"
@@ -1273,7 +1273,7 @@ Filtered output returned to Claude
 
 **Key points:**
 - Claude never sees the rewrite -- it simply receives optimized output
-- The hook is a lightweight delegator that calls `rtk rewrite`
+- The hook runs the same rewrite registry as `rtk rewrite`, in-process
 - Commands already prefixed with `rtk` pass through unchanged
 - Heredocs (`<<`) are not modified
 - Unrecognized commands pass through unchanged
@@ -1281,27 +1281,33 @@ Filtered output returned to Claude
 ### Installation
 
 ```bash
-rtk init -g                     # Recommended install (hook + RTK.md)
-rtk init -g --auto-patch        # Non-interactive (CI/CD)
+rtk init -g                     # Recommended install: a terminal shows a menu of agents and pipelines
+rtk init -g --agent claude      # Claude Code directly, no agent menu
+rtk init -g --auto-patch        # Non-interactive (CI/CD); with no --agent it sets up Claude Code
+rtk init -g --pipeline <name>   # Also install a reviewed pipeline (names at rtk-ai.app/pipelines) for every project
+rtk init                        # This project: hook in .claude/settings.local.json, pipeline menu for this project
+rtk init --pipeline <name>      # A reviewed pipeline for this project only, on top of your global one
 rtk init -g --hook-only         # Hook only, without RTK.md
 rtk init --show                 # Check the installation
 rtk init -g --uninstall         # Uninstall
+rtk init --uninstall            # Uninstall from this project
 ```
 
 ### Installed files
 
 | File | Description |
 |------|-------------|
-| `~/.claude/hooks/rtk-rewrite.sh` | Hook script (delegates to `rtk rewrite`) |
+| `~/.claude/settings.json` | `rtk hook claude` on PreToolUse; on PostToolUse too when the active pipeline compresses tool output; on SessionStart when you let init restart the RTK daemon with each session (backup in `settings.json.bak`) |
 | `~/.claude/RTK.md` | Minimal instructions for the LLM |
-| `~/.claude/settings.json` | PreToolUse hook registration |
+| `~/.claude/CLAUDE.md` | `@RTK.md` reference |
+| `.claude/settings.local.json` (project `rtk init`) | The same hook, for this project only, in Claude Code's personal settings file; its backup goes to `backups/` in RTK's data folder rather than into the project, so nothing new shows up in `git status` |
 
 ### `rtk rewrite` -- Command rewriting
 
 Internal command used by the hooks. The exit code carries the permission decision, taken from Claude Code's permission rules applied to every command in a chain:
 
 - `0`: prints the rewritten command; allow rules cover every command, so the hook may allow it without asking
-- `1`: no output, no rewrite (no RTK equivalent, nothing to rewrite, a command excluded in config, a construct RTK does not rewrite such as `$(...)` or a file redirect, or a deny rule matched inside a shell wrapper's script); the command runs unchanged
+- `1`: no output, no rewrite (no RTK equivalent, nothing to rewrite, a command excluded in config, a construct RTK does not rewrite such as `$(...)` or a file redirect, a deny rule matched inside a shell wrapper's script, or an ask seen only once a line continuation is joined); the command runs unchanged
 - `2`: a deny matched (checked before anything else). With no output, a deny rule matched and the hook defers to the agent's own deny. With output, an rtk pipeline rule denied or routed the command, and the hook blocks it with that message
 - `3`: prints the rewritten command; an ask rule matched, or allow rules do not cover every command, including when there are no rules at all; the agent asks for confirmation
 
@@ -1458,6 +1464,7 @@ retention_days = 30         # Entry retention
 [telemetry]
 enabled = false             # Anonymous telemetry (1 ping/day, requires consent)
 # consent_given = true      # Set automatically by `rtk init` or `rtk telemetry enable`
+# consent_version = 2       # Which consent question was answered; an older one is asked again by `rtk init`
 # consent_date = "..."      # Consent date (RFC 3339)
 
 [hooks]
@@ -1481,13 +1488,13 @@ wrap_fish_scripts = false   # Opt in to handing a fish script back as `rtk run -
 
 ### Raw output recovery
 
-When a command fails (or a filter truncates a list), RTK saves the complete raw output in a local SQLite database, addressed by an immutable capture reference. This lets the LLM retrieve the output without re-running the command.
+When a command fails or a filter truncates a list, RTK saves output up to the configured cap in a local SQLite database. Each capture has its own reference, so the LLM can read the saved output for that run.
 
 **How it works:**
 1. The command fails (exit code != 0) or the output is truncated
 2. RTK stores the raw output (gzip) in `~/.local/share/rtk/recall.db`
-3. A hint with the capture reference is shown: `[full output: rtk recall <reference>] (unfiltered; may contain sensitive data)` or `[+N hidden: rtk recall <reference>] (unfiltered; may contain sensitive data)`
-4. `rtk recall <reference>` returns the missing part (delta); `--full` returns the complete output
+3. RTK prints a hint with the capture reference, either `[full output: rtk recall <reference>] (unfiltered; potentially sensitive)` or `[+N hidden: rtk recall <reference>] (unfiltered; potentially sensitive)`
+4. `rtk recall <reference>` returns the saved portion that was hidden. `--full` returns all bytes retained for the capture.
 
 Recovered output, in SQLite and legacy tee files, is not redacted: fields absent
 from a summary may remain in recovery storage. Review it before sharing.
@@ -1495,23 +1502,19 @@ from a summary may remain in recovery storage. Review it before sharing.
 removing existing copies. The same notice follows tee hints, outside the brackets
 to preserve the quoted command or path.
 
-New references have the form `c_<32-hex capture ID>` and require an exact match.
-Each reference retains its original hidden-line offset and saved bytes even if
-the same command output is captured again. `--full` returns all bytes saved for
-that capture, subject to its original storage cap. Expired captures fail clearly;
-legacy hashes and their unique prefixes remain supported.
-
 **Commands:**
 ```bash
-rtk recall <reference>            # Part not shown (delta)
-rtk recall <reference> --full     # Complete output
+rtk recall <reference>            # Retained hidden output
+rtk recall <reference> --full     # All retained output
 rtk recall <reference> --grep RE  # Filter by regex
-rtk recall --list            # List entries
-rtk recall --gc              # Apply retention and compact SQLite
-rtk recall --purge           # Delete stored output and compact SQLite
-rtk gain --recalls           # Retrieval rate per filter
-rtk config recall <mode>     # Change mode without editing the config (sqlite|tee|disabled)
+rtk recall --list                 # List recent references
+rtk recall --gc                   # Apply retention and compact SQLite
+rtk recall --purge                # Remove retained output and compact SQLite
+rtk gain --recalls                # Retrieval rate per filter
+rtk config recall <mode>          # Change mode (sqlite|tee|disabled)
 ```
+
+Use the complete `c_...` reference from the hint. Legacy hashes and their unique prefixes still resolve while their output is retained.
 
 `rtk gain --recalls` keeps data strictly separated by mode: an exact rate in sqlite mode
 (reads go through `rtk recall`), an approximation (`≥`) in tee mode (only bash reads
@@ -1549,9 +1552,9 @@ field for manual editing is `[retriever] mode`.
 
 ## Telemetry
 
-RTK can send one anonymous ping per day (23-hour interval) for usage statistics. Telemetry is opt-in and **disabled by default**; it requires explicit consent (GDPR Art. 6, 7). `rtk init` asks for consent with a `[y/N]` prompt.
+RTK can send one anonymous ping per day (23-hour interval) for usage statistics. It requires explicit consent (GDPR Art. 6, 7): `rtk init` asks for consent; nothing is sent unless you answer Yes, and `rtk telemetry disable` stops it anytime.
 
-**Data sent:** device hash (SHA-256 of a random salt), version, OS, architecture, command count over 24h, top commands, bash output reduction percentage, recall counters per filter family (elisions/retrievals -- names taken from a closed allowlist, never a hash, path, argument or content).
+**Data sent:** device hash (SHA-256 of a random salt), version, OS, architecture, and aggregate counts: commands and estimated tokens saved, per-tool usage, recall counters per filter family, hook decisions, engine and pipeline savings, and LLM proxy usage per provider and model family. Every name comes from a closed list built into RTK, never a hash, path, argument or content. The full list of fields is in [docs/TELEMETRY.md](../TELEMETRY.md).
 
 **Data controller:** `RTK AI Labs`, contact@rtk-ai.app
 

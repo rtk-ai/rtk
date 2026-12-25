@@ -55,53 +55,37 @@ interactive TUI such as `rtk claude`.
 
 ## Invocation and retrieval accounting
 
-`rtk gain --format json` includes an additive `output_accounting` object.
-`rtk gain --history --format json` also exports the latest 100 `commands` and
-100 `recall_events` (the totals cover all retained rows, not only those pages).
-`--project` scopes both sets by the working directory of each event.
+`rtk gain --history --format json` exports an `output_accounting` object and
+the latest 100 `commands` and 100 `recall_events`. The totals cover all retained
+rows in their respective cohorts, not just those pages. `--project` keeps the
+rows of both sets recorded in the current directory or any directory below it.
 
-- `invocation_id` is a fresh opaque identifier for an RTK process. A process
+- `invocation_id` is a local opaque identifier for an RTK process. A process
   may record multiple command rows, so the command row's `id` remains its key.
-- Native Claude hooks carry an opaque `hook_event_id` in a hidden, leading
-  `--hook-event-id` option for proven simple RTK rewrites. The option is not
-  global: an operand with that spelling is not consumed by RTK. A command's
-  hook event joins directly to `hook_decisions.event_id`, exposing the recorded
-  `session_id` and `tool_use_id` without time-window matching.
-- Compound commands, wrappers, other hook integrations and old history can
-  have null hook IDs. Missing associations are never inferred from command text
-  or timestamps. Permission decisions are still made on the original command.
-- Every payload store gets an independent immutable `capture_id` in
-  `recall.db`'s `recall_captures` table. Content deduplication does not deduplicate
-  capture events. This metadata is capped at 1,000 rows and pruned when its
-  payload disappears; it does not contain another copy of the raw output.
-- Every measured `rtk recall` emission gets a fresh event ID. Partial selections,
-  `--grep`, empty matches and repeated reads count separately. `emitted_bytes`
-  measures the stdout bytes written; `output_tokens` uses RTK's byte-based
-  estimator on those bytes. Failed lookups are not successful reads, and failed
-  writes only count bytes accepted before the error.
-- Legacy hash references do not identify a specific capture. Their
-  `source_invocation_id` and `source_capture_id` remain null even if there is
-  only one currently retained matching capture. Pruning older records must not
-  turn an ambiguous reference into an apparently certain one.
+  Old rows keep a null `invocation_id`.
+- Each measured `rtk recall` emission has its own event ID and an `invoking_id`.
+  Partial selections, `--grep`, empty matches and repeated reads count separately.
+  `emitted_bytes` counts bytes the stdout writer accepted, and `output_tokens`
+  estimates tokens from those bytes. A failed lookup records no emission.
+  A write failure records only bytes accepted before the error, if any.
+- A `c_...` reference records the exact `source_capture_id` and the
+  `source_invocation_id` of the process that saved it, when available. The recall
+  process has its own `invoking_id`. Both source fields are null for legacy hash
+  reads. `unattributed_recall_events` counts events with no `source_invocation_id`.
 
-`observed_net_saved_tokens = initial_input_tokens - initial_output_tokens -
-retrieved_output_tokens` is signed and can be negative. It combines recorded
-command output and retrieval events by **each event's own date and project**;
-recalling an old capture today charges today's retrieval output. It is not
-source-capture-date accounting, a complete agent-context measurement, a model
-bill, or evidence of better task success or latency. Existing summary fields
-continue to describe initial command output only.
+`initial_input_tokens`, `initial_output_tokens` and `commands_without_invocation_id`
+(command rows with a null `invocation_id`) use the same headline cap as
+`summary`; `initial_oversized_excluded` reports the omitted row count. The
+retrieval totals count all measured recall events for their own dates and
+projects, without imposing the initial-command cap. The two cohorts shouldn't
+be subtracted to infer net savings. They do not measure model context or
+billing.
 
-`measurement_complete` is deliberately false: historical reads, external tee
-file reads, stderr, and tracking failures are not measured here. Use
-`unattributed_recall_events` and `commands_without_invocation_id` to assess
-coverage rather than treating missing data as zero cost. Existing
-`rtk gain --recalls` remains a distinct unique-content recall metric.
-
-Tracking schema migrations are additive and leave old associations null.
-Command and retrieval history uses the existing 90-day retention window and
-`rtk gain --reset` clears both. IDs are local database/export metadata and are
-not added to telemetry.
+`measurement_complete` is false: historical reads, external tee reads, stderr
+and tracking failures are not measured here. `rtk gain --recalls` remains a
+separate unique-content metric. `retention_days` reports the configured tracking
+retention, and `rtk gain --reset` clears both histories. IDs are not sent in
+telemetry.
 
 ## Privacy
 

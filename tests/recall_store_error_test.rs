@@ -11,11 +11,9 @@ fn rtk_on(store: &Path, args: &[&str]) -> Output {
     common::rtk_command()
         .args(args)
         .env("RTK_RECALL_DB", store)
-        // Windows resolves its known home folder independently of HOME. Each
-        // concurrent fixture must initialize its own Claude directory.
         .env(
             "CLAUDE_CONFIG_DIR",
-            store.parent().unwrap().join("claude-config"),
+            store.parent().expect("store parent").join("claude-config"),
         )
         .output()
         .expect("rtk should run")
@@ -98,9 +96,10 @@ fn current_store(store: &Path) {
     assert!(
         store
             .parent()
-            .unwrap()
+            .expect("store parent")
             .join("claude-config/RTK.md")
-            .is_file()
+            .is_file(),
+        "init must use the per-test configuration directory"
     );
 }
 

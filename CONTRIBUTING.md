@@ -92,11 +92,11 @@ RTK also provides an engine with pipelines and a daemon, allowing you to build b
 
 - Interactive TUIs (htop, vim, less): not batch-mode compatible
 - Binary output (images, compiled artifacts): no text to filter
-- Trivial commands: not worth the overhead and may loose important informations
+- Trivial commands: not worth the overhead and may lose important information
 - Commands with no text output: nothing to compress
 - Others features not related to a LLM-proxy like RTK
 
-RTK Open Source should not conflicts with [RTK Pro](pro.rtk-ai.app) features, example of features not accepted in RTK Open Source:
+RTK Open Source should not conflicts with [RTK Pro](https://pro.rtk-ai.app) features, example of features not accepted in RTK Open Source:
 
 - Secret redaction, PII masking (conflict with RTK Pro Shield)
 - Blocking dangerous commands or action (conflict with RTK Pro Policies)
@@ -271,16 +271,6 @@ For how to write tests (fixtures, snapshots, token savings verification), see [d
 | **Integration tests** | `#[ignore]` tests requiring installed binary | `cargo test --ignored` |
 
 ### Pre-Commit Gate (mandatory)
-
-On Windows, `build.rs` gives Cargo-launched test workers at least an 8 MiB stack via
-`RUST_MIN_STACK`, matching the CLI executable's existing main-thread reserve.
-The full Clap command graph can exceed Rust's default 2 MiB worker stack in debug
-builds. This applies to local `cargo test` as well as CI; all parser tests and
-assertions still run. Cargo also supplies this environment to `cargo run` and
-its child processes, preserving a valid larger `RUST_MIN_STACK` setting; a
-directly launched installed CLI is unaffected. If you launch a compiled test
-executable directly instead of using Cargo, set
-`$env:RUST_MIN_STACK = "8388608"` in PowerShell first.
 
 All three must pass before any PR:
 
