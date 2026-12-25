@@ -135,110 +135,81 @@ fn filter_wc_output(raw: &str, mode: &WcMode) -> String {
     format_multi_line(&lines, mode)
 }
 
+/// Split a wc output line into its leading counts (at most `max_columns`) and the file name.
+///
+/// The name is everything after the single space wc prints behind the last count, so
+/// spaces inside it survive. It is empty when wc read stdin.
+fn split_counts(line: &str, max_columns: usize) -> (Vec<&str>, &str) {
+    let mut counts = Vec::new();
+    let mut rest = line;
+
+    while counts.len() < max_columns {
+        let padded = rest.trim_start_matches(' ');
+        let (word, after) = padded.split_once(' ').unwrap_or((padded, ""));
+        if word.is_empty() || !word.bytes().all(|b| b.is_ascii_digit()) {
+            break;
+        }
+        counts.push(word);
+        rest = after;
+    }
+
+    (counts, rest)
+}
+
 /// Format a single wc output line (one file or stdin)
 fn format_single_line(line: &str, mode: &WcMode) -> String {
-    let parts: Vec<&str> = line.split_whitespace().collect();
+    let (counts, _) = split_counts(line, usize::MAX);
 
-    match mode {
-        WcMode::Lines | WcMode::Words | WcMode::Bytes | WcMode::Chars => {
-            // First number is the only requested column
-            parts.first().map(|s| s.to_string()).unwrap_or_default()
-        }
-        WcMode::Full => {
-            if parts.len() >= 3 {
-                format!("{}L {}W {}B", parts[0], parts[1], parts[2])
-            } else {
-                line.trim().to_string()
-            }
-        }
-        WcMode::Mixed => {
-            // Strip file path, keep numbers only
-            if parts.len() >= 2 {
-                let last_is_path = parts.last().is_some_and(|p| p.parse::<u64>().is_err());
-                if last_is_path {
-                    parts[..parts.len() - 1].join(" ")
-                } else {
-                    parts.join(" ")
-                }
-            } else {
-                line.trim().to_string()
-            }
-        }
+    match (mode, counts.as_slice()) {
+        (WcMode::Full, [l, w, b, ..]) => format!("{l}L {w}W {b}B"),
+        (WcMode::Full, _) | (_, []) => line.trim().to_string(),
+        (WcMode::Mixed, _) => counts.join(" "),
+        // First number is the only requested column
+        (_, [count, ..]) => count.to_string(),
     }
 }
 
 /// Format multiple files as a compact table
 fn format_multi_line(lines: &[&str], mode: &WcMode) -> String {
-    let mut result = Vec::new();
-
-    // Find common directory prefix to shorten paths
-    let paths: Vec<&str> = lines
+    // A file name can start with a number too. Every line has the same columns, so the
+    // line with the fewest leading numbers (usually the total) tells how many are counts.
+    let columns = lines
         .iter()
-        .filter_map(|line| {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            parts.last().copied()
-        })
-        .filter(|p| *p != "total")
+        .map(|line| split_counts(line, usize::MAX).0.len())
+        .min()
+        .unwrap_or(0);
+    let mut rows: Vec<(Vec<&str>, &str)> = lines
+        .iter()
+        .map(|line| split_counts(line, columns))
         .collect();
 
+    // wc prints the total last; anywhere else, `total` is a file name
+    let total = rows.pop_if(|(_, name)| *name == "total");
+
+    // Find common directory prefix to shorten paths
+    let paths: Vec<&str> = rows.iter().map(|(_, name)| *name).collect();
     let common_prefix = find_common_prefix(&paths);
 
-    for line in lines {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.is_empty() {
-            continue;
-        }
-
-        let is_total = parts.last().is_some_and(|p| *p == "total");
-
-        match mode {
-            WcMode::Lines | WcMode::Words | WcMode::Bytes | WcMode::Chars => {
-                if is_total {
-                    result.push(format!("Σ {}", parts.first().unwrap_or(&"0")));
-                } else {
-                    let name = strip_prefix(parts.last().unwrap_or(&""), &common_prefix);
-                    result.push(format!("{} {}", parts.first().unwrap_or(&"0"), name));
-                }
-            }
-            WcMode::Full => {
-                if is_total {
-                    result.push(format!(
-                        "Σ {}L {}W {}B",
-                        parts.first().unwrap_or(&"0"),
-                        parts.get(1).unwrap_or(&"0"),
-                        parts.get(2).unwrap_or(&"0"),
-                    ));
-                } else if parts.len() >= 4 {
-                    let name = strip_prefix(parts[3], &common_prefix);
-                    result.push(format!(
-                        "{}L {}W {}B {}",
-                        parts[0], parts[1], parts[2], name
-                    ));
-                } else {
-                    result.push(line.trim().to_string());
-                }
-            }
-            WcMode::Mixed => {
-                if is_total {
-                    let nums: Vec<&str> = parts[..parts.len() - 1].to_vec();
-                    result.push(format!("Σ {}", nums.join(" ")));
-                } else if parts.len() >= 2 {
-                    let last_is_path = parts.last().is_some_and(|p| p.parse::<u64>().is_err());
-                    if last_is_path {
-                        let name = strip_prefix(parts.last().unwrap_or(&""), &common_prefix);
-                        let nums: Vec<&str> = parts[..parts.len() - 1].to_vec();
-                        result.push(format!("{} {}", nums.join(" "), name));
-                    } else {
-                        result.push(parts.join(" "));
-                    }
-                } else {
-                    result.push(line.trim().to_string());
-                }
-            }
-        }
+    let mut result: Vec<String> = rows
+        .iter()
+        .map(|(counts, name)| {
+            let name = strip_prefix(name, &common_prefix);
+            format!("{} {}", format_counts(counts, mode), name)
+        })
+        .collect();
+    if let Some((counts, _)) = total {
+        result.push(format!("Σ {}", format_counts(&counts, mode)));
     }
 
     result.join("\n")
+}
+
+fn format_counts(counts: &[&str], mode: &WcMode) -> String {
+    match (mode, counts) {
+        (WcMode::Full, [l, w, b]) => format!("{l}L {w}W {b}B"),
+        (WcMode::Full | WcMode::Mixed, _) => counts.join(" "),
+        (_, _) => counts.first().unwrap_or(&"0").to_string(),
+    }
 }
 
 /// Find common directory prefix among paths
@@ -335,6 +306,58 @@ mod tests {
             result,
             "30L 96W 978B main.rs\n50L 120W 1500B lib.rs\nΣ 80L 216W 2478B"
         );
+    }
+
+    #[test]
+    fn test_multi_file_keeps_spaces_in_names() {
+        let lines = "       2 sp ace.txt\n       2 x.txt\n       4 total\n";
+        assert_eq!(
+            filter_wc_output(lines, &WcMode::Lines),
+            "2 sp ace.txt\n2 x.txt\nΣ 4"
+        );
+
+        let full = "       2       3       6 sp ace.txt\n       2       3       6 x.txt\n       4       6      12 total\n";
+        assert_eq!(
+            filter_wc_output(full, &WcMode::Full),
+            "2L 3W 6B sp ace.txt\n2L 3W 6B x.txt\nΣ 4L 6W 12B"
+        );
+    }
+
+    #[test]
+    fn test_multi_file_strips_common_prefix_with_spaces() {
+        let raw = "       2 my docs/a.txt\n       2 my docs/b c.txt\n       4 total\n";
+        let result = filter_wc_output(raw, &WcMode::Lines);
+        assert_eq!(result, "2 a.txt\n2 b c.txt\nΣ 4");
+    }
+
+    #[test]
+    fn test_file_name_ending_in_total_is_not_the_total_line() {
+        let raw = "       2 sub total\n       2 total\n       4 total\n";
+        let result = filter_wc_output(raw, &WcMode::Lines);
+        assert_eq!(result, "2 sub total\n2 total\nΣ 4");
+    }
+
+    #[test]
+    fn test_multi_file_mixed_strips_prefix_from_numeric_names() {
+        let raw =
+            "       2       3 logs/2024 12\n       2       3 logs/x.txt\n       4       6 total\n";
+        let result = filter_wc_output(raw, &WcMode::Mixed);
+        assert_eq!(result, "2 3 2024 12\n2 3 x.txt\nΣ 4 6");
+    }
+
+    #[test]
+    fn test_single_file_mixed_drops_whole_name_with_spaces() {
+        let raw = "       2       3 sp ace.txt\n";
+        let result = filter_wc_output(raw, &WcMode::Mixed);
+        assert_eq!(result, "2 3");
+    }
+
+    #[test]
+    fn test_name_words_are_not_read_as_counts() {
+        // `wc -L "a b c.txt"` prints one column but has no mode of its own
+        let raw = "       3 a b c.txt\n";
+        let result = filter_wc_output(raw, &WcMode::Full);
+        assert_eq!(result, "3 a b c.txt");
     }
 
     #[test]
