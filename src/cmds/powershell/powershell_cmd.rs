@@ -74,6 +74,82 @@ static VALID_CMDLET_NAME: LazyLock<Regex> =
 static SAFE_FLAG_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^-[A-Za-z][A-Za-z0-9]*$").unwrap());
 
+/// `-Name:value`, the form that also gives a switch a value (`-Recurse:$false`).
+/// The name has the shape [`SAFE_FLAG_TOKEN`] allows; the value is data.
+static ATTACHED_VALUE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)^(-[A-Za-z][A-Za-z0-9]*):(.*)$").unwrap());
+
+/// Cmdlets whose list parameters rtk rebuilds from `a,b`. Any other cmdlet gets
+/// the value as typed: one that writes must never store a text cut in pieces.
+const LIST_CMDLETS: &[&str] = &[
+    "Get-ChildItem",
+    "Get-ComputerInfo",
+    "Get-Content",
+    "Get-Counter",
+    "Get-EventLog",
+    "Get-Item",
+    "Get-ItemProperty",
+    "Get-NetAdapter",
+    "Get-NetTCPConnection",
+    "Get-Package",
+    "Get-Process",
+    "Get-Service",
+    "Get-WinEvent",
+    "Select-String",
+];
+
+/// Their parameters that take a list.
+const LIST_PARAMETERS: &[&str] = &[
+    "ComputerName",
+    "Context",
+    "Counter",
+    "DisplayName",
+    "EntryType",
+    "Exclude",
+    "Id",
+    "Include",
+    "InstanceId",
+    "LiteralPath",
+    "LocalAddress",
+    "LocalPort",
+    "LogName",
+    "Name",
+    "OwningProcess",
+    "Path",
+    "Property",
+    "ProviderName",
+    "RemoteAddress",
+    "RemotePort",
+    "Source",
+    "State",
+];
+
+/// Their parameters that take one text, where a comma is part of it.
+const TEXT_PARAMETERS: &[&str] = &[
+    "Attributes",
+    "Delimiter",
+    "Encoding",
+    "Filter",
+    "FilterXPath",
+    "Message",
+];
+
+/// Their switches: the word after one is a positional argument, not its value.
+const SWITCHES: &[&str] = &[
+    "AllMatches",
+    "CaseSensitive",
+    "Directory",
+    "File",
+    "Force",
+    "Hidden",
+    "List",
+    "NotMatch",
+    "Quiet",
+    "Raw",
+    "Recurse",
+    "SimpleMatch",
+];
+
 // ---------------------------------------------------------------------------
 // Entry point / dispatch
 // ---------------------------------------------------------------------------
@@ -286,13 +362,124 @@ fn has_user_pipeline(args: &[String]) -> bool {
     })
 }
 
+/// What a value holding a comma stands for.
+#[derive(Debug, PartialEq)]
+enum CommaValue {
+    Text,
+    List,
+    Unclear,
+}
+
+/// PowerShell hands `a,b` to a program as one word, whether it was a list or a
+/// quoted text, so only its place in the command tells which.
+fn comma_value(cmdlet: &str, args: &[String], index: usize) -> CommaValue {
+    let is_flag = |i: usize| SAFE_FLAG_TOKEN.is_match(&args[i]);
+    let named = |flag: &str, names: &[&str]| {
+        names
+            .iter()
+            .any(|name| flag.trim_start_matches('-').eq_ignore_ascii_case(name))
+    };
+    let is_positional = |i: usize| {
+        !is_flag(i)
+            && !ATTACHED_VALUE.is_match(&args[i])
+            && (i == 0 || !is_flag(i - 1) || named(&args[i - 1], SWITCHES))
+    };
+
+    let attached = ATTACHED_VALUE.captures(&args[index]);
+    let (parameter, value) = match &attached {
+        Some(parts) => (parts.get(1), parts.get(2)),
+        None => (None, None),
+    };
+    let value = value.map_or(args[index].as_str(), |value| value.as_str());
+    if !value.contains(',') || !LIST_CMDLETS.contains(&cmdlet) {
+        return CommaValue::Text;
+    }
+    let parameter = match parameter {
+        Some(name) => Some(name.as_str()),
+        None if is_positional(index) => None,
+        None => Some(args[index - 1].as_str()),
+    };
+    let takes_list = match parameter {
+        Some(name) if named(name, TEXT_PARAMETERS) => return CommaValue::Text,
+        Some(name) => named(name, LIST_PARAMETERS),
+        None => {
+            let earlier = (0..index).filter(|&i| is_positional(i)).count();
+            // Select-String's first positional argument is its pattern, which
+            // can hold a comma of its own.
+            let pattern_first = cmdlet == "Select-String"
+                && !args.iter().any(|arg| {
+                    let name = arg.split(':').next().unwrap_or(arg);
+                    named(name, &["Pattern"]) && name.starts_with('-')
+                });
+            earlier == usize::from(pattern_first)
+        }
+    };
+    if takes_list && value.split(',').all(|item| !item.trim().is_empty()) {
+        CommaValue::List
+    } else {
+        CommaValue::Unclear
+    }
+}
+
+/// Refuse a value that could be a list or a text: guessing wrong gives an empty
+/// result and exit code 0, which reads as "nothing found".
+fn refuse_unclear_lists(cmdlet: &str, args: &[String]) -> Result<()> {
+    for (index, arg) in args.iter().enumerate() {
+        if comma_value(cmdlet, args, index) == CommaValue::Unclear {
+            anyhow::bail!(
+                "rtk powershell: '{arg}' could be one value or a list of several, and rtk cannot \
+                 tell which; run this {cmdlet} in PowerShell directly"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `args[index]` as it goes into the script, see [`build_powershell_script`].
+fn script_argument(cmdlet: &str, args: &[String], index: usize) -> String {
+    let arg = &args[index];
+    if SAFE_FLAG_TOKEN.is_match(arg) {
+        return arg.clone();
+    }
+    let variable = format!("$env:{}", env_var_name(index));
+    let value = if comma_value(cmdlet, args, index) == CommaValue::List {
+        format!("({variable} -split ',')")
+    } else {
+        variable
+    };
+    match ATTACHED_VALUE.captures(arg) {
+        Some(parts) => format!("{}:{}", &parts[1], boolean(&parts[2]).unwrap_or(&value)),
+        None => value,
+    }
+}
+
+/// The PowerShell literal for a boolean. As a string, "False" would count as true.
+fn boolean(value: &str) -> Option<&'static str> {
+    match value.trim_start_matches('$').to_ascii_lowercase().as_str() {
+        "true" => Some("$true"),
+        "false" => Some("$false"),
+        _ => None,
+    }
+}
+
+/// The value of argument `index` as its environment variable holds it: for
+/// `-Name:value`, only what follows the name.
+fn environment_value(arg: &str) -> &str {
+    match ATTACHED_VALUE.captures(arg) {
+        Some(parts) => parts.get(2).map_or("", |value| value.as_str()),
+        None => arg,
+    }
+}
+
 /// Build the PowerShell script string: `<Cmdlet> <arg-or-placeholder...> [| <pipeline>]`.
 ///
 /// No argument VALUE is ever interpolated into this string. Each positional
 /// slot is either:
 /// - embedded literally, when it matches [`SAFE_FLAG_TOKEN`] (a bare
 ///   `-Name`-shaped switch/parameter token with no special characters), so
-///   it's parsed as a named parameter rather than a positional string, or
+///   it's parsed as a named parameter rather than a positional string. The
+///   `-Name:` part of `-Name:value` is embedded the same way, and a boolean
+///   value becomes the literal `$true` or `$false`, or
 /// - replaced with `$env:RTK_PS_ARG_<i>`, referencing the environment
 ///   variable [`powershell_command`] sets for that argument — PowerShell
 ///   expands this to the variable's raw string content with no further
@@ -305,13 +492,7 @@ fn has_user_pipeline(args: &[String]) -> bool {
 fn build_powershell_script(cmdlet: &str, raw_args: &[String], pipeline: Option<&str>) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(raw_args.len() + 1);
     parts.push(cmdlet.to_string());
-    for (i, arg) in raw_args.iter().enumerate() {
-        if SAFE_FLAG_TOKEN.is_match(arg) {
-            parts.push(arg.clone());
-        } else {
-            parts.push(format!("$env:{}", env_var_name(i)));
-        }
-    }
+    parts.extend((0..raw_args.len()).map(|i| script_argument(cmdlet, raw_args, i)));
     let mut command = parts.join(" ");
 
     if let Some(p) = pipeline
@@ -333,7 +514,7 @@ fn powershell_command(cmdlet: &str, args: &[String], pipeline: Option<&str>) -> 
     let script = build_powershell_script(cmdlet, args, pipeline);
     let mut cmd = resolved_command(powershell_binary());
     for (i, arg) in args.iter().enumerate() {
-        cmd.env(env_var_name(i), arg);
+        cmd.env(env_var_name(i), environment_value(arg));
     }
     cmd.arg("-NoProfile")
         .arg("-NonInteractive")
@@ -352,6 +533,7 @@ fn run_table_cmdlet(
     pipeline: &str,
     filter_fn: fn(&str) -> String,
 ) -> Result<i32> {
+    refuse_unclear_lists(ps_name, args)?;
     let cmd = powershell_command(ps_name, args, Some(pipeline));
     runner::run_filtered(
         cmd,
@@ -371,6 +553,7 @@ fn run_plain_cmdlet(
     args: &[String],
     filter_fn: fn(&str) -> String,
 ) -> Result<i32> {
+    refuse_unclear_lists(ps_name, args)?;
     let cmd = powershell_command(ps_name, args, None);
     runner::run_filtered(
         cmd,
@@ -778,7 +961,14 @@ fn filter_get_content(output: &str) -> String {
     let omitted = lines.len() - 2 * CONTENT_EDGE_LINES;
     let head = lines[..CONTENT_EDGE_LINES].join("\n");
     let tail = lines[lines.len() - CONTENT_EDGE_LINES..].join("\n");
-    format!("{}\n... [truncated {} lines] ...\n{}", head, omitted, tail)
+    append_recovery_hint(
+        format!("{}\n... [truncated {} lines] ...\n{}", head, omitted, tail),
+        output,
+        "powershell-get-content",
+        CONTENT_LINE_THRESHOLD,
+        lines.len(),
+        true,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1066,6 +1256,70 @@ mod tests {
         ];
         let script = build_powershell_script("Get-ChildItem", &args, None);
         assert_eq!(script, "Get-ChildItem -Path $env:RTK_PS_ARG_1 -Recurse");
+    }
+
+    fn script_of(cmdlet: &str, args: &[&str]) -> String {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        build_powershell_script(cmdlet, &args, None)
+    }
+
+    #[test]
+    fn a_list_reaches_the_cmdlet_as_a_list() {
+        assert_eq!(
+            script_of("Get-ChildItem", &["-Recurse", "-Include", "*.rs,*.toml"]),
+            "Get-ChildItem -Recurse -Include ($env:RTK_PS_ARG_2 -split ',')"
+        );
+        assert_eq!(
+            script_of("Get-ChildItem", &["-Recurse", "src,tests"]),
+            "Get-ChildItem -Recurse ($env:RTK_PS_ARG_1 -split ',')"
+        );
+        assert_eq!(
+            script_of("Get-Process", &["-Id:1,2"]),
+            "Get-Process -Id:($env:RTK_PS_ARG_0 -split ',')"
+        );
+    }
+
+    #[test]
+    fn a_comma_inside_a_text_stays_there() {
+        assert_eq!(
+            script_of("Get-ChildItem", &["-Filter", "a,b.txt"]),
+            "Get-ChildItem -Filter $env:RTK_PS_ARG_1"
+        );
+        assert_eq!(
+            script_of("Set-Content", &["-Path", "a.txt", "-Value", "x,y"]),
+            "Set-Content -Path $env:RTK_PS_ARG_1 -Value $env:RTK_PS_ARG_3"
+        );
+    }
+
+    #[test]
+    fn a_comma_rtk_cannot_read_is_refused() {
+        let refused = |cmdlet: &str, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            refuse_unclear_lists(cmdlet, &args).is_err()
+        };
+        assert!(refused("Select-String", &["-Pattern", "a,b", "f.txt"]));
+        assert!(refused("Select-String", &["a,b", "f.txt"]));
+        assert!(refused("Get-ChildItem", &["-Path", "a,,b"]));
+        assert!(!refused("Select-String", &["a", "f.txt,g.txt"]));
+        assert!(!refused("Select-String", &["-Pattern", "a", "f.txt,g.txt"]));
+        assert!(!refused("Get-ChildItem", &["-Recurse", "src"]));
+    }
+
+    #[test]
+    fn an_attached_value_keeps_its_parameter() {
+        assert_eq!(
+            script_of("Get-ChildItem", &["-Recurse:$false", "-Force:True"]),
+            "Get-ChildItem -Recurse:$false -Force:$true"
+        );
+        let args = ["-Path:$(whoami)".to_string()];
+        let cmd = powershell_command("Get-ChildItem", &args, None);
+        let script = cmd.get_args().last().and_then(|arg| arg.to_str());
+        assert_eq!(script, Some("Get-ChildItem -Path:$env:RTK_PS_ARG_0"));
+        let value = cmd.get_envs().find(|(name, _)| *name == "RTK_PS_ARG_0");
+        assert_eq!(
+            value.and_then(|(_, value)| value?.to_str()),
+            Some("$(whoami)")
+        );
     }
 
     #[test]
