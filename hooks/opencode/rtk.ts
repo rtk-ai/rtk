@@ -65,12 +65,19 @@ function reachableAsRtk(bin: string, exts: string[]): boolean {
  * Resolves the rtk binary that OpenCode's shell will run.
 
 /**
- * Reads an environment variable by name, ignoring the case of the key. An
- * exact match wins; otherwise the first key that matches case-insensitively
- * is used, which is how Windows itself resolves `Path` vs `PATH`.
+ * Reads an environment variable by name. An exact match always wins. Only on
+ * Windows does a differently-cased key count, which is how Windows itself
+ * resolves `Path` vs `PATH`; POSIX environments are case-sensitive, so there
+ * the exact name is the only name. `platform` is a parameter so the fallback
+ * can be tested on either kind of host.
  */
-export function envVar(env: Record<string, string | undefined>, name: string): string | undefined {
+export function envVar(
+  env: Record<string, string | undefined>,
+  name: string,
+  platform: string = process.platform,
+): string | undefined {
   if (env[name] !== undefined) return env[name]
+  if (platform !== "win32") return undefined
   const upper = name.toUpperCase()
   for (const key of Object.keys(env)) {
     if (key.toUpperCase() === upper) return env[key]
