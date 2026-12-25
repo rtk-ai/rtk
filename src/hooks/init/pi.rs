@@ -66,6 +66,7 @@ enum ExtensionShareStatus {
 }
 
 const KNOWN_PI_PLUGIN_HASHES: &[&str] = &[
+    "a9bd68b0884ac83653f36eb59afc8b7bc9461c93e2746e7dc10f50f53570e7b9",
     "5e80e811e689adc9d5ae5a59d1d5702060ca0c10320fea7cffd83c659026f1c5",
     "2cbb2a7a9081275d6eda140d9e375f6772b5c354e7fe931c554c371ad8836c6e",
     "94e80d1a5c159ea38ba8913f7c5b9d9b5c89bf7c204f1e583bfac2ed7fc40ab9",
@@ -77,6 +78,8 @@ const KNOWN_PI_PLUGIN_HASHES: &[&str] = &[
     "628308173ae41c488b76bcf90eafbd4c0c72435927645d81cdbec652eac4b107",
     "3eb16108f51a29c2a62a453d5c97a6ea2da8aea1061da34c50fdcfaa32dc0ff7",
     "def594058835ce23d82abd6872a8359144a4486ed0905ff12e59fedb2260b472",
+    "cb9979fb2082cd3107be675aca87e95d9f3920080b85b7fab75247b91c338a44",
+    "6b4405419c4e60ad44d7bd296b179d32d759cfc824ddf8eeac45b4e3a03824d5",
 ];
 
 /// Resolve Pi config directory, honouring `PI_CODING_AGENT_DIR` override.
@@ -150,7 +153,7 @@ fn validate_stock_pi_plugin_path(
         if !is_known_stock {
             if ctx.dry_run {
                 return match patch_mode {
-                    PatchMode::Ask => {
+                    PatchMode::Ask | PatchMode::Picked => {
                         println!(
                             "[dry-run] would prompt before overwriting {}: {}",
                             name,
@@ -180,9 +183,13 @@ fn validate_stock_pi_plugin_path(
             let should_overwrite = match patch_mode {
                 PatchMode::Auto => true,
                 PatchMode::Skip => false,
-                PatchMode::Ask => {
+                PatchMode::Ask | PatchMode::Picked => {
                     let prompt = format!("Overwrite the non-stock {} at {}?", name, path.display());
-                    prompt_user_confirmation(&prompt)?
+                    prompt_user_confirmation(
+                        &prompt,
+                        "replace it with the stock RTK extension; your edits are not kept",
+                        "keep your file; init stops without changing it",
+                    )?
                 }
             };
 
@@ -459,7 +466,7 @@ fn confirm_shared_extension_uninstall(
             }
             Ok(false)
         }
-        PatchMode::Ask => {
+        PatchMode::Ask | PatchMode::Picked => {
             if ctx.dry_run {
                 println!(
                     "[dry-run] would prompt before removing shared Pi/OMP extension: {}",
@@ -469,7 +476,11 @@ fn confirm_shared_extension_uninstall(
             }
 
             let prompt = format!("Remove the shared Pi/OMP extension at {}?", path.display());
-            if prompt_user_confirmation(&prompt)? {
+            if prompt_user_confirmation(
+                &prompt,
+                "remove it; the other agent loses it too",
+                "keep it in place",
+            )? {
                 Ok(true)
             } else {
                 println!("Skipped removal of shared Pi/OMP extension.");
@@ -923,6 +934,20 @@ fn print_omp_extension_status(label: &str, path: &Path) -> Result<()> {
         println!("  {}: {} (not installed)", label, path.display());
     }
     Ok(())
+}
+
+/// Returns true if the Pi RTK extension is installed (local or global).
+pub fn is_configured() -> bool {
+    [false, true]
+        .into_iter()
+        .any(|global| pi_plugin_path_for_scope(global).is_ok_and(|path| path.is_file()))
+}
+
+/// Returns true if the OMP RTK extension is installed (local or global).
+pub fn is_omp_configured() -> bool {
+    [false, true]
+        .into_iter()
+        .any(|global| omp_extension_path_for_scope(global).is_ok_and(|path| path.is_file()))
 }
 
 #[cfg(test)]
