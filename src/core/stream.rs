@@ -961,7 +961,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_exec_capture_decodes_and_reports_exit_code() {
-        let captured = exec_capture(&mut Command::new("false")).expect("spawn");
+        let captured = exec_capture(&mut shell("exit 1")).expect("spawn");
         assert_eq!(captured.exit_code, 1);
         assert!(!captured.success());
     }
