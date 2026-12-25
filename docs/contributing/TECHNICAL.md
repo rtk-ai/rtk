@@ -300,8 +300,10 @@ Analytics commands (`rtk gain`, `rtk cc-economics`, `rtk session`) query this da
 On command failure (non-zero exit code) — or when a filter truncates a long list:
 
 1. RTK stores output up to the configured cap in `~/.local/share/rtk/recall.db`.
-2. RTK prints a hint with an immutable capture reference, such as `[full output: rtk recall c_7d16363b493245f9857c323349f42ba0]` or `[+N hidden: rtk recall <reference>]`.
+2. RTK prints a hint with an immutable capture reference, such as `[full output: rtk recall c_7d16363b493245f9857c323349f42ba0] (unfiltered; potentially sensitive)` or `[+N hidden: rtk recall <reference>] (unfiltered; potentially sensitive)`.
 3. LLM agents run `rtk recall <reference>` to retrieve the saved output.
+
+The notice also follows legacy tee hints, outside the brackets so the recovery command or shell-quoted path stays intact. Recovery storage does not redact sensitive values, including fields omitted from a summary; review recovered output before sharing it.
 
 The mode is selectable via `rtk config recall <sqlite|tee|disabled>` — `tee` keeps the legacy per-file behavior (`~/.local/share/rtk/tee/{epoch}_{slug}.log`). Recovery never affects command output or exit code. `rtk gain --recalls` reports how often elided output is actually consulted, per filter.
 

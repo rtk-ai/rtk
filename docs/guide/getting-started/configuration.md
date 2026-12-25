@@ -109,7 +109,7 @@ When a command fails or a filter trims a long list, RTK saves output up to the c
 
 ```
 FAILED: 2/15 tests
-[full output: rtk recall c_7d16363b493245f9857c323349f42ba0]
+[full output: rtk recall c_7d16363b493245f9857c323349f42ba0] (unfiltered; potentially sensitive)
 ```
 
 Run `rtk recall <reference>` exactly as printed in the hint. To inspect the saved output, use `--full`, `--from N`, `--lines N` or `--grep PAT`. Use `rtk recall --list` to see recent references. Storage is byte-faithful (`BLOB` and lossless gzip).
@@ -117,6 +117,10 @@ Run `rtk recall <reference>` exactly as printed in the hint. To inspect the save
 Each new `c_...` reference identifies one capture and preserves its saved bytes, starting line, working directory, exit status and truncation metadata. RTK deduplicates identical retained payloads from the same command. Use the complete `c_...` reference. Existing hashes and their unique prefixes remain readable.
 
 References expire when their payload is evicted or their capture record falls outside the latest 1,000 records. Repeating a command creates a fresh reference even if it saves identical bytes. `--full` returns all bytes saved under the cap in effect at capture time.
+
+Both SQLite recall and legacy tee files keep the payload supplied by a filter without secret redaction. This may be raw captured output or reconstructed recovery text. A summary that omits a sensitive field does not remove it from stored recovery output. Review recovered content before copying it into a transcript or bug report. The same notice follows full-output and hidden-tail hints; the command or shell-quoted path inside the brackets remains unchanged.
+
+To stop future recovery storage, set `RTK_RECALL=0` for an invocation or run `rtk config recall disabled`. Neither deletes existing entries or tee files.
 
 ### Choosing the recovery mode
 

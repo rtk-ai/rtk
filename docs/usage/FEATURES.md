@@ -1493,8 +1493,14 @@ When a command fails or a filter truncates a list, RTK saves output up to the co
 **How it works:**
 1. The command fails (exit code != 0) or the output is truncated
 2. RTK stores the raw output (gzip) in `~/.local/share/rtk/recall.db`
-3. RTK prints a hint with the capture reference, either `[full output: rtk recall <reference>]` or `[+N hidden: rtk recall <reference>]`
+3. RTK prints a hint with the capture reference, either `[full output: rtk recall <reference>] (unfiltered; potentially sensitive)` or `[+N hidden: rtk recall <reference>] (unfiltered; potentially sensitive)`
 4. `rtk recall <reference>` returns the saved portion that was hidden. `--full` returns all bytes retained for the capture.
+
+Recovered output, in SQLite and legacy tee files, is not redacted: fields absent
+from a summary may remain in recovery storage. Review it before sharing.
+`RTK_RECALL=0` or `rtk config recall disabled` stops future storage without
+removing existing copies. The same notice follows tee hints, outside the brackets
+to preserve the quoted command or path.
 
 **Commands:**
 ```bash
