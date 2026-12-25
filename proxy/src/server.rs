@@ -254,7 +254,9 @@ async fn handle(
     // The agent's credential, kept so a local worker routing to this same
     // provider can borrow it instead of being handed a second copy.
     s.relayed_auth.remember(provider, &headers);
+    let pipeline_started = std::time::Instant::now();
     let applied = crate::forward::apply(&s, provider, path, &headers, body).await;
+    let pipeline_us = i64::try_from(pipeline_started.elapsed().as_micros()).unwrap_or(i64::MAX);
     let (model, tokens_in, tokens_saved, stream) = (
         applied.model.clone(),
         applied.tokens_in,
@@ -323,6 +325,7 @@ async fn handle(
                 ctx,
                 &saved_by_stage,
                 &saved_by_rule,
+                pipeline_us,
                 &outcome,
             );
             response
@@ -356,6 +359,7 @@ async fn handle(
                             ctx,
                             &saved_by_stage,
                             &saved_by_rule,
+                            pipeline_us,
                             &outcome,
                         );
                     }
@@ -383,6 +387,7 @@ fn record_usage(
     ctx: crate::context_analysis::ContextComposition,
     saved_by_stage: &[(&'static str, i64)],
     saved_by_rule: &[(String, i64)],
+    pipeline_us: i64,
     outcome: &crate::model::UsageOutcome,
 ) {
     let Some(store) = s.store.clone() else { return };
@@ -471,6 +476,7 @@ fn record_usage(
         saved_normalize: saved_for(crate::pipeline::normalize::STAGE, saved_by_stage),
         saved_engine_methods: saved_for(crate::pipeline::engine_methods::STAGE, saved_by_stage),
         saved_rules: rules_json(saved_by_rule),
+        pipeline_us,
     };
     tokio::spawn(async move { store.record(row).await });
 }

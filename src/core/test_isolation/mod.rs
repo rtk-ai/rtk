@@ -119,6 +119,18 @@ pub fn with_agent_dir<R>(tmp: &Path, var: &str, dir: &Path, f: impl FnOnce() -> 
     with_root(&home, || user_env::with_path(var, Some(dir), f))
 }
 
+/// What `id` prints with `flag` (such as `-u` or `-G`), or `None` when it
+/// cannot run or fails.
+#[cfg(unix)]
+pub fn id(flag: &str) -> Option<String> {
+    Command::new("id")
+        .arg(flag)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Whether `path` lies inside the scratch directory, as spelt or with links
 /// resolved: the working directory comes back resolved (`/private/var/…` on
 /// macOS), while the scratch path is spelt as the temporary directory was.
@@ -255,6 +267,7 @@ pub fn rtk_command() -> Command {
     // nosemgrep: dynamic-command-execution — rtk_bin's own build artefact, not a caller's program name
     let mut cmd = Command::new(bin);
     isolate_rtk_in(&mut cmd, &root());
+    scratch::put_binary_on_path(&mut cmd);
     cmd
 }
 
@@ -454,7 +467,11 @@ fn call_text<'a>(code: &'a str, head: regex::Match<'_>) -> (&'a str, &'a str) {
 
 /// The environment reads that stay direct, as written, each with its reason.
 /// Each covers one read: a second identical call in the same file is refused.
-const DIRECT_READS: [(&str, &str); 9] = [
+const DIRECT_READS: [(&str, &str); 11] = [
+    // The fixed list of variables `rtk init` passes on to npm and to the local
+    // service it installs; rtk itself never acts on their values.
+    ("src/core/deps.rs", "var_os(name)"),
+    ("src/core/proxy_download.rs", "var_os(STAND_IN)"),
     // Builds the `PATH` a Windows test hands a child, extending the one it runs
     // under so the child still finds its tools.
     ("src/core/utils.rs", r#"var_os("PATH")"#),

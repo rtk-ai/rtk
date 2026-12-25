@@ -48,7 +48,7 @@ use std::time::Instant;
 // ── Project path helpers ── // added: project-scoped tracking support
 
 /// Get the canonical project path string for the current working directory.
-fn current_project_path_string() -> String {
+pub(crate) fn current_project_path_string() -> String {
     user_dirs::current_dir()
         .ok()
         .and_then(|p| p.canonicalize().ok())
@@ -173,6 +173,46 @@ pub struct CommandRecord {
     pub savings_pct: f64,
 }
 
+/// A bounded JSON export row. IDs are nullable for pre-migration history and
+/// when entropy was unavailable. These IDs stay local.
+#[derive(Debug, Serialize)]
+pub struct InvocationRecord {
+    pub id: i64,
+    pub timestamp: String,
+    pub invocation_id: Option<String>,
+    pub rtk_cmd: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub saved_tokens: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecallEventRecord {
+    pub event_id: String,
+    pub timestamp: String,
+    pub invoking_id: Option<String>,
+    pub source_invocation_id: Option<String>,
+    pub source_capture_id: Option<String>,
+    pub emitted_bytes: i64,
+    pub output_tokens: i64,
+}
+
+/// Observed output events within retained history, grouped by their own event
+/// dates. This is not a complete agent-session, source-capture or billing metric.
+#[derive(Debug, Serialize)]
+pub struct OutputAccounting {
+    pub scope: &'static str,
+    pub retention_days: i64,
+    pub measurement_complete: bool,
+    pub initial_input_tokens: i64,
+    pub initial_output_tokens: i64,
+    pub retrieved_output_tokens: i64,
+    pub initial_oversized_excluded: i64,
+    pub recall_events: i64,
+    pub unattributed_recall_events: i64,
+    pub commands_without_invocation_id: i64,
+}
+
 /// The real outcome a PreToolUse hook reached for one Bash call.
 ///
 /// Shared by both ends of the `hook_decisions` log: `hooks::hook_cmd` writes it at
@@ -260,6 +300,25 @@ impl AttributionRow {
     pub fn saved(&self) -> i64 {
         self.tokens_in - self.tokens_out
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributionEntry {
+    pub site: String,
+    pub kind: String,
+    pub name: String,
+    pub calls: i64,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolUsage {
+    pub tool: String,
+    pub calls: i64,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub exec_ms: i64,
 }
 
 /// Separator for the composite `kind = "pipeline-slice"` attribution name:
@@ -480,6 +539,10 @@ enum SchemaVersion {
     /// `Initial` again, with every error reported: releases that stamped 1 or 2
     /// discarded some of its statement errors and stamped the database anyway.
     InitialRecheck = 3,
+    /// Invocation IDs on command rows and measured recall output.
+    RecallAccounting = 4,
+    /// `parse_failures.project_path` and its index, so a failure is tied to the project it happened in.
+    ParseFailuresProject = 5,
     // New schema changes go directly above this line.
     Next,
 }
@@ -509,6 +572,11 @@ const MIGRATIONS: &[(SchemaVersion, Migration)] = &[
     (SchemaVersion::Initial, migrate_initial),
     (SchemaVersion::EngineTables, migrate_engine_tables),
     (SchemaVersion::InitialRecheck, migrate_initial),
+    (SchemaVersion::RecallAccounting, migrate_recall_accounting),
+    (
+        SchemaVersion::ParseFailuresProject,
+        migrate_parse_failures_project,
+    ),
 ];
 
 const _: () = {
@@ -620,6 +688,19 @@ fn migrate_initial(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Records which project a parse failure happened in. Without it a failure can only be
+/// joined to other telemetry by bare timestamp, which is ambiguous when sessions run
+/// concurrently. Existing rows take the column default (`''`).
+fn migrate_parse_failures_project(conn: &Connection) -> Result<()> {
+    db::add_column_if_missing(conn, "parse_failures", "project_path", "TEXT DEFAULT ''")?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_pf_project_path_timestamp ON parse_failures(project_path, timestamp)",
+        [],
+    )
+    .context("Failed to index parse_failures by project")?;
+    Ok(())
+}
+
 fn migrate_engine_tables(conn: &Connection) -> Result<()> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS classifier_cache (
@@ -648,6 +729,25 @@ fn migrate_engine_tables(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn migrate_recall_accounting(conn: &Connection) -> Result<()> {
+    db::add_column_if_missing(conn, "commands", "invocation_id", "TEXT")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS recall_events (
+             event_id TEXT PRIMARY KEY,
+             timestamp TEXT NOT NULL,
+             project_path TEXT NOT NULL DEFAULT '',
+             invoking_id TEXT,
+             source_invocation_id TEXT,
+             source_capture_id TEXT,
+             emitted_bytes INTEGER NOT NULL,
+             output_tokens INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_recall_events_timestamp ON recall_events(timestamp);
+         CREATE INDEX IF NOT EXISTS idx_recall_events_project ON recall_events(project_path, timestamp);"
+    )?;
+    Ok(())
+}
+
 /// Pure core of `Tracker::maybe_cleanup_hook_decisions`'s sampling decision.
 ///
 /// Hashes `key` (the call's `tool_use_id`, always distinct per hook invocation)
@@ -668,6 +768,10 @@ fn should_sample_cleanup(key: &str, rate: u32) -> bool {
     key.hash(&mut hasher);
     hasher.finish().is_multiple_of(rate as u64)
 }
+
+const META_SITE: &str = "cli";
+const META_KIND: &str = "meta";
+pub const WORKER_SPEND_KIND: &str = "worker-spend";
 
 /// Tools that route by a subcommand of their own, so the word after them is still RTK's
 /// routing rather than something the user typed.
@@ -784,6 +888,18 @@ fn first_word_key_sql(column: &str) -> String {
     format!(
         "CASE WHEN SUBSTR({column}, 1, 1) IN ('''', '\"') THEN {column}
               ELSE TRIM(SUBSTR({column}, 1, INSTR({column} || ' ', ' ') - 1)) END"
+    )
+}
+
+const FALLBACK_LABEL: &str = "fallback: ";
+
+fn tracked_program_rest_sql() -> String {
+    let rest = "LTRIM(SUBSTR(rtk_cmd, INSTR(rtk_cmd || ' ', ' ')))";
+    format!(
+        "CASE WHEN SUBSTR({rest}, 1, {len}) = '{FALLBACK_LABEL}'
+              THEN LTRIM(SUBSTR({rest}, {next})) ELSE {rest} END",
+        len = FALLBACK_LABEL.len(),
+        next = FALLBACK_LABEL.len() + 1,
     )
 }
 
@@ -936,8 +1052,8 @@ impl Tracker {
         let project_path = current_project_path_string(); // added: record cwd
 
         self.conn.execute(
-            "INSERT INTO commands (timestamp, original_cmd, rtk_cmd, project_path, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", // added: project_path
+            "INSERT INTO commands (timestamp, original_cmd, rtk_cmd, project_path, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, invocation_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 Utc::now().to_rfc3339(),
                 original_cmd,
@@ -947,7 +1063,8 @@ impl Tracker {
                 output_tokens as i64,
                 saved,
                 pct,
-                exec_time_ms as i64
+                exec_time_ms as i64,
+                super::invocation::current(),
             ],
         )
         .inspect_err(|e| warn_if_missing_table("record", e))?;
@@ -979,7 +1096,7 @@ impl Tracker {
         Ok(())
     }
 
-    #[cfg(feature = "engine")]
+    #[cfg(any(feature = "engine", test))]
     pub fn record_attribution(
         &self,
         site: &str,
@@ -988,19 +1105,77 @@ impl Tracker {
         tokens_in: usize,
         tokens_out: usize,
     ) -> Result<()> {
+        self.upsert_attribution(site, kind, name, tokens_in, tokens_out)
+            .inspect_err(|e| warn_if_missing_table("record_attribution", e))
+    }
+
+    fn upsert_attribution(
+        &self,
+        site: &str,
+        kind: &str,
+        name: &str,
+        tokens_in: usize,
+        tokens_out: usize,
+    ) -> Result<()> {
         let day = Utc::now().format("%Y-%m-%d").to_string();
-        self.conn
-            .execute(
-                "INSERT INTO engine_attribution (day, site, kind, name, calls, tokens_in, tokens_out)
+        self.conn.execute(
+            "INSERT INTO engine_attribution (day, site, kind, name, calls, tokens_in, tokens_out)
                  VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)
                  ON CONFLICT(day, site, kind, name) DO UPDATE SET
                    calls = calls + 1,
                    tokens_in = tokens_in + excluded.tokens_in,
                    tokens_out = tokens_out + excluded.tokens_out",
-                params![day, site, kind, name, tokens_in as i64, tokens_out as i64],
-            )
-            .inspect_err(|e| warn_if_missing_table("record_attribution", e))?;
+            params![day, site, kind, name, tokens_in as i64, tokens_out as i64],
+        )?;
         Ok(())
+    }
+
+    pub fn record_meta_use(&self, name: &str) -> Result<()> {
+        self.upsert_attribution(META_SITE, META_KIND, name, 0, 0)
+    }
+
+    pub fn meta_use_count(&self, name: &str) -> Result<i64> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(calls), 0) FROM engine_attribution
+             WHERE site = ?1 AND kind = ?2 AND name = ?3",
+                params![META_SITE, META_KIND, name],
+                |row| row.get(0),
+            )
+            .context("Failed to count the runs of an rtk command")?;
+        Ok(count)
+    }
+
+    pub fn attribution_entries(&self, days: u32) -> Result<Vec<AttributionEntry>> {
+        let cutoff = (Utc::now() - chrono::Duration::days(days as i64))
+            .format("%Y-%m-%d")
+            .to_string();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT site, kind, name, SUM(calls), SUM(tokens_in), SUM(tokens_out)
+             FROM engine_attribution
+             WHERE day >= ?1
+             GROUP BY site, kind, name
+             ORDER BY site, kind, name",
+            )
+            .context("Failed to prepare the engine attribution query")?;
+        let rows = stmt
+            .query_map(params![cutoff], |row| {
+                Ok(AttributionEntry {
+                    site: row.get(0)?,
+                    kind: row.get(1)?,
+                    name: row.get(2)?,
+                    calls: row.get(3)?,
+                    tokens_in: row.get(4)?,
+                    tokens_out: row.get(5)?,
+                })
+            })
+            .context("Failed to query the engine attribution rows")?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to read an engine attribution row")?;
+        Ok(rows)
     }
 
     pub fn attribution(&self, kind: &str, days: u32) -> Result<Vec<AttributionRow>> {
@@ -1055,6 +1230,10 @@ impl Tracker {
         self.conn
             .execute("DELETE FROM commands WHERE timestamp < ?1", params![cutoff])?;
         self.conn.execute(
+            "DELETE FROM recall_events WHERE timestamp < ?1",
+            params![cutoff],
+        )?;
+        self.conn.execute(
             "DELETE FROM parse_failures WHERE timestamp < ?1",
             params![cutoff],
         )?;
@@ -1083,6 +1262,7 @@ impl Tracker {
                  DELETE FROM commands;
                  DELETE FROM parse_failures;
                  DELETE FROM hook_decisions;
+                 DELETE FROM recall_events;
                  DELETE FROM engine_attribution;
                  DELETE FROM classifier_cache;
                  COMMIT;",
@@ -1091,21 +1271,160 @@ impl Tracker {
         Ok(())
     }
 
+    /// Record each recall emission, including empty matches, partial writes and
+    /// repeated reads. Legacy hash lookups have no source ownership.
+    pub fn record_recall_event(
+        &self,
+        emitted_bytes: usize,
+        source_invocation_id: Option<&str>,
+        source_capture_id: Option<&str>,
+    ) -> Result<()> {
+        let Some(event_id) = super::invocation::new_id() else {
+            return Ok(());
+        };
+        self.conn
+            .execute(
+                "INSERT INTO recall_events
+             (event_id, timestamp, project_path, invoking_id, source_invocation_id,
+              source_capture_id, emitted_bytes, output_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    event_id,
+                    Utc::now().to_rfc3339(),
+                    current_project_path_string(),
+                    super::invocation::current(),
+                    source_invocation_id,
+                    source_capture_id,
+                    emitted_bytes as i64,
+                    estimate_tokens_from_len(emitted_bytes) as i64
+                ],
+            )
+            .context("record recall output event")?;
+        self.cleanup_old()
+    }
+
+    pub fn output_accounting(&self, project: Option<&str>) -> Result<OutputAccounting> {
+        let (exact, prefix) = project_filter_params(project);
+        let (input, output, unknown, oversized): (i64, i64, i64, i64) = self.conn.query_row(
+            "SELECT COALESCE(SUM(input_tokens) FILTER (WHERE input_tokens BETWEEN 0 AND ?3), 0),
+                    COALESCE(SUM(output_tokens) FILTER (WHERE input_tokens BETWEEN 0 AND ?3), 0),
+                    COALESCE(SUM(invocation_id IS NULL) FILTER (WHERE input_tokens BETWEEN 0 AND ?3), 0),
+                    COALESCE(SUM(input_tokens NOT BETWEEN 0 AND ?3), 0)
+             FROM commands WHERE (?1 IS NULL OR project_path = ?1 OR project_path GLOB ?2)",
+            params![exact, prefix, HEADLINE_INPUT_CAP_TOKENS as i64],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        let (retrieved, events, unattributed): (i64, i64, i64) = self.conn.query_row(
+            "SELECT COALESCE(SUM(output_tokens), 0), COUNT(*),
+                    COALESCE(SUM(source_invocation_id IS NULL), 0) FROM recall_events
+             WHERE (?1 IS NULL OR project_path = ?1 OR project_path GLOB ?2)",
+            params![exact, prefix],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        Ok(OutputAccounting {
+            scope: "headline-eligible initial commands and all observed recall outputs are separate cohorts by event date and project",
+            retention_days: self.history_days,
+            measurement_complete: false,
+            initial_input_tokens: input,
+            initial_output_tokens: output,
+            retrieved_output_tokens: retrieved,
+            initial_oversized_excluded: oversized,
+            recall_events: events,
+            unattributed_recall_events: unattributed,
+            commands_without_invocation_id: unknown,
+        })
+    }
+
+    pub fn invocation_history(
+        &self,
+        limit: usize,
+        project: Option<&str>,
+    ) -> Result<Vec<InvocationRecord>> {
+        let (exact, prefix) = project_filter_params(project);
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.timestamp, c.invocation_id, c.rtk_cmd, c.input_tokens, c.output_tokens, c.saved_tokens
+             FROM commands c
+             WHERE (?1 IS NULL OR c.project_path = ?1 OR c.project_path GLOB ?2)
+             ORDER BY c.timestamp DESC, c.id DESC LIMIT ?3"
+        )?;
+        let rows = stmt.query_map(params![exact, prefix, limit.min(1000) as i64], |r| {
+            Ok(InvocationRecord {
+                id: r.get(0)?,
+                timestamp: r.get(1)?,
+                invocation_id: r.get(2)?,
+                rtk_cmd: r.get(3)?,
+                input_tokens: r.get(4)?,
+                output_tokens: r.get(5)?,
+                saved_tokens: r.get(6)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("read invocation history")
+    }
+
+    pub fn recall_event_history(
+        &self,
+        limit: usize,
+        project: Option<&str>,
+    ) -> Result<Vec<RecallEventRecord>> {
+        let (exact, prefix) = project_filter_params(project);
+        let mut stmt = self.conn.prepare(
+            "SELECT event_id, timestamp, invoking_id, source_invocation_id, source_capture_id,
+                    emitted_bytes, output_tokens FROM recall_events
+             WHERE (?1 IS NULL OR project_path = ?1 OR project_path GLOB ?2)
+             ORDER BY timestamp DESC, rowid DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![exact, prefix, limit.min(1000) as i64], |r| {
+            Ok(RecallEventRecord {
+                event_id: r.get(0)?,
+                timestamp: r.get(1)?,
+                invoking_id: r.get(2)?,
+                source_invocation_id: r.get(3)?,
+                source_capture_id: r.get(4)?,
+                emitted_bytes: r.get(5)?,
+                output_tokens: r.get(6)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("read recall events")
+    }
+
     /// Record a parse failure for analytics.
+    ///
+    /// Captures the current working directory in `project_path`, the same way
+    /// [`record`](Self::record) does, so failures and successes can be compared
+    /// within one project.
     pub fn record_parse_failure(
         &self,
         raw_command: &str,
         error_message: &str,
         fallback_succeeded: bool,
     ) -> Result<()> {
+        self.record_parse_failure_in(
+            &current_project_path_string(),
+            raw_command,
+            error_message,
+            fallback_succeeded,
+        )
+    }
+
+    /// [`record_parse_failure`](Self::record_parse_failure) for an explicit project.
+    pub(crate) fn record_parse_failure_in(
+        &self,
+        project_path: &str,
+        raw_command: &str,
+        error_message: &str,
+        fallback_succeeded: bool,
+    ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO parse_failures (timestamp, raw_command, error_message, fallback_succeeded)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO parse_failures (timestamp, raw_command, error_message, fallback_succeeded, project_path)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 Utc::now().to_rfc3339(),
                 raw_command,
                 error_message,
                 fallback_succeeded as i32,
+                project_path,
             ],
         )
         .inspect_err(|e| warn_if_missing_table("record_parse_failure", e))?;
@@ -1227,6 +1546,86 @@ impl Tracker {
         Ok(out)
     }
 
+    pub fn hook_decision_counts(&self, since: DateTime<Utc>) -> Result<Vec<(&'static str, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT decision, COUNT(*) FROM hook_decisions
+             WHERE timestamp >= ?1
+             GROUP BY decision
+             ORDER BY decision",
+            )
+            .context("Failed to prepare the hook decision count query")?;
+        let rows = stmt
+            .query_map(params![since.to_rfc3339()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .context("Failed to query the hook decision counts")?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to read a hook decision count")?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(decision, count)| {
+                let outcome = decision.parse::<HookOutcome>().ok()?;
+                Some((outcome.as_str(), count))
+            })
+            .collect())
+    }
+
+    pub fn deferred_hook_commands(
+        &self,
+        since: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT raw_cmd FROM hook_decisions
+             WHERE decision = ?1 AND timestamp >= ?2
+             ORDER BY timestamp DESC, id DESC
+             LIMIT ?3",
+            )
+            .context("Failed to prepare the deferred command query")?;
+        let rows = stmt
+            .query_map(
+                params![
+                    HookOutcome::Defer.as_str(),
+                    since.to_rfc3339(),
+                    limit as i64
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .context("Failed to query the deferred commands")?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to read a deferred command")?;
+        Ok(rows)
+    }
+
+    pub fn parse_failure_commands(&self, since: DateTime<Utc>) -> Result<Vec<(String, bool, i64)>> {
+        let ts = since.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT raw_command, fallback_succeeded, COUNT(*) FROM parse_failures
+             WHERE timestamp >= ?1
+             GROUP BY raw_command, fallback_succeeded
+             ORDER BY raw_command, fallback_succeeded",
+            )
+            .context("Failed to prepare the parse failure query")?;
+        let rows = stmt
+            .query_map(params![ts], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .context("Failed to query the parse failures")?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Failed to read a parse failure row")?;
+        Ok(rows)
+    }
+
     /// Earliest timestamp among *currently-retained* hook decision rows, if any
     /// exist. NOT the date logging first began: `hook_decisions` is pruned by the
     /// same `tracking.history_days` window as the rest of the tracking DB (see
@@ -1251,15 +1650,27 @@ impl Tracker {
         }))
     }
 
-    /// Get parse failure summary for `rtk gain --failures`.
-    pub fn get_parse_failure_summary(&self) -> Result<ParseFailureSummary> {
-        let total: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM parse_failures", [], |row| row.get(0))?;
+    /// Get parse failure summary filtered by project path.
+    ///
+    /// When `project_path` is `Some`, matches the exact working directory or any
+    /// subdirectory — the same scoping rule the `commands` queries use.
+    pub fn get_parse_failure_summary_filtered(
+        &self,
+        project_path: Option<&str>,
+    ) -> Result<ParseFailureSummary> {
+        let (project_exact, project_glob) = project_filter_params(project_path);
+        let total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM parse_failures
+             WHERE (?1 IS NULL OR project_path = ?1 OR project_path GLOB ?2)",
+            params![project_exact, project_glob],
+            |row| row.get(0),
+        )?;
 
         let succeeded: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM parse_failures WHERE fallback_succeeded = 1",
-            [],
+            "SELECT COUNT(*) FROM parse_failures
+             WHERE fallback_succeeded = 1
+               AND (?1 IS NULL OR project_path = ?1 OR project_path GLOB ?2)",
+            params![project_exact, project_glob],
             |row| row.get(0),
         )?;
 
@@ -1273,30 +1684,34 @@ impl Tracker {
         let mut stmt = self.conn.prepare(
             "SELECT raw_command, COUNT(*) as cnt
              FROM parse_failures
+             WHERE (?1 IS NULL OR project_path = ?1 OR project_path GLOB ?2)
              GROUP BY raw_command
              ORDER BY cnt DESC
              LIMIT 10",
         )?;
         let top_commands = stmt
-            .query_map([], |row| {
+            .query_map(params![project_exact, project_glob], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         // Recent 10
         let mut stmt = self.conn.prepare(
-            "SELECT timestamp, raw_command, error_message, fallback_succeeded
+            "SELECT timestamp, raw_command, error_message, fallback_succeeded, project_path
              FROM parse_failures
+             WHERE (?1 IS NULL OR project_path = ?1 OR project_path GLOB ?2)
              ORDER BY timestamp DESC
              LIMIT 10",
         )?;
         let recent = stmt
-            .query_map([], |row| {
+            .query_map(params![project_exact, project_glob], |row| {
                 Ok(ParseFailureRecord {
                     timestamp: row.get(0)?,
                     raw_command: row.get(1)?,
                     error_message: row.get(2)?,
                     fallback_succeeded: row.get::<_, i32>(3)? != 0,
+                    // Pre-migration rows and standalone invocations carry ''
+                    project_path: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1792,9 +2207,10 @@ impl Tracker {
     pub fn top_commands(&self, limit: usize) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(&format!(
             "WITH split AS (
-                 SELECT LTRIM(SUBSTR(rtk_cmd, INSTR(rtk_cmd || ' ', ' '))) AS rest FROM commands
+                 SELECT {} AS rest FROM commands
              )
              SELECT {} AS tool, COUNT(*) AS cnt FROM split GROUP BY tool",
+            tracked_program_rest_sql(),
             first_word_key_sql("rest")
         ))?;
         let rows = stmt.query_map([], |row| {
@@ -2040,6 +2456,54 @@ impl Tracker {
         Ok(saved)
     }
 
+    pub fn tool_usage_since(&self, since: DateTime<Utc>) -> Result<Vec<ToolUsage>> {
+        let ts = since.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "WITH split AS (
+                 SELECT {} AS rest,
+                        input_tokens, output_tokens, COALESCE(exec_time_ms, 0) AS exec_ms
+                 FROM commands WHERE timestamp >= ?1
+             )
+             SELECT {} AS tool, COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(exec_ms)
+             FROM split GROUP BY tool",
+                tracked_program_rest_sql(),
+                first_word_key_sql("rest")
+            ))
+            .context("Failed to prepare the per-tool usage query")?;
+        let rows = stmt
+            .query_map(params![ts], |row| {
+                Ok(ToolUsage {
+                    tool: row.get(0)?,
+                    calls: row.get(1)?,
+                    tokens_in: row.get(2)?,
+                    tokens_out: row.get(3)?,
+                    exec_ms: row.get(4)?,
+                })
+            })
+            .context("Failed to query the per-tool usage")?;
+        let mut usage: HashMap<String, ToolUsage> = HashMap::new();
+        for row in rows.filter_map(|r| r.ok()) {
+            let word = key_word(row.tool);
+            let tool = tool_name(&word);
+            if tool.is_empty() {
+                continue;
+            }
+            let entry = usage.entry(tool.to_string()).or_default();
+            entry.calls += row.calls;
+            entry.tokens_in += row.tokens_in;
+            entry.tokens_out += row.tokens_out;
+            entry.exec_ms += row.exec_ms;
+        }
+        let mut tools: Vec<ToolUsage> = usage
+            .into_iter()
+            .map(|(tool, usage)| ToolUsage { tool, ..usage })
+            .collect();
+        tools.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.tool.cmp(&b.tool)));
+        Ok(tools)
+    }
+
     /// Number of distinct project paths.
     pub fn projects_count(&self) -> Result<i64> {
         let count: i64 = self.conn.query_row(
@@ -2157,6 +2621,8 @@ pub struct ParseFailureRecord {
     #[allow(dead_code)]
     pub error_message: String,
     pub fallback_succeeded: bool,
+    /// Working directory the failure happened in ('' if unknown / pre-migration)
+    pub project_path: String,
 }
 
 /// Aggregated parse failure summary.
@@ -2166,6 +2632,25 @@ pub struct ParseFailureSummary {
     pub recovery_rate: f64,
     pub top_commands: Vec<(String, usize)>,
     pub recent: Vec<ParseFailureRecord>,
+}
+
+pub fn record_meta_use_silent(name: &str) {
+    if !get_db_path().is_ok_and(|path| path.exists()) {
+        return;
+    }
+    if let Ok(tracker) = Tracker::new() {
+        let _ = tracker.record_meta_use(name);
+    }
+}
+
+pub struct MetaUse(pub Option<&'static str>);
+
+impl Drop for MetaUse {
+    fn drop(&mut self) {
+        if let Some(name) = self.0 {
+            record_meta_use_silent(name);
+        }
+    }
 }
 
 /// Record a parse failure without ever crashing.
@@ -2812,6 +3297,249 @@ mod tests {
     }
 
     #[test]
+    fn meta_use_is_counted_per_command() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create tracker");
+        assert_eq!(tracker.meta_use_count("gain").expect("count"), 0);
+        for name in ["gain", "gain", "init"] {
+            tracker.record_meta_use(name).expect("Failed to record");
+        }
+        assert_eq!(tracker.meta_use_count("gain").expect("count"), 2);
+        assert_eq!(tracker.meta_use_count("init").expect("count"), 1);
+        assert_eq!(tracker.meta_use_count("discover").expect("count"), 0);
+    }
+
+    fn failing_meta_command() -> Result<()> {
+        let _counted = MetaUse(Some("verify"));
+        anyhow::bail!("the command failed")
+    }
+
+    #[test]
+    fn a_meta_command_that_fails_is_still_counted() {
+        let dir = test_isolation::tempdir();
+        let db_path = dir.path().join("history.db");
+        user_env::with_path("RTK_DB_PATH", Some(&db_path), || {
+            drop(MetaUse(Some("verify")));
+            assert!(!db_path.exists());
+            let tracker = Tracker::new().expect("create the database");
+            assert!(failing_meta_command().is_err());
+            drop(MetaUse(None));
+            assert_eq!(tracker.meta_use_count("verify").expect("count"), 1);
+            assert_eq!(tracker.meta_use_count("gain").expect("count"), 0);
+        });
+    }
+
+    #[test]
+    fn meta_use_stays_out_of_the_attribution_reports() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create tracker");
+        tracker.record_meta_use("gain").expect("Failed to record");
+        for kind in ["method", "rule", "pipeline", "pipeline-slice", "task"] {
+            assert!(
+                tracker.attribution(kind, 30).expect("query").is_empty(),
+                "{kind} report lists a meta command"
+            );
+        }
+        assert_eq!(tracker.commands_total().expect("count"), 0);
+    }
+
+    #[test]
+    fn attribution_entries_list_every_site_and_kind() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create tracker");
+        for _ in 0..2 {
+            tracker
+                .record_attribution("hook", "method", "cap", 1000, 300)
+                .expect("record");
+        }
+        tracker
+            .record_attribution("shadow", "rule", "my rule", 50, 40)
+            .expect("record");
+        let entries = tracker.attribution_entries(30).expect("query");
+        assert_eq!(
+            entries,
+            vec![
+                AttributionEntry {
+                    site: "hook".into(),
+                    kind: "method".into(),
+                    name: "cap".into(),
+                    calls: 2,
+                    tokens_in: 2000,
+                    tokens_out: 600,
+                },
+                AttributionEntry {
+                    site: "shadow".into(),
+                    kind: "rule".into(),
+                    name: "my rule".into(),
+                    calls: 1,
+                    tokens_in: 50,
+                    tokens_out: 40,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn attribution_entries_leave_out_days_before_the_window() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create tracker");
+        tracker
+            .conn
+            .execute(
+                "INSERT INTO engine_attribution (day, site, kind, name, calls, tokens_in, tokens_out)
+                 VALUES ('2001-01-01', 'hook', 'method', 'cap', 9, 9, 9)",
+                [],
+            )
+            .expect("seed an old row");
+        assert!(tracker.attribution_entries(30).expect("query").is_empty());
+    }
+
+    #[test]
+    fn hook_decisions_are_counted_per_outcome() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create tracker");
+        for (id, outcome) in [
+            ("toolu_1", HookOutcome::Allow),
+            ("toolu_2", HookOutcome::Allow),
+            ("toolu_3", HookOutcome::Defer),
+        ] {
+            tracker
+                .record_hook_decision("s", id, "", "ls", outcome, None, "0")
+                .expect("record");
+        }
+        tracker
+            .conn
+            .execute(
+                "INSERT INTO hook_decisions (timestamp, session_id, tool_use_id, raw_cmd, decision, rtk_version)
+                 VALUES (?1, 's', 'toolu_4', 'ls', 'from-a-later-version', '0')",
+                params![Utc::now().to_rfc3339()],
+            )
+            .expect("seed an unknown outcome");
+        let since = Utc::now() - chrono::Duration::days(1);
+        assert_eq!(
+            tracker.hook_decision_counts(since).expect("query"),
+            vec![("allow", 2), ("defer", 1)]
+        );
+        let later = Utc::now() + chrono::Duration::days(1);
+        assert!(
+            tracker
+                .hook_decision_counts(later)
+                .expect("query")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn deferred_hook_commands_are_the_newest_deferred_rows() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create tracker");
+        for (id, cmd, outcome) in [
+            ("toolu_1", "htop", HookOutcome::Defer),
+            ("toolu_2", "git status", HookOutcome::Allow),
+            ("toolu_3", "echo $(date)", HookOutcome::Defer),
+            ("toolu_4", "rm -rf x", HookOutcome::Deny),
+        ] {
+            tracker
+                .record_hook_decision("s", id, "", cmd, outcome, None, "0")
+                .expect("record");
+        }
+        let since = Utc::now() - chrono::Duration::days(1);
+        assert_eq!(
+            tracker.deferred_hook_commands(since, 10).expect("query"),
+            ["echo $(date)", "htop"]
+        );
+        assert_eq!(
+            tracker.deferred_hook_commands(since, 1).expect("query"),
+            ["echo $(date)"]
+        );
+        let later = Utc::now() + chrono::Duration::days(1);
+        assert!(
+            tracker
+                .deferred_hook_commands(later, 10)
+                .expect("query")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn parse_failure_commands_are_counted_per_command_and_result() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create tracker");
+        for (cmd, succeeded) in [
+            ("pnpm list", true),
+            ("pnpm list", true),
+            ("pnpm list", false),
+            ("awk x", true),
+        ] {
+            tracker
+                .record_parse_failure(cmd, "bad output", succeeded)
+                .expect("record");
+        }
+        let since = Utc::now() - chrono::Duration::days(1);
+        assert_eq!(
+            tracker.parse_failure_commands(since).expect("query"),
+            vec![
+                ("awk x".to_string(), true, 1),
+                ("pnpm list".to_string(), false, 1),
+                ("pnpm list".to_string(), true, 2),
+            ]
+        );
+        let later = Utc::now() + chrono::Duration::days(1);
+        assert!(
+            tracker
+                .parse_failure_commands(later)
+                .expect("query")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn tool_usage_adds_up_every_call_of_a_tool() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create tracker");
+        tracker
+            .record("git status", "rtk git status", 100, 20, 5)
+            .expect("record");
+        tracker
+            .record("git log -5", "rtk git log -5", 300, 100, 7)
+            .expect("record");
+        tracker
+            .record("/opt/bin/make all", "rtk:toml /opt/bin/make all", 50, 40, 1)
+            .expect("record");
+        tracker
+            .record("make test", "rtk fallback: make test", 0, 0, 3)
+            .expect("record");
+        tracker
+            .record("'my tool' run", "rtk fallback: 'my tool' run", 0, 0, 2)
+            .expect("record");
+        let since = Utc::now() - chrono::Duration::days(1);
+        assert_eq!(
+            tracker.tool_usage_since(since).expect("query"),
+            vec![
+                ToolUsage {
+                    tool: "git".into(),
+                    calls: 2,
+                    tokens_in: 400,
+                    tokens_out: 120,
+                    exec_ms: 12,
+                },
+                ToolUsage {
+                    tool: "make".into(),
+                    calls: 2,
+                    tokens_in: 50,
+                    tokens_out: 40,
+                    exec_ms: 4,
+                },
+                ToolUsage {
+                    tool: "my tool".into(),
+                    calls: 1,
+                    tokens_in: 0,
+                    tokens_out: 0,
+                    exec_ms: 2,
+                },
+            ]
+        );
+        assert_eq!(
+            tracker.top_commands(5).expect("query"),
+            ["git", "make", "my tool"]
+        );
+        let later = Utc::now() + chrono::Duration::days(1);
+        assert!(tracker.tool_usage_since(later).expect("query").is_empty());
+    }
+
+    #[test]
     fn parse_stored_timestamp_reads_what_record_writes() {
         let written = Utc::now().to_rfc3339();
         let parsed = parse_stored_timestamp(&written).expect("rfc3339 timestamp");
@@ -3104,6 +3832,187 @@ mod tests {
     }
 
     // 1. estimate_tokens — verify ~4 chars/token ratio
+    #[test]
+    fn repeated_recall_events_charge_actual_output() {
+        let tracker = Tracker::new_in_memory().expect("tracker");
+        tracker
+            .record("cmd", "rtk cmd", 100, 20, 1)
+            .expect("command");
+        tracker
+            .record_recall_event(240, None, None)
+            .expect("first read");
+        tracker
+            .record_recall_event(240, None, None)
+            .expect("repeat read");
+        tracker
+            .record_recall_event(0, None, None)
+            .expect("empty match");
+        let accounting = tracker.output_accounting(None).expect("accounting");
+        assert_eq!(accounting.recall_events, 3);
+        assert_eq!(accounting.initial_input_tokens, 100);
+        assert_eq!(accounting.initial_output_tokens, 20);
+        assert_eq!(accounting.unattributed_recall_events, 3);
+        assert_eq!(accounting.retrieved_output_tokens, 120);
+        assert!(!accounting.measurement_complete);
+        let events = tracker.recall_event_history(100, None).expect("events");
+        assert_eq!(events.len(), 3);
+        assert_ne!(events[0].event_id, events[1].event_id);
+        tracker.reset_all().expect("reset");
+        assert_eq!(
+            tracker
+                .output_accounting(None)
+                .expect("reset stats")
+                .recall_events,
+            0
+        );
+    }
+
+    #[test]
+    fn version_three_tracking_upgrades_accounting_without_replaying_initial() {
+        let conn = Connection::open_in_memory().expect("db");
+        migrate_initial(&conn).expect("initial");
+        migrate_engine_tables(&conn).expect("engine");
+        conn.execute_batch(
+            "INSERT INTO commands (timestamp, original_cmd, rtk_cmd,
+            input_tokens, output_tokens, saved_tokens, savings_pct)
+            VALUES ('2026-11-18', 'cmd', 'rtk cmd', 100, 20, 80, 80);",
+        )
+        .expect("legacy row");
+        conn.pragma_update(None, "user_version", SchemaVersion::InitialRecheck.number())
+            .expect("stamp");
+        for _ in 0..2 {
+            run_schema_migrations(&conn, MigrationMode::GatedByVersion).expect("upgrade");
+            let (count, attributed): (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COUNT(invocation_id) FROM commands",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("rows");
+            assert_eq!((count, attributed), (1, 0));
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM recall_events", [], |row| row
+                    .get::<_, i64>(0))
+                    .expect("events"),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn migration_keeps_legacy_rows_unattributed_and_is_idempotent() {
+        let conn = Connection::open_in_memory().expect("db");
+        conn.execute_batch("CREATE TABLE commands (
+            id INTEGER PRIMARY KEY, timestamp TEXT NOT NULL, original_cmd TEXT NOT NULL,
+            rtk_cmd TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
+            saved_tokens INTEGER NOT NULL, savings_pct REAL NOT NULL);
+            INSERT INTO commands VALUES (1, '2026-10-12T00:00:00Z', 'cmd', 'rtk cmd', 100, 20, 80, 80);
+            PRAGMA user_version = 1;").expect("legacy schema");
+        run_schema_migrations(&conn, MigrationMode::Always).expect("migrate");
+        run_schema_migrations(&conn, MigrationMode::Always).expect("repeat migration");
+        let tracker = Tracker {
+            conn: Db { conn, behind: None },
+            history_days: DEFAULT_HISTORY_DAYS,
+        };
+        let row = tracker
+            .invocation_history(100, None)
+            .expect("history")
+            .remove(0);
+        assert_eq!(row.saved_tokens, 80);
+        assert!(row.invocation_id.is_none());
+        assert_eq!(
+            tracker
+                .output_accounting(None)
+                .expect("accounting")
+                .commands_without_invocation_id,
+            1
+        );
+    }
+
+    #[test]
+    fn only_recall_events_without_a_source_invocation_count_as_unattributed() {
+        let tracker = Tracker::new_in_memory().expect("tracker");
+        tracker
+            .record_recall_event(4, Some("source-invocation"), None)
+            .expect("sourced event");
+        tracker
+            .record_recall_event(4, None, None)
+            .expect("unsourced event");
+        let accounting = tracker.output_accounting(None).expect("accounting");
+        assert_eq!(accounting.recall_events, 2);
+        assert_eq!(accounting.unattributed_recall_events, 1);
+    }
+
+    #[test]
+    fn invocation_history_orders_by_timestamp_before_id() {
+        let tracker = Tracker::new_in_memory().expect("tracker");
+        tracker
+            .conn
+            .execute_batch(
+                "INSERT INTO commands (id, timestamp, original_cmd, rtk_cmd, input_tokens, output_tokens, saved_tokens, savings_pct)
+                 VALUES (1, '2026-11-19T00:00:00+00:00', 'middle', 'rtk middle', 10, 2, 8, 80),
+                        (2, '2026-11-20T00:00:00+00:00', 'newest', 'rtk newest', 10, 2, 8, 80),
+                        (3, '2026-11-18T00:00:00+00:00', 'oldest', 'rtk oldest', 10, 2, 8, 80);",
+            )
+            .expect("seed commands");
+        let ids: Vec<i64> = tracker
+            .invocation_history(10, None)
+            .expect("history")
+            .iter()
+            .map(|row| row.id)
+            .collect();
+        // Neither id order nor its reverse gives this sequence.
+        assert_eq!(
+            ids,
+            [2, 1, 3],
+            "the newest timestamp comes first, whatever its id"
+        );
+    }
+
+    #[test]
+    fn recall_event_history_orders_by_timestamp_before_insertion() {
+        let tracker = Tracker::new_in_memory().expect("tracker");
+        tracker
+            .conn
+            .execute_batch(
+                "INSERT INTO recall_events (event_id, timestamp, emitted_bytes, output_tokens)
+                 VALUES ('middle', '2026-11-19T00:00:00+00:00', 4, 1),
+                        ('newest', '2026-11-20T00:00:00+00:00', 4, 1),
+                        ('oldest', '2026-11-18T00:00:00+00:00', 4, 1);",
+            )
+            .expect("seed recall events");
+        let ids: Vec<String> = tracker
+            .recall_event_history(10, None)
+            .expect("history")
+            .into_iter()
+            .map(|row| row.event_id)
+            .collect();
+        // Neither insertion order nor its reverse gives this sequence.
+        assert_eq!(ids, ["newest", "middle", "oldest"]);
+    }
+
+    #[test]
+    fn history_limits_both_lists_and_breaks_timestamp_ties_newest_first() {
+        let tracker = Tracker::new_in_memory().expect("tracker");
+        tracker.conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 1002)
+             INSERT INTO commands (id, timestamp, original_cmd, rtk_cmd, input_tokens, output_tokens, saved_tokens, savings_pct)
+             SELECT i, '2026-11-18', 'cmd', 'rtk cmd', 10, 2, 8, 80 FROM n ORDER BY i;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 1002)
+             INSERT INTO recall_events (event_id, timestamp, emitted_bytes, output_tokens)
+             SELECT CAST(i AS TEXT), '2026-11-18', 8, 2 FROM n ORDER BY i;"
+        ).expect("seed history");
+        let commands = tracker.invocation_history(5000, None).expect("commands");
+        assert_eq!(commands.len(), 1000);
+        assert_eq!((commands[0].id, commands[1].id), (1002, 1001));
+        let events = tracker.recall_event_history(5000, None).expect("recalls");
+        assert_eq!(events.len(), 1000);
+        assert_eq!(
+            (events[0].event_id.as_str(), events[1].event_id.as_str()),
+            ("1002", "1001")
+        );
+    }
+
     #[test]
     fn test_estimate_tokens() {
         assert_eq!(estimate_tokens(""), 0);
@@ -4042,7 +4951,7 @@ mod tests {
             .expect("Failed to record parse failure");
 
         let summary = tracker
-            .get_parse_failure_summary()
+            .get_parse_failure_summary_filtered(None)
             .expect("Failed to get summary");
 
         assert!(summary.total >= 1);
@@ -4066,7 +4975,7 @@ mod tests {
             .record_parse_failure("cmd_fail", "err", false)
             .unwrap();
 
-        let summary = tracker.get_parse_failure_summary().unwrap();
+        let summary = tracker.get_parse_failure_summary_filtered(None).unwrap();
         // Isolated DB, so the rate is now exact: 2/3 successes ≈ 66.7%.
         assert!((summary.recovery_rate - 66.7).abs() < 0.1);
     }
@@ -4120,6 +5029,44 @@ mod tests {
             )
             .expect("insert backdated engine attribution");
         t
+    }
+
+    #[test]
+    fn test_recall_cleanup_respects_configured_retention() {
+        for (history_days, expected) in [(3, 0), (30, 1)] {
+            let t = tracker_with_10_day_old_rows(history_days);
+            let old = (Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+            t.conn.execute(
+                "INSERT INTO recall_events (event_id, timestamp, emitted_bytes, output_tokens) VALUES ('old', ?1, 4, 1)",
+                params![old],
+            ).expect("insert backdated recall event");
+            t.record_recall_event(4, None, None)
+                .expect("recording the fresh event should also prune old ones");
+            assert_eq!(
+                t.output_accounting(None)
+                    .expect("accounting")
+                    .retention_days,
+                history_days
+            );
+            let old_count: i64 = t
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM recall_events WHERE event_id = 'old'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("count old recall events");
+            let fresh_count: i64 = t
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM recall_events WHERE event_id != 'old' AND invoking_id IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("count fresh recall events");
+            assert_eq!(old_count, expected);
+            assert_eq!(fresh_count, 1);
+        }
     }
 
     // Regression: cleanup_old hardcoded DEFAULT_HISTORY_DAYS, so tracking.history_days
@@ -4279,6 +5226,12 @@ mod tests {
             user_env::with_path("RTK_DB_PATH", Some(&db_path), || {
                 let t = Tracker::new().expect("tracker from config");
                 assert_eq!(t.history_days, 7);
+                assert_eq!(
+                    t.output_accounting(None)
+                        .expect("configured accounting")
+                        .retention_days,
+                    7
+                );
             });
         });
     }
@@ -4303,6 +5256,196 @@ mod tests {
             DEFAULT_HISTORY_DAYS,
             "zero falls back rather than wiping history"
         );
+    }
+
+    // 14. record_parse_failure stamps the current working directory
+    #[test]
+    fn test_parse_failure_records_project_path() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create in-memory tracker");
+
+        tracker
+            .record_parse_failure("git -C /path status", "unrecognized subcommand", false)
+            .expect("Failed to record parse failure");
+
+        let stored: String = tracker
+            .conn
+            .query_row("SELECT project_path FROM parse_failures", [], |row| {
+                row.get(0)
+            })
+            .expect("Failed to read project_path");
+
+        assert_eq!(
+            stored,
+            current_project_path_string(),
+            "parse failure should be stamped with the cwd, like commands are"
+        );
+        assert!(
+            !stored.is_empty(),
+            "cwd is resolvable in the test harness, so project_path must not be empty"
+        );
+    }
+
+    // 15. Project filter scopes failures to a project and its subdirectories
+    #[test]
+    fn test_parse_failure_summary_filtered_by_project() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create in-memory tracker");
+        let sep = std::path::MAIN_SEPARATOR;
+        let root = format!("{sep}work{sep}alpha");
+        let sub = format!("{root}{sep}crates{sep}inner");
+        let other = format!("{sep}work{sep}beta");
+
+        // Insert directly: record_parse_failure always uses the real cwd.
+        for (cmd, path, ok) in [
+            ("cmd_root", root.as_str(), 1),
+            ("cmd_sub", sub.as_str(), 0),
+            ("cmd_other", other.as_str(), 0),
+        ] {
+            tracker
+                .conn
+                .execute(
+                    "INSERT INTO parse_failures (timestamp, raw_command, error_message, fallback_succeeded, project_path)
+                     VALUES (?1, ?2, 'err', ?3, ?4)",
+                    params![Utc::now().to_rfc3339(), cmd, ok, path],
+                )
+                .expect("Failed to insert parse failure");
+        }
+
+        let scoped = tracker
+            .get_parse_failure_summary_filtered(Some(&root))
+            .expect("Failed to get scoped summary");
+        assert_eq!(
+            scoped.total, 2,
+            "exact match plus subdirectory, excluding the sibling project"
+        );
+        assert_eq!(
+            scoped.recovery_rate, 50.0,
+            "1 of the 2 scoped rows recovered"
+        );
+        assert!(
+            !scoped.recent.iter().any(|r| r.raw_command == "cmd_other"),
+            "a sibling project must not leak into a scoped view"
+        );
+        assert!(
+            scoped.recent.iter().all(|r| !r.project_path.is_empty()),
+            "project_path should round-trip onto the record"
+        );
+
+        let global = tracker
+            .get_parse_failure_summary_filtered(None)
+            .expect("Failed to get global summary");
+        assert_eq!(global.total, 3, "unscoped view sees every project");
+    }
+
+    // 15b. Every scoped query filters by project: recovered rows and a repeated command
+    // in a sibling project must change neither the scoped recovery rate nor top_commands.
+    #[test]
+    fn test_parse_failure_scoped_queries_ignore_sibling_project() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create in-memory tracker");
+        let sep = std::path::MAIN_SEPARATOR;
+        let alpha = format!("{sep}work{sep}alpha");
+        let beta = format!("{sep}work{sep}beta");
+        for (path, cmd, ok) in [
+            (&alpha, "cmd_alpha", true),
+            (&alpha, "cmd_alpha_bad", false),
+            (&beta, "cmd_other", true),
+            (&beta, "cmd_other", true),
+        ] {
+            tracker
+                .record_parse_failure_in(path, cmd, "err", ok)
+                .expect("record should succeed");
+        }
+
+        let scoped = tracker
+            .get_parse_failure_summary_filtered(Some(&alpha))
+            .expect("scoped summary");
+        assert_eq!(scoped.total, 2);
+        assert_eq!(
+            scoped.recovery_rate, 50.0,
+            "sibling's recovered rows must not count"
+        );
+        assert!(
+            scoped.top_commands.iter().all(|(c, _)| c != "cmd_other"),
+            "sibling's repeated command must not appear in top_commands"
+        );
+        assert_eq!(scoped.top_commands.len(), 2);
+
+        let global = tracker
+            .get_parse_failure_summary_filtered(None)
+            .expect("global summary");
+        assert_eq!(global.total, 4);
+        assert_eq!(global.top_commands[0], ("cmd_other".to_string(), 2));
+    }
+
+    // 16. A database stamped at the previous version gains parse_failures.project_path
+    // on the first gated open, and its existing rows read ''.
+    #[test]
+    fn test_upgrade_from_recall_accounting_adds_parse_failures_project_path() {
+        let tmp = test_isolation::tempdir();
+        let db_path = tmp.path().join("history.db");
+        {
+            let conn = Connection::open(&db_path).expect("open should succeed");
+            seed_schema(&conn, SchemaVersion::RecallAccounting);
+            conn.execute(
+                "INSERT INTO parse_failures (timestamp, raw_command, error_message)
+                 VALUES ('2026-01-01T00:00:00Z', 'legacy cmd', 'err')",
+                [],
+            )
+            .expect("legacy row should insert");
+            let has_column: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('parse_failures') WHERE name = 'project_path')",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("pragma_table_info should be readable");
+            assert!(!has_column, "the seeded database predates the column");
+        }
+
+        let conn = upgrade_through_tracker(&db_path);
+        assert_eq!(
+            user_version(&conn),
+            SchemaVersion::ParseFailuresProject as i64
+        );
+        let legacy: String = conn
+            .query_row(
+                "SELECT project_path FROM parse_failures WHERE raw_command = 'legacy cmd'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("project_path column missing after the upgrade");
+        assert_eq!(
+            legacy, "",
+            "pre-migration rows backfill to the empty string"
+        );
+        let index_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'idx_pf_project_path_timestamp')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("sqlite_master should be readable");
+        assert!(index_exists, "the project index must be created too");
+    }
+
+    // 16b. A fresh database has the column, and replaying every step (`rtk init`)
+    // leaves the data alone.
+    #[test]
+    fn test_fresh_database_has_parse_failures_project_path_and_replay_is_idempotent() {
+        let tracker = Tracker::new_in_memory().expect("Failed to create in-memory tracker");
+        tracker
+            .record_parse_failure("cmd", "err", true)
+            .expect("record should succeed");
+        run_schema_migrations(&tracker.conn.conn, MigrationMode::Always)
+            .expect("replaying every step must succeed");
+        let count: i64 = tracker
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM parse_failures WHERE project_path != ''",
+                [],
+                |row| row.get(0),
+            )
+            .expect("project_path should be readable");
+        assert_eq!(count, 1, "replay must not disturb stamped rows");
     }
 
     #[test]
@@ -4337,7 +5480,7 @@ mod tests {
         );
 
         let failures = tracker
-            .get_parse_failure_summary()
+            .get_parse_failure_summary_filtered(None)
             .expect("Failed to get failure summary");
         assert_eq!(
             failures.total, 0,

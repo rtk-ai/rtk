@@ -157,15 +157,22 @@ fn heal_legacy_copilot_configs() -> Vec<std::path::PathBuf> {
     use super::constants::{COPILOT_HOOK_FILE, GITHUB_DIR, HOOKS_SUBDIR};
 
     let mut healed = Vec::new();
-    let project = std::path::Path::new(GITHUB_DIR)
-        .join(HOOKS_SUBDIR)
-        .join(COPILOT_HOOK_FILE);
-    if heal_legacy_hook_file(&project) {
+    let github = user_dirs::in_working_dir(GITHUB_DIR);
+    let hooks_dir = github.join(HOOKS_SUBDIR);
+    let project = hooks_dir.join(COPILOT_HOOK_FILE);
+    // A project config reached through a symlink came with the repository:
+    // reading it could block on whatever the link names, and healing it would
+    // write there.
+    if !github.is_symlink()
+        && !hooks_dir.is_symlink()
+        && std::fs::symlink_metadata(&project).is_ok_and(|meta| meta.is_file())
+        && heal(&project)
+    {
         healed.push(project);
     }
     if let Ok(dir) = super::init::copilot_user_dir() {
         let global = dir.join(HOOKS_SUBDIR).join(COPILOT_HOOK_FILE);
-        if heal_legacy_hook_file(&global) {
+        if std::fs::metadata(&global).is_ok_and(|meta| meta.is_file()) && heal(&global) {
             healed.push(global);
         }
     }
@@ -185,18 +192,19 @@ fn legacy_camelcase_entry() -> Value {
     }])
 }
 
-fn heal_legacy_hook_file(path: &std::path::Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(mut config) = serde_json::from_str::<Value>(&raw) else {
-        return false;
-    };
-    let Some(hooks) = config.get("hooks").and_then(|h| h.as_object()) else {
-        return false;
-    };
+/// Rewrite `path` without the stale camelCase entry, when it holds one.
+fn heal(path: &std::path::Path) -> bool {
+    healed_config(path).is_some_and(|content| super::init::atomic_write(path, &content).is_ok())
+}
+
+/// The content `path` heals to, when it holds rtk's stale camelCase entry next
+/// to the current one.
+fn healed_config(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut config = serde_json::from_str::<Value>(&raw).ok()?;
+    let hooks = config.get("hooks").and_then(|h| h.as_object())?;
     if hooks.get("preToolUse") != Some(&legacy_camelcase_entry()) {
-        return false;
+        return None;
     }
     let pascalcase_still_registered = hooks
         .get("PreToolUse")
@@ -207,31 +215,19 @@ fn heal_legacy_hook_file(path: &std::path::Path) -> bool {
                 .any(|e| e.get("command").and_then(|c| c.as_str()) == Some("rtk hook copilot"))
         });
     if !pascalcase_still_registered {
-        return false;
+        return None;
     }
-    let Some(hooks) = config.get_mut("hooks").and_then(|h| h.as_object_mut()) else {
-        return false;
-    };
+    let hooks = config.get_mut("hooks").and_then(|h| h.as_object_mut())?;
     hooks.shift_remove("preToolUse");
 
     let stock = serde_json::from_str::<Value>(super::init::COPILOT_HOOK_JSON).ok();
-    let content = if stock.is_some_and(|s| s == config) {
+    Some(if stock.is_some_and(|s| s == config) {
         super::init::COPILOT_HOOK_JSON.to_string()
     } else {
-        let Ok(mut pretty) = serde_json::to_string_pretty(&config) else {
-            return false;
-        };
+        let mut pretty = serde_json::to_string_pretty(&config).ok()?;
         pretty.push('\n');
         pretty
-    };
-    let tmp = path.with_extension(format!("heal.{}", std::process::id()));
-    std::fs::write(&tmp, content)
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .map_err(|_| {
-            // Cleanup of our own temp file after a failed atomic write.
-            let _ = std::fs::remove_file(&tmp); // nosemgrep: filesystem-deletion
-        })
-        .is_ok()
+    })
 }
 
 /// The decision every hook applies -- [`decision::decide_for_agent_at`] -- plus
@@ -640,7 +636,12 @@ fn sanitize_log_field(s: &str) -> String {
 
 fn audit_log_inner(action: &str, original: &str, rewritten: &str) -> Option<()> {
     let path = user_dirs::hook_audit_log()?;
-    crate::core::utils::create_private_dir(path.parent()?).ok()?;
+    let dir = path.parent()?;
+    // RTK_AUDIT_DIR can name a directory the user already has: leave its
+    // permissions alone, and make only a directory created here private.
+    if !dir.is_dir() {
+        crate::core::utils::create_private_dir(dir).ok()?;
+    }
     let mut file = crate::core::utils::open_private(
         std::fs::OpenOptions::new().create(true).append(true),
         &path,
@@ -676,6 +677,14 @@ enum PayloadAction {
     Ignore,
 }
 
+/// The `permissionDecisionReason` for a plain rewrite RTK auto-applies.
+const RTK_AUTO_REWRITE_REASON: &str = "RTK auto-rewrite";
+
+/// The `permissionDecisionReason` for an ask the hook owns instead of leaving the
+/// verdict to the host's own rules. It names no command.
+const HOOK_ASK_REASON: &str =
+    "RTK can't confirm this command is allowed under the host's rules, so it needs your review.";
+
 fn pre_tool_use_rewrite_output(
     v: &Value,
     rewritten: &str,
@@ -688,7 +697,7 @@ fn pre_tool_use_rewrite_output(
 
     let mut hook_output = json!({
         "hookEventName": PRE_TOOL_USE_KEY,
-        "permissionDecisionReason": "RTK auto-rewrite",
+        "permissionDecisionReason": RTK_AUTO_REWRITE_REASON,
         "updatedInput": updated_input
     });
     if let Some(decision) = permission_decision {
@@ -739,8 +748,18 @@ fn process_claude_payload_from_decision(
         HookDecision::AllowRewrite(r) => (r, Some("allow"), HookOutcome::Allow),
         HookDecision::AskRewrite(r, AskOwner::Host) => (r, None, HookOutcome::Ask),
         // The host would judge the command RTK built, not the parts inside it
-        // (a fish wrap is one `rtk run` command), so the hook asks itself.
-        HookDecision::AskRewrite(r, AskOwner::Hook) => (r, Some("ask"), HookOutcome::Ask),
+        // (a fish wrap is one `rtk run` command), so the hook asks itself, with
+        // the review reason.
+        HookDecision::AskRewrite(r, AskOwner::Hook) => {
+            let mut output = pre_tool_use_rewrite_output(v, &r, Some("ask"));
+            output["hookSpecificOutput"]["permissionDecisionReason"] = json!(HOOK_ASK_REASON);
+            return PayloadAction::Rewrite {
+                cmd: cmd.to_string(),
+                rewritten: r,
+                decision: HookOutcome::Ask,
+                output,
+            };
+        }
     };
 
     PayloadAction::Rewrite {
@@ -955,6 +974,26 @@ fn is_supported_codex_permission_mode(v: &Value) -> bool {
     )
 }
 
+#[cfg(windows)]
+fn codex_winget_exe_lost_sandbox_access() -> bool {
+    // The hook runs as the interactive user. Resolve the WinGet link to inspect the file
+    // the sandbox would launch, including a replacement from a later upgrade.
+    let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) else {
+        return false;
+    };
+    if !exe.ancestors().any(|dir| {
+        dir.file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.split_once('_'))
+            .is_some_and(|(id, _)| id.eq_ignore_ascii_case("rtk-ai.rtk"))
+    }) {
+        return false;
+    }
+    ["CodexSandboxOffline", "CodexSandboxOnline"]
+        .iter()
+        .any(|name| crate::core::file_access::missing_directory_rx(&exe, name.as_ref()))
+}
+
 fn process_codex_payload(v: &Value) -> PayloadAction {
     if v.get("hook_event_name").and_then(Value::as_str) != Some(PRE_TOOL_USE_KEY)
         || !matches!(
@@ -1022,6 +1061,15 @@ fn process_codex_payload_from_decision(
             };
         }
     };
+
+    #[cfg(windows)]
+    if codex_winget_exe_lost_sandbox_access() {
+        return PayloadAction::Skip {
+            decision: HookOutcome::Defer,
+            reason: "skip:sandbox_executable_access",
+            cmd: cmd.to_string(),
+        };
+    }
 
     // Both AllowRewrite and AskRewrite require protocol-level allow: Codex
     // cannot accept updatedInput with ask or an omitted permissionDecision.
@@ -1932,6 +1980,39 @@ mod tests {
         assert_eq!(allow["hookSpecificOutput"]["permissionDecision"], "allow");
     }
 
+    /// A hook-owned ask renders on Claude as `permissionDecision: "ask"` with the
+    /// review reason; a host-owned ask and a plain allow keep the plain-rewrite
+    /// reason. Built from the `HookDecision` directly, so it needs no real `fish`.
+    #[test]
+    fn test_claude_hook_owned_ask_carries_the_review_reason() {
+        let input = json!({ "tool_input": { "command": "test -d src; and git status" } });
+        let rewrite_output =
+            |decision| match process_claude_payload_from_decision(&input, "x", decision) {
+                PayloadAction::Rewrite { output, .. } => output,
+                other => panic!("expected Rewrite, got {other:?}"),
+            };
+
+        let wrap = "rtk run --shell fish -c 'test -d src; and git status'".to_string();
+        let hook = rewrite_output(HookDecision::AskRewrite(wrap.clone(), AskOwner::Hook));
+        let ho = &hook["hookSpecificOutput"];
+        assert_eq!(ho["permissionDecision"], "ask");
+        assert_eq!(ho["permissionDecisionReason"], HOOK_ASK_REASON);
+        assert_eq!(ho["updatedInput"]["command"], wrap);
+
+        let host = rewrite_output(HookDecision::AskRewrite(
+            "rtk git status".to_string(),
+            AskOwner::Host,
+        ));
+        let ho = &host["hookSpecificOutput"];
+        assert!(ho.get("permissionDecision").is_none());
+        assert_eq!(ho["permissionDecisionReason"], RTK_AUTO_REWRITE_REASON);
+
+        let allow = rewrite_output(HookDecision::AllowRewrite("rtk git status".to_string()));
+        let ho = &allow["hookSpecificOutput"];
+        assert_eq!(ho["permissionDecision"], "allow");
+        assert_eq!(ho["permissionDecisionReason"], RTK_AUTO_REWRITE_REASON);
+    }
+
     // --- Claude handler ---
 
     fn claude_input(cmd: &str) -> String {
@@ -2687,6 +2768,52 @@ mod tests {
     /// Where `audit_log` writes under a test's own root.
     fn audit_log_under(root: &std::path::Path) -> std::path::PathBuf {
         root.join("rtk").join("hook-audit.log")
+    }
+
+    #[test]
+    fn test_audit_log_stays_where_an_earlier_version_started_it() {
+        let root = test_isolation::tempdir();
+        let earlier = root.path().join(".local/share/rtk");
+        std::fs::create_dir_all(&earlier).expect("earlier directory");
+        std::fs::write(earlier.join("hook-audit.log"), "earlier\n").expect("earlier log");
+        test_isolation::with_root(root.path(), || {
+            user_env::with_vars(
+                &[
+                    ("RTK_HOOK_AUDIT", Some("1")),
+                    ("RTK_AUDIT_DIR", None),
+                    ("XDG_DATA_HOME", None),
+                ],
+                || audit_log("rewrite", "git status", "rtk git status"),
+            );
+        });
+        let content = std::fs::read_to_string(earlier.join("hook-audit.log")).expect("log");
+        assert_eq!(content.lines().count(), 2, "{content}");
+        assert!(!audit_log_under(root.path()).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_audit_log_leaves_an_existing_directory_as_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = test_isolation::tempdir();
+        let chosen = root.path().join("shared");
+        std::fs::create_dir(&chosen).expect("chosen directory");
+        std::fs::set_permissions(&chosen, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        test_isolation::with_root(root.path(), || {
+            user_env::with_vars(
+                &[
+                    ("RTK_HOOK_AUDIT", Some("1")),
+                    ("RTK_AUDIT_DIR", chosen.to_str()),
+                ],
+                || audit_log("rewrite", "git status", "rtk git status"),
+            );
+        });
+        assert!(chosen.join("hook-audit.log").exists());
+        let mode = std::fs::metadata(&chosen)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
     }
 
     #[test]
