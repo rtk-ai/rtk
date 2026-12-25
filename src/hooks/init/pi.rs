@@ -153,7 +153,7 @@ fn validate_stock_pi_plugin_path(
         if !is_known_stock {
             if ctx.dry_run {
                 return match patch_mode {
-                    PatchMode::Ask => {
+                    PatchMode::Ask | PatchMode::Picked => {
                         println!(
                             "[dry-run] would prompt before overwriting {}: {}",
                             name,
@@ -183,9 +183,13 @@ fn validate_stock_pi_plugin_path(
             let should_overwrite = match patch_mode {
                 PatchMode::Auto => true,
                 PatchMode::Skip => false,
-                PatchMode::Ask => {
+                PatchMode::Ask | PatchMode::Picked => {
                     let prompt = format!("Overwrite the non-stock {} at {}?", name, path.display());
-                    prompt_user_confirmation(&prompt)?
+                    prompt_user_confirmation(
+                        &prompt,
+                        "replace it with the stock RTK extension; your edits are not kept",
+                        "keep your file; init stops without changing it",
+                    )?
                 }
             };
 
@@ -462,7 +466,7 @@ fn confirm_shared_extension_uninstall(
             }
             Ok(false)
         }
-        PatchMode::Ask => {
+        PatchMode::Ask | PatchMode::Picked => {
             if ctx.dry_run {
                 println!(
                     "[dry-run] would prompt before removing shared Pi/OMP extension: {}",
@@ -472,7 +476,11 @@ fn confirm_shared_extension_uninstall(
             }
 
             let prompt = format!("Remove the shared Pi/OMP extension at {}?", path.display());
-            if prompt_user_confirmation(&prompt)? {
+            if prompt_user_confirmation(
+                &prompt,
+                "remove it; the other agent loses it too",
+                "keep it in place",
+            )? {
                 Ok(true)
             } else {
                 println!("Skipped removal of shared Pi/OMP extension.");
@@ -928,25 +936,18 @@ fn print_omp_extension_status(label: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Returns true if Pi or OMP RTK extension is installed.
+/// Returns true if the Pi RTK extension is installed (local or global).
 pub fn is_configured() -> bool {
-    // 1. Pi extension (local or global)
-    for global in [false, true] {
-        if let Ok(path) = pi_plugin_path_for_scope(global)
-            && path.is_file()
-        {
-            return true;
-        }
-    }
-    // 2. OMP extension (local or global)
-    for global in [false, true] {
-        if let Ok(path) = omp_extension_path_for_scope(global)
-            && path.is_file()
-        {
-            return true;
-        }
-    }
-    false
+    [false, true]
+        .into_iter()
+        .any(|global| pi_plugin_path_for_scope(global).is_ok_and(|path| path.is_file()))
+}
+
+/// Returns true if the OMP RTK extension is installed (local or global).
+pub fn is_omp_configured() -> bool {
+    [false, true]
+        .into_iter()
+        .any(|global| omp_extension_path_for_scope(global).is_ok_and(|path| path.is_file()))
 }
 
 #[cfg(test)]
