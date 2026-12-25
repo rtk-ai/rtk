@@ -21,16 +21,28 @@ fn file_name(path: &str) -> &str {
 }
 
 /// Drop the middle directories of a path longer than `max_len`. `\` separates
-/// directories on Windows only: elsewhere it can be part of a file name.
+/// directories on Windows only: elsewhere it can be part of a file name. A
+/// Windows `\\server\share` stays whole, or the path would read as a local one.
 pub fn shorten(path: &str, max_len: usize) -> String {
     if path.len() <= max_len {
         return path.to_string();
     }
-    let parts: Vec<&str> = path.split(std::path::is_separator).collect();
+    let (share, rest) = path.split_at(share_len(path));
+    let parts: Vec<&str> = rest.split(std::path::is_separator).collect();
     match parts.as_slice() {
-        [first, _, .., parent, name] => format!("{first}/.../{parent}/{name}"),
+        [first, _, .., parent, name] => format!("{share}{first}/.../{parent}/{name}"),
         _ => path.to_string(),
     }
+}
+
+/// Length of the `\\server\share` (or `\\?\C:`) a Windows path starts with.
+fn share_len(path: &str) -> usize {
+    if !cfg!(windows) || !path.starts_with(r"\\") {
+        return 0;
+    }
+    path.match_indices(std::path::is_separator)
+        .nth(3)
+        .map_or(path.len(), |(end, _)| end)
 }
 
 /// Reduce the program a command starts with to its file name:
@@ -57,6 +69,13 @@ pub fn strip_windows_extension(cmd: &str) -> String {
         Some(stem) if !stem.is_empty() => format!("{stem}{rest}"),
         _ => cmd.to_string(),
     }
+}
+
+/// Whether a command names its program in a way no rewrite rule reads: quoted,
+/// with a Windows extension, or by a Windows path.
+pub fn has_unusual_program(cmd: &str) -> bool {
+    let (program, _) = split_program(cmd);
+    cmd.starts_with(['"', '\'']) || is_windows_path(program) || windows_stem(program).is_some()
 }
 
 fn windows_stem(program: &str) -> Option<&str> {
@@ -89,7 +108,13 @@ fn split_program(cmd: &str) -> (&str, &str) {
         return cmd.split_at(first_word);
     }
     // `C:\Program Files\Git\bin\git.exe status`, as some logs record it: the
-    // path runs up to its extension, unless another argument starts before.
+    // path runs up to its extension, unless another argument starts before. Under
+    // any other directory a space ends the program: in `C:\tools\jq . src\a.cmd`
+    // the extension belongs to an argument.
+    let start = cmd[..first_word].to_ascii_lowercase();
+    if !start.ends_with(r":\program") && !start.ends_with(":/program") {
+        return cmd.split_at(first_word);
+    }
     let mut end = 0;
     for word in cmd.split(' ') {
         if end > 0 && (word.starts_with(['-', '"', '\'']) || is_windows_path(word)) {
@@ -137,6 +162,13 @@ mod tests {
             windows
         };
         assert_eq!(shorten(windows, 50), expected);
+        let share = r"\\server\share\dev\project\src\components\forms\Button.tsx";
+        let expected = if cfg!(windows) {
+            r"\\server\share/.../forms/Button.tsx"
+        } else {
+            share
+        };
+        assert_eq!(shorten(share, 50), expected);
     }
 
     #[test]
@@ -161,6 +193,11 @@ mod tests {
             // The `.exe` belongs to an argument, not to the program.
             ("/usr/bin/jq . /tmp/a.exe", "jq . /tmp/a.exe"),
             (r"C:\tools\jq . C:\tmp\a.exe", r"jq . C:\tmp\a.exe"),
+            (r"C:\tools\jq . src\a.cmd", r"jq . src\a.cmd"),
+            (
+                r"C:\tools\runner lint src\jq.bat",
+                r"runner lint src\jq.bat",
+            ),
             // `\grep` is how a shell skips an alias, not a path.
             (r"\grep foo", r"\grep foo"),
             (r#""my tool" run"#, r#""my tool" run"#),

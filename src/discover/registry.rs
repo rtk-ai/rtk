@@ -5,7 +5,7 @@
 use crate::cmds::go::golangci_cmd;
 use crate::cmds::system::search::{Engine, is_bare_file_list};
 use crate::core::arg_tokenizer::{self, Dialect, Grammar, TokenKind as ArgTokenKind};
-use crate::core::path_utils::{strip_absolute_path, strip_windows_extension};
+use crate::core::path_utils::{has_unusual_program, strip_absolute_path, strip_windows_extension};
 use crate::core::utils::composer_bin_dirs;
 use regex::{Regex, RegexSet};
 use std::path::Path;
@@ -2239,24 +2239,8 @@ fn rewrite_segment_inner(
         }
         // TOML-only commands: consult the registry so the hook filters them too (#2179).
         Classification::Unsupported { .. } => {
-            if context != RewriteContext::Normal {
-                return None;
-            }
-            if crate::core::toml_filter::toml_disabled() {
-                return None;
-            }
-            let normalized = strip_absolute_path(cmd_part.trim());
-            if is_excluded(&normalized, excluded) {
-                return None;
-            }
-            let base = normalized.split_whitespace().next().unwrap_or("");
-            if crate::core::toml_filter::is_rtk_reserved_command(base) {
-                return None;
-            }
-            if crate::core::toml_filter::command_matches_filter(&normalized) {
-                return Some(format!("rtk {}{}", cmd_part, redirect_suffix));
-            }
-            return None;
+            return rewrite_for_toml_filter(cmd_part, excluded, context)
+                .map(|rewritten| format!("{}{}", rewritten, redirect_suffix));
         }
         Classification::Ignored => return None,
     };
@@ -2280,7 +2264,35 @@ fn rewrite_segment_inner(
     // The trailing redirect is the shell's, not the tool's: every rewrite of a
     // supported command re-attaches it here, once, exactly as typed.
     rewrite_command_part(rule, cmd_part)
+        .or_else(|| {
+            // `biome.exe` classifies like `biome`, but only a TOML filter reads it.
+            has_unusual_program(split_env_prefix(cmd_part).1)
+                .then(|| rewrite_for_toml_filter(cmd_part, excluded, context))
+                .flatten()
+        })
         .map(|rewritten| format!("{}{}", rewritten, redirect_suffix))
+}
+
+/// Rewrite a command that only a TOML filter handles, or `None`.
+fn rewrite_for_toml_filter(
+    cmd_part: &str,
+    excluded: &[ExcludePattern],
+    context: RewriteContext,
+) -> Option<String> {
+    if context != RewriteContext::Normal || crate::core::toml_filter::toml_disabled() {
+        return None;
+    }
+    let normalized = strip_absolute_path(cmd_part.trim());
+    if is_excluded(&normalized, excluded)
+        || is_excluded(&strip_windows_extension(&normalized), excluded)
+    {
+        return None;
+    }
+    let base = normalized.split_whitespace().next().unwrap_or("");
+    if crate::core::toml_filter::is_rtk_reserved_command(base) {
+        return None;
+    }
+    crate::core::toml_filter::command_matches_filter(&normalized).then(|| format!("rtk {cmd_part}"))
 }
 
 /// Rewrite the command part of a segment (trailing redirects already split
@@ -8776,6 +8788,35 @@ mod tests {
             };
             assert_eq!(found, expected, "{cmd}");
         }
+    }
+
+    #[test]
+    fn test_rewrite_unusual_program_spellings() {
+        for cmd in [
+            "biome.exe check .",
+            "biome.cmd check .",
+            r#""/usr/local/bin/biome" check ."#,
+            "yadm.exe status",
+            r"C:\tools\jq.exe . a.json",
+            r#""C:\Program Files\jq\jq.exe" . "a b.json""#,
+        ] {
+            let expected = Some(format!("rtk {cmd}"));
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), expected, "{cmd}");
+        }
+        for cmd in [
+            // No filter reads these, so the command runs as typed.
+            "git.exe status",
+            r#""/usr/bin/git" status"#,
+            // `jq.bat` is an argument here, not the program.
+            r"C:\tools\runner lint src\jq.bat",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+        let excluded = ["biome".to_string()];
+        assert_eq!(
+            rewrite_command_no_prefixes("biome.exe check .", &excluded),
+            None
+        );
     }
 
     // --- #163: git global options ---
