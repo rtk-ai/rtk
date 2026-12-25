@@ -1,7 +1,7 @@
 //! Shows users how many tokens RTK has saved them over time.
 
 use crate::core::display_helpers::{format_duration, print_period_table};
-use crate::core::tracking::{DayStats, MonthStats, Tracker, WeekStats};
+use crate::core::tracking::{DayStats, MonthStats, ParseFailureSummary, Tracker, WeekStats};
 use crate::core::user_dirs;
 use crate::core::utils::{format_tokens, truncate};
 use crate::hooks::hook_check;
@@ -11,6 +11,35 @@ use colored::Colorize;
 use serde::Serialize;
 use std::io::IsTerminal;
 use std::path::PathBuf;
+
+#[cfg(windows)]
+fn requires_plain_console_output(mode: Option<u32>) -> bool {
+    use windows_sys::Win32::System::Console::{
+        ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+    };
+    let ansi = ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    mode.is_some_and(|mode| mode & ansi != ansi)
+}
+
+/// A legacy console is a terminal, but displays ANSI escapes literally. Leave
+/// pipes and pseudo-terminals to `colored`'s usual terminal and environment checks.
+#[cfg(windows)]
+pub(crate) fn configure_console_color() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::GetConsoleMode;
+
+    let stdout = std::io::stdout();
+    let mut mode = 0;
+    // SAFETY: stdout owns the handle for this call and mode is writable.
+    #[allow(unsafe_code)]
+    // nosemgrep: unsafe-block
+    let has_mode = unsafe { GetConsoleMode(stdout.as_raw_handle(), &mut mode) } != 0;
+    if requires_plain_console_output(has_mode.then_some(mode))
+        && crate::core::user_env::var("CLICOLOR_FORCE").is_none_or(|value| value == "0")
+    {
+        colored::control::set_override(false);
+    }
+}
 
 /// `--format json` for the attribution views: the same rows the text view
 /// prints, as data. Sections appear only when their flag was asked for.
@@ -60,6 +89,14 @@ fn attribution_json(
     }
     if by_rule {
         out.insert("by_rule".into(), json!(rows("hook", "rule")?));
+        if let Some(proxy) = crate::llm_proxy::read_gain_summary() {
+            let rules: Vec<serde_json::Value> = proxy
+                .by_rule
+                .iter()
+                .map(|(name, saved)| json!({"name": name, "saved": saved}))
+                .collect();
+            out.insert("by_rule_proxy".into(), json!(rules));
+        }
     }
     if by_pipeline {
         out.insert("by_pipeline".into(), json!(rows("hook", "pipeline")?));
@@ -107,12 +144,38 @@ pub fn run_reset(yes: bool) -> Result<bool> {
     tracker
         .reset_all()
         .context("Failed to reset token savings")?;
-    crate::core::retriever::reset_stats().context("Failed to reset recall stats")?;
+    // The reset replays the steps, so only a new open knows whether that worked.
+    if let Ok(tracker) = Tracker::new() {
+        report_not_upgraded(tracker.not_upgraded());
+    }
+    // The tracking history is already gone, so that is said before the failure of an
+    // unusable recall store (another database's file, a locked or failed migration,
+    // read-only) is returned.
+    if let Err(e) = crate::core::retriever::reset_stats() {
+        crate::core::retriever::report_missing_table(&e);
+        println!("{}", styled("Token savings reset to zero.", true));
+        return Err(e.context("recall stats were not reset"));
+    }
+    report_not_upgraded(crate::core::retriever::not_upgraded());
     println!(
         "{}",
         styled("Token savings and recall stats reset to zero.", true)
     );
     Ok(true)
+}
+
+/// A database that failed to upgrade is used as it is, so a report says so.
+fn report_not_upgraded(note: Option<String>) {
+    if let Some(note) = note {
+        eprintln!("rtk: {note}");
+    }
+}
+
+/// The tracking database for a report.
+fn tracker_for_report(context: &'static str) -> Result<Tracker> {
+    let tracker = Tracker::new().context(context)?;
+    report_not_upgraded(tracker.not_upgraded());
+    Ok(tracker)
 }
 
 pub fn run_attribution(
@@ -123,7 +186,7 @@ pub fn run_attribution(
     shadow: bool,
     format: &str,
 ) -> Result<()> {
-    let tracker = Tracker::new().context("Failed to open tracking database")?;
+    let tracker = tracker_for_report("Failed to open tracking database")?;
     const DAYS: u32 = 30;
 
     if format == "json" {
@@ -194,7 +257,11 @@ pub fn run_attribution(
                 let layer = rtk_engine::registry::info_of(name)
                     .and_then(|info| info.saves_on.first().copied())
                     .map(|l| l.as_str())
-                    .unwrap_or("history");
+                    .unwrap_or(if name == crate::llm_proxy::RULES_METHOD {
+                        "tool_result"
+                    } else {
+                        "history"
+                    });
                 #[cfg(not(feature = "engine"))]
                 let layer = "history";
                 let slot = per_layer.entry(layer).or_default();
@@ -274,6 +341,19 @@ pub fn run_attribution(
             &format!("By Rule — hook site (last {DAYS}d)"),
             &tracker.attribution_site("hook", "rule", DAYS)?,
         );
+        if let Some(proxy) = crate::llm_proxy::read_gain_summary()
+            && !proxy.by_rule.is_empty()
+        {
+            println!("{}", "By Rule — proxy site (all time)".bold());
+            for (rule, saved) in &proxy.by_rule {
+                println!(
+                    "  {:<28} {:>10} saved",
+                    truncate(rule, 28),
+                    format_tokens((*saved).max(0) as usize)
+                );
+            }
+            println!();
+        }
     }
 
     if by_pipeline {
@@ -368,7 +448,7 @@ pub fn hook_slices_for(
 pub fn run_pipeline_detail(name: &str) -> Result<()> {
     let sanitized = crate::core::utils::sanitize_for_terminal(name);
     let name = sanitized.as_str();
-    let tracker = Tracker::new().context("Failed to open tracking database")?;
+    let tracker = tracker_for_report("Failed to open tracking database")?;
     const DAYS: u32 = 30;
 
     let hook_total = tracker
@@ -620,7 +700,6 @@ pub fn run(
     if recalls && !reset {
         return show_recall_stats();
     }
-    let tracker = Tracker::new().context("Failed to initialize tracking database")?;
     let project_scope = resolve_project_scope(project)?; // added: resolve project path
 
     if reset {
@@ -628,8 +707,10 @@ pub fn run(
         return Ok(());
     }
 
+    let tracker = tracker_for_report("Failed to initialize tracking database")?;
+
     if failures {
-        return show_failures(&tracker);
+        return show_failures(&tracker, project_scope.as_deref());
     }
 
     // A bare `rtk gain` auto-launches the live dashboard once the llm-proxy
@@ -655,6 +736,7 @@ pub fn run(
         "json" => {
             return export_json(
                 &tracker,
+                history,
                 daily,
                 weekly,
                 monthly,
@@ -696,7 +778,13 @@ pub fn run(
     // nothing to show. The JSON and CSV exports return earlier and stay clean.
     warn_hook_issues();
 
-    if summary.total_commands == 0 && proxy_summary.is_none() {
+    // `total_commands` counts only the rows that made it under the headline
+    // input cap (`HEADLINE_INPUT_CAP_TOKENS`); every row above it is counted
+    // in `oversized_excluded` instead. So a tracker whose rows are all
+    // oversized has rows but no headline rows, and asking only about
+    // `total_commands` would call that an empty database. The empty state is
+    // for a tracker with no rows at all.
+    if summary.total_commands == 0 && summary.oversized_excluded == 0 && proxy_summary.is_none() {
         println!("No tracking data yet.");
         println!("Run some rtk commands to start tracking savings.");
         // A reachable daemon with no rows is the confusing case: the user has
@@ -749,15 +837,7 @@ pub fn run(
             ),
         );
         print_efficiency_meter(summary.avg_savings_pct);
-        if summary.oversized_excluded > 0 {
-            print_kpi(
-                "Excluded",
-                format!(
-                    "{} oversized outputs (input past the ~30k-char agent cap)",
-                    summary.oversized_excluded
-                ),
-            );
-        }
+        print_oversized_excluded(summary.oversized_excluded);
         for gap in crate::hooks::init::claude_hook_gaps() {
             print_kpi(
                 "Hook needed",
@@ -850,12 +930,29 @@ pub fn run(
             // Skipped entirely when there is only one, since the "Tokens
             // saved" line above already says the same number.
             let by_method = proxy.savings_by_method();
-            if by_method.len() > 1 {
+            if by_method.len() > 1 || !proxy.by_rule.is_empty() {
                 for (method, saved) in by_method {
                     print_kpi(
                         &format!("  via {method}"),
                         format_tokens(saved.max(0) as usize),
                     );
+                    if method == crate::llm_proxy::RULES_METHOD {
+                        for (rule, saved) in proxy.by_rule.iter().take(PANEL_RULES) {
+                            print_kpi(
+                                &format!("    {rule}"),
+                                format_tokens((*saved).max(0) as usize),
+                            );
+                        }
+                        if proxy.by_rule.len() > PANEL_RULES {
+                            print_kpi(
+                                "    …",
+                                format!(
+                                    "{} more · rtk gain --by-rule",
+                                    proxy.by_rule.len() - PANEL_RULES
+                                ),
+                            );
+                        }
+                    }
                 }
             }
             // Printed next to the savings because the two must be read
@@ -943,7 +1040,16 @@ pub fn run(
 
         if !summary.by_command.is_empty() {
             // added: styled section header
-            println!("{}", styled("By Command", true));
+            // The per-command table is not capped, so when rows were excluded
+            // from the headline it counts more commands (and savings) than the
+            // summary above it. Say so, rather than leave two figures on one
+            // page with no explanation.
+            let by_command_header = if summary.oversized_excluded > 0 {
+                "By Command (unfiltered)"
+            } else {
+                "By Command"
+            };
+            println!("{}", styled(by_command_header, true));
 
             // added: dynamic column widths for clean alignment
             let cmd_width = 24usize;
@@ -1096,6 +1202,10 @@ pub fn run(
             println!("      Actual limits use rolling 5-hour windows, not monthly caps.");
         }
 
+        if stdout_is_tty {
+            print_pro_hint_if_due(&tracker);
+        }
+
         return Ok(());
     }
 
@@ -1112,7 +1222,24 @@ pub fn run(
         print_monthly(&tracker, project_scope.as_deref())?; // changed: pass project scope
     }
 
+    // The period tables apply the same headline cap, so a tracker whose rows
+    // are all oversized prints only "No daily data available." here. Name the
+    // exclusion, as the summary view does, so that does not read as nothing
+    // having been tracked.
+    print_oversized_excluded(summary.oversized_excluded);
+
     Ok(())
+}
+
+/// The `Excluded:` KPI: rows left out of the capped aggregates. Prints nothing
+/// when no row was excluded.
+fn print_oversized_excluded(count: usize) {
+    if count > 0 {
+        print_kpi(
+            "Excluded",
+            format!("{count} oversized outputs (input past the ~30k-char agent cap)"),
+        );
+    }
 }
 
 #[cfg(feature = "engine")]
@@ -1268,6 +1395,8 @@ fn styled(text: &str, strong: bool) -> String {
 }
 
 /// Print a key-value pair in KPI layout. // added
+const PANEL_RULES: usize = 5;
+
 fn print_kpi(label: &str, value: String) {
     println!("{:<18} {}", format!("{label}:"), value);
 }
@@ -1396,7 +1525,10 @@ fn show_recall_stats() -> Result<()> {
         RecoveryMode::Tee => "tee",
         RecoveryMode::Disabled => "disabled",
     };
-    let stats = crate::core::retriever::stats_snapshot()?;
+    let stats = crate::core::retriever::stats_snapshot()
+        .inspect_err(crate::core::retriever::report_missing_table)
+        .context("Recall store unavailable")?;
+    report_not_upgraded(crate::core::retriever::not_upgraded());
 
     println!("{}", styled("RTK Recall Efficiency", true));
     println!("{}", "═".repeat(60));
@@ -1472,7 +1604,30 @@ fn resolve_project_scope(project: bool) -> Result<Option<String>> {
     Ok(Some(canonical.to_string_lossy().to_string()))
 }
 
-/// Shorten long absolute paths for display. // added
+/// Where a failure row happened, relative to what the view is already showing.
+///
+/// Unscoped, the full project path: the last component alone cannot tell
+/// `projA/sub` from `proj1/sub`. Scoped, the subdirectory below the scope, and
+/// nothing for a row at the scope root. Rows recorded before `project_path`
+/// existed carry `''` and have no location.
+fn failure_location(project_path: &str, project_scope: Option<&str>) -> Option<String> {
+    if project_path.is_empty() {
+        return None;
+    }
+    let Some(scope) = project_scope else {
+        return Some(project_path.to_string());
+    };
+    if project_path == scope {
+        return None;
+    }
+    let below = project_path
+        .strip_prefix(scope)
+        .map(|rest| rest.trim_start_matches(['/', '\\']))
+        .filter(|rest| !rest.is_empty());
+    Some(below.unwrap_or(project_path).to_string())
+}
+
+/// Shorten long absolute paths for display.
 fn shorten_path(path: &str) -> String {
     let path_buf = PathBuf::from(path);
     let comps: Vec<String> = path_buf
@@ -1550,6 +1705,12 @@ fn print_monthly(tracker: &Tracker, project_scope: Option<&str>) -> Result<()> {
 struct ExportData {
     summary: ExportSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
+    output_accounting: Option<crate::core::tracking::OutputAccounting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commands: Option<Vec<crate::core::tracking::InvocationRecord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recall_events: Option<Vec<crate::core::tracking::RecallEventRecord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     daily: Option<Vec<DayStats>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     weekly: Option<Vec<WeekStats>>,
@@ -1569,8 +1730,10 @@ struct ExportSummary {
     oversized_excluded: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn export_json(
     tracker: &Tracker,
+    history: bool,
     daily: bool,
     weekly: bool,
     monthly: bool,
@@ -1582,6 +1745,15 @@ fn export_json(
         .context("Failed to load token savings summary from database")?;
 
     let export = ExportData {
+        output_accounting: history
+            .then(|| tracker.output_accounting(project_scope))
+            .transpose()?,
+        commands: history
+            .then(|| tracker.invocation_history(100, project_scope))
+            .transpose()?,
+        recall_events: history
+            .then(|| tracker.recall_event_history(100, project_scope))
+            .transpose()?,
         summary: ExportSummary {
             total_commands: summary.total_commands,
             total_input: summary.total_input,
@@ -1741,50 +1913,84 @@ fn check_rtk_disabled_bypass() -> Option<String> {
     }
 }
 
-fn show_failures(tracker: &Tracker) -> Result<()> {
+fn show_failures(tracker: &Tracker, project_scope: Option<&str>) -> Result<()> {
     let summary = tracker
-        .get_parse_failure_summary()
+        .get_parse_failure_summary_filtered(project_scope)
         .context("Failed to load parse failure data")?;
+    print!("{}", render_failures(&summary, project_scope));
+    Ok(())
+}
+
+/// The `rtk gain --failures` report, scoped to `project_scope` when given.
+fn render_failures(summary: &ParseFailureSummary, project_scope: Option<&str>) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
 
     if summary.total == 0 {
-        println!("No parse failures recorded.");
-        println!("This means all commands parsed successfully (or fallback hasn't triggered yet).");
-        return Ok(());
+        if project_scope.is_some() {
+            out.push_str("No parse failures recorded for this project.\n");
+        } else {
+            out.push_str("No parse failures recorded.\n");
+            out.push_str(
+                "This means all commands parsed successfully (or fallback hasn't triggered yet).\n",
+            );
+        }
+        return out;
     }
 
-    println!("{}", styled("RTK Parse Failures", true));
-    println!("{}", "═".repeat(60));
-    println!();
+    let title = if project_scope.is_some() {
+        "RTK Parse Failures (Project Scope)"
+    } else {
+        "RTK Parse Failures"
+    };
+    let _ = writeln!(out, "{}", styled(title, true));
+    let _ = writeln!(out, "{}", "═".repeat(60));
+    if let Some(scope) = project_scope {
+        let _ = writeln!(out, "Scope: {}", shorten_path(scope));
+    }
+    out.push('\n');
 
-    print_kpi("Total failures", summary.total.to_string());
-    print_kpi("Recovery rate", format!("{:.1}%", summary.recovery_rate));
-    println!();
+    let _ = writeln!(out, "{:<18} {}", "Total failures:", summary.total);
+    let _ = writeln!(
+        out,
+        "{:<18} {:.1}%",
+        "Recovery rate:", summary.recovery_rate
+    );
+    out.push('\n');
 
     if !summary.top_commands.is_empty() {
-        println!("{}", styled("Top Commands (by frequency)", true));
-        println!("{}", "─".repeat(60));
+        let _ = writeln!(out, "{}", styled("Top Commands (by frequency)", true));
+        let _ = writeln!(out, "{}", "─".repeat(60));
         for (cmd, count) in &summary.top_commands {
-            let cmd_display = truncate(cmd, 50);
-            println!("  {:>4}x  {}", count, cmd_display);
+            let _ = writeln!(out, "  {:>4}x  {}", count, truncate(cmd, 50));
         }
-        println!();
+        out.push('\n');
     }
 
     if !summary.recent.is_empty() {
-        println!("{}", styled("Recent Failures (last 10)", true));
-        println!("{}", "─".repeat(60));
+        let _ = writeln!(out, "{}", styled("Recent Failures (last 10)", true));
+        let _ = writeln!(out, "{}", "─".repeat(60));
         for rec in &summary.recent {
             // ISSUE #2787: floor to the previous char boundary so the prefix
             // never exceeds 16 bytes and never lands mid-character
             let ts_short = &rec.timestamp[..rec.timestamp.floor_char_boundary(16)];
             let status = if rec.fallback_succeeded { "ok" } else { "FAIL" };
-            let cmd_display = truncate(&rec.raw_command, 40);
-            println!("  {} [{}] {}", ts_short, status, cmd_display);
+            let location = failure_location(&rec.project_path, project_scope)
+                .map(|l| format!("  ({l})"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  {} [{}] {}{}",
+                ts_short,
+                status,
+                truncate(&rec.raw_command, 40),
+                location
+            );
         }
-        println!();
+        out.push('\n');
     }
 
-    Ok(())
+    out
 }
 
 /// Prompt the user to confirm a destructive reset operation.
@@ -1832,9 +2038,89 @@ pub(crate) fn share_cta_available() -> bool {
     cfg!(feature = "engine")
 }
 
+const PRO_HINT_MIN_DAYS: i64 = 7;
+const PRO_HINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const PRO_HINT_MARKER: &str = "pro-hint-shown";
+
+fn pro_hint_due(
+    enabled: bool,
+    env_off: bool,
+    first_seen_days: i64,
+    since_last_shown: Option<std::time::Duration>,
+) -> bool {
+    let interval_passed = match since_last_shown {
+        Some(elapsed) => elapsed >= PRO_HINT_INTERVAL,
+        None => true,
+    };
+    enabled && !env_off && first_seen_days >= PRO_HINT_MIN_DAYS && interval_passed
+}
+
+fn print_pro_hint_if_due(tracker: &Tracker) {
+    let enabled = crate::core::config::cached_config().display.pro_hint;
+    let env_off = matches!(
+        crate::core::user_env::var("RTK_PRO_HINT").as_deref(),
+        Some("0")
+    );
+    let first_seen_days = tracker.first_seen_days().unwrap_or(0);
+    let marker = crate::core::tracking::get_db_path()
+        .ok()
+        .map(|db| db.with_file_name(PRO_HINT_MARKER));
+    let since_last_shown = marker
+        .as_ref()
+        .and_then(|m| std::fs::metadata(m).ok())
+        .and_then(|md| md.modified().ok())
+        .and_then(|t| t.elapsed().ok());
+    if !pro_hint_due(enabled, env_off, first_seen_days, since_last_shown) {
+        return;
+    }
+    println!(
+        "{}",
+        "Across a team? Spend by team and person, budgets, audit: pro.rtk-ai.app".dimmed()
+    );
+    println!();
+    if let Some(m) = marker {
+        let _ = std::fs::write(m, b"");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn plain_output_only_for_consoles_that_cannot_render_ansi() {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WRAP_AT_EOL_OUTPUT,
+        };
+
+        let legacy = ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT;
+        assert!(requires_plain_console_output(Some(legacy)));
+        assert!(requires_plain_console_output(Some(
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        )));
+        assert!(!requires_plain_console_output(Some(
+            legacy | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        )));
+        // Pipes, including MSYS pseudo-terminals, have no Win32 console mode.
+        assert!(!requires_plain_console_output(None));
+    }
+
+    #[test]
+    fn pro_hint_waits_a_week_then_once_a_day() {
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        assert!(!pro_hint_due(true, false, 0, None));
+        assert!(!pro_hint_due(true, false, 6, None));
+        assert!(pro_hint_due(true, false, 7, None));
+        assert!(!pro_hint_due(true, false, 30, Some(day / 2)));
+        assert!(pro_hint_due(true, false, 30, Some(day)));
+    }
+
+    #[test]
+    fn pro_hint_respects_config_and_env() {
+        assert!(!pro_hint_due(false, false, 30, None));
+        assert!(!pro_hint_due(true, true, 30, None));
+    }
 
     #[test]
     fn share_cta_only_when_pipeline_command_exists() {
@@ -1957,5 +2243,100 @@ mod tests {
         assert_eq!(command_time_label("rtk proxy git log -20", 4_003), "-");
         assert_eq!(command_time_label("rtk git zz (passthrough)", 3_002), "-");
         assert_eq!(command_time_label("rtk grep", 0), "0ms");
+    }
+
+    #[test]
+    fn test_failure_location() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let scope = format!("{sep}w{sep}a");
+        let sub = format!("{scope}{sep}sub");
+        // Unscoped: the full path, so `a/sub` and `b/sub` stay distinct
+        assert_eq!(failure_location(&sub, None), Some(sub.clone()));
+        // Scoped: nothing at the scope root, the subdirectory below it otherwise
+        assert_eq!(failure_location(&scope, Some(&scope)), None);
+        assert_eq!(
+            failure_location(&sub, Some(&scope)),
+            Some("sub".to_string())
+        );
+        // Pre-migration rows carry '' and get no location in either view
+        assert_eq!(failure_location("", None), None);
+        assert_eq!(failure_location("", Some(&scope)), None);
+    }
+
+    /// Records `<root>/a`, `<root>/a/sub` and `<root>/b/sub` and returns the tracker.
+    fn failure_fixture() -> (Tracker, String, String, String) {
+        let tracker = Tracker::new_in_memory().expect("in-memory tracker");
+        let sep = std::path::MAIN_SEPARATOR;
+        let a = format!("{sep}w{sep}a");
+        let a_sub = format!("{a}{sep}sub");
+        let b_sub = format!("{sep}w{sep}b{sep}sub");
+        for (path, cmd) in [(&a, "cmd_a"), (&a_sub, "cmd_a_sub"), (&b_sub, "cmd_b_sub")] {
+            tracker
+                .record_parse_failure_in(path, cmd, "err", false)
+                .expect("record should succeed");
+        }
+        (tracker, a, a_sub, b_sub)
+    }
+
+    #[test]
+    fn test_render_failures_unscoped_labels_are_distinct() {
+        let (tracker, a, a_sub, b_sub) = failure_fixture();
+        let summary = tracker
+            .get_parse_failure_summary_filtered(None)
+            .expect("summary");
+        let out = render_failures(&summary, None);
+        assert!(
+            out.contains(
+                "RTK Parse Failures
+"
+            ),
+            "unscoped title: {out}"
+        );
+        assert!(!out.contains("Scope:"), "unscoped has no Scope line: {out}");
+        for path in [&a, &a_sub, &b_sub] {
+            assert!(
+                out.contains(&format!("({path})")),
+                "missing label {path}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_render_failures_scoped_view() {
+        let (tracker, a, _a_sub, _b_sub) = failure_fixture();
+        let summary = tracker
+            .get_parse_failure_summary_filtered(Some(&a))
+            .expect("summary");
+        let out = render_failures(&summary, Some(&a));
+        assert!(out.contains("RTK Parse Failures (Project Scope)"), "{out}");
+        assert!(out.contains(&format!("Scope: {a}")), "{out}");
+        assert!(out.contains("cmd_a_sub") && out.contains("(sub)"), "{out}");
+        assert!(!out.contains("cmd_b_sub"), "sibling must not appear: {out}");
+        let root_row = out
+            .lines()
+            .find(|l| l.contains("cmd_a ") || l.ends_with("cmd_a"))
+            .expect("root row present");
+        assert!(
+            !root_row.contains('('),
+            "a row at the scope root has no label: {root_row}"
+        );
+    }
+
+    #[test]
+    fn test_render_failures_empty() {
+        let (tracker, _a, _a_sub, _b_sub) = failure_fixture();
+        let nowhere = std::path::MAIN_SEPARATOR.to_string() + "nowhere";
+        let summary = tracker
+            .get_parse_failure_summary_filtered(Some(&nowhere))
+            .expect("summary");
+        assert_eq!(
+            render_failures(&summary, Some(&nowhere)),
+            "No parse failures recorded for this project.\n"
+        );
+        let none = Tracker::new_in_memory().expect("in-memory tracker");
+        let summary = none
+            .get_parse_failure_summary_filtered(None)
+            .expect("summary");
+        assert!(render_failures(&summary, None).starts_with("No parse failures recorded.\n"));
     }
 }

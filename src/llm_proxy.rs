@@ -19,6 +19,7 @@
 //! [`read_gain_summary`], for `rtk gain`. Read-only and best-effort: `rtk
 //! gain` must never fail or block because the proxy is mid-write.
 
+use crate::core::http;
 use crate::core::utils::tool_exists;
 use anyhow::{Context, Result};
 use clap::Subcommand;
@@ -28,8 +29,10 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
 
+const READ_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// The daemon binary's name, as installed next to `rtk`.
-const PROXY_BIN: &str = if cfg!(windows) {
+pub(crate) const PROXY_BIN: &str = if cfg!(windows) {
     "rtk-proxy.exe"
 } else {
     "rtk-proxy"
@@ -79,10 +82,18 @@ pub enum LlmProxySubcommand {
 
 pub fn run(cmd: &LlmProxySubcommand) -> Result<()> {
     match cmd {
-        LlmProxySubcommand::Setup => run_setup(),
+        LlmProxySubcommand::Setup => {
+            #[cfg(feature = "engine")]
+            version_note();
+            run_setup()
+        }
         LlmProxySubcommand::Start { bind, env } => run_start(bind.as_deref(), *env),
         LlmProxySubcommand::Stop { bind } => forward("stop", bind.as_deref(), &[]),
-        LlmProxySubcommand::Status { bind } => forward("status", bind.as_deref(), &[]),
+        LlmProxySubcommand::Status { bind } => {
+            #[cfg(feature = "engine")]
+            version_note();
+            forward("status", bind.as_deref(), &[])
+        }
         LlmProxySubcommand::Stats { bind } => forward("stats", bind.as_deref(), &[]),
         LlmProxySubcommand::Config { args } => forward_raw("config", args),
         LlmProxySubcommand::Service { args } => forward_raw("service", args),
@@ -151,6 +162,8 @@ pub struct ProxyGainSummary {
     pub saved_pixel_compress: i64,
     pub saved_ccr: i64,
     pub saved_normalize: i64,
+    pub saved_rules: i64,
+    pub by_rule: Vec<(String, i64)>,
     /// Provider prompt-cache totals. The proxy rewrites request bodies, so a
     /// replacement that is not byte-stable across turns invalidates the
     /// upstream prefix — which costs far more than compression saves and is
@@ -227,6 +240,7 @@ impl ProxyGainSummary {
             ("normalize", self.saved_normalize),
             ("ingest-filter", self.saved_ingest_filter),
             ("pixel-compress", self.saved_pixel_compress),
+            (RULES_METHOD, self.saved_rules),
         ]
         .into_iter()
         .filter(|(_, v)| *v > 0)
@@ -284,7 +298,7 @@ fn read_gain_summary_at(db: &std::path::Path) -> Option<ProxyGainSummary> {
     let conn =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?;
-    conn.busy_timeout(Duration::from_millis(500)).ok()?;
+    conn.busy_timeout(READ_BUSY_TIMEOUT).ok()?;
     // One pass over the table, newest columns included. A DB written by an
     // older proxy lacks them and this connection is read-only, so it cannot be
     // migrated here -- fall back to the older column list rather than losing
@@ -328,6 +342,8 @@ fn read_gain_summary_at(db: &std::path::Path) -> Option<ProxyGainSummary> {
                     cache_fractures: 0,
                     retrieve_calls: r.get(15)?,
                     saved_normalize: r.get(16)?,
+                    saved_rules: 0,
+                    by_rule: Vec::new(),
                     cost_actual_usd: 0.0,
                     cost_without_usd: 0.0,
                     trimmed_requests: 0,
@@ -373,7 +389,126 @@ fn read_gain_summary_at(db: &std::path::Path) -> Option<ProxyGainSummary> {
     ) {
         s.trimmed_requests = n;
     }
+    if let Ok(n) = conn.query_row(
+        "SELECT COALESCE(SUM(saved_engine_methods),0) FROM usage_records",
+        [],
+        |r| r.get::<_, i64>(0),
+    ) {
+        s.saved_rules = n;
+    }
+    s.by_rule = savings_by_rule(&conn);
     Some(s)
+}
+
+const PIPELINE_US: &str = "pipeline_us";
+const PIPELINE_TIMED_REQUESTS: &str = "pipeline_timed_requests";
+
+pub const USAGE_COUNTERS: [(&str, &str); 18] = [
+    ("requests", "COUNT(*)"),
+    (
+        "failed_requests",
+        "SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END)",
+    ),
+    (
+        "trimmed_requests",
+        "SUM(CASE WHEN tokens_saved > 0 THEN 1 ELSE 0 END)",
+    ),
+    (
+        "routed_requests",
+        "SUM(CASE WHEN routed_from IS NOT NULL THEN 1 ELSE 0 END)",
+    ),
+    ("tokens_in", "SUM(tokens_in)"),
+    ("tokens_out", "SUM(tokens_out)"),
+    ("tokens_saved", "SUM(tokens_saved)"),
+    ("cache_read_tokens", "SUM(cache_read_tokens)"),
+    ("cache_creation_tokens", "SUM(cache_creation_tokens)"),
+    ("retrieve_calls", "SUM(ccr_retrieve_calls)"),
+    ("saved_ingest_filter", "SUM(saved_ingest_filter)"),
+    ("saved_pixel_compress", "SUM(saved_pixel_compress)"),
+    ("saved_ccr", "SUM(saved_ccr)"),
+    ("saved_normalize", "SUM(saved_normalize)"),
+    ("saved_engine_methods", "SUM(saved_engine_methods)"),
+    ("latency_ms", "SUM(latency_ms)"),
+    (PIPELINE_US, "SUM(pipeline_us)"),
+    (PIPELINE_TIMED_REQUESTS, "COUNT(pipeline_us)"),
+];
+
+fn usage_by_model_sql(with_pipeline_time: bool) -> String {
+    let counters = USAGE_COUNTERS
+        .iter()
+        .map(|(name, sql)| match *name {
+            PIPELINE_US | PIPELINE_TIMED_REQUESTS if !with_pipeline_time => "0".to_string(),
+            _ => format!("COALESCE({sql}, 0)"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "SELECT provider, model, COALESCE(SUM(cost_usd), 0), COALESCE(SUM(cost_without), 0), \
+         {counters} FROM usage_records WHERE ts >= ?1 GROUP BY provider, model \
+         ORDER BY provider, model"
+    )
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelUsage {
+    pub provider: String,
+    pub model: String,
+    pub counters: Vec<i64>,
+    pub cost_usd: f64,
+    pub cost_without_usd: f64,
+}
+
+pub fn usage_by_model_since(since: chrono::DateTime<chrono::Utc>) -> Option<Vec<ModelUsage>> {
+    let path = db_path()?;
+    if !path.is_file() {
+        return None;
+    }
+    usage_by_model_since_at(&path, since)
+}
+
+fn usage_by_model_since_at(
+    db: &std::path::Path,
+    since: chrono::DateTime<chrono::Utc>,
+) -> Option<Vec<ModelUsage>> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    conn.busy_timeout(READ_BUSY_TIMEOUT).ok()?;
+    let mut stmt = conn
+        .prepare(&usage_by_model_sql(true))
+        .or_else(|_| conn.prepare(&usage_by_model_sql(false)))
+        .ok()?;
+    let cutoff = since.format("%Y-%m-%dT%H:%M:%S").to_string();
+    let rows = stmt
+        .query_map([cutoff], |row| {
+            Ok(ModelUsage {
+                provider: row.get(0)?,
+                model: row.get(1)?,
+                cost_usd: row.get(2)?,
+                cost_without_usd: row.get(3)?,
+                counters: (0..USAGE_COUNTERS.len())
+                    .map(|index| row.get(index + 4))
+                    .collect::<rusqlite::Result<Vec<i64>>>()?,
+            })
+        })
+        .ok()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .ok()?;
+    Some(rows)
+}
+
+pub const RULES_METHOD: &str = "rules";
+
+fn savings_by_rule(conn: &rusqlite::Connection) -> Vec<(String, i64)> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT j.key, SUM(j.value) FROM usage_records, json_each(usage_records.saved_rules) AS j \
+         WHERE json_valid(usage_records.saved_rules) GROUP BY j.key ORDER BY 2 DESC, 1",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
 }
 
 /// Proxy-side savings grouped by the pipeline active when each request was
@@ -389,6 +524,7 @@ pub struct ProxyPipelineRow {
     pub saved_normalize: i64,
     pub saved_ingest_filter: i64,
     pub saved_pixel_compress: i64,
+    pub saved_rules: i64,
     pub cache_read: i64,
     pub cache_created: i64,
 }
@@ -412,6 +548,7 @@ pub fn read_gain_summary_as_pipeline() -> Option<ProxyPipelineRow> {
         saved_normalize: s.saved_normalize,
         saved_ingest_filter: s.saved_ingest_filter,
         saved_pixel_compress: s.saved_pixel_compress,
+        saved_rules: s.saved_rules,
         cache_read: s.cache_read,
         cache_created: s.cache_created,
     })
@@ -427,6 +564,7 @@ impl ProxyPipelineRow {
             ("normalize", self.saved_normalize),
             ("ingest-filter", self.saved_ingest_filter),
             ("pixel-compress", self.saved_pixel_compress),
+            (RULES_METHOD, self.saved_rules),
         ]
         .into_iter()
         .filter(|(_, v)| *v > 0)
@@ -448,40 +586,50 @@ fn savings_by_pipeline_at(db: &std::path::Path) -> Option<Vec<ProxyPipelineRow>>
     let conn =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?;
-    conn.busy_timeout(Duration::from_millis(500)).ok()?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT COALESCE(pipeline, ''), COUNT(*), COALESCE(SUM(tokens_in),0), \
-             COALESCE(SUM(tokens_saved),0), COALESCE(SUM(saved_ccr),0), \
-             COALESCE(SUM(saved_normalize),0), COALESCE(SUM(saved_ingest_filter),0), \
-             COALESCE(SUM(saved_pixel_compress),0), COALESCE(SUM(cache_read_tokens),0), \
-             COALESCE(SUM(cache_creation_tokens),0) FROM usage_records \
-             GROUP BY 1 ORDER BY 4 DESC",
-        )
-        .ok()?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok(ProxyPipelineRow {
-                name: r.get(0)?,
-                requests: r.get(1)?,
-                tokens_in: r.get(2)?,
-                tokens_saved: r.get(3)?,
-                saved_ccr: r.get(4)?,
-                saved_normalize: r.get(5)?,
-                saved_ingest_filter: r.get(6)?,
-                saved_pixel_compress: r.get(7)?,
-                cache_read: r.get(8)?,
-                cache_created: r.get(9)?,
+    conn.busy_timeout(READ_BUSY_TIMEOUT).ok()?;
+    let rows = |rules: bool| -> Option<Vec<ProxyPipelineRow>> {
+        let rules_col = if rules {
+            "COALESCE(SUM(saved_engine_methods),0)"
+        } else {
+            "0"
+        };
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT COALESCE(pipeline, ''), COUNT(*), COALESCE(SUM(tokens_in),0), \
+                 COALESCE(SUM(tokens_saved),0), COALESCE(SUM(saved_ccr),0), \
+                 COALESCE(SUM(saved_normalize),0), COALESCE(SUM(saved_ingest_filter),0), \
+                 COALESCE(SUM(saved_pixel_compress),0), COALESCE(SUM(cache_read_tokens),0), \
+                 COALESCE(SUM(cache_creation_tokens),0), {rules_col} FROM usage_records \
+                 GROUP BY 1 ORDER BY 4 DESC"
+            ))
+            .ok()?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ProxyPipelineRow {
+                    name: r.get(0)?,
+                    requests: r.get(1)?,
+                    tokens_in: r.get(2)?,
+                    tokens_saved: r.get(3)?,
+                    saved_ccr: r.get(4)?,
+                    saved_normalize: r.get(5)?,
+                    saved_ingest_filter: r.get(6)?,
+                    saved_pixel_compress: r.get(7)?,
+                    cache_read: r.get(8)?,
+                    cache_created: r.get(9)?,
+                    saved_rules: r.get(10)?,
+                })
             })
-        })
-        .ok()?
-        .filter_map(|r| r.ok())
-        .collect();
-    Some(rows)
+            .ok()?
+            .filter_map(|r| r.ok())
+            .collect();
+        Some(rows)
+    };
+    rows(true).or_else(|| rows(false))
 }
 
 /// Candidate paths for the daemon binary, in preference order: next to the
-/// running `rtk`, then whatever is on `PATH`.
+/// running `rtk`, then whatever is on `PATH`, then the copy `rtk init -g`
+/// downloads into rtk's data folder.
 ///
 /// The sibling lookup covers both real cases at once — a release installs the
 /// two binaries into the same directory, and `cargo build` drops them in the
@@ -498,7 +646,72 @@ fn binary_candidates() -> Vec<PathBuf> {
     if let Ok(found) = which::which(PROXY_BIN) {
         out.push(found);
     }
+    #[cfg(feature = "engine")]
+    if let Some(managed) = crate::core::proxy_download::managed_binary() {
+        out.push(managed);
+    }
     out
+}
+
+#[cfg(feature = "engine")]
+pub(crate) fn located_binary() -> Option<PathBuf> {
+    binary_candidates().into_iter().find(|p| p.is_file())
+}
+
+#[cfg(feature = "engine")]
+pub(crate) fn stale_download_notice() -> Option<String> {
+    stale_notice_for(&located_binary()?)
+}
+
+#[cfg(feature = "engine")]
+fn stale_notice_for(bin: &std::path::Path) -> Option<String> {
+    if !crate::core::proxy_download::is_managed(bin) {
+        return None;
+    }
+    stale_notice(
+        &crate::core::proxy_download::noticed_version(bin)?,
+        crate::core::proxy_download::version(),
+    )
+}
+
+#[cfg(feature = "engine")]
+fn stale_notice(theirs: &str, ours: &str) -> Option<String> {
+    older(theirs, ours).then(|| {
+        format!(
+            "rtk-proxy {theirs} is older than this rtk ({ours}); run `rtk init -g` to update it"
+        )
+    })
+}
+
+#[cfg(feature = "engine")]
+fn older(theirs: &str, ours: &str) -> bool {
+    use rtk_engine::pipeline::version_triple;
+    matches!(
+        (version_triple(theirs), version_triple(ours)),
+        (Some(theirs), Some(ours)) if theirs < ours
+    )
+}
+
+#[cfg(feature = "engine")]
+fn version_note() {
+    let Some(bin) = located_binary() else {
+        return;
+    };
+    if crate::core::proxy_download::is_managed(&bin) {
+        if let Some(notice) = stale_notice_for(&bin) {
+            eprintln!("note: {notice}");
+        }
+        return;
+    }
+    let ours = crate::core::proxy_download::version();
+    if let Some(theirs) = crate::core::proxy_download::noticed_version(&bin)
+        && older(&theirs, ours)
+    {
+        eprintln!(
+            "note: rtk-proxy {theirs} ({}) is older than this rtk ({ours}); update it the way you installed it",
+            bin.display()
+        );
+    }
 }
 
 /// Whether the daemon binary is installed where `rtk llm-proxy start` looks
@@ -517,8 +730,9 @@ fn locate_binary() -> Result<PathBuf> {
     anyhow::bail!(
         "{PROXY_BIN} not found.\n\
          The daemon ships as its own release archive (rtk-proxy-<target>), not \
-         inside the rtk one -- it is licensed separately. Download it and put it \
-         next to `rtk`, or in a source checkout build it with\n  \
+         inside the rtk one -- it is licensed separately. `rtk init -g` downloads it \
+         when you answer Yes to the daemon question. You can also put it next to \
+         `rtk` yourself, or in a source checkout build it with\n  \
          cargo build --release --manifest-path proxy/Cargo.toml\nLooked in:\n{}",
         candidates
             .iter()
@@ -541,12 +755,15 @@ pub fn is_rtk_proxy_at(addr: &str, timeout: Duration) -> bool {
     health_check_with_timeout(addr, timeout)
 }
 
+/// The daemon's `/health` reply is a few hundred bytes of JSON.
+const HEALTH_BODY_LIMIT: u64 = 64 * 1024;
+
 fn health_check_with_timeout(bind: &str, timeout: Duration) -> bool {
-    ureq::get(&format!("http://{bind}/health"))
-        .timeout(timeout)
+    let request = ureq::get(&format!("http://{bind}/health"));
+    http::direct_global_timeout(request, timeout)
         .call()
         .ok()
-        .and_then(|resp| resp.into_string().ok())
+        .and_then(|mut response| http::read_text_lossy(&mut response, HEALTH_BODY_LIMIT).ok())
         .is_some_and(|body| is_rtk_proxy_health(&body))
 }
 
@@ -661,9 +878,34 @@ fn launch_plan(existing: Option<&str>, proxy_url: &str, daemon_up: bool) -> Laun
     }
 }
 
-/// Start the daemon if possible, point this agent at it, and hand over the
-/// process. On Unix this `exec`s, so signals, stdio and the exit code behave
-/// exactly as if the agent had been launched directly. Never blocks the
+/// Every address a client of `url` can land on, the one RTK binds first.
+/// `localhost` may resolve to either loopback family, so a listener on `[::1]`
+/// alone still takes the session's requests.
+pub(crate) fn loopback_addrs(url: &str) -> Option<Vec<String>> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    let hostport = rest.split('/').next()?;
+    let (host, port) = hostport.rsplit_once(':')?;
+    port.parse::<u16>().ok()?;
+    match host {
+        "localhost" => Some(vec![format!("127.0.0.1:{port}"), format!("[::1]:{port}")]),
+        "127.0.0.1" | "[::1]" => Some(vec![format!("{host}:{port}")]),
+        _ => None,
+    }
+}
+
+fn routes_to_daemon(url: &str, base_url: &str) -> bool {
+    url.trim_end_matches('/') == base_url
+        || loopback_addrs(url)
+            .zip(loopback_addrs(base_url))
+            .is_some_and(|(addrs, ours)| addrs.iter().any(|addr| ours.contains(addr)))
+}
+
+/// Preserve an existing provider route, starting the daemon only when this
+/// agent will use it, and hand over the process. On Unix this `exec`s, so
+/// signals, stdio and the exit code behave exactly as if the agent had been
+/// launched directly. Never blocks the
 /// agent: when the daemon cannot run, the agent launches unproxied with a
 /// loud warning instead of failing.
 pub fn run_agent(agent: &ProxyAgent, args: &[String]) -> Result<i32> {
@@ -674,13 +916,27 @@ pub fn run_agent(agent: &ProxyAgent, args: &[String]) -> Result<i32> {
     let bind = daemon_bind();
     let base_url = format!("http://{bind}");
     let existing = std::env::var(agent.base_url_var).ok();
-    let daemon_up = match ensure_running(&bind) {
-        Ok(_) => true,
-        Err(e) => {
-            eprintln!("rtk: proxy unavailable ({e:#})");
-            false
-        }
-    };
+    let needs_proxy = existing
+        .as_deref()
+        .is_none_or(|url| url.is_empty() || routes_to_daemon(url, &base_url));
+    let daemon_up = needs_proxy
+        && match ensure_running(&bind) {
+            Ok(started) => {
+                #[cfg(feature = "engine")]
+                if started.is_some()
+                    && let Some(notice) = stale_download_notice()
+                {
+                    eprintln!("rtk: {notice}");
+                }
+                #[cfg(not(feature = "engine"))]
+                let _ = started;
+                true
+            }
+            Err(e) => {
+                eprintln!("rtk: proxy unavailable ({e:#})");
+                false
+            }
+        };
     let mut cmd = Command::new(agent.name);
     cmd.args(args);
     match launch_plan(existing.as_deref(), &base_url, daemon_up) {
@@ -757,6 +1013,12 @@ fn run_setup() -> Result<()> {
 fn run_start(bind: Option<&str>, env_only: bool) -> Result<()> {
     let bind = bind.map(str::to_string).unwrap_or_else(daemon_bind);
     let started = ensure_running(&bind)?;
+    #[cfg(feature = "engine")]
+    if started.is_some()
+        && let Some(notice) = stale_download_notice()
+    {
+        eprintln!("rtk: {notice}");
+    }
 
     if env_only {
         emit_env(&bind);
@@ -895,6 +1157,50 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn health_check_reaches_a_daemon_on_any_address_despite_a_proxy() {
+        use crate::core::http::test_server::{refused_port, serve_once};
+
+        let (port, server) = serve_once(r#"{"status":"ok","service":"rtk-proxy"}"#);
+        let proxy = format!("http://127.0.0.1:{}", refused_port());
+        // `0x7f.1` is 127.0.0.1 in the inet_aton shorthand glibc and musl resolve,
+        // standing in for a daemon bound to this machine's LAN address.
+        let healthy = temp_env::with_vars(
+            [
+                ("ALL_PROXY", Some(proxy.as_str())),
+                ("NO_PROXY", None),
+                ("no_proxy", None),
+            ],
+            || health_check_with_timeout(&format!("0x7f.1:{port}"), Duration::from_secs(5)),
+        );
+        assert!(healthy, "the health check went through the proxy");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn health_check_reads_a_bounded_body() {
+        use crate::core::http::test_server::serve_once;
+
+        let reply = |padding: u64| {
+            let pad = "x".repeat(usize::try_from(padding).expect("fits"));
+            format!(r#"{{"service":"rtk-proxy","pad":"{pad}"}}"#)
+        };
+        let (port, server) = serve_once(reply(1024));
+        assert!(health_check_with_timeout(
+            &format!("127.0.0.1:{port}"),
+            Duration::from_secs(5)
+        ));
+        server.join().expect("server");
+
+        let (port, server) = serve_once(reply(HEALTH_BODY_LIMIT));
+        assert!(!health_check_with_timeout(
+            &format!("127.0.0.1:{port}"),
+            Duration::from_secs(5)
+        ));
+        server.join().expect("server");
+    }
+
+    #[test]
     fn launch_plan_never_blocks_and_never_clobbers() {
         let ours = "http://127.0.0.1:8080";
         assert_eq!(launch_plan(None, ours, true), LaunchPlan::Proxied);
@@ -915,6 +1221,40 @@ mod tests {
             "never launch the agent pointed at a dead proxy"
         );
         assert_eq!(launch_plan(Some(""), ours, false), LaunchPlan::Unproxied);
+    }
+
+    #[test]
+    fn a_route_to_the_daemon_port_needs_the_daemon() {
+        let ours = "http://127.0.0.1:8080";
+        for url in [
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1:8080/",
+            "http://localhost:8080",
+            "http://localhost:8080/",
+            "http://localhost:8080/v1",
+            "https://127.0.0.1:8080",
+        ] {
+            assert!(routes_to_daemon(url, ours), "{url}");
+        }
+        for url in [
+            "http://localhost:8081",
+            "http://127.0.0.1:9090",
+            "http://[::1]:8080",
+            "http://localhost",
+            "https://api.anthropic.com",
+            "https://gateway.example/v1",
+            "http://localhost.example:8080",
+        ] {
+            assert!(!routes_to_daemon(url, ours), "{url}");
+        }
+        assert!(routes_to_daemon(
+            "http://localhost:8080",
+            "http://[::1]:8080"
+        ));
+        assert!(routes_to_daemon(
+            "http://0.0.0.0:8080/",
+            "http://0.0.0.0:8080"
+        ));
     }
 
     #[test]
@@ -982,6 +1322,27 @@ mod tests {
     /// release installs `rtk` and `rtk-proxy` together, and an unrelated
     /// `rtk-proxy` earlier on `PATH` must not win over the one that shipped
     /// with this `rtk`.
+    #[cfg(feature = "engine")]
+    #[test]
+    fn only_a_version_older_than_rtks_is_stale() {
+        assert_eq!(stale_notice("1.3.0", "1.3.0"), None);
+        assert_eq!(stale_notice("1.3.0", "0.49.0"), None);
+        assert_eq!(stale_notice("1.10.0", "1.9.2"), None);
+        assert_eq!(stale_notice("unknown", "1.3.0"), None);
+        let notice = stale_notice("1.2.1", "1.3.0").expect("stale");
+        assert!(notice.starts_with("rtk-proxy 1.2.1 is older than this rtk (1.3.0)"));
+        assert!(notice.ends_with("run `rtk init -g` to update it"));
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn a_copy_rtk_did_not_download_is_never_called_stale() {
+        let tmp = crate::core::test_isolation::tempdir();
+        let bin = tmp.path().join(PROXY_BIN);
+        std::fs::write(&bin, "not run").expect("write foreign copy");
+        assert_eq!(stale_notice_for(&bin), None);
+    }
+
     #[test]
     fn binary_search_prefers_the_sibling_of_the_running_exe() {
         let candidates = binary_candidates();
@@ -1062,6 +1423,150 @@ mod tests {
         assert_eq!(s.saved_ccr, 90);
         // A CCR-only daemon reports one method, not three with two zeroes.
         assert_eq!(s.savings_by_method(), vec![("ccr", 90)]);
+    }
+
+    const USAGE_SCHEMA: &str = "CREATE TABLE usage_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        tokens_in INTEGER NOT NULL DEFAULT 0,
+        tokens_out INTEGER NOT NULL DEFAULT 0,
+        tokens_saved INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        status INTEGER NOT NULL DEFAULT 0,
+        latency_ms INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+        ccr_retrieve_calls INTEGER NOT NULL DEFAULT 0,
+        saved_ingest_filter INTEGER NOT NULL DEFAULT 0,
+        saved_pixel_compress INTEGER NOT NULL DEFAULT 0,
+        saved_ccr INTEGER NOT NULL DEFAULT 0,
+        saved_normalize INTEGER NOT NULL DEFAULT 0,
+        project TEXT,
+        session TEXT,
+        routed_from TEXT,
+        cost_without REAL NOT NULL DEFAULT 0,
+        saved_engine_methods INTEGER NOT NULL DEFAULT 0,
+        pipeline_us INTEGER
+    );";
+
+    fn counter(usage: &ModelUsage, name: &str) -> i64 {
+        let index = USAGE_COUNTERS
+            .iter()
+            .position(|(counter, _)| *counter == name)
+            .expect("a known counter");
+        usage.counters[index]
+    }
+
+    #[test]
+    fn usage_by_model_adds_up_each_model_inside_the_window() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("rtk-proxy.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        conn.execute_batch(USAGE_SCHEMA).expect("create schema");
+        conn.execute_batch(
+            "INSERT INTO usage_records
+                (ts, provider, model, tokens_in, tokens_out, tokens_saved, cost_usd, cost_without,
+                 status, latency_ms, saved_ccr, routed_from, pipeline_us)
+             VALUES
+                ('2026-06-01T10:00:00Z', 'anthropic', 'claude-sonnet-4-5', 100, 50, 30, 0.5, 0.75, 200, 40, 30, NULL, NULL),
+                ('2026-06-02T10:00:00Z', 'anthropic', 'claude-sonnet-4-5', 200, 80, 0, 0.25, 0.25, 429, 60, 0, 'claude-opus-4-5', 4200),
+                ('2026-06-02T11:00:00Z', 'anthropic', 'claude-haiku-4-5', 10, 5, 2, 0.01, 0.02, 200, 5, 2, NULL, 0),
+                ('2025-01-01T00:00:00Z', 'anthropic', 'claude-haiku-4-5', 900, 900, 900, 9.0, 9.0, 200, 9, 9, NULL, 9);",
+        )
+        .expect("seed db");
+        drop(conn);
+
+        let since = chrono::DateTime::parse_from_rfc3339("2026-05-15T00:00:00Z")
+            .expect("a timestamp")
+            .with_timezone(&chrono::Utc);
+        let usage = usage_by_model_since_at(&db_path, since).expect("usage");
+        assert_eq!(
+            usage.iter().map(|u| u.model.as_str()).collect::<Vec<_>>(),
+            ["claude-haiku-4-5", "claude-sonnet-4-5"]
+        );
+        let sonnet = &usage[1];
+        assert_eq!(sonnet.provider, "anthropic");
+        assert_eq!(sonnet.counters.len(), USAGE_COUNTERS.len());
+        for (name, expected) in [
+            ("requests", 2),
+            ("failed_requests", 1),
+            ("trimmed_requests", 1),
+            ("routed_requests", 1),
+            ("tokens_in", 300),
+            ("tokens_out", 130),
+            ("tokens_saved", 30),
+            ("saved_ccr", 30),
+            ("latency_ms", 100),
+            ("pipeline_us", 4200),
+            ("pipeline_timed_requests", 1),
+        ] {
+            assert_eq!(counter(sonnet, name), expected, "{name}");
+        }
+        assert_eq!((sonnet.cost_usd, sonnet.cost_without_usd), (0.75, 1.0));
+        let haiku = &usage[0];
+        assert_eq!(counter(haiku, "tokens_in"), 10);
+        assert_eq!(
+            (
+                counter(haiku, "pipeline_us"),
+                counter(haiku, "pipeline_timed_requests")
+            ),
+            (0, 1)
+        );
+    }
+
+    #[test]
+    fn usage_by_model_is_none_without_a_readable_database() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let since = chrono::Utc::now();
+        assert!(usage_by_model_since_at(&dir.path().join("nope.db"), since).is_none());
+
+        let old = dir.path().join("old.db");
+        let conn = rusqlite::Connection::open(&old).expect("open db");
+        conn.execute_batch(
+            "CREATE TABLE usage_records (id INTEGER PRIMARY KEY, ts TEXT NOT NULL);",
+        )
+        .expect("create an old schema");
+        drop(conn);
+        assert!(usage_by_model_since_at(&old, since).is_none());
+    }
+
+    #[test]
+    fn usage_by_model_reads_a_database_from_before_the_pipeline_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("rtk-proxy.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        let older = USAGE_SCHEMA.replace(",\n        pipeline_us INTEGER", "");
+        assert_ne!(older, USAGE_SCHEMA);
+        conn.execute_batch(&older).expect("create the older schema");
+        conn.execute_batch(
+            "INSERT INTO usage_records (ts, provider, model, tokens_in, status)
+             VALUES ('2026-06-01T10:00:00Z', 'anthropic', 'claude-sonnet-4-5', 100, 200);",
+        )
+        .expect("seed db");
+        drop(conn);
+
+        let since = chrono::DateTime::parse_from_rfc3339("2026-05-15T00:00:00Z")
+            .expect("a timestamp")
+            .with_timezone(&chrono::Utc);
+        let usage = usage_by_model_since_at(&db_path, since).expect("usage");
+        assert_eq!(counter(&usage[0], "tokens_in"), 100);
+        assert_eq!(counter(&usage[0], "pipeline_us"), 0);
+        assert_eq!(counter(&usage[0], "pipeline_timed_requests"), 0);
+    }
+
+    #[test]
+    fn usage_by_model_leaves_the_database_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("rtk-proxy.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        conn.execute_batch(USAGE_SCHEMA).expect("create schema");
+        drop(conn);
+        let before = std::fs::read(&db_path).expect("read db");
+        let usage = usage_by_model_since_at(&db_path, chrono::Utc::now()).expect("usage");
+        assert!(usage.is_empty());
+        assert_eq!(std::fs::read(&db_path).expect("read db"), before);
     }
 
     #[test]
@@ -1223,6 +1728,95 @@ mod tests {
             ..Default::default()
         };
         assert!((s.cache_hit_ratio().unwrap() - 0.97).abs() < 1e-9);
+    }
+
+    #[test]
+    fn proxy_rule_savings_are_summed_per_rule() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("p.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open");
+        conn.execute_batch(
+            "CREATE TABLE usage_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                tokens_in INTEGER NOT NULL DEFAULT 0,
+                tokens_out INTEGER NOT NULL DEFAULT 0,
+                tokens_saved INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0,
+                status INTEGER NOT NULL DEFAULT 0,
+                session TEXT,
+                cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                ccr_retrieve_calls INTEGER NOT NULL DEFAULT 0,
+                ctx_total INTEGER NOT NULL DEFAULT 0,
+                ctx_tool_result INTEGER NOT NULL DEFAULT 0,
+                ctx_tool_use INTEGER NOT NULL DEFAULT 0,
+                ctx_duplicate INTEGER NOT NULL DEFAULT 0,
+                ctx_image INTEGER NOT NULL DEFAULT 0,
+                saved_ingest_filter INTEGER NOT NULL DEFAULT 0,
+                saved_pixel_compress INTEGER NOT NULL DEFAULT 0,
+                saved_ccr INTEGER NOT NULL DEFAULT 0,
+                saved_normalize INTEGER NOT NULL DEFAULT 0,
+                pipeline TEXT,
+                saved_engine_methods INTEGER NOT NULL DEFAULT 0,
+                saved_rules TEXT
+            );
+            INSERT INTO usage_records
+                (ts, status, tokens_saved, saved_engine_methods, saved_rules, pipeline)
+            VALUES ('2026-01-01T00:00:00Z', 200, 1720, 1720, '{\"web-pages\":1720}', 'team'),
+                   ('2026-01-01T00:00:30Z', 200, 900, 900, '{\"web-pages\":400,\"lockfiles\":500}', 'team'),
+                   ('2026-01-01T00:01:00Z', 200, 0, 0, NULL, 'team');",
+        )
+        .expect("seed db");
+        drop(conn);
+
+        let s = read_gain_summary_at(&db_path).expect("summary");
+        assert_eq!(s.saved_rules, 2620);
+        assert_eq!(
+            s.by_rule,
+            vec![
+                ("web-pages".to_string(), 2120),
+                ("lockfiles".to_string(), 500)
+            ]
+        );
+        assert_eq!(s.savings_by_method(), vec![(RULES_METHOD, 2620)]);
+        let rows = savings_by_pipeline_at(&db_path).expect("rows");
+        assert_eq!(rows[0].saved_rules, 2620);
+        assert_eq!(rows[0].savings_by_method(), vec![(RULES_METHOD, 2620)]);
+    }
+
+    #[test]
+    fn a_db_without_rule_columns_reports_no_rules() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("p.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open");
+        conn.execute_batch(
+            "CREATE TABLE usage_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                tokens_in INTEGER NOT NULL DEFAULT 0,
+                tokens_out INTEGER NOT NULL DEFAULT 0,
+                tokens_saved INTEGER NOT NULL DEFAULT 0,
+                status INTEGER NOT NULL DEFAULT 0,
+                ctx_total INTEGER NOT NULL DEFAULT 0,
+                ctx_tool_result INTEGER NOT NULL DEFAULT 0,
+                ctx_tool_use INTEGER NOT NULL DEFAULT 0,
+                ctx_duplicate INTEGER NOT NULL DEFAULT 0,
+                ctx_image INTEGER NOT NULL DEFAULT 0,
+                saved_ingest_filter INTEGER NOT NULL DEFAULT 0,
+                saved_pixel_compress INTEGER NOT NULL DEFAULT 0,
+                saved_ccr INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO usage_records (ts, status, tokens_saved, saved_ccr)
+            VALUES ('2026-01-01T00:00:00Z', 200, 90, 90);",
+        )
+        .expect("seed db");
+        drop(conn);
+
+        let s = read_gain_summary_at(&db_path).expect("summary");
+        assert_eq!(s.saved_rules, 0);
+        assert!(s.by_rule.is_empty());
+        assert_eq!(s.savings_by_method(), vec![("ccr", 90)]);
     }
 }
 
