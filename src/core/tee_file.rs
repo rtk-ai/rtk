@@ -589,10 +589,9 @@ mod tests {
             written.lines().count() < 21,
             "original offset no longer exists"
         );
-        assert_eq!(
-            hint,
-            format!("[see remaining: tail -n +1 {}]", display_shell_path(&path))
-        );
+        // Check the complete command, allowing a disclosure after the bracket.
+        let command = format!("[see remaining: tail -n +1 {}]", display_shell_path(&path));
+        assert!(hint.starts_with(&command), "unexpected hint: {hint}");
         assert!(written.ends_with(&format!("{}\n", "x".repeat(100))));
     }
 
