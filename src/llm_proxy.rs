@@ -211,7 +211,7 @@ impl ProxyGainSummary {
     /// churning.
     pub fn cache_hit_ratio(&self) -> Option<f64> {
         let denom = self.cache_read + self.cache_created;
-        (denom > 0).then(|| self.cache_read as f64 / denom as f64)
+        (denom > 0).then_some(self.cache_read as f64 / denom as f64)
     }
 
     /// How much the prompt cache cut effective input cost, as a fraction of
