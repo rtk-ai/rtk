@@ -327,10 +327,18 @@ fn gain_mixed_and_zero_input_groups_keep_recorded_accounting() {
     let json = fixture.json(&["--sort", "ratio", "--reverse"]);
     assert_eq!(names(&json), ["rtk mixed", "rtk empty", "rtk zero"]);
     assert_eq!(json["by_command"][0]["count"], 2);
-    assert_eq!(json["by_command"][0]["saved_tokens"], 0);
+    assert_eq!(json["by_command"][0]["saved_tokens"], -50);
     assert_eq!(json["by_command"][0]["savings_pct"], -25.0);
     assert_eq!(json["by_command"][2]["savings_pct"], 0.0);
-    assert_eq!(json["summary"]["total_saved"], 50);
+    assert_eq!(json["by_command"][2]["saved_tokens"], -10);
+    assert_eq!(json["summary"]["total_saved"], -60);
+    let csv = fixture.text(&["--format", "csv", "--filter", "mixed"]);
+    assert!(csv.contains("rtk mixed,2,-50,-25.00,25"));
+    let history = fixture.json(&["--history", "--filter", "mixed"]);
+    assert_eq!(names(&history), ["rtk mixed"]);
+    assert!(history["commands"].is_array());
+    assert!(history["recall_events"].is_array());
+    assert!(history["output_accounting"].is_object());
     assert_eq!(
         names(&fixture.json(&["--sort", "saved", "--reverse"])),
         ["rtk mixed", "rtk zero", "rtk empty"]
