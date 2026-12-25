@@ -2,15 +2,47 @@
 
 pub mod arg_tokenizer;
 pub mod args_utils;
+pub mod ask;
+#[cfg(feature = "engine")]
+pub mod call_context;
+#[cfg(feature = "engine")]
+pub mod classify;
 pub mod config;
 pub mod constants;
+pub mod db;
+#[cfg(feature = "engine")]
+pub mod deps;
 pub mod display_helpers;
+pub mod file_access;
 pub mod filter;
 pub mod guard;
+pub mod http;
+pub mod invocation;
+#[cfg(feature = "engine")]
+pub mod pipeline_catalog;
+#[cfg(feature = "engine")]
+pub mod pipeline_cmd;
+#[cfg(feature = "engine")]
+pub mod pipeline_config;
+#[cfg(not(feature = "engine"))]
+#[path = "pipeline_config_oss.rs"]
+pub mod pipeline_config;
+#[cfg(feature = "engine")]
+pub mod pipeline_log;
+#[cfg(feature = "engine")]
+pub mod pipeline_remote;
+#[cfg(feature = "engine")]
+pub mod plugins_cmd;
+#[cfg(feature = "engine")]
+pub mod process;
+#[cfg(feature = "engine")]
+pub mod proxy_download;
 pub mod retriever;
 pub mod runner;
 pub mod shell;
 pub mod stream;
+#[cfg(feature = "engine")]
+pub mod task_cmd;
 pub mod tee;
 pub mod tee_file;
 pub mod telemetry;
@@ -23,3 +55,6 @@ pub mod truncate;
 pub mod user_dirs;
 pub mod user_env;
 pub mod utils;
+
+#[cfg(windows)]
+mod windows_path;

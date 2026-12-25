@@ -327,6 +327,59 @@ fn git_branch_dash_prefixed_name_after_double_dash_attempts_creation_not_a_silen
 }
 
 #[test]
+fn git_branch_in_repo_with_no_branches_prints_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    git_in_dir(dir.path(), &["init", "-q", "-b", "main"]);
+
+    let (stdout, stderr, code) = rtk_output_in_dir(dir.path(), &["git", "branch"]);
+
+    assert_eq!(code, Some(0), "stderr={stderr:?}");
+    assert_eq!(stdout, "", "git prints nothing for an unborn repo");
+}
+
+#[test]
+fn git_branch_plain_listing_leaves_out_remote_only_refs() {
+    let dir = init_git_repo();
+    git_in_dir(
+        dir.path(),
+        &["update-ref", "refs/remotes/origin/remote-only", "HEAD"],
+    );
+
+    let (stdout, _, code) = rtk_output_in_dir(dir.path(), &["git", "branch"]);
+    let raw = git(dir.path()).arg("branch").output().expect("spawn git");
+
+    assert_eq!(code, Some(0));
+    assert!(
+        !stdout.contains("remote-only"),
+        "a plain listing is local only: {stdout:?}"
+    );
+    assert_eq!(stdout, String::from_utf8_lossy(&raw.stdout));
+}
+
+#[test]
+fn git_branch_verbose_listing_leaves_out_remote_only_refs() {
+    // `-v` reaches the same list path as a plain `git branch`, so the listing stays local.
+    let dir = init_git_repo();
+    git_in_dir(
+        dir.path(),
+        &["update-ref", "refs/remotes/origin/only-upstream", "HEAD"],
+    );
+
+    let (stdout, _, code) = rtk_output_in_dir(dir.path(), &["git", "branch", "-v"]);
+    let raw = git(dir.path())
+        .args(["branch", "-v"])
+        .output()
+        .expect("spawn git");
+
+    assert_eq!(code, Some(0));
+    assert!(
+        !stdout.contains("only-upstream"),
+        "a verbose listing is local only: {stdout:?}"
+    );
+    assert_eq!(stdout, String::from_utf8_lossy(&raw.stdout));
+}
+
+#[test]
 fn git_log_malformed_digit_run_propagates_real_git_error() {
     // "-5x" isn't a valid git log limit; real git rejects it outright ("fatal: '5x': not an
     // integer", verified against git 2.51). run_log's internal limit-parsing for this
@@ -601,4 +654,66 @@ fn git_show_quiet_loses_to_a_patch_request_from_either_side() {
             "{args:?} should suppress the body: {stdout:?}"
         );
     }
+}
+
+/// A repo whose `big.txt` is comfortably over the 8 KiB blob-window budget, so
+/// `rtk git show HEAD:big.txt` windows it and any misrouting is visible in the output.
+fn repo_with_a_large_blob() -> tempfile::TempDir {
+    let dir = init_git_repo();
+    let body: String = (0..600).map(|i| format!("line {i} a:b url:1\n")).collect();
+    std::fs::write(dir.path().join("big.txt"), &body).expect("write big.txt");
+    git_in_dir(dir.path(), &["add", "-A"]);
+    git_in_dir(dir.path(), &["commit", "-qm", "big blob"]);
+    dir
+}
+
+const BLOB_HINT: &str = "[see remaining: rtk proxy git show HEAD:big.txt | tail -n +";
+
+#[test]
+fn git_show_cluster_flag_value_is_not_mistaken_for_the_blob_object() {
+    // `-wG a:b HEAD:big.txt`: `a:b` is `-G`'s value, not a second object. Counting it as a
+    // positional makes `can_window` false and dumps the whole file instead of windowing it.
+    let dir = repo_with_a_large_blob();
+
+    let (stdout, stderr, code) =
+        rtk_output_in_dir(dir.path(), &["git", "show", "-wG", "a:b", "HEAD:big.txt"]);
+
+    assert_eq!(code, Some(0), "rtk stderr: {stderr}");
+    assert!(
+        stdout.contains(BLOB_HINT),
+        "-wG a:b should still window the blob: {stdout:?}"
+    );
+}
+
+#[test]
+fn git_show_rename_limit_clusters_under_diffs_grammar_not_logs() {
+    // `git show -wl 100` is diff-family: `-l` is the rename limit and consumes the `100` even
+    // when clustered. Under `git log`'s grammar `-l` is solo-only, which would leave `100` as a
+    // second positional and drop the blob window.
+    let dir = repo_with_a_large_blob();
+
+    let (stdout, stderr, code) =
+        rtk_output_in_dir(dir.path(), &["git", "show", "-wl", "100", "HEAD:big.txt"]);
+
+    assert_eq!(code, Some(0), "rtk stderr: {stderr}");
+    assert!(
+        stdout.contains(BLOB_HINT),
+        "-wl 100 should still window the blob: {stdout:?}"
+    );
+}
+
+#[test]
+fn git_show_blob_spec_after_double_dash_is_a_pathspec_not_an_object() {
+    // Past `--` even a string `cat-file` resolves to a blob is a pathspec: git matches it
+    // against no file and prints the bare commit, so RTK must not dump the blob instead.
+    let dir = repo_with_a_large_blob();
+
+    let (stdout, stderr, code) =
+        rtk_output_in_dir(dir.path(), &["git", "show", "HEAD", "--", "HEAD:big.txt"]);
+
+    assert_eq!(code, Some(0), "rtk stderr: {stderr}");
+    assert!(
+        !stdout.contains(BLOB_HINT) && !stdout.contains("line 0 a:b"),
+        "pathspec past -- must not be windowed as a blob: {stdout:?}"
+    );
 }
