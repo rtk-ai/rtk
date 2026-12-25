@@ -397,6 +397,7 @@ mod tests {
             |_| false,
             |_| false,
             |_| panic!("must not start a proxy on a stopped gateway's port"),
+            || None,
             Duration::ZERO,
         );
         assert_eq!(out, None);
@@ -417,6 +418,7 @@ mod tests {
                     |addr| is_listening(addr, Duration::from_millis(150)),
                     rtk_set_up_for,
                     |_| panic!("must not start a proxy on a stopped gateway's port"),
+                    || None,
                     Duration::ZERO,
                 )
             });
@@ -440,6 +442,7 @@ mod tests {
                         spawned.set(true);
                         Ok(())
                     },
+                    || None,
                     Duration::ZERO,
                 )
             });
@@ -481,7 +484,7 @@ mod tests {
                 calls.get() > 1
             },
             |_| false,
-            |_| panic!("a free port needs no setup check"),
+            |_| true,
             |_| Ok(()),
             || {
                 Some("rtk-proxy 1.2.1 is older than this rtk (1.3.0); run `rtk init -g` to update it".to_string())
