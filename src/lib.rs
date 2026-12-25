@@ -496,7 +496,7 @@ enum Commands {
         #[arg(long)]
         gemini: bool,
 
-        /// Target agent to install hooks for (default: claude)
+        /// Target agent to install hooks for. Without one, a terminal shows a menu of agents; other runs set up Claude Code
         #[arg(long, value_enum)]
         agent: Option<AgentTarget>,
 
@@ -542,6 +542,10 @@ enum Commands {
         /// Preview changes without writing any files (combine with -v to show content)
         #[arg(long = "dry-run", conflicts_with = "show")]
         dry_run: bool,
+
+        /// Use a reviewed pipeline from rtk-ai.app/pipelines by name, installed pinned to its reviewed commit: with -g for your user account, without -g for this project only (.rtk/pipelines/, kept out of your commits)
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["show", "uninstall"])]
+        pipeline: Option<String>,
     },
 
     /// Download with compact output (strips progress bars)
@@ -1095,8 +1099,9 @@ enum Commands {
     ///
     /// 1 - nothing printed, no rewrite (no RTK equivalent, nothing left to
     /// rewrite, a command excluded in config, a construct RTK does not
-    /// rewrite such as `$(...)` or a file redirect, or a deny rule matched
-    /// inside a shell wrapper's script): run the command unchanged.
+    /// rewrite such as `$(...)` or a file redirect, a deny rule matched
+    /// inside a shell wrapper's script, or an ask seen only once a line
+    /// continuation is joined): run the command unchanged.
     ///
     /// 2 - a deny matched (checked before anything else). Nothing printed: a
     /// deny rule, defer to the agent's own deny. A message printed: an rtk
@@ -1109,7 +1114,7 @@ enum Commands {
     /// Compare the rewrite with the original: a command already in RTK form can
     /// come back as itself under 0 or 3.
     ///
-    /// Exit 3 is still a rewrite, so `REWRITTEN=$(rtk rewrite "$CMD") || exit 0` drops it.
+    /// Exit 3 is still a rewrite, so `REWRITTEN=$(rtk rewrite -- "$CMD") || exit 0` drops it.
     ///
     /// See hooks/claude/rtk-rewrite.sh in the RTK repository for reference handling.
     Rewrite {
@@ -2399,6 +2404,18 @@ where
     } else if agent == Some(AgentTarget::Vibe) {
         hooks::init::uninstall_vibe(ctx)?;
         Ok(0)
+    } else if agent == Some(AgentTarget::Windsurf) {
+        hooks::init::uninstall_windsurf(ctx)?;
+        Ok(0)
+    } else if agent == Some(AgentTarget::Cline) {
+        hooks::init::uninstall_cline(ctx)?;
+        Ok(0)
+    } else if agent == Some(AgentTarget::Kilocode) {
+        hooks::init::uninstall_kilocode(ctx)?;
+        Ok(0)
+    } else if agent == Some(AgentTarget::Kimi) {
+        hooks::init::uninstall_kimi(ctx)?;
+        Ok(0)
     } else {
         let cursor = agent == Some(AgentTarget::Cursor);
         let pi = agent == Some(AgentTarget::Pi);
@@ -2524,6 +2541,22 @@ fn pings_telemetry(parsed: &Result<Cli, clap::Error>) -> bool {
     )
 }
 
+fn meta_command_name(command: &Commands) -> Option<&'static str> {
+    match command {
+        Commands::Gain(..) => Some("gain"),
+        Commands::Discover { .. } => Some("discover"),
+        Commands::Learn { .. } => Some("learn"),
+        Commands::Verify { .. } => Some("verify"),
+        Commands::Init {
+            show: false,
+            uninstall: false,
+            dry_run: false,
+            ..
+        } => Some("init"),
+        _ => None,
+    }
+}
+
 fn run_cli() -> Result<i32> {
     let parsed = try_parse_cli_from(std::env::args_os());
 
@@ -2562,6 +2595,8 @@ fn run_cli() -> Result<i32> {
     if is_operational_command(&cli.command) {
         hooks::integrity::runtime_check()?;
     }
+
+    let _meta_use = core::tracking::MetaUse(meta_command_name(&cli.command));
 
     let code = match cli.command {
         Commands::Ls { args } => ls::run(&args, cli.verbose)?,
@@ -3040,6 +3075,7 @@ fn run_cli() -> Result<i32> {
             codex,
             copilot,
             dry_run,
+            pipeline,
         } => {
             let ctx = hooks::init::InitContext {
                 verbose: cli.verbose,
@@ -3057,6 +3093,15 @@ fn run_cli() -> Result<i32> {
             } else {
                 hooks::init::PatchMode::Ask
             };
+            let filter_trust = if trust_filters {
+                hooks::init::FilterTrust::Trust
+            } else if no_trust_filters || auto_patch {
+                hooks::init::FilterTrust::Skip
+            } else {
+                hooks::init::FilterTrust::Ask
+            };
+            let explicit_agent =
+                agent.is_some() || gemini || codex || copilot || opencode || claude_md;
             if show {
                 hooks::init::show_config(codex, agent == Some(AgentTarget::Omp))?;
             } else if uninstall && copilot {
@@ -3066,6 +3111,11 @@ fn run_cli() -> Result<i32> {
                     hooks::init::uninstall_copilot(ctx)?;
                 }
             } else if uninstall {
+                if opencode && !global {
+                    anyhow::bail!(
+                        "OpenCode plugin is global-only. Use: rtk init -g --opencode --uninstall"
+                    );
+                }
                 return uninstall_init_dispatch(
                     agent,
                     global,
@@ -3076,70 +3126,105 @@ fn run_cli() -> Result<i32> {
                     hooks::init::uninstall_hermes,
                     hooks::init::uninstall_with_patch_mode,
                 );
-            } else if gemini {
-                hooks::init::run_gemini(global, hook_only, patch_mode, ctx)?;
-            } else if copilot {
-                if global {
-                    hooks::init::run_copilot_global(ctx)?;
-                } else {
-                    hooks::init::run_copilot(ctx)?;
-                }
-            } else if agent == Some(AgentTarget::Pi) {
-                hooks::init::run_pi_mode_with_patch_mode(global, patch_mode, ctx)?
-            } else if agent == Some(AgentTarget::Trae) {
-                hooks::init::run_trae_mode(global, ctx)?
-            } else if agent == Some(AgentTarget::Omp) {
-                hooks::init::run_omp_mode_with_patch_mode(global, patch_mode, ctx)?
-            } else if agent == Some(AgentTarget::Kilocode) {
-                if global {
-                    anyhow::bail!("Kilo Code is project-scoped. Use: rtk init --agent kilocode");
-                }
-                hooks::init::run_kilocode_mode(ctx)?;
-            } else if agent == Some(AgentTarget::Antigravity) {
-                hooks::init::run_antigravity_mode(global, ctx)?;
-            } else if agent == Some(AgentTarget::Kimi) {
-                if global {
-                    anyhow::bail!("Kimi AI is project-scoped. Use: rtk init --agent kimi");
-                }
-                hooks::init::run_kimi_mode(ctx)?;
-            } else if agent == Some(AgentTarget::Hermes) {
-                hooks::init::run_hermes_mode(ctx)?;
-            } else if agent == Some(AgentTarget::Droid) {
-                hooks::init::run_droid_mode(global, ctx)?;
-            } else if agent == Some(AgentTarget::Vibe) {
-                hooks::init::run_vibe_mode(global, hook_only, patch_mode, ctx)?;
-            } else {
-                let install_opencode = opencode;
-                let install_cursor = agent == Some(AgentTarget::Cursor);
-                let install_windsurf = agent == Some(AgentTarget::Windsurf);
-                let install_cline = agent == Some(AgentTarget::Cline);
-                // Sibling agents (Cursor, Windsurf, Cline) fall through to this
-                // shared init path; only the default (no --agent) or an explicit
-                // Claude target should install Claude Code files. Without this
-                // guard, `rtk init -g --agent cursor` writes into ~/.claude (#2097).
-                let install_claude = !install_cursor && !install_windsurf && !install_cline;
-
-                hooks::init::run(
+            } else if hooks::init::guided_allowed(explicit_agent, patch_mode, dry_run) {
+                return hooks::init::run_guided(
                     global,
-                    install_claude,
-                    install_opencode,
-                    install_cursor,
-                    install_windsurf,
-                    install_cline,
-                    claude_md,
                     hook_only,
-                    codex,
                     patch_mode,
                     ctx,
-                )?;
-                let filter_trust = if trust_filters {
-                    hooks::init::FilterTrust::Trust
-                } else if no_trust_filters || auto_patch {
-                    hooks::init::FilterTrust::Skip
+                    filter_trust,
+                    pipeline.as_deref(),
+                );
+            } else {
+                if !explicit_agent {
+                    hooks::init::print_default_agent_hint(global, patch_mode, dry_run);
+                }
+                #[cfg(feature = "engine")]
+                let pipeline_code = if pipeline.is_some() {
+                    hooks::init::pipeline_step_or_warn(
+                        pipeline.as_deref(),
+                        global,
+                        patch_mode,
+                        ctx,
+                        !gemini
+                            && !copilot
+                            && !codex
+                            && matches!(agent, None | Some(AgentTarget::Claude)),
+                    )
                 } else {
-                    hooks::init::FilterTrust::Ask
+                    0
                 };
-                hooks::init::finalize_filter_trust(global, dry_run, filter_trust)?;
+                #[cfg(not(feature = "engine"))]
+                let pipeline_code = 0;
+                #[cfg(not(feature = "engine"))]
+                if pipeline.is_some() {
+                    anyhow::bail!("--pipeline needs the full edition of rtk");
+                }
+                if gemini {
+                    hooks::init::run_gemini(global, hook_only, patch_mode, ctx)?;
+                } else if copilot {
+                    if global {
+                        hooks::init::run_copilot_global(ctx)?;
+                    } else {
+                        hooks::init::run_copilot(ctx)?;
+                    }
+                } else if agent == Some(AgentTarget::Pi) {
+                    hooks::init::run_pi_mode_with_patch_mode(global, patch_mode, ctx)?
+                } else if agent == Some(AgentTarget::Trae) {
+                    hooks::init::run_trae_mode(global, ctx)?
+                } else if agent == Some(AgentTarget::Omp) {
+                    hooks::init::run_omp_mode_with_patch_mode(global, patch_mode, ctx)?
+                } else if agent == Some(AgentTarget::Kilocode) {
+                    if global {
+                        anyhow::bail!(
+                            "Kilo Code is project-scoped. Use: rtk init --agent kilocode"
+                        );
+                    }
+                    hooks::init::run_kilocode_mode(ctx)?;
+                } else if agent == Some(AgentTarget::Antigravity) {
+                    hooks::init::run_antigravity_mode(global, ctx)?;
+                } else if agent == Some(AgentTarget::Kimi) {
+                    if global {
+                        anyhow::bail!("Kimi AI is project-scoped. Use: rtk init --agent kimi");
+                    }
+                    hooks::init::run_kimi_mode(ctx)?;
+                } else if agent == Some(AgentTarget::Hermes) {
+                    hooks::init::run_hermes_mode(ctx)?;
+                } else if agent == Some(AgentTarget::Droid) {
+                    hooks::init::run_droid_mode(global, ctx)?;
+                } else if agent == Some(AgentTarget::Vibe) {
+                    hooks::init::run_vibe_mode(global, hook_only, patch_mode, ctx)?;
+                } else {
+                    let install_opencode = opencode;
+                    let install_cursor = agent == Some(AgentTarget::Cursor);
+                    let install_windsurf = agent == Some(AgentTarget::Windsurf);
+                    let install_cline = agent == Some(AgentTarget::Cline);
+                    // Sibling agents (Cursor, Windsurf, Cline) fall through to this
+                    // shared init path; only the default (no --agent) or an explicit
+                    // Claude target should install Claude Code files. Without this
+                    // guard, `rtk init -g --agent cursor` writes into ~/.claude (#2097).
+                    let install_claude = !install_cursor && !install_windsurf && !install_cline;
+
+                    hooks::init::run(
+                        global,
+                        install_claude,
+                        install_opencode,
+                        install_cursor,
+                        install_windsurf,
+                        install_cline,
+                        claude_md,
+                        hook_only,
+                        codex,
+                        patch_mode,
+                        ctx,
+                    )?;
+                    hooks::init::finalize_filter_trust(global, dry_run, filter_trust)?;
+                }
+                hooks::init::warn_if_rtk_missing(dry_run);
+                hooks::init::ask_telemetry_consent(dry_run)?;
+                if pipeline_code != 0 {
+                    return Ok(pipeline_code);
+                }
             }
             0
         }
@@ -4503,6 +4588,40 @@ mod tests {
     }
 
     #[test]
+    fn test_init_uninstall_dispatch_never_routes_rules_agents_to_claude_cleanup() {
+        for agent in [
+            AgentTarget::Windsurf,
+            AgentTarget::Cline,
+            AgentTarget::Kilocode,
+            AgentTarget::Kimi,
+        ] {
+            let standard_called = Cell::new(false);
+            let dry = hooks::init::InitContext {
+                dry_run: true,
+                ..Default::default()
+            };
+            let result = uninstall_init_dispatch(
+                Some(agent),
+                true,
+                false,
+                false,
+                hooks::init::PatchMode::Ask,
+                dry,
+                |_| Ok(()),
+                |_, _, _, _, _, _, _, _| {
+                    standard_called.set(true);
+                    Ok(0)
+                },
+            );
+            assert!(result.is_ok(), "{agent:?}");
+            assert!(
+                !standard_called.get(),
+                "{agent:?} reached the Claude cleanup"
+            );
+        }
+    }
+
+    #[test]
     fn test_try_parse_init_agent_omp() {
         let cli = try_parse_cli_from(["rtk", "init", "--agent", "omp"]).unwrap();
         match cli.command {
@@ -4628,6 +4747,25 @@ mod tests {
                 }
                 _ => panic!("Expected Git command"),
             }
+        }
+    }
+
+    #[test]
+    fn test_meta_command_name_covers_the_counted_commands() {
+        for (args, expected) in [
+            (vec!["rtk", "gain"], Some("gain")),
+            (vec!["rtk", "discover"], Some("discover")),
+            (vec!["rtk", "learn"], Some("learn")),
+            (vec!["rtk", "verify"], Some("verify")),
+            (vec!["rtk", "init", "-g"], Some("init")),
+            (vec!["rtk", "init", "--show"], None),
+            (vec!["rtk", "init", "-g", "--dry-run"], None),
+            (vec!["rtk", "init", "-g", "--uninstall"], None),
+            (vec!["rtk", "git", "status"], None),
+            (vec!["rtk", "bypass", "echo", "hi"], None),
+        ] {
+            let cli = try_parse_cli_from(args.clone()).expect("parses");
+            assert_eq!(meta_command_name(&cli.command), expected, "{args:?}");
         }
     }
 
