@@ -1040,6 +1040,17 @@ mod tests {
         }
         assert!(find_filter_in("pnpm nx-wrapper build", &filters).is_none());
         assert!(find_filter_in("pnpm nx build", &filters).is_some());
+        for command in [
+            "gcc-12 a.c",
+            "g++-13 a.cpp",
+            "gcc-4.8 a.c",
+            "gcc-12.exe a.c",
+        ] {
+            assert!(find_filter_in(command, &filters).is_some(), "{command:?}");
+        }
+        for command in ["gcc-ar rcs a.a", "gcc-12-wrapper a.c", "gcc-12.md"] {
+            assert!(find_filter_in(command, &filters).is_none(), "{command:?}");
+        }
     }
 
     /// #5132: the jj filter is tuned for `jj log`; its 30-line cap hid the
