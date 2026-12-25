@@ -547,7 +547,25 @@ fn migrate_immutable_captures(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_recall_captures_hash ON recall_captures(hash);",
     )
-    .context("Failed to create immutable recall captures")
+    .context("Failed to create immutable recall captures")?;
+    // Some previews recorded only an ID, source, payload key and time.
+    // Leave missing snapshots unassigned rather than guessing their offsets.
+    for (name, kind) in [
+        ("command", "TEXT"),
+        ("cwd", "TEXT"),
+        ("exit_code", "INTEGER"),
+        ("total_lines", "INTEGER"),
+        ("shown_upto", "INTEGER"),
+        ("byte_size", "INTEGER"),
+        ("truncated", "INTEGER"),
+    ] {
+        db::add_column_if_missing(conn, "recall_captures", name, kind)?;
+    }
+    // A capture-only preview also used v4 without either budget.
+    if !db::column_exists(conn, "recall_storage", "blob_bytes")? {
+        migrate_storage_accounting(conn)?;
+    }
+    Ok(())
 }
 
 fn stat_family(slug: &str) -> &str {
@@ -982,7 +1000,8 @@ fn load_reference(conn: &Connection, reference: &str) -> Result<Option<Row>> {
         "SELECT c.shown_upto, c.truncated, p.codec, p.blob, c.command, p.hash,
                 c.capture_id, c.invocation_id
          FROM recall_captures c JOIN recall p ON p.hash = c.hash
-         WHERE c.capture_id = ?1",
+         WHERE c.capture_id = ?1 AND c.shown_upto IS NOT NULL
+           AND c.truncated IS NOT NULL AND c.command IS NOT NULL",
         [capture_id],
         |r| {
             let mut row = map_row(r)?;
@@ -1150,6 +1169,8 @@ fn list_entries(conn: &Connection) -> Result<i32> {
                     c.shown_upto, c.exit_code, c.truncated, c.byte_size, c.created_at,
                     1 AS is_capture, c.rowid AS sequence
              FROM recall_captures c JOIN recall p ON p.hash = c.hash
+             WHERE c.command IS NOT NULL AND c.shown_upto IS NOT NULL
+               AND c.total_lines IS NOT NULL AND c.truncated IS NOT NULL AND c.byte_size IS NOT NULL
              UNION ALL
              SELECT hash, command, total_lines, shown_upto, exit_code, truncated,
                     byte_size, created_at, 0, rowid
@@ -2011,6 +2032,47 @@ mod tests {
                 "trigger",
                 "recall_stats_cap"
             ));
+        }
+    }
+
+    #[test]
+    fn partial_preview_captures_remain_unassigned_after_upgrade() {
+        for stamp in [3, 4] {
+            let conn = Connection::open_in_memory().unwrap();
+            migrate_initial(&conn).unwrap();
+            migrate_recalled(&conn).unwrap();
+            insert_row(&conn, "abc123def456", "legacy");
+            conn.execute_batch(
+                "CREATE TABLE recall_captures (
+                capture_id TEXT PRIMARY KEY, invocation_id TEXT, hash TEXT, created_at INTEGER);
+                INSERT INTO recall_captures VALUES
+                    ('0123456789abcdef0123456789abcdef', 'source', 'abc123def456', 1);",
+            )
+            .unwrap();
+            conn.pragma_update(None, "application_id", DbKind::Recall.application_id())
+                .unwrap();
+            conn.pragma_update(None, "user_version", stamp).unwrap();
+            db::apply_migrations(&conn, &SCHEMA, MigrationMode::GatedByVersion).unwrap();
+            assert_eq!(user_version(&conn), SCHEMA_VERSION);
+            assert!(
+                load_reference(&conn, "c_0123456789abcdef0123456789abcdef")
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(load_reference(&conn, "abc123").unwrap().is_some());
+            assert_eq!(list_entries(&conn).unwrap(), 0);
+            assert_eq!(storage_totals(&conn).0, 1);
+            assert!(db::schema_object_exists(
+                &conn,
+                "trigger",
+                "recall_stats_cap"
+            ));
+            let source: String = conn
+                .query_row("SELECT invocation_id FROM recall_captures", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(source, "source");
         }
     }
 
