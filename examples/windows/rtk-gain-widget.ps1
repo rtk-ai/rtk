@@ -187,7 +187,8 @@ $exitItem.Add_Click({
 })
 $form.Add_FormClosing({
     param($sender, $eventArgs)
-    if (-not $script:exitRequested) {
+    # Only the user closing the window hides it: a sign-out or a shutdown must go through.
+    if (-not $script:exitRequested -and $eventArgs.CloseReason -eq [System.Windows.Forms.CloseReason]::UserClosing) {
         $eventArgs.Cancel = $true
         $form.Hide()
     } else {
