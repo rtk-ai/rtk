@@ -40,6 +40,8 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { delimiter, join } from "node:path";
 
 /**
  * Tells RTK that OpenClaw applies its own exec policy to the rewritten
@@ -49,31 +51,32 @@ import { execFileSync } from "node:child_process";
  */
 const RTK_REWRITE_HOST = "openclaw";
 
-let rtkCommand: string | null | undefined;
+let rtkAvailable: boolean | null = null;
 
-function resolveRtk(): string | null {
-  if (rtkCommand !== undefined) return rtkCommand;
-  const candidates = [
-    "rtk",
-    process.env.LOCALAPPDATA
-      ? `${process.env.LOCALAPPDATA}\\Microsoft\\WinGet\\Links\\rtk.exe`
-      : null,
-  ].filter((candidate): candidate is string => Boolean(candidate));
-  for (const candidate of candidates) {
-    try {
-      execFileSync(candidate, ["--version"], { stdio: "ignore" });
-      rtkCommand = candidate;
-      return rtkCommand;
-    } catch {
-      // try the next candidate
-    }
+function rtkRuns(): boolean {
+  try {
+    execFileSync("rtk", ["--version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
   }
-  rtkCommand = null;
-  return null;
 }
 
 function checkRtk(): boolean {
-  return resolveRtk() !== null;
+  if (rtkAvailable !== null) return rtkAvailable;
+  rtkAvailable = rtkRuns();
+  // A gateway started without WinGet's folder on PATH does not see an rtk
+  // installed by WinGet. The rewritten command starts with a bare `rtk`, and
+  // OpenClaw gives the commands it runs this process's environment, so add the
+  // folder to PATH rather than call rtk by its full path here only.
+  if (!rtkAvailable && process.env.LOCALAPPDATA) {
+    const links = join(process.env.LOCALAPPDATA, "Microsoft", "WinGet", "Links");
+    if (existsSync(join(links, "rtk.exe"))) {
+      process.env.PATH = [process.env.PATH, links].filter(Boolean).join(delimiter);
+      rtkAvailable = rtkRuns();
+    }
+  }
+  return rtkAvailable;
 }
 
 /**
@@ -95,10 +98,8 @@ function tryRewrite(
     timeout: 2000,
     env: { ...process.env, RTK_REWRITE_HOST },
   };
-  const rtk = resolveRtk();
-  if (!rtk) return [null];
   try {
-    const result = execFileSync(rtk, ["rewrite", "--", command], options)
+    const result = execFileSync("rtk", ["rewrite", "--", command], options)
       .toString()
       .trim();
     // Exit 0 — no rule matched (or an explicit allow): rewrite and apply.
