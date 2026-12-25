@@ -8,7 +8,7 @@
 //! developer's shell: an exported `RTK_NO_TOML=1` would switch the TOML engine
 //! off under every test that expects it on, and an exported `CLAUDE_CONFIG_DIR`
 //! would point a test at their real settings. A test sets the ones it needs
-//! with [`with_vars`] or [`with_path`], which hold them for the calling thread
+//! with `with_vars` or `with_path`, which hold them for the calling thread
 //! only, so tests running in parallel never see each other's.
 //!
 //! Reading one anywhere else bypasses that, so
@@ -45,6 +45,26 @@ pub fn var_os(name: &str) -> Option<OsString> {
     #[cfg(test)]
     {
         SET.with(|set| set.borrow().get(name).cloned())
+    }
+}
+
+/// Every variable as the platform holds it.
+///
+/// In a test build, only what the calling thread set.
+#[cfg(feature = "engine")]
+pub fn vars_os() -> Vec<(OsString, OsString)> {
+    #[cfg(not(test))]
+    {
+        std::env::vars_os().collect()
+    }
+    #[cfg(test)]
+    {
+        SET.with(|set| {
+            set.borrow()
+                .iter()
+                .map(|(name, value)| (OsString::from(name), value.clone()))
+                .collect()
+        })
     }
 }
 

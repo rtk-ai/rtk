@@ -11,13 +11,11 @@ use crate::core::user_dirs;
 use crate::core::user_env;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use regex::Regex;
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::LazyLock;
 
 /// Compute `days` ago from now, clamped instead of panicking on overflow.
 ///
@@ -38,46 +36,13 @@ pub fn days_ago_cutoff(days: u64) -> DateTime<Utc> {
         .unwrap_or(DateTime::<Utc>::MIN_UTC)
 }
 
-/// Truncates a string to `max_len` characters, appending `...` if needed.
-///
-/// # Arguments
-/// * `s` - The string to truncate
-/// * `max_len` - Maximum length before truncation (minimum 3 to include "...")
-///
-/// # Examples
-/// ```
-/// use rtk::utils::truncate;
-/// assert_eq!(truncate("hello world", 8), "hello...");
-/// assert_eq!(truncate("hi", 10), "hi");
-/// ```
-pub fn truncate(s: &str, max_len: usize) -> String {
-    let char_count = s.chars().count();
-    if char_count <= max_len {
-        s.to_string()
-    } else if max_len < 3 {
-        // If max_len is too small, just return "..."
-        "...".to_string()
-    } else {
-        format!("{}...", s.chars().take(max_len - 3).collect::<String>())
-    }
-}
+pub use rtk_text::{strip_ansi, truncate};
 
-/// Strip ANSI escape codes (colors, styles) from a string.
-///
-/// # Arguments
-/// * `text` - Text potentially containing ANSI escape codes
-///
-/// # Examples
-/// ```
-/// use rtk::utils::strip_ansi;
-/// let colored = "\x1b[31mError\x1b[0m";
-/// assert_eq!(strip_ansi(colored), "Error");
-/// ```
-pub fn strip_ansi(text: &str) -> String {
-    static ANSI_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]").unwrap());
-
-    ANSI_RE.replace_all(text, "").to_string()
+pub fn sanitize_for_terminal(text: &str) -> String {
+    strip_ansi(text)
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect()
 }
 
 /// Strip one or more leading UTF-8 BOMs (`EF BB BF`, sometimes doubled),
@@ -233,21 +198,17 @@ pub fn ok_confirmation(action: &str, detail: &str) -> String {
 /// `128 + signal` per Unix convention when terminated by a signal (no exit code
 /// available). Falls back to 1 on non-Unix platforms.
 pub fn exit_code_from_output(output: &std::process::Output, label: &str) -> i32 {
-    match output.status.code() {
-        Some(code) => code,
-        None => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::ExitStatusExt;
-                if let Some(sig) = output.status.signal() {
-                    eprintln!("[rtk] {}: process terminated by signal {}", label, sig);
-                    return 128 + sig;
-                }
-            }
-            eprintln!("[rtk] {}: process terminated by signal", label);
-            1
-        }
-    }
+    exit_code_from_status(&output.status, label)
+}
+
+/// The signal behind an exit `code` that an MSYS/Cygwin program reports to a native
+/// Windows parent when a signal killed it: `signal << 8`, e.g. 1536 for SIGABRT from
+/// Git for Windows' grep (#5073). A POSIX shell keeps only the low byte of an exit
+/// code, so passed through as is it reads as 0, success. `None` off Windows, where
+/// a signal never arrives as an exit code.
+pub(crate) fn msys_signal(code: i32) -> Option<i32> {
+    let sig = code >> 8;
+    (cfg!(windows) && code & 0xFF == 0 && (1..=64).contains(&sig)).then_some(sig)
 }
 
 /// Extract exit code from an ExitStatus (for `.status()` calls, not `.output()`).
@@ -255,7 +216,13 @@ pub fn exit_code_from_output(output: &std::process::Output, label: &str) -> i32 
 /// terminated by a signal. Falls back to 1 on non-Unix platforms.
 pub fn exit_code_from_status(status: &std::process::ExitStatus, label: &str) -> i32 {
     match status.code() {
-        Some(code) => code,
+        Some(code) => match msys_signal(code) {
+            Some(sig) => {
+                eprintln!("[rtk] {}: process terminated by signal {}", label, sig);
+                128 + sig
+            }
+            None => code,
+        },
         None => {
             #[cfg(unix)]
             {
@@ -290,9 +257,26 @@ pub fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Restrict an existing file to owner-only access (0600 on Unix).
+/// Restrict an existing file to owner-only access (0600 on Unix). A path that
+/// is not a regular file (RTK_DB_PATH pointed at a directory) is left alone —
+/// 0600 on a directory makes it untraversable, bricking it for its owner.
 pub fn restrict_file(path: &std::path::Path) {
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+        return;
+    }
     set_owner_only(path, 0o600);
+}
+
+/// Create `path` if needed and set its modification time to now, for
+/// once-per-interval marker files. Writing empty content to an existing empty
+/// file does not update its modification time on Windows, so set it explicitly.
+pub fn touch_file(path: &std::path::Path) -> std::io::Result<()> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    file.set_modified(std::time::SystemTime::now())
 }
 
 /// Open a file owner-only (0600 on Unix), applied at creation so content is
@@ -352,6 +336,28 @@ fn set_owner_only(path: &std::path::Path, mode: u32) {
 
 #[cfg(not(unix))]
 fn set_owner_only(_path: &std::path::Path, _mode: u32) {}
+
+#[cfg(all(test, unix))]
+mod owner_only_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn restrict_file_never_chmods_a_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let before = std::fs::metadata(dir.path())
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        super::restrict_file(dir.path());
+        let after = std::fs::metadata(dir.path())
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(before, after, "directory permissions must be untouched");
+    }
+}
 
 /// Build a Command for Ruby tools, auto-detecting bundle exec.
 /// Uses `bundle exec <tool>` when a Gemfile exists (transitive deps like rake
@@ -596,24 +602,53 @@ pub fn resolve_binary(name: &str) -> Result<PathBuf> {
     which::which(name).context(format!("Binary '{}' not found on PATH", name))
 }
 
-/// Create a `Command` with PATHEXT-aware binary resolution.
-///
-/// Drop-in replacement for `Command::new(name)` that works on Windows
-/// with `.CMD`/`.BAT`/`.PS1` wrappers.
-///
-/// Falls back to `Command::new(name)` if resolution fails, so native
-/// commands (git, cargo) still work even if `which` can't find them.
-///
-/// # Arguments
-/// * `name` - Binary name (e.g., "vitest", "eslint")
-///
-/// # Returns
-/// A `Command` configured with the resolved binary path.
-///
-/// In a test build a `git` command comes isolated as
-/// `test_isolation::isolate_git_config` does it, so a test that runs rtk's own
-/// git in-process neither obeys the developer's configuration nor an exported
-/// `GIT_DIR` or `GIT_INDEX_FILE` — which git sets inside a pre-commit hook.
+/// Runs `command` and returns the first line it prints, within `timeout` in
+/// all: the run and the read. A program still running at the deadline is
+/// killed, and a process it started that keeps the output open is not waited
+/// for. Returns `None` on a failure, a non-zero exit, an empty first line or
+/// the deadline.
+pub fn first_line_within(mut command: Command, timeout: std::time::Duration) -> Option<String> {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    use std::time::Instant;
+    let deadline = Instant::now() + timeout;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let read = std::io::BufReader::new(stdout).read_line(&mut line);
+        let _ = sender.send(read.map(|_| line));
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(2))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let line = receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?
+        .ok()?;
+    let line = line.trim();
+    (!line.is_empty()).then(|| line.to_string())
+}
+
 pub fn resolved_command(name: &str) -> Command {
     #[allow(unused_mut)]
     let mut cmd = match resolve_binary(name) {
@@ -904,7 +939,66 @@ fn output_codepage() -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(unix)]
+    #[test]
+    fn first_line_within_does_not_wait_for_a_process_left_holding_the_output() {
+        let started = std::time::Instant::now();
+        // nosemgrep: interpreter-execution
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo 'rtk 9.9.9'; sleep 5 &"]);
+        assert_eq!(
+            first_line_within(command, std::time::Duration::from_secs(2)).as_deref(),
+            Some("rtk 9.9.9")
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let started = std::time::Instant::now();
+        // nosemgrep: interpreter-execution
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 5"]);
+        assert_eq!(
+            first_line_within(command, std::time::Duration::from_millis(300)),
+            None
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
     use super::*;
+
+    #[test]
+    fn test_touch_file_refreshes_existing_empty_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(".marker");
+        touch_file(&path).expect("create marker");
+
+        let two_days_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(two_days_ago))
+            .expect("backdate marker");
+
+        touch_file(&path).expect("touch marker");
+        let meta = fs::metadata(&path).expect("metadata");
+        let age = meta
+            .modified()
+            .expect("mtime")
+            .elapsed()
+            .unwrap_or_default();
+        assert!(age.as_secs() < 60, "marker not refreshed, age {age:?}");
+        assert_eq!(meta.len(), 0);
+    }
+
+    #[test]
+    fn sanitize_for_terminal_strips_escape_bytes_but_keeps_layout() {
+        let hostile = "error at line 3:\n  message = \"\u{1b}[31mred\u{1b}[0m\"\tend";
+        let clean = sanitize_for_terminal(hostile);
+        assert!(!clean.contains('\u{1b}'), "{clean:?}");
+        assert!(clean.contains("red"));
+        assert!(clean.contains('\n') && clean.contains('\t'));
+    }
 
     #[test]
     fn test_strip_leading_bom_helper() {
@@ -1737,8 +1831,8 @@ mod tests {
     }
 
     // rtk-ai/rtk#3206 review: set_owner_only now skips the chmod syscall once
-    // permissions already match, since Tracker::new() (which calls this via
-    // create_private_dir/open_private/restrict_db_files) is on the PreToolUse
+    // permissions already match, since Tracker::new() (which calls this through
+    // db::open_and_migrate: create_private_dir/open_private/restrict_file) is on the PreToolUse
     // hook's hot path for every Bash tool call. These don't observe the skipped
     // syscall directly, but confirm the already-correct case stays correct
     // (idempotent) across repeated calls, on both a directory and a file.

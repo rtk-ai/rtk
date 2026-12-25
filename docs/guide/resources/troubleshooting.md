@@ -2,7 +2,7 @@
 title: Troubleshooting
 description: Common RTK issues and how to fix them
 sidebar:
-  order: 2
+  order: 3
 ---
 
 # Troubleshooting
@@ -45,9 +45,10 @@ rtk gain    # should now show token savings stats
 
 2. Initialize the hook:
    ```bash
-   rtk init --global    # Claude Code
-   rtk init --global --cursor    # Cursor
-   rtk init --global --opencode  # Claude Code + OpenCode plugin
+   rtk init --global                   # in a terminal: tick your agents in the menu
+   rtk init --global --agent claude    # Claude Code
+   rtk init --global --agent cursor    # Cursor
+   rtk init --global --opencode        # OpenCode
    ```
 
 3. Restart your AI assistant.
@@ -111,14 +112,16 @@ rtk --version
 
 **Fix:** Upgrade to v0.37.2 or later, where `rtk init -g` registers the auto-rewrite hook on Windows as a native binary command (`rtk hook claude`). No Unix shell, bash, or jq is required. Re-run `rtk init -g`: it replaces the CLAUDE.md block with an `@RTK.md` reference and, once you confirm, adds `rtk hook claude` to `settings.json`. A legacy `~/.claude/hooks/rtk-rewrite.sh` hook, if one exists, is deleted along with its `.rtk-hook.sha256` and its `settings.json` entry.
 
-Answer `y` when it asks to patch `settings.json`. Outside a terminal it cannot ask and defaults to `N`, so use `--auto-patch` there:
+In a terminal, the `settings.json` question has Yes pre-selected, so Enter patches it. Outside a terminal it cannot ask and defaults to `N`, so use `--auto-patch` there:
 
 ```powershell
-rtk init -g                # answer y at the settings.json prompt
-rtk init -g --auto-patch   # or: patch settings.json without asking
+rtk init -g --agent claude                # Enter (Yes) at the settings.json question
+rtk init -g --agent claude --auto-patch   # or: patch settings.json without asking
 ```
 
-The default `N` leaves no hook registered: any legacy `rtk-rewrite.sh` entry is removed and `rtk hook claude` is not added. The `RTK hook registered (global).` banner prints either way; the line that confirms the patch is `settings.json: hook added` (or `settings.json: hook already present` when an earlier run added it). Restart Claude Code, then confirm:
+A plain `rtk init -g` in a terminal works too: tick Claude Code in the agent menu, which counts as the yes.
+
+Answering `N` leaves no hook registered: any legacy `rtk-rewrite.sh` entry is removed and `rtk hook claude` is not added, and init ends with `RTK hook NOT registered (global)` instead of `RTK hook registered (global).`. Restart Claude Code, then confirm:
 
 ```powershell
 rtk init --show
@@ -127,6 +130,14 @@ rtk init --show
 It should report `[ok] Hook: rtk hook claude (native binary command)`.
 
 [WSL](https://learn.microsoft.com/en-us/windows/wsl/install) also works and behaves like Linux if you prefer it.
+
+### The hook is registered but nothing is rewritten (`rtk` not on PATH)
+
+**Symptom:** `rtk init -g` succeeded, but commands are never rewritten and `rtk gain` stays empty. The installer put `rtk` in a folder that is not on your `PATH` yet (often `~/.local/bin`).
+
+**Cause:** every hook calls `rtk` by name. Without it on `PATH`, the hook exits 127 and the agent runs the command unchanged.
+
+**Fix:** init and `rtk init --show` warn when `rtk` is not on `PATH` and name the folder it is in. Add that folder to `PATH` in your shell profile, open a new terminal, and restart your agent.
 
 ### Node.js tools not found
 
@@ -140,7 +151,7 @@ Error: program not found
 
 **Fix:** Update to RTK v0.23.1+:
 ```bash
-cargo install --git https://github.com/rtk-ai/rtk --branch master
+cargo install --git https://github.com/rtk-ai/rtk --branch master rtk
 rtk --version    # should be 0.23.1+
 ```
 
@@ -164,6 +175,17 @@ rtk init --global --opencode
 rtk init --show    # should show "OpenCode: plugin installed"
 ```
 
+The plugin needs OpenCode 1.18.29 or newer. With an older version, `rtk init`
+installs nothing and prints the version it found, when it can read
+`opencode --version`. Upgrade OpenCode rather than looking for a rewrite
+setting.
+
+If the plugin loads but nothing changes, check that `rtk` is on the `PATH`
+OpenCode itself sees. The plugin only resolves it from `PATH`, because
+OpenCode's shell tool does not source `.profile`, `.bashrc` or `.bash_profile`
+and a binary found elsewhere cannot be spawned as a bare `rtk`. Set
+`RTK_DISABLED=1` to confirm which way round the behaviour goes.
+
 ## `cargo install rtk` installs the wrong package
 
 If Rust Type Kit is published to crates.io under the name `rtk`, `cargo install rtk` may install the wrong one.
@@ -171,7 +193,7 @@ If Rust Type Kit is published to crates.io under the name `rtk`, `cargo install 
 Always use the explicit URL, pinned to the release branch:
 
 ```bash
-cargo install --git https://github.com/rtk-ai/rtk --branch master
+cargo install --git https://github.com/rtk-ai/rtk --branch master rtk
 ```
 
 ## Does RTK break Claude's prompt cache?
@@ -190,6 +212,25 @@ rtk cc-economics
 ```
 
 `rtk gain` reports token savings only; the cache breakdown lives in `rtk cc-economics`.
+
+## Network calls fail behind a proxy
+
+RTK's own HTTP calls (`rtk pipeline add <url>`, `rtk pipeline search`, task workers with a remote upstream, the telemetry ping) follow `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`. Filtered commands and the hook make no network call.
+
+If one of these calls reports `Connection refused` while the target is reachable, check the proxy variables in that shell:
+
+```bash
+env | grep -i _proxy
+```
+
+- A stale or unreachable proxy makes the call fail. The error names the target, not the proxy.
+- SOCKS proxies are not supported. `socks5h://` fails the call; `socks5://` and `socks4://` are ignored and the call connects directly.
+- `localhost` and loopback addresses always connect directly.
+- To bypass the proxy for one host, add it to `NO_PROXY` as the exact host name or as a `.suffix`, with no spaces after commas:
+
+```bash
+NO_PROXY=internal.example.com,.corp.example.com rtk pipeline add https://internal.example.com/p.toml
+```
 
 ## Run the diagnostic script
 
