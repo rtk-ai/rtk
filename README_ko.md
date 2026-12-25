@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/rtk-ai/rtk/actions"><img src="https://github.com/rtk-ai/rtk/workflows/Security%20Check/badge.svg" alt="CI"></a>
   <a href="https://github.com/rtk-ai/rtk/releases"><img src="https://img.shields.io/github/v/release/rtk-ai/rtk" alt="Release"></a>
-  <a href="https://opensource.org/licenses/Apache-2.0"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0"></a>
+  <a href="#라이선스"><img src="https://img.shields.io/badge/license-Apache--2.0%20%2B%20BUSL--1.1-blue.svg" alt="License: Apache-2.0 and BUSL-1.1"></a>
   <a href="https://discord.gg/RySmvNF5kF"><img src="https://img.shields.io/discord/1478373640461488159?label=Discord&logo=discord" alt="Discord"></a>
   <a href="https://formulae.brew.sh/formula/rtk"><img src="https://img.shields.io/homebrew/v/rtk" alt="Homebrew"></a>
 </p>
@@ -17,7 +17,7 @@
 <p align="center">
   <a href="https://www.rtk-ai.app">웹사이트</a> &bull;
   <a href="#설치">설치</a> &bull;
-  <a href="docs/TROUBLESHOOTING.md">문제 해결</a> &bull;
+  <a href="docs/guide/resources/troubleshooting.md">문제 해결</a> &bull;
   <a href="docs/contributing/ARCHITECTURE.md">아키텍처</a> &bull;
   <a href="https://discord.gg/RySmvNF5kF">Discord</a>
 </p>
@@ -80,7 +80,7 @@ Windows에서 가장 쉬운 설치 방법 — 명령어 하나로 끝, PATH 설�
 winget install rtk-ai.rtk
 ```
 
-### 빠른 설치 (Linux/macOS)
+### 빠른 설치 (Linux/macOS/Git for Windows)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | sh
@@ -89,13 +89,23 @@ curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/instal
 ### Cargo
 
 ```bash
-cargo install --git https://github.com/rtk-ai/rtk
+cargo install --git https://github.com/rtk-ai/rtk rtk
+```
+
+### Apache-2.0 에디션 (오픈 소스 전용, 상업적 사용 허용)
+
+BUSL-1.1 압축 엔진 없이 빌드한 동일한 `rtk` 바이너리입니다. 훅 재작성 시스템과 모든 명령 필터를 Apache-2.0 으로만 제공합니다.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | RTK_EDITION=oss sh
+brew install rtk-ai/tap/rtk-oss
+cargo install --git https://github.com/rtk-ai/rtk rtk --no-default-features
 ```
 
 ### 확인
 
 ```bash
-rtk --version   # "rtk 0.27.x" 표시되어야 함
+rtk --version   # "rtk x.y.z" 표시되어야 함
 rtk gain        # 토큰 절약 통계 표시되어야 함
 ```
 
@@ -103,9 +113,9 @@ rtk gain        # 토큰 절약 통계 표시되어야 함
 
 ```bash
 # 1. 해당 AI 도구용 hook 설치
-rtk init --global               # Claude Code (기본값)
-rtk init --agent trae           # Trae (프로젝트)
-rtk init --global --agent trae  # Trae (전역)
+rtk init --global               # 메뉴: 에이전트와 파이프라인 선택
+rtk init --global --agent claude  # Claude Code 직접 설정 (메뉴 없음)
+# 다른 에이전트 (Cursor, Gemini, Codex, Copilot 등): https://www.rtk-ai.app/docs/getting-started/supported-agents/ 참고
 
 # 2. 해당 AI 도구를 재시작한 후 테스트
 git status  # 자동으로 rtk git status로 재작성
@@ -188,6 +198,8 @@ rtk discover                    # 놓친 절약 기회 발견
 ## 라이선스
 
 Apache 2.0 라이선스 - 자세한 내용은 [LICENSE](LICENSE)를 참조하세요.
+
+> `engine/` and `proxy/` are licensed BUSL-1.1 — see their LICENSE files.
 
 ## 면책 조항
 
