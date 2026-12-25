@@ -721,7 +721,7 @@ fn process_claude_payload(v: &Value) -> PayloadAction {
 /// Pure core of `process_claude_payload`, taking the hook decision directly so the
 /// full Allow/Ask/Deny/Defer matrix is unit-testable without depending on real
 /// permission config files — mirrors the `copilot_cli_response_from_decision`/
-/// `droid_response_from_decision` split already used elsewhere in this file.
+/// `rewrite_without_permission_decision` split already used elsewhere in this file.
 fn process_claude_payload_from_decision(
     v: &Value,
     cmd: &str,
@@ -1220,7 +1220,7 @@ fn run_cursor_inner_with_rules(
 
 fn process_droid_payload(v: &Value) -> Option<Value> {
     let cmd = droid_execute_command(v)?;
-    droid_response_from_decision(
+    rewrite_without_permission_decision(
         v,
         cmd,
         decide_hook_action(cmd, permissions::Host::Droid, None),
@@ -1243,13 +1243,42 @@ fn droid_execute_command(v: &Value) -> Option<&str> {
         .filter(|c| !c.is_empty())
 }
 
-/// Build the Droid hook response for a decision from the shared flow.
+/// ZCode validates updatedInput and applies its own permissions after PreToolUse.
+/// Its native camelCase fields also have Claude-compatible snake_case aliases.
+fn process_zcode_payload(mut v: Value) -> Option<Value> {
+    let event = v
+        .get("hookEventName")
+        .or_else(|| v.get("hook_event_name"))?;
+    let tool = v.get("toolName").or_else(|| v.get("tool_name"))?;
+    if event != PRE_TOOL_USE_KEY || tool != "Bash" {
+        return None;
+    }
+    if let Some(input) = v.get_mut("toolInput") {
+        let input = input.take();
+        v["tool_input"] = input;
+    }
+    let cmd = v.pointer("/tool_input/command")?.as_str()?;
+    if cmd.trim().is_empty() {
+        return None;
+    }
+    rewrite_without_permission_decision(
+        &v,
+        cmd,
+        decide_hook_action(cmd, permissions::Host::Zcode, None),
+    )
+}
+
+/// Build a rewrite for hosts that evaluate the updated input themselves.
 ///
-/// On `Deny` and `Defer`, stay silent so Droid handles the original command.
+/// On `Deny` and `Defer`, stay silent so the host handles the original command.
 /// Rewrites land via `updatedInput` alone — never a `permissionDecision`:
 /// RTK can't reproduce the verdict Droid would emit for a command it renames
 /// to `rtk …` (updatedInput-without-decision verified on Droid v0.140–0.164).
-fn droid_response_from_decision(v: &Value, cmd: &str, decision: HookDecision) -> Option<Value> {
+fn rewrite_without_permission_decision(
+    v: &Value,
+    cmd: &str,
+    decision: HookDecision,
+) -> Option<Value> {
     let rewritten = match decision {
         HookDecision::Deny => {
             audit_log("deny", cmd, "");
@@ -1328,9 +1357,23 @@ fn opencode_answer(cmd: &str, rules: &[permissions_opencode::Rule]) -> Value {
 
 /// Run the Factory Droid PreToolUse hook natively.
 pub fn run_droid() -> Result<()> {
-    let input = read_stdin_limited()?;
+    run_pre_tool_use(&read_stdin_limited()?, |v| process_droid_payload(&v))
+}
 
-    let v = match droid_payload(&input) {
+/// Run the ZCode Bash hook natively.
+pub fn run_zcode() -> Result<()> {
+    let input = match read_stdin_limited() {
+        Ok(input) => input,
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "[rtk hook] {error}");
+            return Ok(());
+        }
+    };
+    run_pre_tool_use(&input, process_zcode_payload)
+}
+
+fn run_pre_tool_use(input: &str, process: impl FnOnce(Value) -> Option<Value>) -> Result<()> {
+    let v = match pre_tool_use_payload(input) {
         Ok(Some(v)) => v,
         Ok(None) => return Ok(()),
         Err(e) => {
@@ -1339,18 +1382,14 @@ pub fn run_droid() -> Result<()> {
         }
     };
 
-    if let Some(output) = process_droid_payload(&v) {
+    if let Some(output) = process(v) {
         let _ = writeln!(io::stdout(), "{output}");
     }
     Ok(())
 }
 
-/// Normalize and parse a raw Droid PreToolUse payload: strip a leading BOM
-/// (Windows hosts prepend one), trim, and report an empty payload as nothing
-/// to do. Shared by `run_droid` and the test entry points so droid's own
-/// tests exercise the real BOM handling rather than a stripped-down copy of
-/// the parse.
-fn droid_payload(input: &str) -> serde_json::Result<Option<Value>> {
+/// Strip a Windows BOM and treat an empty payload as nothing to do.
+fn pre_tool_use_payload(input: &str) -> serde_json::Result<Option<Value>> {
     let input = strip_leading_bom(input).trim();
     if input.is_empty() {
         return Ok(None);
@@ -1372,10 +1411,10 @@ fn run_droid_inner_with_rules(
     ask_rules: &[String],
     allow_rules: &[String],
 ) -> Option<String> {
-    let v: Value = droid_payload(input).ok().flatten()?;
+    let v: Value = pre_tool_use_payload(input).ok().flatten()?;
     let cmd = droid_execute_command(&v)?;
     let verdict = permissions::check_command_with_rules(cmd, deny_rules, ask_rules, allow_rules);
-    droid_response_from_decision(
+    rewrite_without_permission_decision(
         &v,
         cmd,
         decide_from_verdict(cmd, verdict, permissions::DenyRules::Unattested, None),
@@ -3243,7 +3282,7 @@ mod tests {
         // Cursor). run_droid stripped it, but the test entry point re-parsed
         // without stripping, so the strip had no coverage at all: deleting it
         // left every test green while BOM-prefixed droid payloads silently
-        // stopped being rewritten. Both paths now share droid_payload.
+        // stopped being rewritten. Both paths now share pre_tool_use_payload.
         let input = format!("\u{feff}{}", droid_input("Execute", "git status"));
         let out = run_droid_inner(&input).expect("BOM-prefixed payload must parse");
         let v: Value = serde_json::from_str(&out).unwrap();
@@ -3366,7 +3405,8 @@ mod tests {
         // in the test environment.
         let v: Value = serde_json::from_str(&droid_input("Execute", "git push --force")).unwrap();
         assert!(
-            droid_response_from_decision(&v, "git push --force", HookDecision::Deny).is_none(),
+            rewrite_without_permission_decision(&v, "git push --force", HookDecision::Deny)
+                .is_none(),
             "deny must step aside (no output), not emit an RTK block"
         );
     }
@@ -3375,7 +3415,7 @@ mod tests {
     fn test_droid_allow_decision_emits_no_permission_decision() {
         // Defensive: even an AllowRewrite decision carries the rewrite only.
         let v: Value = serde_json::from_str(&droid_input("Execute", "git status")).unwrap();
-        let out = droid_response_from_decision(
+        let out = rewrite_without_permission_decision(
             &v,
             "git status",
             HookDecision::AllowRewrite("rtk git status".to_string()),

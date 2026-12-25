@@ -15,6 +15,7 @@ fn doc_name(id: &str) -> &str {
         "vscode-copilot" => "Copilot (VS Code)",
         "gemini" => "Gemini CLI",
         "droid" => "Factory Droid",
+        "zcode" => "ZCode",
         "vibe" => "Mistral Vibe",
         "omp" => "Oh My Pi",
         "kilocode" => "Kilo Code",

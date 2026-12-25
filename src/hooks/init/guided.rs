@@ -30,9 +30,10 @@ pub enum InitTarget {
     Hermes,
     Droid,
     Vibe,
+    Zcode,
 }
 
-const ALL: [InitTarget; 17] = [
+const ALL: [InitTarget; 18] = [
     InitTarget::Claude,
     InitTarget::Codex,
     InitTarget::Cursor,
@@ -50,6 +51,7 @@ const ALL: [InitTarget; 17] = [
     InitTarget::Hermes,
     InitTarget::Droid,
     InitTarget::Vibe,
+    InitTarget::Zcode,
 ];
 
 impl InitTarget {
@@ -72,6 +74,7 @@ impl InitTarget {
             Self::Hermes => "Hermes",
             Self::Droid => "Factory Droid",
             Self::Vibe => "Mistral Vibe",
+            Self::Zcode => "ZCode",
         }
     }
 
@@ -84,7 +87,8 @@ impl InitTarget {
             | Self::Trae
             | Self::Pi
             | Self::Omp
-            | Self::Droid => true,
+            | Self::Droid
+            | Self::Zcode => true,
             Self::Cursor
             | Self::Gemini
             | Self::OpenCode
@@ -117,6 +121,7 @@ impl InitTarget {
             Self::Omp => home.join(".omp"),
             Self::Droid => home.join(".factory"),
             Self::Vibe => home.join(".vibe"),
+            Self::Zcode => home.join(".zcode"),
             Self::Cline | Self::Kilocode | Self::Kimi | Self::Antigravity => return None,
         })
     }
@@ -308,6 +313,7 @@ fn install(
         InitTarget::Antigravity => super::run_antigravity_mode(global, ctx).map(|()| false),
         InitTarget::Hermes => super::run_hermes_mode(ctx).map(|()| false),
         InitTarget::Droid => super::run_droid_mode(global, ctx).map(|()| false),
+        InitTarget::Zcode => super::run_zcode_mode(global, ctx).map(|()| false),
         InitTarget::Vibe => {
             super::run_vibe_mode(global, hook_only, patch_mode, ctx).map(|()| false)
         }

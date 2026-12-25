@@ -95,7 +95,7 @@ The same rule covers every other name in the payload: compression methods, pipel
 
 | Field | Example | Description |
 |-------|---------|-------------|
-| `hook_type` | `claude` | Which AI agent has RTK installed, as a hook, a plugin or an instructions file (claude/gemini/codex/cursor/vibe/opencode/antigravity/droid/trae/hermes/pi/copilot/omp/windsurf/cline/kilocode/kimi/none, or `unknown` when no home directory is found). One value: the first agent found |
+| `hook_type` | `claude` | Which AI agent has RTK installed, as a hook, a plugin or an instructions file (claude/gemini/codex/cursor/vibe/opencode/antigravity/droid/zcode/trae/hermes/pi/copilot/omp/windsurf/cline/kilocode/kimi/none, or `unknown` when no home directory is found). One value: the first agent found |
 | `custom_toml_filters` | `1` | Number of custom filter files in use (`.rtk/filters.toml` and your global `filters.toml`), 0 to 2 |
 
 ### Configuration

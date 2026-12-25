@@ -39,6 +39,10 @@ impl HookSandbox {
     }
 
     fn run_with_trust(&self, hook: &str, payload: Value, trust: Option<&str>) -> Value {
+        self.run_bytes(hook, payload.to_string().as_bytes(), trust)
+    }
+
+    fn run_bytes(&self, hook: &str, payload: &[u8], trust: Option<&str>) -> Value {
         let mut command = common::rtk_command();
         command
             .args(["hook", hook])
@@ -61,7 +65,7 @@ impl HookSandbox {
             .stdin
             .take()
             .expect("hook stdin")
-            .write_all(payload.to_string().as_bytes())
+            .write_all(payload)
             .expect("write hook payload");
         let output = child.wait_with_output().expect("wait hook");
         assert!(
@@ -375,6 +379,49 @@ fn gemini_global_settings_fail_closed_on_read_and_parse_errors() {
         "rtk git push origin main"
     );
     fs::remove_dir(&global).expect("remove unreadable global Gemini settings");
+}
+
+#[test]
+fn zcode_rewrites_only_pre_tool_bash_and_leaves_permission_to_the_host() {
+    use serde_json::json;
+
+    let sandbox = HookSandbox::new();
+    let input = json!({"command": "git status", "description": "working tree", "timeout": 5000});
+    for payload in [
+        json!({"hookEventName": "PreToolUse", "toolName": "Bash", "toolInput": input}),
+        json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": input}),
+    ] {
+        let output = sandbox.run("zcode", payload);
+        let specific = &output["hookSpecificOutput"];
+        assert_eq!(specific["hookEventName"], "PreToolUse");
+        assert_eq!(
+            specific["updatedInput"],
+            json!({
+                "command": "rtk git status", "description": "working tree", "timeout": 5000
+            })
+        );
+        assert!(specific.get("permissionDecision").is_none());
+    }
+    for (event, tool, command) in [
+        ("PostToolUse", "Bash", "git status"),
+        ("PreToolUse", "Read", "git status"),
+        ("PreToolUse", "Bash", "rtk git status"),
+        ("PreToolUse", "Bash", "htop"),
+        ("PreToolUse", "Bash", ""),
+    ] {
+        let payload =
+            json!({"hookEventName":event, "toolName":tool, "toolInput":{"command":command}});
+        assert_eq!(sandbox.run("zcode", payload), Value::Null);
+    }
+}
+
+#[test]
+fn zcode_falls_back_when_hook_stdin_is_unusable() {
+    let sandbox = HookSandbox::new();
+    let oversized = vec![b' '; 1024 * 1024 + 1];
+    for payload in [b"{".as_slice(), &[0xff], oversized.as_slice()] {
+        assert_eq!(sandbox.run_bytes("zcode", payload, None), Value::Null);
+    }
 }
 
 #[test]

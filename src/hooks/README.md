@@ -153,7 +153,7 @@ and Claude Code's hook is the only one:
   `AgentPath::ClaudeHook`;
 - OpenCode re-evaluates its own patterns against the string RTK returns, with
   the rule set resolved per agent at run time;
-- Codex, Trae, Vibe and Antigravity have no RTK-side rule source at all;
+- Codex, Trae, Vibe, Antigravity and ZCode have no RTK-side rule source;
 - `rtk rewrite` reads Claude's rules, but the delegates that shell out to it
   apply exit 3 without prompting (`hooks/pi/rtk.ts`,
   `hooks/hermes/rtk-rewrite`) and OpenClaw matches its own exec checks against
@@ -230,6 +230,7 @@ rewrite`, since it is inherited by every child process. See `decision.rs`'s
 | Copilot CLI (rtk hook copilot) | No updatedInput | deny-with-suggestion (unchanged) |
 | Codex (`rtk hook codex`) | Native approval runs after rewrite | Emit required protocol `allow` with `updatedInput`; Codex then evaluates the rewritten command normally |
 | Trae (`rtk hook trae`) | Host-owned approval | Return only `updatedInput`; omit `permissionDecision` |
+| ZCode (`rtk hook zcode`) | Host-owned approval | Return `updatedInput` and let ZCode evaluate the rewritten command |
 | Mistral Vibe (rtk hook vibe) | No native ask surface | passthrough — Vibe's own approval prompt fires on the rewritten command |
 | OpenClaw (`openclaw/index.ts` → `rtk rewrite`) | Host-owned approval (`RTK_REWRITE_HOST=openclaw`) | Rewrite with no RTK prompt when no rule matched; an explicit `Ask` still exits 3 and the plugin prompts. OpenClaw's `tools.exec.mode`/`security`/`ask` decide. A `Deny` still exits 2 and the plugin blocks the call |
 | Google Antigravity (rtk hook antigravity) | Native approval runs after rewrite | allow with overwrite.CommandLine — Antigravity evaluates permissions after hook |

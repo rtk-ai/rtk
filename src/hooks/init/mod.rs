@@ -41,6 +41,7 @@ pub(crate) mod pi;
 mod project_setups;
 pub(crate) mod trae;
 pub(crate) mod vibe;
+pub(crate) mod zcode;
 
 // `agents_md` and `pi` hold helpers that several submodules share, so they are
 // glob-imported and reach siblings through `use super::*`; the remaining submodules are
@@ -79,6 +80,7 @@ pub use instructions_agents::{
 pub use pi::{run_omp_mode_with_patch_mode, run_pi_mode_with_patch_mode};
 pub use trae::{run_trae_mode, uninstall_trae_mode};
 pub use vibe::{run_vibe_mode, uninstall_vibe};
+pub use zcode::{run_zcode_mode, uninstall_zcode};
 
 // Embedded agent-neutral RTK awareness instructions, one file per `awareness.level`.
 pub(super) const RTK_AWARENESS_DEFAULT: &str = include_str!("../../../hooks/rtk-awareness.md");
@@ -2482,6 +2484,14 @@ pub(super) fn remove_hook_entries(
     else {
         return false;
     };
+    remove_owned_entries(entries, layout, owns)
+}
+
+fn remove_owned_entries(
+    entries: &mut Vec<serde_json::Value>,
+    layout: HookEntries,
+    owns: impl Fn(&serde_json::Value) -> bool,
+) -> bool {
     let mut removed = false;
     entries.retain_mut(|entry| match layout {
         HookEntries::Flat => {
