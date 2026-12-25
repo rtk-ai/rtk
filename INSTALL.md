@@ -76,11 +76,12 @@ winget install --id Microsoft.VisualStudio.2022.BuildTools -e `
 cargo install --git https://github.com/rtk-ai/rtk rtk
 ```
 
-Verify it is the native build, not the emulated one (the C++ tools brought `dumpbin` along):
+Verify it is the native build, not the emulated one, by reading the machine type in the file's header:
 
 ```powershell
-dumpbin /headers (Get-Command rtk).Source | Select-String 'machine \('
-# AA64 machine (ARM64) -> native; 8664 machine (x64) -> emulated
+$exe = [IO.File]::ReadAllBytes((Get-Command rtk).Source)
+'{0:X4}' -f [BitConverter]::ToUInt16($exe, [BitConverter]::ToInt32($exe, 0x3C) + 4)
+# AA64 (ARM64) -> native; 8664 (x64) -> emulated
 ```
 
 Measured on a Snapdragon X Elite (X1E78100), `rtk 1.2.1`: `rtk rewrite 'git status'` takes
