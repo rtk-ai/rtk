@@ -18,6 +18,7 @@ pub mod filter;
 pub mod guard;
 pub mod http;
 pub mod invocation;
+pub mod path_utils;
 #[cfg(feature = "engine")]
 pub mod pipeline_catalog;
 #[cfg(feature = "engine")]

@@ -1304,21 +1304,7 @@ fn clean_line(line: &str, max_len: usize, context_re: Option<&Regex>, pattern: &
 }
 
 fn compact_path(path: &str) -> String {
-    if path.len() <= 50 {
-        return path.to_string();
-    }
-
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.len() <= 3 {
-        return path.to_string();
-    }
-
-    format!(
-        "{}/.../{}/{}",
-        parts[0],
-        parts[parts.len() - 2],
-        parts[parts.len() - 1]
-    )
+    crate::core::path_utils::shorten(path, 50)
 }
 
 #[cfg(test)]
