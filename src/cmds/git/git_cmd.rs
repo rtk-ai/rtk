@@ -1545,9 +1545,12 @@ const REFUSAL_EXIT_CODE: i32 = 128;
 /// The two lengths `%H` can print, one per object format git has.
 const SHA1_NAME_LEN: usize = 40;
 const SHA256_NAME_LEN: usize = 64;
-/// Closes every commit in the format RTK asks for when the user named none, which is what
-/// lets the filtered path find commit boundaries in what git printed.
-const LOG_ENTRY_MARKER: &str = "---END---";
+/// Separates entries in the format RTK asks git to print. This control byte cannot be confused
+/// with normal prose in a commit body.
+const LOG_RECORD_SEPARATOR: &str = "\x1e";
+/// Kept for captured output and older callers that still contain the former text separator.
+const LEGACY_LOG_RECORD_SEPARATOR: &str = "---END---";
+const LOG_ENTRY_MARKER: &str = LOG_RECORD_SEPARATOR;
 /// Opens every commit of that format when RTK asks for one commit past its limit, in git's
 /// spelling: the control character, the commit's `%m` mark, its full object name and a space.
 /// What git prints after a commit's marker (a directory summary, a stat line) and what a file
@@ -1579,6 +1582,17 @@ fn refused_by_git(exit_code: i32) -> bool {
 /// RTK cannot tell apart.
 fn cap_notice(limit: usize, unit: &str) -> String {
     format!("[rtk] capped at {limit} {unit}; pass -n <count> for more")
+}
+
+/// New output uses the control-byte separator. Accept the former text marker for captured and
+/// older output, but prefer the new separator whenever it is present so a body containing the
+/// legacy text cannot split a current log entry.
+fn log_entry_separator(output: &str) -> &'static str {
+    if output.contains(LOG_RECORD_SEPARATOR) {
+        LOG_RECORD_SEPARATOR
+    } else {
+        LEGACY_LOG_RECORD_SEPARATOR
+    }
 }
 
 /// `git log <args>` for the raw passthrough, carrying RTK's default limit unless the user named
@@ -2101,6 +2115,7 @@ fn opening_in(record: &str, graph: bool) -> Option<Opening> {
 fn without_openings(window: &str, graph: bool) -> String {
     let mut out = String::with_capacity(window.len());
     let mut between_commits = true;
+    let separator = log_entry_separator(window);
     for record in window.split_inclusive(RECORD_ENDS) {
         match opening_in(record, graph).filter(|_| between_commits) {
             Some(opening) => {
@@ -2110,7 +2125,7 @@ fn without_openings(window: &str, graph: bool) -> String {
             }
             None => out.push_str(record),
         }
-        if record.contains(LOG_ENTRY_MARKER) {
+        if record.contains(separator) {
             between_commits = true;
         }
     }
@@ -2133,6 +2148,7 @@ fn entries_window(stdout: &str, limit: usize, graph: bool) -> LogWindow {
     let mut markers = 0;
     let mut between_commits = true;
     let mut offset = 0;
+    let separator = log_entry_separator(stdout);
     for record in stdout.split_inclusive(RECORD_ENDS) {
         if opening_in(record, graph).is_some() && between_commits {
             between_commits = false;
@@ -2146,7 +2162,7 @@ fn entries_window(stdout: &str, limit: usize, graph: bool) -> LogWindow {
                 };
             }
         }
-        let closed = record.matches(LOG_ENTRY_MARKER).count();
+        let closed = record.matches(separator).count();
         if closed > 0 {
             markers += closed;
             between_commits = true;
@@ -3238,8 +3254,9 @@ fn shown_user_log_lines(lines: &[String], limit: usize, user_set_limit: bool) ->
 pub(crate) fn filter_log_output(output: &str, limit: usize, user_set_limit: bool) -> String {
     let truncate_width = log_line_width(user_set_limit);
 
-    // RTK injected format: split output into commit blocks separated by ---END---
-    let commits: Vec<&str> = output.split(LOG_ENTRY_MARKER).collect();
+    // RTK injected format: split output by its record separator, falling back to the former
+    // text marker for captured or older output.
+    let commits: Vec<&str> = output.split(log_entry_separator(output)).collect();
     let max_commits = if user_set_limit { commits.len() } else { limit };
 
     let mut result = Vec::new();
@@ -6857,6 +6874,20 @@ A  added.rs
         assert!(result.contains("def5678"));
         // 3 lines: header1, body1 indented, header2
         assert_eq!(result.lines().count(), 3);
+    }
+
+    #[test]
+    fn test_filter_log_output_does_not_split_literal_legacy_marker_in_body() {
+        let output = format!(
+            "abc1234 subject (2 days ago) <author>\nfirst body line\n---END---\nsecond body line\n{}\ndef5678 next commit (1 day ago) <other>\n{}\n",
+            LOG_RECORD_SEPARATOR, LOG_RECORD_SEPARATOR
+        );
+        let result = filter_log_output(&output, 10, false);
+        assert!(result.contains("  first body line"));
+        assert!(result.contains("  ---END---"));
+        assert!(result.contains("  second body line"));
+        assert!(result.contains("def5678 next commit"));
+        assert_eq!(result.lines().count(), 5);
     }
 
     #[test]
