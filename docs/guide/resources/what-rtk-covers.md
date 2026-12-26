@@ -135,6 +135,7 @@ listing into `head`, `tail`, or `cat`.
 | `cat <file>` | Smart file reading via `rtk read` |
 | `head <file>` | First 10 lines via `rtk read --head-lines 10` |
 | `tail -n <N> <file>` | Last N lines via `rtk read --tail-lines <N>` |
+| `sed -n '<A>,<B>p' <file>` | Lines A to B via `rtk read --range <A>,<B>` (also `<A>p` and `<A>,$p`; other sed scripts and options run natively) |
 
 ## Cloud and Infrastructure
 

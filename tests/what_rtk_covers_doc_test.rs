@@ -49,6 +49,7 @@ fn sample_invocation(documented: &str) -> Option<String> {
         "cat <file>" => "cat README.md".to_string(),
         "head <file>" => "head README.md".to_string(),
         "tail -n <N> <file>" => "tail -n 10 README.md".to_string(),
+        "sed -n '<A>,<B>p' <file>" => "sed -n '1,5p' README.md".to_string(),
         "find" => "find .".to_string(),
         "grep" => "grep foo src".to_string(),
         "ast-grep" => "ast-grep run -p foo".to_string(),
