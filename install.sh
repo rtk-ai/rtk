@@ -183,6 +183,9 @@ install() {
     mkdir -p "$INSTALL_DIR"
     mv "${TEMP_DIR}/${BINARY_FILE}" "${INSTALL_DIR}/"
 
+    if [ "$(id -u)" = 0 ]; then
+        chown 0:0 "${INSTALL_DIR}/${BINARY_FILE}" 2>/dev/null || true
+    fi
     chmod +x "${INSTALL_DIR}/${BINARY_FILE}"
 
     # Cleanup

@@ -777,6 +777,12 @@ enum Commands {
         command: core::telemetry_cmd::TelemetrySubcommand,
     },
 
+    #[command(about = "Automatic updates for an rtk installed with the install script")]
+    AutoUpdate {
+        #[command(subcommand)]
+        command: Option<core::auto_update_cmd::AutoUpdateSubcommand>,
+    },
+
     /// Transparent LLM proxy: run rtk-proxy and point AI agents at it
     LlmProxy {
         #[command(subcommand)]
@@ -1313,6 +1319,19 @@ enum HookCommands {
         /// Raw command to judge and rewrite
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    #[command(
+        about = "Print what rtk has to tell you about updates once, for an agent UI that shows it to you only"
+    )]
+    Notice {
+        #[arg(
+            long,
+            conflicts_with = "antigravity",
+            help = "Answer as a Vibe session_start hook"
+        )]
+        vibe: bool,
+        #[arg(long, help = "Answer as an Antigravity SessionStart hook")]
+        antigravity: bool,
     },
     /// Check how a command would be rewritten by the hook engine (dry-run)
     Check {
@@ -2524,7 +2543,20 @@ fn pings_telemetry(parsed: &Result<Cli, clap::Error>) -> bool {
             command: Commands::Hook { .. }
                 | Commands::Telemetry {
                     command: core::telemetry_cmd::TelemetrySubcommand::Forget,
+                }
+                | Commands::AutoUpdate {
+                    command: Some(core::auto_update_cmd::AutoUpdateSubcommand::Run),
                 },
+            ..
+        })
+    )
+}
+
+fn starts_update_check(parsed: &Result<Cli, clap::Error>) -> bool {
+    !matches!(
+        parsed,
+        Ok(Cli {
+            command: Commands::Hook { .. } | Commands::Init { .. } | Commands::AutoUpdate { .. },
             ..
         })
     )
@@ -2546,18 +2578,53 @@ fn meta_command_name(command: &Commands) -> Option<&'static str> {
     }
 }
 
+fn proposes_update(parsed: &Result<Cli, clap::Error>) -> bool {
+    match parsed {
+        Ok(cli) => matches!(
+            cli.command,
+            Commands::Gain(..)
+                | Commands::Init {
+                    show: false,
+                    uninstall: false,
+                    dry_run: false,
+                    ..
+                }
+        ),
+        Err(e) => e.kind() == ErrorKind::DisplayVersion,
+    }
+}
+
 fn run_cli() -> Result<i32> {
     let parsed = try_parse_cli_from(std::env::args_os());
+    let proposes = proposes_update(&parsed);
+    let code = run_parsed(parsed)?;
+    if proposes
+        && std::io::IsTerminal::is_terminal(&std::io::stderr())
+        && let Some(notice) = core::auto_update::available::terminal_notice()
+    {
+        eprintln!("\n{notice}");
+    }
+    Ok(code)
+}
 
+fn run_parsed(parsed: Result<Cli, clap::Error>) -> Result<i32> {
     // Fire-and-forget telemetry ping (1/day, non-blocking)
     if pings_telemetry(&parsed) {
         core::telemetry::maybe_ping();
     }
 
+    if starts_update_check(&parsed) {
+        core::auto_update::start_if_due();
+    }
+
     let cli = match parsed {
         Ok(cli) => cli,
         Err(e) => {
-            if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+            if e.kind() == ErrorKind::DisplayVersion {
+                let _ = e.print();
+                return Ok(0);
+            }
+            if e.kind() == ErrorKind::DisplayHelp {
                 e.exit();
             }
             return run_fallback(e);
@@ -2574,6 +2641,7 @@ fn run_cli() -> Result<i32> {
             | Commands::Init { .. }
             | Commands::Verify { .. }
             | Commands::Hook { .. }
+            | Commands::AutoUpdate { .. }
     ) {
         hooks::hook_check::maybe_warn();
     }
@@ -3210,6 +3278,7 @@ fn run_cli() -> Result<i32> {
                     hooks::init::finalize_filter_trust(global, dry_run, filter_trust)?;
                 }
                 hooks::init::warn_if_rtk_missing(dry_run);
+                hooks::init::ask_auto_update_consent(dry_run)?;
                 hooks::init::ask_telemetry_consent(dry_run)?;
                 if pipeline_code != 0 {
                     return Ok(pipeline_code);
@@ -3573,6 +3642,11 @@ fn run_cli() -> Result<i32> {
             0
         }
 
+        Commands::AutoUpdate { command } => {
+            core::auto_update_cmd::run(command.as_ref())?;
+            0
+        }
+
         Commands::LlmProxy { command } => {
             llm_proxy::run(&command)?;
             0
@@ -3772,6 +3846,17 @@ fn run_cli() -> Result<i32> {
             }
             HookCommands::Opencode { agent, args } => {
                 hooks::hook_cmd::run_opencode(&args.join(" "), agent.as_deref())?;
+                0
+            }
+            HookCommands::Notice { vibe, antigravity } => {
+                let format = if vibe {
+                    hooks::hook_cmd::NoticeFormat::Vibe
+                } else if antigravity {
+                    hooks::hook_cmd::NoticeFormat::Antigravity
+                } else {
+                    hooks::hook_cmd::NoticeFormat::Plain
+                };
+                hooks::hook_cmd::run_notice(format)?;
                 0
             }
             HookCommands::Check { agent, command } => {
@@ -4669,6 +4754,26 @@ mod tests {
         match try_parse_cli_from(["rtk", "--help"]) {
             Err(e) => assert_eq!(e.kind(), ErrorKind::DisplayHelp),
             Ok(_) => panic!("Expected DisplayHelp error"),
+        }
+    }
+
+    #[test]
+    fn test_gain_version_and_init_propose_an_update() {
+        for (args, expected) in [
+            (vec!["rtk", "--version"], true),
+            (vec!["rtk", "gain"], true),
+            (vec!["rtk", "init", "-g"], true),
+            (vec!["rtk", "init", "-g", "--uninstall"], false),
+            (vec!["rtk", "init", "--show"], false),
+            (vec!["rtk", "--help"], false),
+            (vec!["rtk", "git", "status"], false),
+            (vec!["rtk", "hook", "claude"], false),
+        ] {
+            assert_eq!(
+                proposes_update(&try_parse_cli_from(args.clone())),
+                expected,
+                "{args:?}"
+            );
         }
     }
 

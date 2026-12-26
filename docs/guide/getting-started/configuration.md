@@ -54,6 +54,10 @@ tee_on_success = false      # tee mode: legacy `mode = "always"`, archive succes
 [telemetry]
 enabled = false             # opt-in anonymous daily ping (off by default) — see Telemetry & Privacy
 
+[update]
+check = true                # tell you when a new version is out, never the model
+# auto = false              # block automatic updates (`rtk auto-update on` allows them)
+
 [hooks]
 exclude_commands = []       # commands to never auto-rewrite
 suppress_hook_warning = false # suppress the missing-hook warning only
@@ -97,6 +101,8 @@ since the agent must type `rtk` itself. `rtk init` prints a note when it does th
 | `RTK_TEE_DIR` | Override the tee directory (tee mode) |
 | `RTK_INIT_PROJECTS` | Override the file where `rtk init` lists the projects it set up, which `rtk init -g --uninstall` cleans |
 | `RTK_TELEMETRY_DISABLED=1` | Disable telemetry |
+| `RTK_NO_UPDATE_CHECK=1` | Disable the new version check, its notice and automatic updates |
+| `RTK_NO_AUTO_UPDATE=1` | Disable automatic updates only |
 | `RTK_HOOK_AUDIT=1` | Enable hook audit logging |
 | `RTK_SUPPRESS_HOOK_WARNING=1` | Suppress the missing-hook warning only (not the outdated-hook upgrade prompt); `true`, `yes`, `on` also accepted |
 | `RTK_SUPPRESS_HOOK_WARNING=0` | Force the missing-hook warning back on, overriding `hooks.suppress_hook_warning`; `false`, `no`, `off` also accepted |

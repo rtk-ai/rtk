@@ -86,6 +86,7 @@ jobs:
         env:
           RTK_TELEMETRY_URL: ${{ vars.RTK_TELEMETRY_URL }}
           RTK_TELEMETRY_TOKEN: ${{ secrets.RTK_TELEMETRY_TOKEN }}
+          RTK_UPDATE_PUBLIC_KEYS: ${{ vars.RTK_UPDATE_PUBLIC_KEYS }}
 
       - name: Package deb and rpm
         if: matrix.musl
@@ -128,6 +129,7 @@ jobs:
         env:
           RTK_TELEMETRY_URL: ${{ vars.RTK_TELEMETRY_URL }}
           RTK_TELEMETRY_TOKEN: ${{ secrets.RTK_TELEMETRY_TOKEN }}
+          RTK_UPDATE_PUBLIC_KEYS: ${{ vars.RTK_UPDATE_PUBLIC_KEYS }}
 
       - name: Package deb and rpm (Apache-2.0 edition)
         if: matrix.musl
