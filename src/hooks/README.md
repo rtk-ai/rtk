@@ -225,7 +225,7 @@ rewrite`, since it is inherited by every child process. See `decision.rs`'s
 |------|------------|-------------------|
 | Claude Code (rtk-rewrite.sh) | Yes | `permissionDecision: "ask"` — user prompted |
 | Copilot VS Code (rtk hook copilot) | Yes | `permissionDecision: "ask"` — user prompted |
-| Cursor (rtk hook cursor) | Ready | `permission: "ask",` — users will be prompted when Cursor enforces the permission; in the meantime, allow |
+| Cursor (rtk hook cursor) | No | Cursor `preToolUse` rejects `ask` on some hosts, so RTK returns `{}` on `Ask` to leave the original command to Cursor for permission checks, never upgrades `ask` to `allow`, and allows rewrites only with explicit permission. |
 | Gemini CLI (rtk hook gemini) | No (allow/deny only) | allow (limitation — no ask mode in Gemini) |
 | Copilot CLI (rtk hook copilot) | No updatedInput | deny-with-suggestion (unchanged) |
 | Codex (`rtk hook codex`) | Native approval runs after rewrite | Emit required protocol `allow` with `updatedInput`; Codex then evaluates the rewritten command normally |

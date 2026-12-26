@@ -1140,69 +1140,41 @@ fn run_codex_inner(input: &str) -> Option<String> {
 /// Run the Cursor Agent hook natively.
 pub fn run_cursor() -> Result<()> {
     let input = read_stdin_limited()?;
-
-    let input = strip_leading_bom(&input).trim();
-    if input.is_empty() {
-        let _ = writeln!(io::stdout(), "{{}}");
-        return Ok(());
-    }
-
-    let v: Value = match serde_json::from_str(input) {
-        Ok(v) => v,
-        Err(_) => {
-            let _ = writeln!(io::stdout(), "{{}}");
-            return Ok(());
-        }
-    };
-
-    let cmd = match v
-        .pointer("/tool_input/command")
-        .and_then(|c| c.as_str())
-        .filter(|c| !c.is_empty())
-    {
-        Some(c) => c.to_string(),
-        None => {
-            let _ = writeln!(io::stdout(), "{{}}");
-            return Ok(());
-        }
-    };
-
-    let output = match decide_hook_action(&cmd, permissions::Host::Cursor, None) {
-        HookDecision::AllowRewrite(rewritten) => {
-            audit_log("rewrite", &cmd, &rewritten);
-            cursor_allow(&rewritten)
-        }
-        HookDecision::AskRewrite(rewritten, _) => {
-            audit_log("ask", &cmd, &rewritten);
-            cursor_ask(&rewritten)
-        }
-        other => {
-            if matches!(other, HookDecision::Deny) {
-                audit_log("deny", &cmd, "");
-            }
-            "{}".to_string()
-        }
-    };
+    let output = cursor_response(&input, |cmd| {
+        decide_hook_action(cmd, permissions::Host::Cursor, None)
+    });
     let _ = writeln!(io::stdout(), "{output}");
     Ok(())
 }
 
-fn cursor_allow(rewritten: &str) -> String {
-    json!({
-        "continue": true,
-        "permission": "allow",
-        "updated_input": { "command": rewritten }
-    })
-    .to_string()
-}
-
-fn cursor_ask(rewritten: &str) -> String {
-    json!({
-        "continue": true,
-        "permission": "ask",
-        "updated_input": { "command": rewritten }
-    })
-    .to_string()
+fn cursor_response(input: &str, decide: impl FnOnce(&str) -> HookDecision) -> String {
+    let Ok(payload) = serde_json::from_str::<Value>(strip_leading_bom(input).trim()) else {
+        return "{}".to_string();
+    };
+    let Some(cmd) = payload
+        .pointer("/tool_input/command")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return "{}".to_string();
+    };
+    match decision::for_cursor(decide(cmd)) {
+        HookDecision::AllowRewrite(rewritten) => {
+            audit_log("rewrite", cmd, &rewritten);
+            json!({
+                "continue": true,
+                "permission": "allow",
+                "updated_input": { "command": rewritten }
+            })
+            .to_string()
+        }
+        other => {
+            if matches!(other, HookDecision::Deny) {
+                audit_log("deny", cmd, "");
+            }
+            "{}".to_string()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1217,27 +1189,11 @@ fn run_cursor_inner_with_rules(
     ask_rules: &[String],
     allow_rules: &[String],
 ) -> String {
-    let input = strip_leading_bom(input);
-    let v: Value = match serde_json::from_str(input) {
-        Ok(v) => v,
-        Err(_) => return "{}".to_string(),
-    };
-
-    let cmd = match v
-        .pointer("/tool_input/command")
-        .and_then(|c| c.as_str())
-        .filter(|c| !c.is_empty())
-    {
-        Some(c) => c.to_string(),
-        None => return "{}".to_string(),
-    };
-
-    let verdict = permissions::check_command_with_rules(&cmd, deny_rules, ask_rules, allow_rules);
-    match decide_from_verdict(&cmd, verdict, permissions::DenyRules::Unattested, None) {
-        HookDecision::AllowRewrite(rewritten) => cursor_allow(&rewritten),
-        HookDecision::AskRewrite(rewritten, _) => cursor_ask(&rewritten),
-        _ => "{}".to_string(),
-    }
+    cursor_response(input, |cmd| {
+        let verdict =
+            permissions::check_command_with_rules(cmd, deny_rules, ask_rules, allow_rules);
+        decide_from_verdict(cmd, verdict, permissions::DenyRules::Unattested, None)
+    })
 }
 
 // ── Factory Droid PreToolUse hook ──────────────────────────────
@@ -2651,14 +2607,8 @@ mod tests {
     }
 
     #[test]
-    fn test_cursor_default_verdict_rewrites() {
-        let result = run_cursor_inner(&cursor_input("git status"));
-        let v: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(v["permission"], "ask");
-        assert_eq!(v["updated_input"]["command"], "rtk git status");
-        // `continue: true` keeps the Cursor preToolUse panel from collapsing
-        // to `Output: {}`; without it the rewrite is invisible to users.
-        assert_eq!(v["continue"], true);
+    fn test_cursor_default_verdict_defers() {
+        assert_eq!(run_cursor_inner(&cursor_input("git status")), "{}");
     }
 
     #[test]
@@ -2674,15 +2624,14 @@ mod tests {
     }
 
     #[test]
-    fn test_cursor_unallowed_segment_asks() {
+    fn test_cursor_unallowed_segment_defers() {
         let out = run_cursor_inner_with_rules(
             &cursor_input("git status && rm -rf /tmp/x"),
             &[],
             &[],
             &["git *".to_string()],
         );
-        let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["permission"], "ask");
+        assert_eq!(out, "{}");
     }
 
     #[test]
@@ -2693,8 +2642,9 @@ mod tests {
 
     #[test]
     fn test_cursor_empty_input_empty_json() {
-        let result = run_cursor_inner("");
-        assert_eq!(result, "{}");
+        for input in ["", "not json", "{}", r#"{"tool_input":{"command":""}}"#] {
+            assert_eq!(cursor_response(input, |_| unreachable!()), "{}");
+        }
     }
 
     #[test]
@@ -3662,14 +3612,9 @@ mod tests {
     }
 
     #[test]
-    fn test_cursor_shell_wrapper_rewrites_without_auto_allow() {
+    fn test_cursor_shell_wrapper_defers_without_auto_allow() {
         let result = run_cursor_allowed(&cursor_input(r#"bash -c "git status && cargo test""#));
-        let v: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(v["permission"], "ask");
-        assert_eq!(
-            v["updated_input"]["command"],
-            r#"bash -c "rtk git status && rtk cargo test""#
-        );
+        assert_eq!(result, "{}");
     }
 
     #[test]
