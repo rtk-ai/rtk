@@ -1037,6 +1037,34 @@ mod tests {
         }
     }
 
+    /// #5552: each row of `du -s` / `du -d N` is a separate total in glob
+    /// order, so the 40-line cap dropped arbitrary (often the largest) rows.
+    #[test]
+    fn du_filter_skips_summary_and_depth_listings() {
+        for cmd in ["du", "du -h", "du -ah src", "du --si .", "du ./my-sdir"] {
+            assert_eq!(
+                find_matching_filter(cmd).map(|f| f.name.as_str()),
+                Some("du"),
+                "{cmd:?}"
+            );
+        }
+        for cmd in [
+            "du -s *",
+            "du -sh ~/.cache/*",
+            "du -hs ~/.cache/*",
+            "du -shc *",
+            "du -d 1 .",
+            "du -hd1 .",
+            "du -h -d 2 /var",
+            "du --summarize -h *",
+            "du --max-depth=1 -h",
+            "du --max-depth 1",
+        ] {
+            assert!(find_matching_filter(cmd).is_none(), "{cmd:?}");
+            assert!(!command_matches_filter(cmd), "{cmd:?}");
+        }
+    }
+
     /// #5132: the jj filter is tuned for `jj log`; its 30-line cap hid the
     /// changes in diffs and file contents. Bare `jj` runs whatever
     /// `ui.default-command` names, and `jj log-file` can be an alias, so both
