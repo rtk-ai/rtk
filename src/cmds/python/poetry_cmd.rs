@@ -1,20 +1,18 @@
 //! Filters `poetry run` output while preserving poetry-managed environment semantics.
 //!
 //! `poetry run` executes arbitrary programs, so on success its stdout and stderr are
-//! the signal the caller asked for and are passed through unchanged. Collapsing a
-//! successful run to a summary would discard the program's result with no way to
-//! recover it. poetry run adds no output of its own once the environment exists, so its own chatter is
-//! left alone rather than stripped: suppressing it would also erase it from the
-//! tee file, breaking recovery.
+//! written back as raw bytes, each to its own stream: filtering or merging them would
+//! corrupt data a caller is piping to another program. On failure, diagnostics are
+//! extracted from the merged output.
 
-use crate::core::runner;
 use crate::core::shell::{display_args, with_args};
-use crate::core::stream::{self, FilterMode, StdinMode};
 use crate::core::tracking;
-use crate::core::truncate::{CAP_INVENTORY, CAP_WARNINGS};
+use crate::core::truncate::CAP_WARNINGS;
 use crate::core::utils::{exit_code_from_status, resolved_command, strip_ansi, truncate};
 use anyhow::{Context, Result};
 use regex::Regex;
+use std::io::{self, Write};
+use std::process::Stdio;
 use std::sync::LazyLock;
 
 static PYTHON_FRAME_RE: LazyLock<Regex> =
@@ -44,9 +42,6 @@ static ERROR_START_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 const MAX_TRACEBACK_FRAMES: usize = CAP_WARNINGS;
 const MAX_ERROR_CONTINUATION_LINES: usize = CAP_WARNINGS;
 const MAX_FALLBACK_TAIL_LINES: usize = CAP_WARNINGS;
-const MAX_PROGRAM_LINE_CHARS: usize = 500;
-const TEE_SLUG_STDOUT: &str = "poetry-run-stdout";
-const TEE_SLUG_STDERR: &str = "poetry-run-stderr";
 
 /// True for `poetry run ...`; every other subcommand is left to the raw-exec fallback.
 pub fn handles(args: &[String]) -> bool {
@@ -77,32 +72,39 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
         return Ok(exit_code_from_status(&status, "poetry"));
     }
 
-    let result = stream::run_streaming(&mut cmd, StdinMode::Inherit, FilterMode::CaptureOnly)
-        .context("Failed to run poetry")?;
-    let filtered = filter_poetry_run_output(
-        &result.raw,
-        &result.raw_stdout,
-        &result.raw_stderr,
-        result.exit_code,
-    );
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = cmd.output().context("Failed to run poetry")?;
 
-    let shown = runner::print_with_hint(
-        &filtered,
-        &result.raw,
-        &result.raw,
-        "poetry",
-        result.exit_code,
-    );
-    timer.track(&original_cmd, &rtk_cmd, &result.raw, &shown);
-
-    Ok(result.exit_code)
-}
-
-fn filter_poetry_run_output(output: &str, stdout: &str, stderr: &str, exit_code: i32) -> String {
-    if exit_code == 0 {
-        return filter_successful_run(stdout, stderr);
+    if output.status.success() {
+        write_passthrough_bytes(&output.stdout, &mut io::stdout());
+        write_passthrough_bytes(&output.stderr, &mut io::stderr());
+        timer.track_passthrough(&original_cmd, &tracking::passthrough_label(&original_cmd));
+        return Ok(exit_code_from_status(&output.status, "poetry"));
     }
 
+    let raw = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let filtered = filter_failed_run(&raw);
+    let shown = crate::core::runner::print_with_hint(&filtered, &raw, &raw, "poetry", 1);
+    timer.track(&original_cmd, &rtk_cmd, &raw, &shown);
+
+    Ok(exit_code_from_status(&output.status, "poetry"))
+}
+
+fn write_passthrough_bytes(bytes: &[u8], sink: &mut impl Write) {
+    if let Err(err) = sink.write_all(bytes).and_then(|()| sink.flush())
+        && err.kind() != io::ErrorKind::BrokenPipe
+    {
+        eprintln!("rtk: failed to write poetry output: {err}");
+    }
+}
+
+fn filter_failed_run(output: &str) -> String {
     // On failure the streams are scanned merged: a Python traceback interleaves
     // stdout and stderr, and splitting it would break frame ordering.
     let clean = strip_ansi(output);
@@ -159,75 +161,6 @@ fn extract_diagnostics(clean: &str) -> String {
     }
 
     selected.join("\n").trim().to_string()
-}
-
-fn filter_successful_run(stdout: &str, stderr: &str) -> String {
-    // Distinct slugs: both streams can need a tee in the same run, and tee
-    // filenames are second-resolution, so a shared slug would make the second
-    // write clobber the first and leave one hint pointing at the other's bytes.
-    let payload = program_output(stdout, TEE_SLUG_STDOUT);
-    let diagnostics = program_output(stderr, TEE_SLUG_STDERR);
-
-    match (payload.is_empty(), diagnostics.is_empty()) {
-        (true, true) => "ok".to_string(),
-        (false, true) => payload,
-        (true, false) => diagnostics,
-        (false, false) => format!("{payload}\n{diagnostics}"),
-    }
-}
-
-fn program_output(text: &str, tee_slug: &str) -> String {
-    let clean = strip_ansi(text);
-    let lines: Vec<&str> = clean.lines().collect();
-    let last_content = lines.iter().rposition(|line| !line.trim().is_empty());
-
-    let Some(last_content) = last_content else {
-        return String::new();
-    };
-    let lines = &lines[..=last_content];
-    let capped: Vec<String> = lines
-        .iter()
-        .map(|line| truncate(line, MAX_PROGRAM_LINE_CHARS))
-        .collect();
-    let line_was_cut = capped
-        .iter()
-        .zip(lines)
-        .any(|(cut, full)| cut.len() != full.len());
-
-    if capped.len() <= CAP_INVENTORY {
-        let out = capped.join("\n");
-        if line_was_cut && let Some(hint) = crate::core::tee::force_tee_hint(&clean, tee_slug) {
-            return format!("{out}\n{hint}");
-        }
-        return out;
-    }
-
-    // A program's result is usually its last line, so keep both ends.
-    let head = CAP_INVENTORY / 2;
-    let tail = CAP_INVENTORY - head;
-    let omitted = capped.len() - CAP_INVENTORY;
-
-    let mut out = capped[..head].join("\n");
-    out.push_str(&format!("\n... ({omitted} lines omitted)\n"));
-    out.push_str(&capped[capped.len() - tail..].join("\n"));
-
-    // A cut in the head region sits before the tail offset, so `tail -n +N` skips it.
-    let head_line_was_cut = capped[..head]
-        .iter()
-        .zip(&lines[..head])
-        .any(|(cut, full)| cut != full);
-
-    let hint = if head_line_was_cut {
-        crate::core::tee::force_tee_hint(&clean, tee_slug)
-    } else {
-        crate::core::tee::force_tee_tail_hint(&clean, tee_slug, head + 1)
-    };
-
-    if let Some(hint) = hint {
-        out.push_str(&format!("\n{hint}"));
-    }
-
-    out
 }
 
 fn collect_traceback_block(lines: &[&str], start_idx: usize) -> (Vec<String>, usize) {
@@ -374,141 +307,11 @@ mod tests {
         assert!(!super::runs_unfiltered(&owned(&["run", "pytest", "-q"])));
     }
 
-    use super::{CAP_INVENTORY, MAX_TRACEBACK_FRAMES, filter_poetry_run_output};
+    use super::{MAX_TRACEBACK_FRAMES, filter_failed_run};
     use crate::core::utils::count_tokens;
 
     #[test]
-    fn test_filter_poetry_run_keeps_program_output_on_success() {
-        let stdout = "hello from script\n";
-
-        assert_eq!(
-            filter_poetry_run_output(stdout, stdout, "", 0),
-            "hello from script"
-        );
-    }
-
-    #[test]
-    fn test_filter_poetry_run_keeps_data_producing_stdout() {
-        let stdout = "{\n  \"users\": 42,\n  \"active\": 37\n}\n";
-        let raw = stdout.to_string();
-
-        let result = filter_poetry_run_output(&raw, stdout, "", 0);
-
-        assert!(result.contains("\"users\": 42"));
-        assert!(result.contains("\"active\": 37"));
-    }
-
-    #[test]
-    fn test_filter_poetry_run_keeps_non_error_stderr_on_success() {
-        // poetry run adds no chatter of its own on success, so whatever reaches
-        // the filter on stderr belongs to the program and must survive.
-        let stderr = "INFO:root:connected to db\nINFO:root:migrated 3 tables\n";
-        let stdout = "done\n";
-        let raw = format!("{stderr}{stdout}");
-
-        let result = filter_poetry_run_output(&raw, stdout, stderr, 0);
-
-        assert!(result.contains("done"));
-        assert!(result.contains("INFO:root:connected to db"));
-        assert!(result.contains("INFO:root:migrated 3 tables"));
-    }
-
-    #[test]
-    fn test_stdout_and_stderr_tee_slugs_are_distinct() {
-        // Tee filenames are `{epoch_secs}_{slug}.log`. Both streams can need a
-        // tee within the same second, so a shared slug would make the stderr
-        // write clobber the stdout one and leave the stdout hint resolving to
-        // stderr's bytes - the omitted stdout lines become unrecoverable.
-        assert_ne!(super::TEE_SLUG_STDOUT, super::TEE_SLUG_STDERR);
-    }
-
-    #[test]
-    fn test_program_output_truncates_over_line_cap_keeping_both_ends() {
-        let stdout: String = (0..120).map(|i| format!("line{i}\n")).collect();
-
-        let result = super::program_output(&stdout, super::TEE_SLUG_STDOUT);
-
-        assert!(result.contains("line0"), "head must survive");
-        assert!(result.contains("line119"), "tail must survive");
-        assert!(result.contains("lines omitted"));
-        assert!(result.lines().count() < 120);
-    }
-
-    #[test]
-    fn test_program_output_head_cut_switches_away_from_the_tail_hint() {
-        // 60 lines with a long line 4: the tail hint would start past it.
-        let stdout: String = (0..60)
-            .map(|i| {
-                if i == 3 {
-                    format!("{}\n", "x".repeat(900))
-                } else {
-                    format!("line{i}\n")
-                }
-            })
-            .collect();
-
-        let result = super::program_output(&stdout, super::TEE_SLUG_STDOUT);
-
-        assert!(result.contains("lines omitted"));
-        assert!(
-            !result.contains("see remaining"),
-            "a head-region cut must not be reported with a tail offset that skips it, got: {result}"
-        );
-    }
-
-    #[test]
-    fn test_program_output_caps_a_single_huge_line() {
-        let stdout = format!("{}\n", "x".repeat(50_000));
-
-        let result = super::program_output(&stdout, super::TEE_SLUG_STDOUT);
-
-        assert!(
-            result.len() < 2_000,
-            "one huge line must be capped, got {} bytes",
-            result.len()
-        );
-        assert!(result.contains("..."));
-    }
-
-    #[test]
-    fn test_program_output_exact_cap_is_untouched() {
-        let stdout: String = (0..CAP_INVENTORY).map(|i| format!("line{i}\n")).collect();
-
-        let result = super::program_output(&stdout, super::TEE_SLUG_STDOUT);
-
-        assert!(!result.contains("lines omitted"));
-        assert_eq!(result.lines().count(), CAP_INVENTORY);
-    }
-
-    #[test]
-    fn test_program_output_handles_multibyte_without_panic() {
-        let stdout: String = (0..80).map(|i| format!("日本語 🎉 line{i}\n")).collect();
-
-        let result = super::program_output(&stdout, super::TEE_SLUG_STDOUT);
-
-        assert!(result.contains("日本語"));
-        assert!(result.contains("lines omitted"));
-    }
-
-    #[test]
-    fn test_filter_poetry_run_silent_success_is_ok() {
-        assert_eq!(filter_poetry_run_output("", "", "", 0), "ok");
-    }
-
-    #[test]
-    fn test_filter_poetry_run_success_keeps_stderr_warnings_with_payload() {
-        let stdout = "result: 7\n";
-        let stderr = "WARNING: deprecated api\n";
-        let raw = format!("{stderr}{stdout}");
-
-        let result = filter_poetry_run_output(&raw, stdout, stderr, 0);
-
-        assert!(result.contains("result: 7"));
-        assert!(result.contains("WARNING: deprecated api"));
-    }
-
-    #[test]
-    fn test_filter_poetry_run_truncates_python_tracebacks() {
+    fn test_filter_failed_run_truncates_python_tracebacks() {
         let output = r#"
 Traceback (most recent call last):
   File "/tmp/project/main.py", line 10, in <module>
@@ -522,7 +325,7 @@ Traceback (most recent call last):
 RuntimeError: kaboom
 "#;
 
-        let result = filter_poetry_run_output(output, "", "", 1);
+        let result = filter_failed_run(output);
         assert!(result.contains("Traceback (most recent call last):"));
         assert!(result.contains(r#"File "/tmp/project/main.py", line 10, in <module>"#));
         assert!(result.contains("RuntimeError: kaboom"));
@@ -530,7 +333,7 @@ RuntimeError: kaboom
     }
 
     #[test]
-    fn test_filter_poetry_run_truncates_many_python_frames() {
+    fn test_filter_failed_run_truncates_many_python_frames() {
         let mut output = String::from("Traceback (most recent call last):\n");
         for i in 0..(MAX_TRACEBACK_FRAMES + 2) {
             output.push_str(&format!(
@@ -540,13 +343,13 @@ RuntimeError: kaboom
         }
         output.push_str("RuntimeError: kaboom\n");
 
-        let result = filter_poetry_run_output(&output, "", "", 1);
+        let result = filter_failed_run(&output);
         assert!(result.contains("Traceback (most recent call last):"));
         assert!(result.contains("... +2 more frames"));
     }
 
     #[test]
-    fn test_filter_poetry_run_keeps_failure_summary_lines() {
+    fn test_filter_failed_run_keeps_failure_summary_lines() {
         let output = r#"
 Resolved 8 packages in 30ms
 ============================= test session starts =============================
@@ -554,30 +357,30 @@ FAILED tests/test_api.py::test_healthcheck - AssertionError: expected 200
 1 failed, 12 passed in 0.31s
 "#;
 
-        let result = filter_poetry_run_output(output, "", "", 1);
+        let result = filter_failed_run(output);
         assert!(result.contains("FAILED tests/test_api.py::test_healthcheck"));
         assert!(result.contains("1 failed, 12 passed in 0.31s"));
         assert!(!result.contains("Resolved 8 packages"));
     }
 
     #[test]
-    fn test_filter_poetry_run_failure_returns_message_without_added_marker() {
+    fn test_filter_failed_run_returns_message_without_added_marker() {
         // The exit code is propagated, so the filter must not restate it.
         let output = "sync aborted by signal";
-        let result = filter_poetry_run_output(output, "", "", 2);
+        let result = filter_failed_run(output);
 
         assert_eq!(result, "sync aborted by signal");
     }
 
     #[test]
-    fn test_filter_poetry_run_silent_failure_emits_nothing() {
-        assert_eq!(filter_poetry_run_output("", "", "", 2), "");
+    fn test_filter_failed_run_silent_failure_emits_nothing() {
+        assert_eq!(filter_failed_run(""), "");
     }
 
     #[test]
-    fn test_filter_poetry_run_pytest_fixture_token_savings() {
+    fn test_filter_failed_run_pytest_fixture_token_savings() {
         let input = include_str!("../../../tests/fixtures/poetry_run_pytest_failure.txt");
-        let output = filter_poetry_run_output(input, "", "", 1);
+        let output = filter_failed_run(input);
         let input_tokens = count_tokens(input);
         let output_tokens = count_tokens(&output);
         let savings = 100.0 - (output_tokens as f64 / input_tokens as f64 * 100.0);
