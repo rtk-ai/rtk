@@ -1,0 +1,9 @@
+    124 0 brw-rw---- 1 root   disk   7, 0 Nov 28 01:40 block:
+      6 0 crw-rw-rw- 1 root   root   1, 3 Nov 28 01:40 char:
+
+empty:
+total 0
+
+other:
+total 0
+5768919 0 -rw-r--r-- 1 ubuntu ubuntu 0 Dec 21 03:16 same:

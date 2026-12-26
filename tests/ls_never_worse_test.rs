@@ -203,3 +203,101 @@ fn bare_ls_of_an_empty_directory_prints_nothing_like_ls() {
     let (rtk, native) = compare(dir.path(), &[]);
     assert_eq!(rtk, native);
 }
+
+#[test]
+fn row_shaped_directory_names_keep_their_files() {
+    let dir = common::tempdir();
+    let header = "123 -rw-r--r-- 1 example";
+    for name in [header, "other"] {
+        let folder = dir.path().join(name);
+        fs::create_dir(&folder).expect("create directory");
+        file(&folder, "same:", 0);
+        fs::set_permissions(folder.join("same:"), fs::Permissions::from_mode(0o644))
+            .expect("chmod");
+    }
+    let (rtk, native) = compare(dir.path(), &["-l", header, "other"]);
+    assert!(native.starts_with(&format!("{header}:\n")), "{native}");
+    assert_eq!(
+        rtk,
+        format!("{header}:\n644  same:  0B\n\nother:\n644  same:  0B\n")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_xattr_colon_file_precedes_both_directory_sections() {
+    let dir = common::tempdir();
+    for name in ["loose:", "a/one", "b/two"] {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        file(dir.path(), name, 0);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("chmod");
+    }
+    let xattr = common::native_command("/usr/bin/xattr")
+        .args(["-w", "org.rtk.test", "value", "loose:"])
+        .current_dir(dir.path())
+        .output()
+        .expect("xattr");
+    assert!(xattr.status.success(), "{xattr:?}");
+    let args = ["-l", "loose:", "a", "b"];
+    let native = native_ls(dir.path(), &args);
+    assert!(native.status.success(), "{native:?}");
+    let listing = String::from_utf8(native.stdout).expect("native listing");
+    let row = listing.lines().next().expect("loose operand");
+    assert_eq!(
+        row.split_whitespace().next(),
+        Some("-rw-r--r--@"),
+        "{listing}"
+    );
+    assert!(row.ends_with(" loose:"), "{listing}");
+    let out = rtk_ls(dir.path(), &args);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "644  loose:  0B\n\na:\n644  one  0B\n\nb:\n644  two  0B\n"
+    );
+}
+
+#[test]
+fn recursive_ls_keeps_develops_flat_compact_output() {
+    let dir = common::tempdir();
+    let root = dir.path().join("root");
+    let child = root.join("sub");
+    fs::create_dir_all(&child).unwrap();
+    fs::set_permissions(&child, fs::Permissions::from_mode(0o755)).unwrap();
+    for (parent, name) in [(&root, "top"), (&child, "leaf")] {
+        file(parent, name, 0);
+        fs::set_permissions(parent.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let check = |args: &[&str]| {
+        let native = native_ls(dir.path(), args);
+        assert!(native.status.success(), "{native:?}");
+        let listing = String::from_utf8(native.stdout).expect("native recursive listing");
+        let headers: Vec<_> = listing.lines().filter(|line| line.ends_with(':')).collect();
+        assert!(headers.contains(&"root/sub:"), "{listing}");
+        let expected = format!(
+            "755  sub/\n644  top  0B\n644  leaf  0B\n... ({} filtered)",
+            headers.len()
+        );
+        let out = common::rtk_command()
+            .env("LC_ALL", "C")
+            .env("RTK_RECALL", "0")
+            .arg("ls")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .expect("rtk ls");
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim_end_matches('\n'),
+            expected,
+            "{args:?}"
+        );
+    };
+    check(&["-lR", "root"]);
+    if cfg!(target_os = "linux") {
+        for flag in ["--recursive", "--rec"] {
+            check(&["-l", flag, "root"]);
+        }
+    }
+}
