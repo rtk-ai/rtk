@@ -3285,12 +3285,14 @@ mod tests {
                 "rtk bundle",
                 "rtk cargo",
                 "rtk composer",
+                "rtk dart",
                 "rtk df",
                 "rtk diff",
                 "rtk dotnet",
                 "rtk du",
                 "rtk ecs",
                 "rtk find",
+                "rtk flutter",
                 "rtk git",
                 "rtk go",
                 "rtk golangci-lint run",
@@ -9962,5 +9964,99 @@ mod tests {
             rewrite_command_no_prefixes("bash -c 'git status && bash -c \"cargo test\"'", &[]),
             Some("bash -c 'rtk git status && bash -c \"cargo test\"'".into())
         );
+    }
+
+    #[test]
+    fn test_flutter_rewrite_supported_and_unsupported() {
+        assert_eq!(
+            rewrite_command_no_prefixes("flutter test", &[]),
+            Some("rtk flutter test".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("flutter test test/widget_test.dart", &[]),
+            Some("rtk flutter test test/widget_test.dart".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("flutter --suppress-analytics test", &[]),
+            Some("rtk flutter --suppress-analytics test".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("flutter -d chrome test", &[]),
+            Some("rtk flutter -d chrome test".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("flutter analyze", &[]),
+            Some("rtk flutter analyze".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("flutter pub get", &[]),
+            Some("rtk flutter pub get".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("flutter pub upgrade --major-versions", &[]),
+            Some("rtk flutter pub upgrade --major-versions".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("flutter pub add http", &[]),
+            Some("rtk flutter pub add http".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("flutter pub remove http", &[]),
+            Some("rtk flutter pub remove http".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes(
+                "flutter pub run build_runner build --delete-conflicting-outputs",
+                &[]
+            ),
+            Some("rtk flutter pub run build_runner build --delete-conflicting-outputs".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("flutter build apk --release", &[]),
+            Some("rtk flutter build apk --release".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("flutter pub get && flutter analyze && flutter test", &[]),
+            Some("rtk flutter pub get && rtk flutter analyze && rtk flutter test".into())
+        );
+
+        // Dart supported commands
+        for (raw, expected) in [
+            ("dart test", "rtk dart test"),
+            ("dart analyze", "rtk dart analyze"),
+            ("dart pub get", "rtk dart pub get"),
+            ("dart pub upgrade", "rtk dart pub upgrade"),
+            ("dart pub add http", "rtk dart pub add http"),
+            ("dart pub remove http", "rtk dart pub remove http"),
+            (
+                "dart run build_runner build --delete-conflicting-outputs",
+                "rtk dart run build_runner build --delete-conflicting-outputs",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(raw, &[]),
+                Some(expected.into()),
+                "expected rewrite for `{raw}`"
+            );
+        }
+
+        // Unsupported subcommands must not be rewritten
+        for cmd in [
+            "flutter doctor",
+            "flutter run",
+            "flutter clean",
+            "flutter pub outdated",
+            "flutter pub run build_runner watch",
+            "dart format .",
+            "dart pub outdated",
+            "dart run bin/server.dart",
+            "dart run build_runner watch",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                None,
+                "expected no rewrite for `{cmd}`"
+            );
+        }
     }
 }

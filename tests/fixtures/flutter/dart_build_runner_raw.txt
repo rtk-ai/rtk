@@ -1,0 +1,43 @@
+W These options have been removed and were ignored: --delete-conflicting-outputs
+  0s drift_dev on 188 inputs; lib/core/database/app_database.dart
+  0s drift_dev on 188 inputs: 1 skipped; lib/core/export/csv_export.dart
+  0s drift_dev on 188 inputs: 188 skipped
+  0s source_gen:combining_builder on 94 inputs; lib/core/database/app_database.dart
+  0s source_gen:combining_builder on 94 inputs: 94 skipped
+  Built with build_runner/aot in 1s; wrote 0 outputs.
+Unhandled exception:
+Crash when compiling:
+Bad state: No element
+
+#0      List.single (dart:core-patch/growable_array.dart:362)
+#1      ClassBuilderImpl.buildAliasedTypeWithBuiltArguments (package:front_end/src/builder/class_builder.dart:172)
+#2      ClassBuilderImpl.buildAliasedType (package:front_end/src/builder/class_builder.dart:246)
+#3      NamedTypeBuilderImpl._buildAliasedInternal (package:front_end/src/builder/named_type_builder.dart:642)
+#4      NamedTypeBuilderImpl.buildAliased (package:front_end/src/builder/named_type_builder.dart:620)
+#5      FunctionTypeBuilderImpl.buildAliased (package:front_end/src/builder/function_type_builder.dart:170)
+#6      FunctionTypeBuilderImpl._buildInternal (package:front_end/src/builder/function_type_builder.dart:159)
+#7      _ExplicitFunctionTypeBuilder.build (package:front_end/src/builder/function_type_builder.dart:519)
+#8      FormalParameterBuilder.build (package:front_end/src/builder/formal_parameter_builder.dart:425)
+#9      buildTypeParametersAndFormals (package:front_end/src/source/source_function_builder.dart:62)
+#10     FactoryEncoding.buildOutlineNodes (package:front_end/src/fragment/factory/encoding.dart:144)
+#11     FactoryDeclarationImpl.buildOutlineNodes (package:front_end/src/fragment/factory/declaration.dart:267)
+#12     SourceFactoryBuilder.buildOutlineNodes (package:front_end/src/source/source_factory_builder.dart:265)
+#13     SourceClassBuilder._buildMemberOutlineNodes (package:front_end/src/source/source_class_builder.dart:473)
+#14     List.forEach (dart:core-patch/growable_array.dart:428)
+#15     SourceClassBuilder.build (package:front_end/src/source/source_class_builder.dart:487)
+#16     SourceLibraryBuilder._buildOutlineNodes (package:front_end/src/source/source_library_builder.dart:1074)
+#17     SourceLibraryBuilder.buildOutlineNodes (package:front_end/src/source/source_library_builder.dart:576)
+#18     SourceLoader.buildOutlineNodes (package:front_end/src/source/source_loader.dart:2615)
+#19     KernelTarget.buildOutlines.<anonymous closure> (package:front_end/src/kernel/kernel_target.dart:507)
+#20     withCrashReporting (package:front_end/src/base/crash.dart:85)
+#21     KernelTarget.buildOutlines (package:front_end/src/kernel/kernel_target.dart:434)
+#22     IncrementalCompiler.computeDelta.<anonymous closure> (package:front_end/src/base/incremental_compiler.dart:458)
+<asynchronous suspension>
+#23     CompilerContext.clear (package:front_end/src/base/compiler_context.dart:92)
+<asynchronous suspension>
+#24     IncrementalCompiler.compile (package:vm/incremental_compiler.dart:86)
+<asynchronous suspension>
+#25     FrontendCompiler.compile (package:frontend_server/frontend_server.dart:847)
+<asynchronous suspension>
+#26     listenAndCompile.<anonymous closure> (package:frontend_server/frontend_server.dart:1702)
+<asynchronous suspension>
