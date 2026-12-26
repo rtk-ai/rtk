@@ -172,6 +172,99 @@ struct GolangciRunParts<'a> {
     run_segment: &'a str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PythonTestInvocation<'a> {
+    module: &'static str,
+    args: &'a str,
+    bare_python: bool,
+}
+
+/// Index of the interpreter's own `-m`. The first word that is not an option is
+/// the script, and a `-m` after it, or after `-c`, belongs to the program.
+fn python_module_flag(tokens: &[ParsedToken]) -> Option<usize> {
+    let mut index = 1;
+    loop {
+        let token = tokens.get(index)?;
+        if token.kind != TokenKind::Arg {
+            return None;
+        }
+        index += match token.value.as_str() {
+            "-m" => return Some(index),
+            "-c" | "-" => return None,
+            // These take their value as the next word.
+            "-W" | "-X" | "--check-hash-based-pycs" => 2,
+            option if option.starts_with('-') => 1,
+            _ => return None,
+        };
+    }
+}
+
+fn parse_python_test_invocation(cmd: &str) -> Option<PythonTestInvocation<'_>> {
+    let tokens = tokenize(cmd);
+    let executable = tokens.first()?;
+    if executable.kind != TokenKind::Arg {
+        return None;
+    }
+
+    let executable = executable.value.trim_matches(['\'', '"']);
+    let has_path_sep = executable.contains('/') || executable.contains('\\');
+    let basename = executable
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(executable)
+        .to_ascii_lowercase();
+    let is_py_launcher = basename == "py" || basename == "py.exe";
+    let python_stem = basename.strip_suffix(".exe").unwrap_or(&basename);
+    let is_python = python_stem == "python"
+        || python_stem.strip_prefix("python").is_some_and(|version| {
+            !version.is_empty() && version.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+        });
+    if !is_py_launcher && !is_python {
+        return None;
+    }
+
+    let module_flag = python_module_flag(&tokens)?;
+    let module_token = tokens.get(module_flag + 1)?;
+    if module_token.kind != TokenKind::Arg {
+        return None;
+    }
+    let module = match module_token.value.trim_matches(['\'', '"']) {
+        "pytest" => "pytest",
+        "unittest" => "unittest",
+        _ => return None,
+    };
+
+    let bare_python = !has_path_sep
+        && module_flag == 1
+        && matches!(
+            executable.to_ascii_lowercase().as_str(),
+            "python" | "python3"
+        );
+
+    let args_start = module_token.offset + module_token.value.len();
+    Some(PythonTestInvocation {
+        module,
+        args: cmd[args_start..].trim_start(),
+        bare_python,
+    })
+}
+
+fn normalize_python_test_command(cmd: &str) -> String {
+    let Some(invocation) = parse_python_test_invocation(cmd) else {
+        return cmd.to_string();
+    };
+    let module = if invocation.module == "unittest" {
+        "__rtk_python_unittest"
+    } else {
+        invocation.module
+    };
+    if invocation.args.is_empty() {
+        module.to_string()
+    } else {
+        format!("{} {}", module, invocation.args)
+    }
+}
+
 /// Classify a single (already-split) command.
 pub fn classify_command(cmd: &str) -> Classification {
     let trimmed = cmd.trim();
@@ -197,8 +290,11 @@ pub fn classify_command(cmd: &str) -> Classification {
         return Classification::Ignored;
     }
 
+    // Normalize Python test launchers before paths so Windows backslashes and
+    // quoted interpreter locations are handled without changing other tools.
+    let cmd_normalized = normalize_python_test_command(cmd_clean);
     // Normalize absolute binary paths: /usr/bin/grep → grep (#485)
-    let cmd_normalized = strip_absolute_path(cmd_clean);
+    let cmd_normalized = strip_absolute_path(&cmd_normalized);
     // Strip git global options: git -C /tmp status → git status (#163)
     let cmd_normalized = strip_git_global_opts(&cmd_normalized);
     // Normalize PHP tool paths: vendor/bin/phpunit, bin/phpunit, or composer
@@ -2329,6 +2425,21 @@ fn rewrite_command_part(rule: &RtkRule, cmd_part: &str) -> Option<String> {
         return Some(rewritten);
     }
 
+    if let Some(invocation) = parse_python_test_invocation(cmd_part) {
+        let rewritten = match invocation.module {
+            "pytest" if invocation.bare_python && invocation.args.is_empty() => {
+                "rtk pytest".to_string()
+            }
+            "pytest" if invocation.bare_python => format!("rtk pytest {}", invocation.args),
+            // Keep the original interpreter and flags for py/venv/versioned
+            // Python launchers and unittest so `rtk test` runs the exact
+            // environment the caller picked.
+            "pytest" | "unittest" => format!("rtk test {}", cmd_part),
+            _ => unreachable!(),
+        };
+        return Some(rewritten);
+    }
+
     // #196: gh with --json/--jq/--template produces structured output that
     // rtk gh would corrupt — skip rewrite so the caller gets raw JSON.
     if rule.rtk_cmd == "rtk gh" {
@@ -2409,6 +2520,11 @@ fn php_tool_form(cmd: &str, rtk_cmd: &str) -> Option<String> {
 }
 
 fn tool_form(cmd_clean: &str, rtk_equivalent: &str) -> String {
+    if let Some(invocation) = parse_python_test_invocation(cmd_clean) {
+        return format!("{} {}", invocation.module, invocation.args)
+            .trim_end()
+            .to_string();
+    }
     // Same normalization the rewrite path applies, so the exclusion sees the tool
     // whichever way it was spelled — including `php vendor/bin/phpunit`.
     let normalized = strip_absolute_path(
@@ -6288,6 +6404,48 @@ mod tests {
     }
 
     #[test]
+    fn test_classify_windows_python_test_launchers() {
+        for command in [
+            "py -3.12 -m pytest tests/",
+            "py -3.12 -B -X utf8 -m unittest tests",
+            r".venv\Scripts\python.exe -m pytest tests/",
+            r"C:\Python312\python.exe -m unittest",
+            r#""C:\Program Files\Python312\python.exe" -m pytest -q"#,
+        ] {
+            assert!(
+                matches!(
+                    classify_command(command),
+                    Classification::Supported {
+                        category: "Python",
+                        ..
+                    }
+                ),
+                "expected Python test routing for {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_python_launcher_non_test_modules_are_not_routed() {
+        for command in [
+            "py -3.12 script.py",
+            r".venv\Scripts\python.exe app.py",
+            "python.exe -m pip list",
+            "python script.py -m pytest",
+            "py -3.12 script.py -m unittest",
+            "python -c 'print(1)' -m pytest",
+            "python - -m pytest",
+            "python -X utf8 script.py -m pytest",
+            "unittest tests",
+        ] {
+            assert!(
+                !matches!(classify_command(command), Classification::Supported { .. }),
+                "unexpected test routing for {command}"
+            );
+        }
+    }
+
+    #[test]
     fn test_classify_pip_list() {
         assert!(matches!(
             classify_command("pip list"),
@@ -6346,6 +6504,52 @@ mod tests {
         assert_eq!(
             rewrite_command_no_prefixes("python -m pytest -x tests/", &[]),
             Some("rtk pytest -x tests/".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_windows_python_test_launchers() {
+        assert_eq!(
+            rewrite_command_no_prefixes("python -m pytest tests/", &[]),
+            Some("rtk pytest tests/".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("py -3.12 -m pytest -x tests/", &[]),
+            Some("rtk test py -3.12 -m pytest -x tests/".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("py -3.12 -B -X utf8 -m unittest tests", &[]),
+            Some("rtk test py -3.12 -B -X utf8 -m unittest tests".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes(r".venv\Scripts\python.exe -m pytest tests/", &[]),
+            Some(r"rtk test .venv\Scripts\python.exe -m pytest tests/".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes(r"C:\Python312\python.exe -m unittest", &[]),
+            Some(r"rtk test C:\Python312\python.exe -m unittest".into())
+        );
+    }
+
+    #[test]
+    fn test_exclude_covers_every_python_test_launcher() {
+        for (excluded, command) in [
+            ("pytest", "python -m pytest tests/"),
+            ("pytest", "py -m pytest"),
+            ("pytest", "py -3.12 -m pytest tests/"),
+            ("pytest", r".venv\Scripts\python.exe -m pytest tests/"),
+            ("pytest", "./venv/bin/python -m pytest tests/"),
+            ("^pytest tests/", "python3.11 -m pytest tests/"),
+            ("unittest", "py -m unittest tests"),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &[excluded.to_string()]),
+                None,
+                "{excluded} should exclude {command}"
+            );
+        }
+        assert!(
+            rewrite_command_no_prefixes("py -m unittest tests", &["pytest".to_string()]).is_some()
         );
     }
 
