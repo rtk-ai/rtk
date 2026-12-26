@@ -117,6 +117,9 @@ fn map_legacy_tee(
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct HooksConfig {
+    #[serde(default)]
+    pub skip_claude_auto_mode: bool,
+
     /// Commands to exclude from auto-rewrite (e.g. ["curl", "playwright"]).
     /// Survives `rtk init -g` re-runs since config.toml is user-owned.
     #[serde(default)]

@@ -1360,6 +1360,8 @@ rtk verify
 
 ### Excluding commands
 
+Set `[hooks] skip_claude_auto_mode = true` in `config.toml` (default `false`) to suppress proposed Bash input rewrites in the Claude `PreToolUse` `Bash` hook when the payload `permission_mode` is `auto`. This opt-in setting applies only to that hook, preserves `deny` decisions, never emits an automatic `allow`, and performs no classifier verdict inference.
+
 To prevent some commands from being rewritten, add them to `config.toml`:
 
 ```toml

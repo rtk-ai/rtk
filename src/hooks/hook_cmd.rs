@@ -742,6 +742,13 @@ fn process_claude_payload_from_decision(
                 cmd: cmd.to_string(),
             };
         }
+        _ if defer_auto_bash(v) => {
+            return PayloadAction::Skip {
+                decision: HookOutcome::Defer,
+                reason: "skip:claude_auto_mode",
+                cmd: cmd.to_string(),
+            };
+        }
         HookDecision::AllowRewrite(r) => (r, Some("allow"), HookOutcome::Allow),
         HookDecision::AskRewrite(r, AskOwner::Host) => (r, None, HookOutcome::Ask),
         // The host would judge the command RTK built, not the parts inside it
@@ -765,6 +772,14 @@ fn process_claude_payload_from_decision(
         rewritten,
         decision: outcome,
     }
+}
+
+fn defer_auto_bash(v: &Value) -> bool {
+    v["tool_name"] == "Bash"
+        && v["permission_mode"] == "auto"
+        && crate::core::config::cached_config()
+            .hooks
+            .skip_claude_auto_mode
 }
 
 /// Pull the fields `log_hook_decision` needs out of the raw PreToolUse payload.
