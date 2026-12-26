@@ -267,7 +267,10 @@ fn max_lines_that_cuts_books_the_windowed_file() {
     let home = home();
     let path = write(home.path(), "plain.txt", &text);
     let (stdout, row) = read(home.path(), &[&path, "--max-lines", "5"], None);
-    assert!(stdout.contains("more lines"), "the window cut: {stdout:?}");
+    assert!(
+        stdout.contains("lines omitted"),
+        "the window cut: {stdout:?}"
+    );
     assert_eq!(
         row.input, row.output,
         "a cut the user asked for is no saving: {row:?}"
