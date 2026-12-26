@@ -220,11 +220,19 @@ impl Sandbox {
 }
 
 #[test]
-fn claude_auto_mode_deferral_is_opt_in() {
+fn claude_auto_mode_rewrites_by_default() {
     let mut sb = Sandbox::bare();
     let cmd = "git status";
     sb.permission_mode = Some("auto");
     assert!(sb.hook_claude(cmd).contains("rtk git status"));
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_auto_mode_deferral_is_opt_in() {
+    let mut sb = Sandbox::bare();
+    let cmd = "git status";
+    sb.permission_mode = Some("auto");
     sb.write_config("[hooks]\nskip_claude_auto_mode = true\n");
     assert!(sb.hook_claude(cmd).trim().is_empty());
     for mode in [None, Some("default"), Some("plan")] {
