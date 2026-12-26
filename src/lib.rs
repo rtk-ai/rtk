@@ -751,6 +751,8 @@ enum Commands {
 
     /// Discover missed RTK savings from Claude Code history
     Discover {
+        #[command(flatten)]
+        setup: discover::HookSetup,
         /// Filter by project path (substring match; case-insensitive on Windows)
         #[arg(short, long)]
         project: Option<String>,
@@ -3553,13 +3555,22 @@ fn run_cli() -> Result<i32> {
         Commands::Curl { args } => curl_cmd::run(&args, cli.verbose)?,
 
         Commands::Discover {
+            setup,
             project,
             limit,
             all,
             since,
             format,
         } => {
-            discover::run(project.as_deref(), all, since, limit, &format, cli.verbose)?;
+            discover::run(
+                project.as_deref(),
+                all,
+                since,
+                limit,
+                &format,
+                cli.verbose,
+                setup,
+            )?;
             0
         }
 
