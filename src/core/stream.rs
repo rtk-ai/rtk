@@ -358,6 +358,8 @@ mod signal_relay {
             });
             Relay
         }
+
+        pub fn disarm(self) {}
     }
 
     impl Drop for Relay {
@@ -385,6 +387,8 @@ mod signal_relay {
         pub fn install(_pid: u32) -> Self {
             Relay
         }
+
+        pub fn disarm(self) {}
     }
 }
 
@@ -423,6 +427,353 @@ pub fn status_to_exit_code(status: std::process::ExitStatus) -> i32 {
 // ISSUE #897: ChildGuard RAII prevents zombie processes that caused kernel panic
 pub const RAW_CAP: usize = 10_485_760; // 10 MiB
 
+struct ChildGuard(std::process::Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.0.wait().ok();
+    }
+}
+
+/// Read up to `cap` bytes from `reader`, then drain any remaining bytes until EOF
+/// so the writing child never deadlocks on a full pipe.
+fn read_capped_bytes(mut reader: impl Read, cap: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if kept.len() < cap {
+                    let room = cap - kept.len();
+                    let take = n.min(room);
+                    kept.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                eprintln!("rtk: stream read error: {}", e);
+                break;
+            }
+        }
+    }
+
+    (kept, truncated)
+}
+
+/// Read one `\n`-delimited line from `reader` into `buf`, keeping at most `max_line_bytes`
+/// bytes in `buf` and draining any excess bytes through the next `\n`.
+///
+/// Returns `Ok(None)` at clean EOF, or `Ok(Some((raw_bytes, truncated)))` where `raw_bytes`
+/// is the exact number of bytes consumed from `reader` (including `\n` and any drained tail).
+fn read_bounded_line(
+    reader: &mut BufReader<impl Read>,
+    buf: &mut Vec<u8>,
+    max_line_bytes: usize,
+) -> io::Result<Option<(usize, bool)>> {
+    buf.clear();
+    let mut total_read = 0usize;
+    let mut truncated = false;
+
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(slice) => slice,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if total_read == 0 {
+                return Ok(None);
+            }
+            break;
+        }
+
+        let nl_pos = available.iter().position(|&b| b == b'\n');
+        let (content, take) = match nl_pos {
+            Some(pos) => (&available[..pos], pos + 1),
+            None => (available, available.len()),
+        };
+
+        if buf.len() < max_line_bytes {
+            let room = max_line_bytes - buf.len();
+            let copy_len = content.len().min(room);
+            buf.extend_from_slice(&content[..copy_len]);
+            if copy_len < content.len() {
+                truncated = true;
+            }
+        } else if !content.is_empty() {
+            truncated = true;
+        }
+
+        total_read = total_read.saturating_add(take);
+        reader.consume(take);
+
+        if nl_pos.is_some() {
+            break;
+        }
+    }
+
+    if !truncated && buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some((total_read, truncated)))
+}
+
+fn decode_bounded_line(line_buf: &[u8], truncated: bool) -> Cow<'_, str> {
+    match std::str::from_utf8(line_buf) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(e) if truncated && e.error_len().is_none() => {
+            // `read_bounded_line` cut inside a multi-byte UTF-8 codepoint at `max_line_bytes`.
+            // Keep the valid UTF-8 prefix borrowed so non-UTF-8 Windows codepage decoding
+            // cannot turn a valid UTF-8 line into mojibake.
+            match std::str::from_utf8(&line_buf[..e.valid_up_to()]) {
+                Ok(s) => Cow::Borrowed(s),
+                Err(_) => Cow::Owned(super::utils::decode_process_output(line_buf)),
+            }
+        }
+        Err(_) => Cow::Owned(super::utils::decode_process_output(line_buf)),
+    }
+}
+
+pub struct StreamLinesResult {
+    pub exit_code: i32,
+    pub stderr: String,
+    pub stderr_truncated: bool,
+    pub stdout_bytes: usize,
+    pub broken_early: bool,
+}
+
+/// Spawn `cmd` with inherited stdin and piped stdout/stderr, streaming stdout line-by-line
+/// to `on_line` while draining stderr concurrently up to `stderr_cap` bytes.
+///
+/// Single lines longer than `max_line_bytes` are truncated to `max_line_bytes` (draining the
+/// remainder through `\n`) so minified single-line blobs cannot OOM. Returning
+/// `ControlFlow::Break(())` stops reading immediately, terminates the child, and reaps it
+/// cleanly without printing a signal diagnostic.
+pub fn exec_stream_lines_stdin<F>(
+    cmd: &mut Command,
+    stderr_cap: usize,
+    max_line_bytes: usize,
+    mut on_line: F,
+) -> Result<StreamLinesResult>
+where
+    F: FnMut(&str, bool) -> std::ops::ControlFlow<()>,
+{
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = ChildGuard(cmd.spawn().context("Failed to spawn process")?);
+    let signal_relay = signal_relay::Relay::install(child.0.id());
+
+    let stdout = child.0.stdout.take().context("No child stdout handle")?;
+    let stderr = child.0.stderr.take().context("No child stderr handle")?;
+
+    let stderr_thread = std::thread::spawn(move || read_capped_bytes(stderr, stderr_cap));
+
+    let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+    let mut line_buf = Vec::new();
+    let mut stdout_bytes = 0usize;
+    let mut broken_early = false;
+
+    loop {
+        match read_bounded_line(&mut reader, &mut line_buf, max_line_bytes) {
+            Ok(None) => break,
+            Ok(Some((raw_len, truncated))) => {
+                stdout_bytes = stdout_bytes.saturating_add(raw_len);
+                let line = decode_bounded_line(&line_buf, truncated);
+                if on_line(line.as_ref(), truncated).is_break() {
+                    broken_early = true;
+                    break;
+                }
+            }
+            Err(e) => {
+                eprintln!("rtk: stream read error: {}", e);
+                break;
+            }
+        }
+    }
+
+    drop(reader);
+    if broken_early {
+        let _ = child.0.kill();
+    }
+
+    let (stderr_bytes, stderr_truncated) = stderr_thread.join().unwrap_or_else(|e| {
+        eprintln!("[rtk] warning: stderr reader thread panicked: {:?}", e);
+        (Vec::new(), false)
+    });
+
+    let status = child.0.wait().context("Failed to wait for child")?;
+    signal_relay.disarm();
+    let exit_code = if broken_early {
+        status_to_exit_code(status)
+    } else {
+        super::utils::exit_code_from_status(&status, &program)
+    };
+
+    Ok(StreamLinesResult {
+        exit_code,
+        stderr: super::utils::decode_process_output(&stderr_bytes),
+        stderr_truncated,
+        stdout_bytes,
+        broken_early,
+    })
+}
+
+pub enum CappedCapture {
+    Captured {
+        result: CaptureResult,
+        stderr_truncated: bool,
+    },
+    Streamed {
+        exit_code: i32,
+        stderr: String,
+        stderr_truncated: bool,
+    },
+}
+
+/// Spawn `cmd` with inherited stdin, capturing stdout up to `stdout_cap` bytes while
+/// draining stderr concurrently up to `stderr_cap` bytes.
+///
+/// If stdout fits within `stdout_cap`, returns [`CappedCapture::Captured`] so the caller can
+/// transform it (e.g., fold a file list). Once stdout exceeds `stdout_cap`, flushes the
+/// buffered prefix and streams the remaining bytes straight to `io::stdout()`, handling
+/// `BrokenPipe` cleanly so memory stays bounded without truncating output.
+pub fn exec_capture_or_stream_stdin(
+    cmd: &mut Command,
+    stdout_cap: usize,
+    stderr_cap: usize,
+) -> Result<CappedCapture> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = ChildGuard(cmd.spawn().context("Failed to spawn process")?);
+    let signal_relay = signal_relay::Relay::install(child.0.id());
+
+    let mut stdout = child.0.stdout.take().context("No child stdout handle")?;
+    let stderr = child.0.stderr.take().context("No child stderr handle")?;
+
+    let stderr_thread = std::thread::spawn(move || read_capped_bytes(stderr, stderr_cap));
+
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut streamed = false;
+    let mut broken_pipe = false;
+    let mut io_err: Option<io::Error> = None;
+
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if !streamed && kept.len().saturating_add(n) <= stdout_cap {
+                    kept.extend_from_slice(&chunk[..n]);
+                } else {
+                    let stdout_handle = io::stdout();
+                    let mut out = stdout_handle.lock();
+                    if !streamed {
+                        streamed = true;
+                        match out.write_all(&kept) {
+                            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                                broken_pipe = true;
+                                break;
+                            }
+                            Err(e) => {
+                                io_err = Some(e);
+                                break;
+                            }
+                            Ok(()) => {}
+                        }
+                        kept.clear();
+                        kept.shrink_to_fit();
+                    }
+                    match out.write_all(&chunk[..n]) {
+                        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                            broken_pipe = true;
+                            break;
+                        }
+                        Err(e) => {
+                            io_err = Some(e);
+                            break;
+                        }
+                        Ok(()) => {}
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                io_err = Some(e);
+                break;
+            }
+        }
+    }
+
+    if io_err.is_none() && streamed && !broken_pipe {
+        let stdout_handle = io::stdout();
+        let mut out = stdout_handle.lock();
+        match out.flush() {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                broken_pipe = true;
+            }
+            Err(e) => {
+                io_err = Some(e);
+            }
+        }
+    }
+
+    drop(stdout);
+    if broken_pipe || io_err.is_some() {
+        let _ = child.0.kill();
+    }
+
+    let (stderr_bytes, stderr_truncated) = stderr_thread.join().unwrap_or_else(|e| {
+        eprintln!("[rtk] warning: stderr reader thread panicked: {:?}", e);
+        (Vec::new(), false)
+    });
+
+    if let Some(err) = io_err {
+        let _ = child.0.wait();
+        signal_relay.disarm();
+        return Err(err.into());
+    }
+
+    let status = child.0.wait().context("Failed to wait for child")?;
+    signal_relay.disarm();
+    let exit_code = if broken_pipe {
+        status_to_exit_code(status)
+    } else {
+        super::utils::exit_code_from_status(&status, &program)
+    };
+    let decoded_stderr = super::utils::decode_process_output(&stderr_bytes);
+
+    if streamed {
+        Ok(CappedCapture::Streamed {
+            exit_code,
+            stderr: decoded_stderr,
+            stderr_truncated,
+        })
+    } else {
+        Ok(CappedCapture::Captured {
+            result: CaptureResult {
+                stdout: super::utils::decode_process_output(&kept),
+                stderr: decoded_stderr,
+                exit_code,
+            },
+            stderr_truncated,
+        })
+    }
+}
+
 pub fn run_streaming(
     cmd: &mut Command,
     stdin_mode: StdinMode,
@@ -459,13 +810,6 @@ pub fn run_streaming(
     }
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-
-    struct ChildGuard(std::process::Child);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            self.0.wait().ok();
-        }
-    }
 
     let is_streaming = matches!(stdout_mode, FilterMode::Streaming(_));
 
@@ -1517,5 +1861,191 @@ pub(crate) mod tests {
         let result = run_line_filter(&mut f, "DROP a\nDROP b\nkeep\n", 0);
         // Only "keep" was observed, so summary says "1 kept"
         assert!(result.contains("demo: 1 kept"), "got: {}", result);
+    }
+
+    #[test]
+    fn test_read_capped_bytes_under_and_over_cap() {
+        let (kept, truncated) = read_capped_bytes(&b"hello world"[..], 64);
+        assert_eq!(kept, b"hello world");
+        assert!(!truncated);
+
+        // Over cap: must drain the entire stream while keeping only `cap` bytes.
+        let payload = vec![b'x'; 20_000];
+        let mut cursor = io::Cursor::new(payload);
+        let (kept, truncated) = read_capped_bytes(&mut cursor, 128);
+        assert_eq!(kept.len(), 128);
+        assert!(truncated);
+        assert_eq!(
+            cursor.position(),
+            20_000,
+            "reader must be drained to EOF to avoid child pipe deadlock"
+        );
+    }
+
+    #[test]
+    fn test_read_bounded_line_truncates_huge_line_and_keeps_next_line_intact() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"short\r\n");
+        input.extend_from_slice(&vec![b'a'; 500]);
+        input.push(b'\n');
+        input.extend_from_slice(b"after_huge");
+
+        let mut reader = BufReader::with_capacity(32, io::Cursor::new(input));
+        let mut buf = Vec::new();
+
+        let (len1, trunc1) = read_bounded_line(&mut reader, &mut buf, 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(buf, b"short");
+        assert_eq!(len1, 7);
+        assert!(!trunc1);
+
+        let (len2, trunc2) = read_bounded_line(&mut reader, &mut buf, 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(buf.len(), 16);
+        assert!(buf.iter().all(|&b| b == b'a'));
+        assert_eq!(len2, 501);
+        assert!(trunc2);
+
+        let (len3, trunc3) = read_bounded_line(&mut reader, &mut buf, 16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(buf, b"after_huge");
+        assert_eq!(len3, 10);
+        assert!(!trunc3);
+
+        assert!(
+            read_bounded_line(&mut reader, &mut buf, 16)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_decode_bounded_line_trims_split_multibyte_utf8_without_mojibake() {
+        // Korean (3-byte UTF-8) + emoji (4-byte UTF-8) cut mid-codepoint by `max_line_bytes`.
+        let raw = "prefix: 한글🎉 tail\n".as_bytes();
+        // "prefix: " = 8 bytes, "한" = 3 bytes (8..11), "글" = 3 bytes (11..14), "🎉" = 4 bytes (14..18).
+        for (cap, expected) in [
+            (10, "prefix: "),     // splits inside '한'
+            (12, "prefix: 한"),   // splits inside '글'
+            (16, "prefix: 한글"), // splits inside '🎉'
+        ] {
+            let mut reader = BufReader::new(io::Cursor::new(raw));
+            let mut buf = Vec::new();
+            let (_, truncated) = read_bounded_line(&mut reader, &mut buf, cap)
+                .unwrap()
+                .unwrap();
+            assert!(truncated);
+            let decoded = decode_bounded_line(&buf, truncated);
+            assert!(
+                matches!(decoded, Cow::Borrowed(_)),
+                "split UTF-8 prefix should borrow without codepage transcoding (cap={cap})"
+            );
+            assert_eq!(decoded.as_ref(), expected);
+            assert!(!decoded.contains('\u{FFFD}'));
+        }
+
+        // Genuinely invalid byte in the middle still falls back to lossy/codepage decoding.
+        let invalid = b"ok \xff tail";
+        let decoded = decode_bounded_line(invalid, true);
+        assert!(decoded.starts_with("ok "));
+        assert!(decoded.ends_with(" tail"));
+    }
+
+    #[cfg(unix)]
+    fn shell_cmd(script: &str) -> Command {
+        // nosemgrep: interpreter-execution
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    #[cfg(windows)]
+    fn shell_cmd(script: &str) -> Command {
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", script]);
+        cmd
+    }
+
+    #[test]
+    fn test_exec_stream_lines_stdin_early_break_and_large_stderr_no_deadlock() {
+        #[cfg(unix)]
+        let mut cmd = shell_cmd(
+            "i=0; while [ $i -lt 500 ]; do echo \"err_line_$i\" >&2; i=$((i+1)); done; \
+             echo 'line1'; echo 'line2'; echo 'line3'; exit 7",
+        );
+        #[cfg(windows)]
+        let mut cmd = shell_cmd(
+            "1..500 | ForEach-Object { [Console]::Error.WriteLine(\"err_line_$_\") }; \
+             [Console]::Out.WriteLine('line1'); \
+             [Console]::Out.WriteLine('line2'); \
+             [Console]::Out.WriteLine('line3'); \
+             exit 7",
+        );
+
+        let mut seen = Vec::new();
+        let res = exec_stream_lines_stdin(&mut cmd, 256, 4096, |line, trunc| {
+            assert!(!trunc);
+            seen.push(line.to_string());
+            std::ops::ControlFlow::Continue(())
+        })
+        .expect("stream lines");
+
+        assert_eq!(seen, vec!["line1", "line2", "line3"]);
+        assert_eq!(res.exit_code, 7);
+        assert!(res.stdout_bytes >= 18);
+        assert!(!res.broken_early);
+        assert!(
+            res.stderr_truncated,
+            "stderr > 256 bytes must report truncation"
+        );
+        assert!(res.stderr.len() <= 256);
+
+        // Early break on line 1 must stop cleanly and reap the child.
+        #[cfg(unix)]
+        let mut cmd2 = shell_cmd("echo 'first'; echo 'second'; echo 'third'");
+        #[cfg(windows)]
+        let mut cmd2 = shell_cmd(
+            "[Console]::Out.WriteLine('first'); \
+             [Console]::Out.WriteLine('second'); \
+             [Console]::Out.WriteLine('third')",
+        );
+        let mut seen2 = Vec::new();
+        let res2 = exec_stream_lines_stdin(&mut cmd2, 256, 4096, |line, _| {
+            seen2.push(line.to_string());
+            std::ops::ControlFlow::Break(())
+        })
+        .expect("early break");
+        assert_eq!(seen2, vec!["first"]);
+        assert!(res2.broken_early);
+    }
+
+    #[test]
+    fn test_exec_capture_or_stream_stdin_caps_large_stdout() {
+        #[cfg(unix)]
+        let mut small_cmd = shell_cmd("printf 'a/x.rs\\na/y.rs\\n'");
+        #[cfg(windows)]
+        let mut small_cmd = shell_cmd("[Console]::Out.Write(\"a/x.rs`na/y.rs`n\")");
+
+        match exec_capture_or_stream_stdin(&mut small_cmd, 1024, 1024).expect("small capture") {
+            CappedCapture::Captured { result, .. } => {
+                assert_eq!(result.exit_code, 0);
+                assert!(result.stdout.contains("a/x.rs"));
+            }
+            CappedCapture::Streamed { .. } => panic!("small output must stay captured"),
+        }
+
+        // Output larger than stdout_cap (64 bytes) transitions to streaming cleanly.
+        #[cfg(unix)]
+        let mut big_cmd = shell_cmd("printf '%200s\\n' '' | tr ' ' 'x'");
+        #[cfg(windows)]
+        let mut big_cmd = shell_cmd("[Console]::Out.WriteLine('x' * 200)");
+
+        match exec_capture_or_stream_stdin(&mut big_cmd, 64, 1024).expect("big stream") {
+            CappedCapture::Streamed { exit_code, .. } => assert_eq!(exit_code, 0),
+            CappedCapture::Captured { .. } => panic!("output over cap must stream"),
+        }
     }
 }
