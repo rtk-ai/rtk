@@ -1896,6 +1896,38 @@ where
     Ok(cli)
 }
 
+// Preserve the boundary of Terraform's global directory argument for filter
+// matching. The child still receives the original argv unchanged.
+fn fallback_filter_command(args: &[String]) -> String {
+    let Some(command) = args.first() else {
+        return String::new();
+    };
+    let base = std::path::Path::new(command)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| command.clone());
+    let mut parts = vec![base.clone()];
+    for (index, arg) in args.iter().skip(1).enumerate() {
+        if base == "terraform"
+            && index == 0
+            && let Some(dir) = arg.strip_prefix("-chdir=")
+            && dir.chars().any(char::is_whitespace)
+        {
+            let quoted = if !dir.contains('\'') {
+                format!("-chdir='{dir}'")
+            } else if !dir.contains('"') {
+                format!("-chdir=\"{dir}\"")
+            } else {
+                "-chdir=''".to_string()
+            };
+            parts.push(quoted);
+            continue;
+        }
+        parts.push(arg.clone());
+    }
+    parts.join(" ")
+}
+
 fn run_fallback(parse_error: clap::Error) -> Result<i32> {
     use crate::core::utils::ChildArgExt;
 
@@ -1910,6 +1942,18 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
         parse_error.exit();
     }
 
+    let lookup_cmd = fallback_filter_command(&args);
+    #[cfg(feature = "engine")]
+    let task_filter_cmd = if args[0] == "terraform"
+        && args
+            .get(1)
+            .is_some_and(|arg| arg.starts_with("-chdir=") && arg.chars().any(char::is_whitespace))
+    {
+        lookup_cmd.clone()
+    } else {
+        args.join(" ")
+    };
+
     // Fallbacks execute tools too, including TOML filters and typed commands
     // whose native arguments clap rejects. Keep meta diagnostics above the gate.
     hooks::integrity::runtime_check()?;
@@ -1918,7 +1962,7 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
     // the active pipeline before anything falls back to raw execution.
     #[cfg(feature = "engine")]
     if !core::pipeline_config::is_reserved_command_name(&args[0])
-        && !core::toml_filter::command_matches_filter(&args.join(" "))
+        && !core::toml_filter::command_matches_filter(&task_filter_cmd)
         && core::task_cmd::resolve_task(&args[0]).is_some()
     {
         let code = core::task_cmd::run_task(&args[0], &args[1..])?;
@@ -1949,16 +1993,6 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
 
     // TOML filter lookup — bypass with RTK_NO_TOML=1
     // Use basename of args[0] so absolute paths (/usr/bin/make) still match "^make\b".
-    let lookup_cmd = {
-        let base = std::path::Path::new(&args[0])
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| args[0].clone());
-        std::iter::once(base.as_str())
-            .chain(args[1..].iter().map(|s| s.as_str()))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
     let toml_match = if core::toml_filter::toml_disabled() {
         None
     } else {
@@ -4195,6 +4229,24 @@ fn is_operational_command(cmd: &Commands) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn terraform_filter_lookup_preserves_directory_argument_boundary() {
+        let args = |values: &[&str]| values.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let plan = super::fallback_filter_command(&args(&["terraform", "-chdir=my infra", "plan"]));
+        assert_eq!(plan, "terraform -chdir='my infra' plan");
+        assert!(super::core::toml_filter::command_matches_filter(&plan));
+        let apply =
+            super::fallback_filter_command(&args(&["terraform", "-chdir=contains plan", "apply"]));
+        assert!(!super::core::toml_filter::command_matches_filter(&apply));
+        let mixed_quotes = super::fallback_filter_command(&args(&[
+            "terraform",
+            "-chdir=has ' and \" spaces",
+            "plan",
+        ]));
+        assert!(!super::core::toml_filter::command_matches_filter(
+            &mixed_quotes
+        ));
+    }
     use super::*;
     use crate::core::test_isolation;
     use std::cell::Cell;
