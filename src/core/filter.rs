@@ -126,10 +126,14 @@ impl Language {
                 doc_line: None,
                 doc_block_start: None,
             },
+            // Nothing is known about the syntax of an extensionless file: it may be a
+            // `.gitignore`, where a leading `/*` is an anchored glob, or a Dockerfile, where
+            // `#` is a comment. Guessing C syntax deletes content instead of comments (#4249),
+            // so strip nothing, as for `Language::Data`.
             Language::Unknown => CommentPatterns {
-                line: Some("//"),
-                block_start: Some("/*"),
-                block_end: Some("*/"),
+                line: None,
+                block_start: None,
+                block_end: None,
                 doc_line: None,
                 doc_block_start: None,
             },
@@ -534,6 +538,20 @@ mod tests {
         assert!(
             result.contains("/* not a comment */"),
             "Aggressive filter must not strip comment-like patterns in JSON"
+        );
+    }
+
+    #[test]
+    fn unknown_language_keeps_gitignore_globs() {
+        // Reproduces #4249: without a known extension, `/*.log` opened a C block comment and
+        // swallowed every following line of a `.gitignore`.
+        let gitignore = "node_modules\n/*.log\n!/src\ndist/\n";
+        let filter = MinimalFilter;
+        let result = filter.filter(gitignore, &Language::Unknown);
+        assert_eq!(result, gitignore.trim());
+        assert!(
+            result.contains("/*.log"),
+            "the anchored glob must survive:\n{result}"
         );
     }
 
