@@ -237,7 +237,7 @@ Nothing changes for the developer. No secret value ever leaves the machine. The 
 
 ## Works in your agent
 
-RTK supports 18 AI coding tools. With a **hook** or **plugin**, `rtk init` installs it and compression is automatic. With a **rules file**, RTK asks the model to prefer `rtk` commands instead.
+RTK supports 19 AI coding tools. With a **hook** or **plugin**, `rtk init` installs it and compression is automatic. With a **rules file**, RTK asks the model to prefer `rtk` commands instead.
 
 In a terminal, `rtk init -g` shows a menu of the agents it can set up for your user account, with the ones on your computer already ticked, so you can set up several at once. Each line below sets up one agent directly, which is also what scripts and CI jobs use.
 
@@ -250,6 +250,7 @@ In a terminal, `rtk init -g` shows a menu of the agents it can set up for your u
 | **Codex** | `rtk init -g --codex` | hook |
 | **Mistral Vibe** | `rtk init -g --agent vibe` | hook |
 | **Factory Droid** | `rtk init -g --agent droid` | hook |
+| **Qoder CLI** | `rtk init --agent qoder` (or `-g`) | hook |
 | **Trae** | `rtk init --agent trae` (or `-g`) | hook |
 | **OpenCode** (1.18.29+) | `rtk init -g --opencode` | plugin |
 | **OpenClaw** | `openclaw plugins install ./openclaw` | plugin |

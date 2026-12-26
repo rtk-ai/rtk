@@ -25,6 +25,7 @@ pub enum InitTarget {
     Kimi,
     Antigravity,
     Trae,
+    Qoder,
     Pi,
     Omp,
     Hermes,
@@ -32,7 +33,7 @@ pub enum InitTarget {
     Vibe,
 }
 
-const ALL: [InitTarget; 17] = [
+const ALL: [InitTarget; 18] = [
     InitTarget::Claude,
     InitTarget::Codex,
     InitTarget::Cursor,
@@ -45,6 +46,7 @@ const ALL: [InitTarget; 17] = [
     InitTarget::Kimi,
     InitTarget::Antigravity,
     InitTarget::Trae,
+    InitTarget::Qoder,
     InitTarget::Pi,
     InitTarget::Omp,
     InitTarget::Hermes,
@@ -67,6 +69,7 @@ impl InitTarget {
             Self::Kimi => "Kimi AI",
             Self::Antigravity => "Google Antigravity",
             Self::Trae => "Trae",
+            Self::Qoder => "Qoder CLI",
             Self::Pi => "Pi",
             Self::Omp => "Oh My Pi",
             Self::Hermes => "Hermes",
@@ -82,6 +85,7 @@ impl InitTarget {
             | Self::Copilot
             | Self::Antigravity
             | Self::Trae
+            | Self::Qoder
             | Self::Pi
             | Self::Omp
             | Self::Droid => true,
@@ -113,6 +117,7 @@ impl InitTarget {
             Self::OpenCode => home.join(".config").join("opencode"),
             Self::Windsurf => home.join(".codeium").join("windsurf"),
             Self::Trae => home.join(".trae"),
+            Self::Qoder => home.join(crate::hooks::constants::QODER_DIR),
             Self::Pi => home.join(".pi"),
             Self::Omp => home.join(".omp"),
             Self::Droid => home.join(".factory"),
@@ -303,6 +308,7 @@ fn install(
             super::run_omp_mode_with_patch_mode(global, patch_mode, ctx).map(|()| false)
         }
         InitTarget::Trae => super::run_trae_mode(global, ctx).map(|()| false),
+        InitTarget::Qoder => super::run_qoder_mode(global, ctx).map(|()| false),
         InitTarget::Kilocode => super::run_kilocode_mode(ctx).map(|()| false),
         InitTarget::Kimi => super::run_kimi_mode(ctx).map(|()| false),
         InitTarget::Antigravity => super::run_antigravity_mode(global, ctx).map(|()| false),

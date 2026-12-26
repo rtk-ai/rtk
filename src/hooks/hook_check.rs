@@ -31,6 +31,7 @@ const AGENT_PROBES: &[AgentProbe] = &[
     ("antigravity", super::init::antigravity::is_configured),
     ("droid", super::init::droid::is_configured),
     ("trae", super::init::trae::is_configured),
+    ("qoder", super::init::qoder::is_configured),
     ("hermes", super::init::hermes::is_configured),
     ("pi", super::init::pi::is_configured),
     ("copilot", super::init::copilot::is_configured),
@@ -442,6 +443,11 @@ mod tests {
     #[test]
     fn test_configured_agents_names_the_project_scoped_agents() {
         for (file, content, agent) in [
+            (
+                ".qoder/settings.json",
+                r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook qoder"}]}]}}"#,
+                "qoder",
+            ),
             (".github/hooks/rtk-rewrite.json", "{}", "copilot"),
             (".windsurfrules", "Use rtk git status\n", "windsurf"),
             (".clinerules", "Use rtk git status\n", "cline"),

@@ -39,6 +39,7 @@ pub(crate) mod opencode;
 mod personal;
 pub(crate) mod pi;
 mod project_setups;
+pub(crate) mod qoder;
 pub(crate) mod trae;
 pub(crate) mod vibe;
 
@@ -77,6 +78,7 @@ pub use instructions_agents::{
     uninstall_windsurf,
 };
 pub use pi::{run_omp_mode_with_patch_mode, run_pi_mode_with_patch_mode};
+pub use qoder::{run_qoder_mode, show_qoder_config, uninstall_qoder_mode};
 pub use trae::{run_trae_mode, uninstall_trae_mode};
 pub use vibe::{run_vibe_mode, uninstall_vibe};
 

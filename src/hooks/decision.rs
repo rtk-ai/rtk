@@ -265,7 +265,7 @@ fn decide_with_attestation(
     // leading command. Never auto-allowed: the script's content is not
     // attested, so its strongest verdict is `Ask` even under an allow rule,
     // and the Claude hook says so explicitly rather than leaving the decision
-    // to the host (`hook_cmd::process_claude_payload_from_decision`).
+    // to the host (`hook_cmd::pre_tool_use_action_from_decision`).
     //
     // Offered only where there is provably no deny rule for the script to
     // escape. Once the script reaches a fish, RTK's segmenters no longer
@@ -492,6 +492,7 @@ impl AgentPath {
             "antigravity" => Some(Self::InProcess(Host::Antigravity)),
             "cline" | "kilocode" | "kimi" | "windsurf" => Some(Self::RulesOnly),
             "claude" => Some(Self::ClaudeHook),
+            "qoder" => Some(Self::InProcess(Host::Qoder)),
             "copilot" => Some(Self::InProcess(Host::Claude)),
             "codex" => Some(Self::InProcess(Host::Codex)),
             "trae" => Some(Self::InProcess(Host::Trae)),
@@ -528,6 +529,7 @@ impl AgentPath {
         "openclaw",
         "opencode",
         "pi",
+        "qoder",
         "trae",
         "vibe",
         "windsurf",
