@@ -253,7 +253,7 @@ pub fn classify_command(cmd: &str) -> Classification {
 
         // Extract subcommand for savings override and status detection
         let (savings, status) = if let Some(caps) = COMPILED[idx].captures(cmd_clean) {
-            if let Some(sub) = caps.get(1) {
+            if let Some(sub) = caps.get(1).or_else(|| caps.name("git_only")) {
                 // Collapse internal whitespace so a two-word capture ("pm  ls")
                 // still matches its single-spaced key in the tables below.
                 let subcmd_owned = sub
@@ -1830,31 +1830,39 @@ fn pipeline_command_is_safe(rtk_cmd: &str, cmd: &str) -> bool {
 
 /// A folded file list (`-l`/`-L`/`--files`) carries its shared prefix in a header line, so a
 /// display consumer that keeps only some lines (`tail`) would return tails with no prefix.
-/// A folded `git ls-tree` path list puts many paths on one line, so `head -5` or `cat` would
-/// no longer see git's lines either.
+/// A folded `git ls-tree` or `git rm` path list puts many paths on one line, so `head -5` or
+/// `cat` would no longer see git's lines either.
 fn producer_output_is_line_faithful(rtk_cmd: &str, cmd: &str) -> bool {
     let engine = match rtk_cmd {
         "rtk grep" => Engine::Grep,
         "rtk rg" => Engine::Rg,
-        "rtk git" => return !git_ls_tree_folds(cmd),
+        "rtk git" => return !git_listing_folds(cmd),
         _ => return true,
     };
     let args: Vec<String> = shell_split(cmd).into_iter().skip(1).collect();
     !is_bare_file_list(engine, &args)
 }
 
-/// True when `cmd` is a `git ls-tree` whose arguments rtk folds, using the classifier's
-/// git global-option pattern.
-fn git_ls_tree_folds(cmd: &str) -> bool {
+/// True when `cmd` is a `git ls-tree` or `git rm` whose arguments rtk folds, using the
+/// classifier's git global-option pattern.
+fn git_listing_folds(cmd: &str) -> bool {
     let Some((_, args)) = cmd.split_once(char::is_whitespace) else {
         return false;
     };
     let normalized = GIT_GLOBAL_OPT.replace(args.trim_start(), "");
     let words = shell_split(&normalized);
-    if words.first().map(String::as_str) != Some("ls-tree") {
-        return false;
+    match words.first().map(String::as_str) {
+        Some("ls-tree") => crate::cmds::git::git_cmd::ls_tree_folds(&words[1..]),
+        Some("rm") => crate::cmds::git::git_cmd::rm_folds(&words[1..]),
+        _ => false,
     }
-    crate::cmds::git::git_cmd::ls_tree_folds(&words[1..])
+}
+
+/// The `exclude_commands` entry that covers every spelling of `git rm` the classifier reads as
+/// one, git's global options included.
+pub(crate) fn git_rm_exclusion() -> String {
+    let global_opts = GIT_GLOBAL_OPT.as_str().trim_start_matches('^');
+    format!(r"^git\s+(?:{global_opts})?rm(?:\s|$)")
 }
 
 pub(crate) enum ExcludePattern {
@@ -4713,6 +4721,60 @@ mod tests {
         let (status, savings) = status_and_savings("git ls-tree -r --name-only HEAD");
         assert_eq!(status, RtkStatus::Existing);
         assert_eq!(savings, 37.0);
+    }
+
+    #[test]
+    fn test_git_rm_declares_measured_savings() {
+        for cmd in ["git rm -r src", "git -C sub rm -r src"] {
+            let (status, savings) = status_and_savings(cmd);
+            assert_eq!(status, RtkStatus::Existing, "{cmd}");
+            assert_eq!(savings, 51.0, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn test_rewrite_git_rm_folds_only_where_nothing_reads_its_lines() {
+        for (cmd, expected) in [
+            (
+                "git rm -r src && git commit -m gone",
+                Some("rtk git rm -r src && rtk git commit -m gone"),
+            ),
+            ("git rm -r src | head -5", None),
+            ("git -C sub rm -r src | cat", None),
+            // `rm` as an argument, or as the start of a longer word.
+            ("git commit -m rm", Some("rtk git commit -m rm")),
+            ("git rmx src", None),
+            // `rtk git rm` would delete from the current directory's repository, not yadm's.
+            ("yadm rm .vimrc", Some("rtk yadm rm .vimrc")),
+            ("yadm -C sub rm .vimrc", Some("rtk yadm -C sub rm .vimrc")),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]).as_deref(),
+                expected,
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_git_rm_exclusion_covers_every_spelling_that_is_rewritten() {
+        let excluded = [git_rm_exclusion()];
+        for cmd in [
+            "git rm",
+            "git  rm old.rs",
+            "git  -C sub -c core.quotePath=false rm -r src",
+            "git --git-dir=.git --work-tree . rm old.rs",
+            "HUSKY=0 git --no-pager rm old.rs",
+        ] {
+            assert!(rewrite_command_no_prefixes(cmd, &[]).is_some(), "{cmd}");
+            assert_eq!(rewrite_command_no_prefixes(cmd, &excluded), None, "{cmd}");
+        }
+        for cmd in ["git add rm", "git -C rm status"] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &excluded),
+                Some(format!("rtk {cmd}"))
+            );
+        }
     }
 
     #[test]

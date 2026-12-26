@@ -333,6 +333,28 @@ The hook leaves foldable commands unrewritten before consumers such as `head`,
 
 ---
 
+### `rtk git rm` -- Removed paths grouped by directory
+
+```bash
+rtk git rm -r src/cmds
+```
+
+Consecutive paths sharing a directory fold onto one line, preserving Git's order:
+
+```text
+rm 'src/cmds/git/{diff_cmd.rs,gh_cmd.rs,git_cmd.rs}'
+rm 'src/cmds/mod.rs'
+```
+
+To rebuild Git's original lines, put each name between the braces after the directory.
+
+Failed commands, `--pathspec-from-file`, unknown options, and output with a path that
+contains `{`, `}`, `,`, or `'` pass through unchanged. The hook leaves the command
+unrewritten before consumers such as `head`, `tail`, and `cat`, and when an `ask` rule
+covers it.
+
+---
+
 ### `rtk git status` -- Compact status
 
 ```bash

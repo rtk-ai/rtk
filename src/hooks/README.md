@@ -198,7 +198,7 @@ commands. For those:
 | Verdict | Trigger | rewrite_cmd exit | Hook behavior |
 |---------|---------|-----------------|---------------|
 | Deny | `permissions.deny` rule matched | 2 | Passthrough — host tool handles denial |
-| Ask | `permissions.ask` rule matched | 3 | Rewrite + let host tool prompt user |
+| Ask | `permissions.ask` rule matched | 3 | Rewrite + let host tool prompt user; `git rm` is left as typed |
 | Allow | `permissions.allow` rule matched | 0 | Rewrite + auto-allow |
 | Default | No rule matched | 3 | Rewrite + let host tool prompt user |
 | Defer | `permissions.deny` rule matched inside a shell wrapper, or an ask seen only once a line continuation is joined | 1 | Passthrough — command runs as without RTK |
