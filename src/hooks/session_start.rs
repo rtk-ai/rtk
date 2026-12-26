@@ -114,14 +114,28 @@ fn is_listening(addr: &str, timeout: Duration) -> bool {
 
 fn spawn_start(addr: &str) -> anyhow::Result<()> {
     let exe = std::env::current_exe().context("resolve the rtk binary path")?;
-    std::process::Command::new(exe)
-        .args(["llm-proxy", "start", "--bind", addr])
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["llm-proxy", "start", "--bind", addr])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("spawn `rtk llm-proxy start`")?;
+        .stderr(std::process::Stdio::null());
+    // Run from a trusted user directory rather than the session's repository
+    // working directory so an untrusted checkout cannot influence daemon boot.
+    if let Some(dir) = trusted_spawn_dir() {
+        cmd.current_dir(dir);
+    }
+    cmd.spawn().context("spawn `rtk llm-proxy start`")?;
     Ok(())
+}
+
+fn trusted_spawn_dir() -> Option<std::path::PathBuf> {
+    if let Some(cfg) = crate::core::user_dirs::config() {
+        let dir = cfg.join("llm-proxy");
+        if crate::core::utils::create_private_dir(&dir).is_ok() {
+            return Some(dir);
+        }
+    }
+    crate::core::user_dirs::home().filter(|p| p.is_dir())
 }
 
 #[cfg(test)]

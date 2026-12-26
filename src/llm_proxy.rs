@@ -106,7 +106,8 @@ fn state_dir() -> Result<PathBuf> {
     let dir = crate::core::user_dirs::config()
         .context("could not resolve a user config directory")?
         .join("llm-proxy");
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    crate::core::utils::create_private_dir(&dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
 }
 
@@ -1067,7 +1068,7 @@ pub(crate) fn ensure_running(bind: &str) -> Result<Option<DaemonPaths>> {
     // daemon's default is cwd-relative, and it inherits the cwd of whatever
     // shell ran `rtk llm-proxy start`.
     let icm_db_path = dir.join("rtk-proxy-memory.db");
-    let log_file = std::fs::File::create(&log_path)
+    let log_file = create_private_log_file(&log_path)
         .with_context(|| format!("creating {}", log_path.display()))?;
     let log_file_err = log_file.try_clone().context("cloning log file handle")?;
 
@@ -1075,6 +1076,7 @@ pub(crate) fn ensure_running(bind: &str) -> Result<Option<DaemonPaths>> {
         .arg("start")
         .arg("--bind")
         .arg(bind)
+        .current_dir(&dir)
         .env("RTK_PROXY_DB", &db_path)
         .env("RTK_PROXY_ICM_DB", &icm_db_path)
         .stdin(Stdio::null())
@@ -1097,6 +1099,16 @@ pub(crate) fn ensure_running(bind: &str) -> Result<Option<DaemonPaths>> {
         "rtk-proxy did not become reachable on {bind} within 15s -- see {}",
         log_path.display()
     );
+}
+
+fn create_private_log_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    crate::core::utils::open_private(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true),
+        path,
+    )
 }
 
 fn env_line(bind: &str) -> String {
@@ -1879,6 +1891,34 @@ mod no_data_hint_tests {
                 agent.name
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_log_file_is_created_owner_only_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("rtk-proxy.log");
+        let _file = create_private_log_file(&log_path).expect("create log file");
+        let mode = std::fs::metadata(&log_path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "rtk-proxy.log must be 0600");
+
+        std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _file2 = create_private_log_file(&log_path).expect("reopen log file");
+        let mode2 = std::fs::metadata(&log_path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode2, 0o600,
+            "existing rtk-proxy.log must be tightened to 0600"
+        );
     }
 }
 

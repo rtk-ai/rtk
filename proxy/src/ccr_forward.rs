@@ -62,7 +62,8 @@ async fn post_once(
         }
     };
     let status = resp.status().as_u16();
-    match resp.bytes().await {
+    match crate::forward::read_bounded_body(resp, crate::forward::MAX_UPSTREAM_RESPONSE_BYTES).await
+    {
         Ok(b) => Some((status, b.to_vec())),
         Err(e) => {
             tracing::warn!(error = %e, "ccr: reading upstream body failed");

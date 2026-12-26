@@ -975,3 +975,175 @@ async fn ccr_first_round_transport_failure_falls_back_to_the_relay() {
     );
     assert!(!text.contains("panicked"), "{text}");
 }
+
+#[tokio::test]
+async fn rejects_dns_rebinding_host_headers_and_allows_loopback_and_bind_host() {
+    let up = upstream().await;
+    let mut c = cfg(&up.uri(), false);
+    c.bind = "127.0.0.1:8080".into();
+    let app = build_router(AppState::new(c));
+
+    for bad_host in [
+        "evil.example",
+        "evil.example:8080",
+        "localhost.evil.example:8080",
+        "192.168.1.50:8080",
+        "127.0.0.1:notaport",
+        "localhost:80@evil.example",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/health")
+                    .header("host", bad_host)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "must reject Host: {bad_host}");
+    }
+
+    for good_host in [
+        "127.0.0.1:8080",
+        "127.0.0.1",
+        "localhost:8080",
+        "localhost",
+        "[::1]:8080",
+        "[::1]",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/health")
+                    .header("host", good_host)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "must allow Host: {good_host}");
+    }
+}
+
+#[tokio::test]
+async fn rejects_cross_origin_and_cross_site_requests() {
+    let up = upstream().await;
+    let mut c = cfg(&up.uri(), false);
+    c.bind = "127.0.0.1:8080".into();
+    let app = build_router(AppState::new(c));
+
+    for bad_origin in [
+        "https://evil.example",
+        "http://evil.example:8080",
+        "null",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/stats/summary")
+                    .header("host", "127.0.0.1:8080")
+                    .header("origin", bad_origin)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "must reject Origin: {bad_origin}");
+    }
+
+    let cross_site = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri("/stats/summary")
+                .header("host", "127.0.0.1:8080")
+                .header("sec-fetch-site", "cross-site")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cross_site.status(),
+        403,
+        "must reject Sec-Fetch-Site: cross-site"
+    );
+
+    let same_origin = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri("/stats/summary")
+                .header("host", "127.0.0.1:8080")
+                .header("origin", "http://127.0.0.1:8080")
+                .header("sec-fetch-site", "same-origin")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_origin.status(), 200);
+}
+
+#[tokio::test]
+async fn json_post_and_put_endpoints_require_application_json_content_type() {
+    let up = upstream().await;
+    let app = build_router(AppState::new(cfg(&up.uri(), false)));
+
+    for (method, uri, bad_ct) in [
+        ("POST", "/v1/messages", Some("text/plain")),
+        (
+            "POST",
+            "/v1/messages",
+            Some("application/x-www-form-urlencoded"),
+        ),
+        ("POST", "/v1/messages", None),
+        ("POST", "/v1/chat/completions", Some("text/plain")),
+        ("POST", "/v1/messages/count_tokens", Some("text/plain")),
+        ("PUT", "/admin/settings", Some("text/plain")),
+    ] {
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(rtk_proxy::server::CLI_HEADER, "1");
+        if let Some(ct) = bad_ct {
+            req = req.header("content-type", ct);
+        }
+        let resp = app
+            .clone()
+            .oneshot(req.body(axum::body::Body::from("{}")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            415,
+            "{method} {uri} with Content-Type={bad_ct:?} must be rejected with 415"
+        );
+    }
+
+    // charset parameter on application/json remains accepted.
+    let ok = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json; charset=utf-8")
+                .body(axum::body::Body::from(
+                    r#"{"model":"claude-haiku-4-5","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+}

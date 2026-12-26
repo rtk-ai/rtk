@@ -10,7 +10,7 @@ pub fn run(url: &str, args: &[String], verbose: u8) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
 
     if verbose > 0 {
-        eprintln!("wget: {}", url);
+        eprintln!("wget: {}", tracking::redact_url(url));
     }
 
     // Run wget normally but capture output to parse it
@@ -39,8 +39,9 @@ pub fn run(url: &str, args: &[String], verbose: u8) -> Result<i32> {
         );
         let shown = never_worse(&raw_output, &msg);
         println!("{}", shown);
+        let safe_url = tracking::redact_url(url);
         timer.track(
-            &format!("wget {}", quote_word(url)),
+            &format!("wget {}", quote_word(&safe_url)),
             "rtk wget",
             &raw_output,
             shown,
@@ -50,8 +51,9 @@ pub fn run(url: &str, args: &[String], verbose: u8) -> Result<i32> {
         let msg = format!("{} FAILED: {}", compact_url(url), error);
         let shown = never_worse(&raw_output, &msg);
         println!("{}", shown);
+        let safe_url = tracking::redact_url(url);
         timer.track(
-            &format!("wget {}", quote_word(url)),
+            &format!("wget {}", quote_word(&safe_url)),
             "rtk wget",
             &raw_output,
             shown,
@@ -67,7 +69,7 @@ pub fn run_stdout(url: &str, args: &[String], verbose: u8) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
 
     if verbose > 0 {
-        eprintln!("wget: {} -> stdout", url);
+        eprintln!("wget: {} -> stdout", tracking::redact_url(url));
     }
 
     let mut cmd_args = vec!["-q", "-O", "-"];
@@ -105,8 +107,9 @@ pub fn run_stdout(url: &str, args: &[String], verbose: u8) -> Result<i32> {
         }
         let shown = never_worse(&result.stdout, &rtk_output);
         print!("{}", shown);
+        let safe_url = tracking::redact_url(url);
         timer.track(
-            &format!("wget -O - {}", quote_word(url)),
+            &format!("wget -O - {}", quote_word(&safe_url)),
             "rtk wget -o",
             &result.stdout,
             shown,
@@ -116,8 +119,9 @@ pub fn run_stdout(url: &str, args: &[String], verbose: u8) -> Result<i32> {
         let msg = format!("{} FAILED: {}", compact_url(url), error);
         let shown = never_worse(&result.stderr, &msg);
         println!("{}", shown);
+        let safe_url = tracking::redact_url(url);
         timer.track(
-            &format!("wget -O - {}", quote_word(url)),
+            &format!("wget -O - {}", quote_word(&safe_url)),
             "rtk wget -o",
             &result.stderr,
             shown,
@@ -205,11 +209,12 @@ fn format_size(bytes: u64) -> String {
 }
 
 fn compact_url(url: &str) -> String {
+    let redacted = tracking::redact_url(url);
     // Remove protocol
-    let without_proto = url
+    let without_proto = redacted
         .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(url);
+        .or_else(|| redacted.strip_prefix("http://"))
+        .unwrap_or(&redacted);
 
     // Truncate if too long
     let chars: Vec<char> = without_proto.chars().collect();
@@ -307,6 +312,16 @@ mod tests {
     fn test_compact_url_short_unchanged() {
         let short = "https://x.com/f";
         assert_eq!(compact_url(short), "x.com/f");
+    }
+
+    #[test]
+    fn test_compact_url_redacts_userinfo_and_query_tokens() {
+        let with_creds = "https://alice:hunter2@example.com/file.zip?token=sec999";
+        let out = compact_url(with_creds);
+        assert!(!out.contains("alice"), "{out}");
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(!out.contains("sec999"), "{out}");
+        assert!(out.contains("[REDACTED]"), "{out}");
     }
 
     #[test]
