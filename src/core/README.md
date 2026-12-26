@@ -120,6 +120,7 @@ max_width = 120
 mode = "sqlite"             # sqlite (default) | tee (legacy files) | disabled
 max_entry_bytes = 10485760  # sqlite: 10 MiB per entry
 max_entries = 200           # sqlite: FIFO cap
+max_total_bytes = 0         # sqlite: combined encoded blobs; 0 = unlimited (legacy default)
 retention_days = 30         # sqlite: 0 disables age eviction
 compression = true          # sqlite: gzip blobs (lossless)
 # database_path = "/custom/recall.db"
@@ -239,9 +240,28 @@ Consumers must call `timer.track()` on **all** code paths — success, failure, 
 
 Consumers that parse structured output (JSON, NDJSON, state machines) should call `tee::tee_and_hint()` to persist raw output for LLM recovery on failure. It must be called before `std::process::exit()`.
 
-For truncation recovery on **success** (e.g. a list capped at 20 items), use `tee::force_tee_hint()` (multi-line blocks) or `tee::force_tee_tail_hint(content, slug, offset)` (flat lists). All three persist the full output to the content-addressed recall store ([`retriever.rs`](retriever.rs)) and emit a runnable hint — `[full output: rtk recall <hash>]` or `[+N hidden: rtk recall <hash>]` — instead of burning tokens working around missing data.
+For truncation recovery on **success** (e.g. a list capped at 20 items), use `tee::force_tee_hint()` (multi-line blocks) or `tee::force_tee_tail_hint(content, slug, offset)` (flat lists). In SQLite mode these functions save output up to the storage cap and emit a runnable hint, either `[full output: rtk recall <reference>] (unfiltered; potentially sensitive)` or `[+N hidden: rtk recall <reference>] (unfiltered; potentially sensitive)`. The recall store ([`retriever.rs`](retriever.rs)) assigns each capture its own reference and deduplicates saved bytes within a command.
 
-The agent runs `rtk recall <hash>` to get back exactly what was elided. For `force_tee_tail_hint`, `offset` is the 1-based first hidden line (`header_lines + MAX_CAP + 1`); it is stored so the default recall returns only the hidden tail. Storage is byte-faithful (`BLOB` + lossless gzip); tune limits via the `[retriever]` config section.
+The notice is appended outside the existing brackets on both backends, including tail hints, to preserve the recovery command/path and prefix-based hint filtering. It is part of the string charged by `runner::emit_guarded`; do not print it separately after the guard. Call sites may supply raw captured output or reconstructed recovery text; the notice means neither backend applies secret redaction. Sensitive values omitted from a summary may remain in that payload.
+
+The agent runs `rtk recall <reference>` to retrieve saved output. For `force_tee_tail_hint`, `offset` is the 1-based first hidden line (`header_lines + MAX_CAP + 1`). Each capture records where to start within its saved payload so the default recall returns the retained hidden tail. Use the complete `c_...` reference or a legacy hash. Tune storage limits in the `[retriever]` config section.
+
+Use `max_total_bytes = 104857600` for a 100 MiB combined encoded-payload budget.
+This counts `length(blob)` after compression, excluding SQLite pages/indexes and
+WAL/journal overhead. An oversized individual blob is rejected without a hint;
+accepted inserts and oldest-first eviction commit atomically. SQLite triggers
+maintain byte/count totals, including upserts and deletes, without summing every
+blob on each write. Existing databases initialize the totals once in the versioned
+`StorageAccounting` migration; `rtk init` can replay it to restore missing triggers.
+
+`rtk recall --gc` applies age/count/byte retention and compacts SQLite;
+`rtk recall --purge` removes all payload rows and compacts SQLite. Neither creates
+an absent database nor deletes recall counters, tracking history, or tee files.
+Both honor `RTK_RECALL_DB` over `database_path` and work with capture disabled.
+Active readers can delay WAL compaction: the command reports this and suggests
+retrying `--gc`. Maintenance does not securely erase backups or snapshots.
+
+`recall_stats` has a separate fixed 500-row cap across `(slug, mode)` pairs. An insert trigger atomically evicts the least-used row (`elisions + recalls`, then oldest `rowid`), protecting the new row; repeated upserts keep accumulating without eviction. The versioned `StatsRetention` migration trims an older oversized store to the same limit and installs the trigger atomically; a failed trim leaves the prior version and rows intact for retry. A current database does not replay it on open; `rtk init` can restore a manually removed trigger. This bound allows hundreds of filter/mode pairs while preventing dynamic command names from growing statistics indefinitely. Evicted counters are discarded, so [recall efficiency](../../docs/guide/analytics/gain.md#recall-efficiency) is not a lifetime total.
 
 ### Truncation Caps (`truncate`)
 
