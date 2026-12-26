@@ -337,22 +337,23 @@ fn docker_images(_verbose: u8) -> Result<i32> {
 }
 
 fn docker_logs(args: &[String], _verbose: u8) -> Result<i32> {
-    let container = args.first().map(|s| s.as_str()).unwrap_or("");
-    if container.is_empty() {
-        println!("Usage: rtk docker logs <container>");
+    let Some(container) = docker_logs_container(args) else {
+        println!("Usage: rtk docker logs [flags] <container>");
         return Ok(0);
-    }
+    };
+    let container = container.to_string();
 
-    let argv = ["logs", "--tail", "100", container];
+    let argv = docker_logs_argv(args);
+    let display: Vec<&str> = argv.iter().map(String::as_str).collect();
     let mut cmd = resolved_command("docker");
-    cmd.args(argv);
+    cmd.args(&argv);
 
-    let label = display_args(&argv);
+    let label = display_args(&display);
     runner::run_filtered(
         cmd,
         "docker",
         &label,
-        |raw| {
+        move |raw| {
             format!(
                 "[docker] Logs for {}:\n{}",
                 container,
@@ -361,6 +362,71 @@ fn docker_logs(args: &[String], _verbose: u8) -> Result<i32> {
         },
         RunOptions::default().early_exit_on_failure(),
     )
+}
+
+/// Whether the user already chose how many log lines to fetch.
+fn docker_logs_has_tail(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg == "--tail"
+            || arg == "-n"
+            || arg.starts_with("--tail=")
+            || (arg.starts_with("-n") && arg.len() > 2)
+    })
+}
+
+/// The container name: the first positional that is not a flag's value.
+fn docker_logs_container(args: &[String]) -> Option<&str> {
+    let mut skip_value = false;
+    for arg in args {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if matches!(arg.as_str(), "--tail" | "-n" | "--since" | "--until") {
+            skip_value = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return Some(arg);
+    }
+    None
+}
+
+/// `docker logs` argv, with RTK's default tail only when the user set none.
+fn docker_logs_argv(args: &[String]) -> Vec<String> {
+    let mut argv = vec!["logs".to_string()];
+    if !docker_logs_has_tail(args) {
+        argv.push("--tail".into());
+        argv.push("100".into());
+    }
+    argv.extend(args.iter().cloned());
+    argv
+}
+
+/// Forward `docker ps` with the user's own arguments (`--format`, `--filter`, ...).
+///
+/// The fixed table parser cannot read an arbitrary format, so the output is
+/// shown verbatim; it is still a tracked run, never a parse failure.
+pub fn docker_ps_forward(args: &[String], all: bool, _verbose: u8) -> Result<i32> {
+    let timer = tracking::TimedExecution::start();
+    let mut argv: Vec<&str> = vec!["ps"];
+    if all {
+        argv.push("-a");
+    }
+    argv.extend(args.iter().map(String::as_str));
+
+    let result =
+        exec_capture(resolved_command("docker").args(&argv)).context("Failed to run docker ps")?;
+    let raw = result.stdout;
+    print!("{}", raw);
+    if !result.stderr.trim().is_empty() {
+        eprint!("{}", result.stderr);
+    }
+    let label = display_args(&argv);
+    timer.track(&label, &format!("rtk docker {}", label), &raw, &raw);
+    Ok(result.exit_code)
 }
 
 pub fn k8s_pods(tool: &str, args: &[String], _verbose: u8) -> Result<i32> {
@@ -857,6 +923,29 @@ pub fn run_oc_passthrough(args: &[OsString], verbose: u8) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── docker logs argv ───────────────────────────────────
+
+    #[test]
+    fn test_docker_logs_argv_keeps_user_tail() {
+        let args = ["--tail", "3", "redis"].map(String::from).to_vec();
+        assert_eq!(docker_logs_argv(&args), ["logs", "--tail", "3", "redis"]);
+        assert_eq!(docker_logs_container(&args), Some("redis"));
+    }
+
+    #[test]
+    fn test_docker_logs_argv_adds_default_tail() {
+        let args = ["redis"].map(String::from).to_vec();
+        assert_eq!(docker_logs_argv(&args), ["logs", "--tail", "100", "redis"]);
+    }
+
+    #[test]
+    fn test_docker_logs_container_skips_flag_values() {
+        let args = ["--since", "10m", "--tail", "5", "redis"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(docker_logs_container(&args), Some("redis"));
+    }
 
     // ── format_compose_ps ──────────────────────────────────
 

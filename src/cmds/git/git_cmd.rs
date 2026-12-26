@@ -4431,6 +4431,7 @@ fn run_stash(
     global_args: &[String],
 ) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
+    let quiet = args.iter().any(|arg| arg == "-q" || arg == "--quiet");
 
     if verbose > 0 {
         eprintln!("git stash {:?}", subcommand);
@@ -4516,8 +4517,10 @@ fn run_stash(
 
             let msg = if result.success() {
                 let msg = format_stash_message(subcommand, &result);
-                println!("{}", msg);
-                msg
+                if !quiet {
+                    println!("{}", msg);
+                }
+                if quiet { String::new() } else { msg }
             } else {
                 eprintln!("FAILED: git stash {}", sub);
                 if !result.stderr.trim().is_empty() {
@@ -4558,8 +4561,10 @@ fn run_stash(
 
             let msg = if result.success() {
                 let msg = format_stash_message(subcommand, &result);
-                println!("{}", msg);
-                msg
+                if !quiet {
+                    println!("{}", msg);
+                }
+                if quiet { String::new() } else { msg }
             } else {
                 eprintln!("FAILED: git stash {}", sub);
                 if !result.stderr.trim().is_empty() {
