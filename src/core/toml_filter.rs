@@ -448,7 +448,7 @@ pub fn filter_parse_error(content: &str) -> Option<String> {
         .map(|e| e.to_string())
 }
 
-static MATCH_RULES: LazyLock<(RegexSet, Vec<Option<Regex>>)> = LazyLock::new(build_match_rules);
+static MATCH_RULES: LazyLock<MatchRules> = LazyLock::new(build_match_rules);
 
 #[cfg(feature = "engine")]
 static LEADING_WORDS: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
@@ -489,7 +489,14 @@ pub fn is_filtered_command_word(word: &str) -> bool {
 }
 
 pub fn command_matches_filter(command: &str) -> bool {
-    let (set, excludes) = &*MATCH_RULES;
+    rules_match(&MATCH_RULES, command)
+}
+
+/// A `match_command` set plus, at the same index, each rule's compiled
+/// `exclude_command`.
+type MatchRules = (RegexSet, Vec<Option<Regex>>);
+
+fn rules_match((set, excludes): &MatchRules, command: &str) -> bool {
     set.matches(command).into_iter().any(|idx| {
         !excludes[idx]
             .as_ref()
@@ -497,10 +504,30 @@ pub fn command_matches_filter(command: &str) -> bool {
     })
 }
 
-fn build_match_rules() -> (RegexSet, Vec<Option<Regex>>) {
+fn build_match_rules() -> MatchRules {
+    compile_match_rules(collect_match_rules())
+}
+
+/// Runs on every hook start that reaches the TOML lookup, so the common case
+/// must stay one `RegexSet` build plus the few `exclude_command` regexes.
+/// Compiling every `match_command` alone to validate it costs ~1 ms; that only
+/// happens when the set fails to build, to drop the invalid rules.
+fn compile_match_rules(rules: Vec<(String, Option<String>)>) -> MatchRules {
+    let excludes: Option<Vec<Option<Regex>>> = rules
+        .iter()
+        .map(|(_, exclude)| match exclude {
+            Some(pat) => Regex::new(pat).ok().map(Some),
+            None => Some(None),
+        })
+        .collect();
+    if let Some(excludes) = excludes
+        && let Ok(set) = RegexSet::new(rules.iter().map(|(pattern, _)| pattern))
+    {
+        return (set, excludes);
+    }
     let mut valid_patterns = Vec::new();
     let mut valid_excludes = Vec::new();
-    for (pattern, exclude) in collect_match_rules() {
+    for (pattern, exclude) in rules {
         if Regex::new(&pattern).is_err() {
             continue;
         }
@@ -1035,6 +1062,51 @@ mod tests {
                 "match-set disagreed with registry for {cmd:?}"
             );
         }
+    }
+
+    fn rule(pattern: &str, exclude: Option<&str>) -> (String, Option<String>) {
+        (pattern.to_string(), exclude.map(str::to_string))
+    }
+
+    #[test]
+    fn compile_match_rules_applies_excludes_on_the_fast_path() {
+        let rules = compile_match_rules(vec![
+            rule(r"^tool\s+log\b", Some(r"\s-p(\s|$)")),
+            rule(r"^other\b", None),
+        ]);
+        assert!(rules_match(&rules, "tool log -n 5"));
+        assert!(!rules_match(&rules, "tool log -p"));
+        assert!(rules_match(&rules, "other -p"));
+        assert!(!rules_match(&rules, "unknown"));
+    }
+
+    /// An invalid `match_command` makes the set fail to build; the fallback
+    /// drops that rule and keeps every other rule's exclude at its own index.
+    #[test]
+    fn compile_match_rules_drops_invalid_match_command() {
+        let rules = compile_match_rules(vec![
+            rule(r"^broken[", None),
+            rule(r"^tool\s+log\b", Some(r"\s-p(\s|$)")),
+            rule(r"^other\b", None),
+        ]);
+        assert_eq!(rules.0.len(), 2);
+        assert!(rules_match(&rules, "tool log"));
+        assert!(!rules_match(&rules, "tool log -p"));
+        assert!(rules_match(&rules, "other -p"));
+    }
+
+    /// An invalid `exclude_command` drops its whole rule, as `compile_filter`
+    /// rejects the filter, so the hook never rewrites what the run skips.
+    #[test]
+    fn compile_match_rules_drops_rule_with_invalid_exclude() {
+        let rules = compile_match_rules(vec![
+            rule(r"^bad\b", Some("[unclosed")),
+            rule(r"^tool\s+log\b", Some(r"\s-p(\s|$)")),
+        ]);
+        assert_eq!(rules.0.len(), 1);
+        assert!(!rules_match(&rules, "bad x"));
+        assert!(rules_match(&rules, "tool log"));
+        assert!(!rules_match(&rules, "tool log -p"));
     }
 
     /// #5132: the jj filter is tuned for `jj log`; its 30-line cap hid the
