@@ -79,7 +79,7 @@ RTK enforces a permission precedence that matches Claude Code's least-privilege 
 Deny > Defer > Ask > Allow (explicit) > Default (ask)
 ```
 
-Rules are loaded from all Claude Code `settings.json` files (project + global, including `.local` variants). Only `Bash(...)` rules are extracted; other scopes (Read, Write) are ignored.
+Rules are loaded from all Claude Code `settings.json` files (project + global, including `.local` variants) and OS managed settings (`managed-settings.json` and alphabetically sorted `managed-settings.d/*.json`, ignoring dotfiles). When the merged managed settings set `allowManagedPermissionRulesOnly: true`, user and project rules are ignored. Both `Bash(...)` rules and bare `Bash` rules (treated as `*`) are extracted; other scopes (Read, Write) are ignored.
 
 Quoted `sh -c`, `bash -c`, `zsh -c` and `fish -c` scripts add a
 second command-parsing boundary. RTK checks deny rules against both the outer
@@ -118,9 +118,10 @@ one `rtk run` command, not the script's. An allow rule matching `rtk` would
 run the whole script unprompted, and a rule naming one of the script's own
 commands would match nothing. That is also why the feature is opt-in: some of
 Claude Code's rule sources never reach the hook at all (`--settings`,
-`--disallowedTools`, managed settings, and the project directory the agent has
-`cd`'d away from), so a rule in one of those becomes a prompt rather than a
-refusal. The user docs say so.
+`--disallowedTools`, the project directory the agent has `cd`'d away from, and
+Claude Code's built-in read-only classifier; OS managed settings in
+`managed-settings.json` and `managed-settings.d/*.json` are read), so a rule in
+one of those becomes a prompt rather than a refusal. The user docs say so.
 
 The decision records a wrap it built as an `AskRewrite` whose `AskOwner` is
 `Hook`, and only that carries the explicit ask. A command the user typed as
