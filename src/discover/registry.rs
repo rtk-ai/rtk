@@ -3,7 +3,7 @@
 // A tool's flag grammar lives with its filter, next to the `run` grammar defined as its superset,
 // so discover borrows golangci-lint's table from `cmds` rather than moving it into `core`.
 use crate::cmds::go::golangci_cmd;
-use crate::cmds::system::search::{Engine, is_bare_file_list};
+use crate::cmds::system::search::{Engine, is_bare_file_list, rg_requests_file_list};
 use crate::core::arg_tokenizer::{self, Dialect, Grammar, TokenKind as ArgTokenKind};
 use crate::core::utils::composer_bin_dirs;
 use regex::{Regex, RegexSet};
@@ -2308,6 +2308,14 @@ fn rewrite_segment_inner(
 /// Rewrite the command part of a segment (trailing redirects already split
 /// off) with `rule`, or `None` when this rule does not rewrite it.
 fn rewrite_command_part(rule: &RtkRule, cmd_part: &str) -> Option<String> {
+    // An automatic rewrite must leave each rg path usable from the caller's directory.
+    // Explicit `rtk rg` still offers the compact directory listing.
+    if rule.rtk_cmd == "rtk rg"
+        && let Some((_, args)) = shell_split(cmd_part).split_first()
+        && rg_requests_file_list(args)
+    {
+        return None;
+    }
     if rule.rtk_cmd == "rtk cargo"
         && cmd_part
             .strip_prefix("cargo")
@@ -4930,6 +4938,26 @@ mod tests {
             rewrite_command_no_prefixes("grep foo src/main.rs | head -5", &[]),
             Some("rtk grep foo src/main.rs | head -5".into())
         );
+    }
+
+    #[test]
+    fn rg_file_lists_stay_native_in_hook_rewrites() {
+        for cmd in [
+            "rg -l needle src",
+            "rg --files-with-matches needle src",
+            "rg --files-without-match needle src",
+            "rg --files 'src dir'",
+            "rg -il0 needle src",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+        for cmd in ["rg -e '-l' src", "rg -- --files src", "rg -L needle src"] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(format!("rtk {cmd}")),
+                "{cmd}"
+            );
+        }
     }
 
     #[test]
