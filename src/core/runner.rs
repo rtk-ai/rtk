@@ -60,15 +60,19 @@ pub fn with_hint<'a>(filtered: &'a str, hint: Option<&str>) -> Cow<'a, str> {
     }
 }
 
+fn needs_terminator(text: &str) -> bool {
+    !text.is_empty() && !text.ends_with('\n')
+}
+
 /// `text` under a trailing newline, and none at all when it is empty.
 ///
 /// Only ever adds the missing one: a text that ends in a blank line keeps it,
 /// since the blank line is the command's output and not a stray terminator.
 fn terminated(text: &str) -> Cow<'_, str> {
-    if text.is_empty() || text.ends_with('\n') {
-        Cow::Borrowed(text)
-    } else {
+    if needs_terminator(text) {
         Cow::Owned(format!("{}\n", text))
+    } else {
+        Cow::Borrowed(text)
     }
 }
 
@@ -79,8 +83,40 @@ pub fn print_with_hint(
     tee_label: &str,
     exit_code: i32,
 ) -> String {
-    let hint = crate::core::tee::tee_and_hint(tee_raw, tee_label, exit_code);
-    emit_guarded(filtered, hint.as_deref(), guard_raw)
+    let shown = recovery_output(
+        &terminated(filtered),
+        tee_raw,
+        &terminated(guard_raw),
+        tee_label,
+        exit_code,
+    );
+    print!("{shown}");
+    shown
+}
+
+pub(crate) fn recovery_output(
+    filtered: &str,
+    tee_raw: &str,
+    raw: &str,
+    label: &str,
+    exit_code: i32,
+) -> String {
+    // A full unfiltered fallback omits nothing, so it must not evict a recoverable history entry or count as an elision.
+    let mut use_raw = false;
+    let hint = crate::core::tee::tee_and_hint_if(tee_raw, label, exit_code, |size| {
+        let separator = usize::from(needs_terminator(filtered));
+        let printed_len = filtered.len() + separator + size + 1;
+        use_raw = tracking::estimate_tokens_from_len(printed_len) > tracking::estimate_tokens(raw);
+        !use_raw
+    });
+    if use_raw {
+        return raw.to_owned();
+    }
+    let body = match hint {
+        Some(hint) => Cow::Owned(format!("{}{hint}\n", terminated(filtered))),
+        None => Cow::Borrowed(filtered),
+    };
+    crate::core::guard::never_worse(raw, &body).to_owned()
 }
 
 #[cfg(test)]
@@ -93,6 +129,76 @@ mod guarded_output_tests {
     /// terminator is not really a test about the fallback.
     fn bulky_raw() -> String {
         "go: downloading example.com/module v1.2.3\n".repeat(20)
+    }
+
+    #[test]
+    fn only_emitted_failure_hints_create_elisions() {
+        use crate::core::{config::Config, retriever::RecoveryMode, test_isolation};
+
+        for mode in [RecoveryMode::Sqlite, RecoveryMode::Tee] {
+            let tmp = test_isolation::tempdir();
+            test_isolation::with_root(tmp.path(), || {
+                let mut config = Config::default();
+                let store = tmp.path().join("recall.db");
+                let spool = tmp.path().join("tee");
+                config.retriever.mode = mode;
+                config.retriever.database_path = Some(store.clone());
+                config.retriever.tee_directory = Some(spool.clone());
+                config.retriever.max_entries = 1;
+                config.save().unwrap();
+
+                let failure = 1;
+                assert_eq!(
+                    recovery_output("short", "small report", "small report", "unused", failure),
+                    "short"
+                );
+                let raw = "failure details\n".repeat(50);
+                assert_eq!(print_with_hint(&raw, &raw, &raw, "unused", failure), raw);
+                assert!(!store.exists());
+                assert!(!spool.exists());
+
+                if mode == RecoveryMode::Tee {
+                    drop(rusqlite::Connection::open(&store).unwrap());
+                }
+                let shown = print_with_hint("failure", &raw, &raw, "kept", failure);
+                assert!(shown.contains("[full output:"), "{shown}");
+                let threshold = raw.len() - (shown.len() - "failure".len());
+                let one_too_long = "f".repeat(threshold + 1);
+                assert_eq!(recovery_output(&one_too_long, &raw, &raw, "kept", 1), raw);
+                assert_eq!(print_with_hint(&one_too_long, &raw, &raw, "kept", 1), raw);
+                let next = "another failure\n".repeat(50);
+                assert_eq!(
+                    print_with_hint(&next, &next, &next, "unused", failure),
+                    next
+                );
+                let conn = rusqlite::Connection::open(&store).unwrap();
+                let counts: (String, i64) = conn
+                    .query_row("SELECT slug, SUM(elisions) FROM recall_stats", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .unwrap();
+                assert_eq!(counts, ("kept".into(), 1));
+                if mode == RecoveryMode::Sqlite {
+                    let command: String = conn
+                        .query_row("SELECT command FROM recall", [], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(command, "kept");
+                } else {
+                    assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 1);
+                }
+                let tie = "f".repeat(threshold);
+                let shown = print_with_hint(&tie, &next, &next, "kept", failure);
+                assert!(shown.contains("[full output:"));
+                assert_eq!(shown.len(), raw.len());
+                if mode == RecoveryMode::Sqlite {
+                    assert!(shown.contains("rtk recall"));
+                    let count: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM recall", [], |row| row.get(0))
+                        .unwrap();
+                    assert_eq!(count, 1);
+                }
+            });
+        }
     }
 
     /// The guard hands back the command's own output when the filtered form would cost

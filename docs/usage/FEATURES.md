@@ -1506,6 +1506,8 @@ rtk gain --recalls           # Retrieval rate per filter
 rtk config recall <mode>     # Change mode without editing the config (sqlite|tee|disabled)
 ```
 
+In `rtk recall --list`, `SOURCE` counts lines submitted to storage, `LINES` counts retained lines, `HIDDEN` counts lines returned by default, and `LOST` counts hidden lines absent from storage. A dash (`-`) marks unknown counts on older entries. `TRUNC` showing `yes` can mean a line is partial or only a prefix was omitted. `--full` reads stored bytes only.
+
 `rtk gain --recalls` keeps data strictly separated by mode: an exact rate in sqlite mode
 (reads go through `rtk recall`), an approximation (`≥`) in tee mode (only bash reads
 are detectable through the hook, not the Read tool). A high rate indicates a filter

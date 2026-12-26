@@ -232,8 +232,8 @@ pub fn run(runner: Option<&str>, args: &[String], verbose: u8) -> Result<i32> {
         }
     };
 
-    let hint = crate::core::tee::tee_and_hint(&raw, "lint", result.exit_code);
-    let shown = crate::core::runner::emit_guarded(&filtered, hint.as_deref(), &raw);
+    let shown =
+        crate::core::runner::print_with_hint(&filtered, &raw, &raw, "lint", result.exit_code);
 
     let tracked = with_args(
         &quote_program(linter),

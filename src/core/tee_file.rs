@@ -145,10 +145,12 @@ fn write_tee_file(
     max_file_size: usize,
     max_files: usize,
 ) -> Option<PathBuf> {
-    let slug = sanitize_slug(slug);
+    write_named_tee_file(raw, &tee_filename(slug)?, dir, max_file_size, max_files)
+}
+
+fn tee_filename(slug: &str) -> Option<String> {
     let epoch = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let filename = format!("{}_{}.log", epoch, slug);
-    write_named_tee_file(raw, &filename, dir, max_file_size, max_files)
+    Some(format!("{}_{}.log", epoch, sanitize_slug(slug)))
 }
 
 pub(crate) fn write_named_tee_file(
@@ -325,9 +327,26 @@ pub(crate) fn format_hint(path: &Path) -> String {
     format!("[full output: {}]", display_shell_path(path))
 }
 
-pub fn tee_and_hint(cfg: &RetrieverConfig, raw: &str, slug: &str) -> Option<String> {
-    let path = write(cfg, raw, slug)?;
-    Some(format_hint(&path))
+pub(super) fn tee_and_hint(
+    cfg: &RetrieverConfig,
+    raw: &str,
+    slug: &str,
+    accept: impl FnOnce(usize) -> bool,
+) -> Option<String> {
+    let dir = get_tee_dir(cfg)?;
+    let filename = tee_filename(slug)?;
+    let hint = format_hint(&dir.join(&filename));
+    if !accept(hint.len()) {
+        return None;
+    }
+    write_named_tee_file(
+        raw,
+        &filename,
+        &dir,
+        cfg.tee_max_file_size,
+        cfg.tee_max_files,
+    )?;
+    Some(hint)
 }
 
 pub fn force_tee_hint(cfg: &RetrieverConfig, content: &str, slug: &str) -> Option<String> {
