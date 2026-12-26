@@ -3,11 +3,15 @@
 //! rtk was installed. The notice is printed after `rtk --version`, `rtk gain`
 //! and `rtk init` when stderr is a terminal, and once per release through a
 //! field an agent shows its user only (`hooks::hook_cmd`). An rtk that will
-//! install the release by itself says nothing until it did.
+//! install the release by itself says nothing until it did, or until the release
+//! has gone a week without a signed feed.
 
 use super::feed::Version;
-use super::{State, availability, current_version, load_state, try_update_state};
-use crate::core::{ask, config, http, user_env};
+use super::{
+    State, availability, current_version, left_unsigned, load_state, now_secs, try_update_state,
+    turned_off_in_config,
+};
+use crate::core::{ask, http, user_env};
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -22,10 +26,7 @@ pub fn checks_turned_off() -> Option<String> {
     if user_env::var(DISABLE_CHECK_ENV).is_some_and(|v| !v.is_empty() && v != "0") {
         return Some(DISABLE_CHECK_ENV.to_string());
     }
-    config::Config::load()
-        .ok()
-        .filter(|c| c.update.check == Some(false))
-        .map(|_| "`[update] check = false` in config.toml".to_string())
+    turned_off_in_config("check", |update| update.check)
 }
 
 pub fn on() -> bool {
@@ -61,16 +62,22 @@ pub fn newer(state: &State) -> Option<Version> {
     newer_than(state, current_version()?)
 }
 
-fn newer_than(state: &State, current: Version) -> Option<Version> {
+pub(super) fn newer_than(state: &State, current: Version) -> Option<Version> {
     let latest = Version::parse(state.latest.as_deref()?)?;
     let rolled_back = state.skipped.contains(&latest.to_string());
     (latest > current && !rolled_back).then_some(latest)
 }
 
+fn same_major(latest: Version) -> bool {
+    current_version().is_some_and(|current| current.major() == latest.major())
+}
+
 fn to_tell(state: &State) -> Option<Version> {
     let latest = newer(state)?;
-    let same_major = current_version().is_some_and(|c| c.major() == latest.major());
-    let installs_itself = same_major && super::installs(state) && availability().is_ok();
+    let installs_itself = same_major(latest)
+        && super::installs(state)
+        && availability().is_ok()
+        && !left_unsigned(state, now_secs());
     (!installs_itself && on()).then_some(latest)
 }
 
@@ -114,16 +121,28 @@ fn upgrade_command(path: &str, full_edition: bool, windows: bool) -> Option<Stri
 }
 
 fn text(state: &State, latest: Version) -> String {
+    text_for(state, latest, availability().is_ok())
+}
+
+fn text_for(state: &State, latest: Version, replaceable: bool) -> String {
     let current = env!("CARGO_PKG_VERSION");
-    let can_be_offered = state.enabled != Some(true)
-        && super::turned_off_by_setting().is_none()
-        && availability().is_ok();
+    let can_be_offered =
+        state.enabled != Some(true) && super::turned_off_by_setting().is_none() && replaceable;
     let hint = if can_be_offered {
         format!("Let rtk do it: rtk auto-update on · {}", upgrade_hint())
     } else {
         upgrade_hint()
     };
-    format!("[rtk] v{latest} is out (you have {current}). {hint}")
+    let unsigned = replaceable
+        && same_major(latest)
+        && super::installs(state)
+        && left_unsigned(state, now_secs());
+    let why = if unsigned {
+        "rtk did not install it: the release is not signed for automatic updates. "
+    } else {
+        ""
+    };
+    format!("[rtk] v{latest} is out (you have {current}). {why}{hint}")
 }
 
 fn tagged(notice: &str) -> String {
@@ -285,9 +304,52 @@ mod tests {
             assert_eq!(checks_turned_off().as_deref(), Some(DISABLE_CHECK_ENV));
             assert!(!on());
         });
-        let config: config::Config = toml::from_str("[update]\ncheck = false").expect("config");
+        let config: crate::core::config::Config =
+            toml::from_str("[update]\ncheck = false").expect("config");
         assert_eq!(config.update.check, Some(false));
         assert_eq!(config.update.auto, None);
+    }
+
+    #[test]
+    fn an_opt_out_counts_whatever_else_the_config_holds() {
+        let root = crate::core::test_isolation::tempdir();
+        let settings = [(DISABLE_CHECK_ENV, None), (super::super::DISABLE_ENV, None)];
+        crate::core::test_isolation::with_root(root.path(), || {
+            user_env::with_vars(&settings, || {
+                let folder = crate::core::user_dirs::config().expect("config folder");
+                std::fs::create_dir_all(&folder).expect("folder");
+                let file = folder.join("config.toml");
+                let yes = State {
+                    enabled: Some(true),
+                    ..State::default()
+                };
+                let state = || (checks_turned_off().is_none(), super::super::installs(&yes));
+                assert_eq!(state(), (true, true));
+                for (text, expected) in [
+                    ("[update]\n", (true, true)),
+                    ("[tracking]\ndatabase_path = \"/a/b.db\"", (true, true)),
+                    (
+                        "[update]\nauto = false\n[tracking]\nenabled = \"yes\"",
+                        (true, false),
+                    ),
+                    (
+                        "[update]\ncheck = false\n[tracking]\nenabled = \"yes\"",
+                        (false, false),
+                    ),
+                    ("[update]\nauto = \"no\"", (false, false)),
+                    ("[update", (false, false)),
+                ] {
+                    std::fs::write(&file, text).expect("config");
+                    assert_eq!(state(), expected, "{text}");
+                }
+                #[cfg(unix)]
+                {
+                    std::fs::remove_file(&file).expect("removed");
+                    std::os::unix::fs::symlink(root.path().join("unmounted"), &file).expect("link");
+                    assert_eq!(state(), (false, false));
+                }
+            });
+        });
     }
 
     #[test]
@@ -307,6 +369,32 @@ mod tests {
             );
             assert_eq!(load_state().notice, None);
         });
+    }
+
+    #[test]
+    fn a_release_left_unsigned_says_why_it_was_not_installed() {
+        let unsigned = |enabled, since| State {
+            enabled: Some(enabled),
+            unsigned_since: Some(since),
+            ..told("999.0.0")
+        };
+        user_env::with_vars(
+            &[(DISABLE_CHECK_ENV, None), (super::super::DISABLE_ENV, None)],
+            || {
+                let same_major = Version::parse(&format!(
+                    "{}.999.0",
+                    current_version().expect("a release version").major()
+                ))
+                .expect("version");
+                let why = "not signed for automatic updates";
+                let says_why = |state: &State| text_for(state, same_major, true).contains(why);
+                assert!(!text_for(&unsigned(true, 1), same_major, false).contains(why));
+                assert!(!text_for(&unsigned(true, 1), version("999.0.0"), true).contains(why));
+                assert!(says_why(&unsigned(true, 1)));
+                assert!(!says_why(&unsigned(true, now_secs())));
+                assert!(!says_why(&unsigned(false, 1)));
+            },
+        );
     }
 
     #[test]

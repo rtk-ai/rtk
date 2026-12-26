@@ -132,8 +132,42 @@ pub fn is_out_of_reach(error: &anyhow::Error) -> bool {
         .any(|cause| match cause.downcast_ref::<ureq::Error>() {
             Some(ureq::Error::StatusCode(code)) => *code >= 500,
             Some(_) => true,
-            None => cause.is::<std::io::Error>(),
+            None => cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| !is_local_failure(io.kind())),
         })
+}
+
+fn is_local_failure(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        kind,
+        PermissionDenied
+            | NotFound
+            | AlreadyExists
+            | StorageFull
+            | QuotaExceeded
+            | ReadOnlyFilesystem
+            | NotADirectory
+            | IsADirectory
+            | DirectoryNotEmpty
+            | ExecutableFileBusy
+            | ResourceBusy
+            | FileTooLarge
+    )
+}
+
+pub fn quotes_the_server(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ureq::Error>(),
+            Some(
+                ureq::Error::Protocol(_)
+                    | ureq::Error::BadUri(_)
+                    | ureq::Error::RequireHttpsOnly(_)
+            )
+        )
+    })
 }
 
 pub fn is_not_found(error: &anyhow::Error) -> bool {
@@ -210,7 +244,7 @@ fn is_local(uri: &Uri) -> bool {
 /// A one-shot HTTP server on `127.0.0.1` for tests of code that sends requests.
 #[cfg(test)]
 pub(crate) mod test_server {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread::JoinHandle;
 
@@ -261,7 +295,10 @@ pub(crate) mod test_server {
         (port, server)
     }
 
+    #[cfg(unix)]
     pub(crate) fn serve_files(files: std::collections::HashMap<String, Vec<u8>>) -> String {
+        use std::io::{BufRead, BufReader};
+
         // nosemgrep: raw-socket-usage -- test-only stand-in for the GitHub release download
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
         let base = format!("http://{}", listener.local_addr().expect("server address"));

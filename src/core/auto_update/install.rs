@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const MAX_ARCHIVE: u64 = 256 * 1024 * 1024;
-const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 const WORK_PREFIX: &str = ".rtk-update-";
 const BIN: &str = "rtk";
 
@@ -24,10 +24,15 @@ pub struct Release<'a> {
     pub sha256: &'a str,
 }
 
-pub fn install(binary: &Path, release: &Release, keep: &Path) -> Result<()> {
+pub fn install(
+    binary: &Path,
+    release: &Release,
+    keep: &Path,
+    still_wanted: impl FnOnce() -> Result<Option<std::fs::File>>,
+) -> Result<bool> {
     let dir = binary.parent().context("the rtk binary has no folder")?;
     let work = fresh_work_dir(dir)?;
-    let outcome = stage_and_swap(binary, release, keep, &work);
+    let outcome = stage_and_swap(binary, release, keep, &work, still_wanted);
     let _ = std::fs::remove_dir_all(&work);
     outcome
 }
@@ -80,21 +85,40 @@ fn clear_leftovers(dir: &Path) {
     }
 }
 
-fn stage_and_swap(binary: &Path, release: &Release, keep: &Path, work: &Path) -> Result<()> {
+fn stage_and_swap(
+    binary: &Path,
+    release: &Release,
+    keep: &Path,
+    work: &Path,
+    still_wanted: impl FnOnce() -> Result<Option<std::fs::File>>,
+) -> Result<bool> {
     let staged = stage(release, work)?;
+    let Some(choice_lock) = still_wanted()? else {
+        return Ok(false);
+    };
     if let Some(parent) = keep.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    std::fs::copy(binary, keep).with_context(|| format!("keep a copy in {}", keep.display()))?;
+    keep_copy(binary, keep).with_context(|| format!("keep a copy in {}", keep.display()))?;
     std::fs::rename(&staged, binary).with_context(|| format!("replace {}", binary.display()))?;
+    drop(choice_lock);
     if version_of(binary) == Some(release.version) {
-        return Ok(());
+        return Ok(true);
     }
     put_back(keep, binary, work)?;
     anyhow::bail!(
         "rtk {} did not start after the update; the previous rtk was put back",
         release.version
     )
+}
+
+fn keep_copy(binary: &Path, keep: &Path) -> std::io::Result<()> {
+    let partial = keep.with_extension("partial");
+    let kept = std::fs::copy(binary, &partial).and_then(|_| std::fs::rename(&partial, keep));
+    if kept.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    kept
 }
 
 fn stage(release: &Release, work: &Path) -> Result<PathBuf> {
@@ -127,7 +151,7 @@ fn stage(release: &Release, work: &Path) -> Result<PathBuf> {
         anyhow::bail!("could not unpack {}", release.asset);
     }
     let staged = work.join(BIN);
-    if !staged.is_file() {
+    if !std::fs::symlink_metadata(&staged).is_ok_and(|entry| entry.is_file()) {
         anyhow::bail!("{} holds no {BIN} binary", release.asset);
     }
     process::make_executable(&staged)?;
@@ -231,6 +255,10 @@ mod tests {
         }
     }
 
+    fn wanted() -> Result<Option<std::fs::File>> {
+        Ok(Some(tempfile::tempfile().expect("lock")))
+    }
+
     fn leftovers(binary: &Path) -> Vec<String> {
         std::fs::read_dir(binary.parent().expect("dir"))
             .expect("read")
@@ -243,7 +271,7 @@ mod tests {
     #[test]
     fn a_verified_release_replaces_the_binary_and_keeps_the_previous_one() {
         let lab = lab("1.4.0");
-        install(&lab.binary, &release(&lab, &lab.sha), &lab.keep).expect("installed");
+        install(&lab.binary, &release(&lab, &lab.sha), &lab.keep, wanted).expect("installed");
         assert_eq!(
             version_of(&lab.binary).map(|v| v.to_string()).as_deref(),
             Some("1.4.0")
@@ -262,7 +290,7 @@ mod tests {
         for name in [".rtk-update-123", ".rtk-update-notes"] {
             std::fs::create_dir(bin_dir.join(name)).expect("dir");
         }
-        install(&lab.binary, &release(&lab, &lab.sha), &lab.keep).expect("installed");
+        install(&lab.binary, &release(&lab, &lab.sha), &lab.keep, wanted).expect("installed");
         assert_eq!(leftovers(&lab.binary), vec![".rtk-update-notes"]);
     }
 
@@ -270,7 +298,8 @@ mod tests {
     fn an_archive_that_does_not_match_the_signed_checksum_changes_nothing() {
         let lab = lab("1.4.0");
         let wrong = "0".repeat(64);
-        let err = install(&lab.binary, &release(&lab, &wrong), &lab.keep).expect_err("refused");
+        let err =
+            install(&lab.binary, &release(&lab, &wrong), &lab.keep, wanted).expect_err("refused");
         assert!(
             err.to_string()
                 .contains("does not match the signed checksum")
@@ -284,9 +313,63 @@ mod tests {
     }
 
     #[test]
+    fn an_archive_whose_rtk_is_a_link_changes_nothing() {
+        let dir = crate::core::test_isolation::tempdir();
+        let target = dir.path().join("elsewhere");
+        fake_rtk(&target, "1.4.0");
+        let root = dir.path().join("archive-1.4.0");
+        std::fs::create_dir_all(&root).expect("root");
+        std::os::unix::fs::symlink(&target, root.join("rtk")).expect("link");
+        let out = dir.path().join("linked.tar.gz");
+        let status = crate::core::utils::resolved_command("tar")
+            .arg("-czf")
+            .arg(&out)
+            .arg("-C")
+            .arg(&root)
+            .arg("rtk")
+            .status()
+            .expect("tar");
+        assert!(status.success());
+        let bytes = std::fs::read(out).expect("archive");
+        let sha = sha(&bytes);
+        let binary = dir.path().join("rtk");
+        fake_rtk(&binary, "1.3.0");
+        let base = crate::core::http::test_server::serve_files(HashMap::from([(
+            format!("/v1.4.0/{ASSET}"),
+            bytes,
+        )]));
+        let release = Release {
+            base: &base,
+            version: Version::parse("1.4.0").expect("version"),
+            asset: ASSET,
+            sha256: &sha,
+        };
+        let keep = dir.path().join("rtk.previous");
+        let err = install(&binary, &release, &keep, wanted).expect_err("refused");
+        assert!(err.to_string().contains("holds no rtk binary"), "{err:#}");
+        assert!(!keep.exists());
+    }
+
+    #[test]
+    fn an_update_no_longer_wanted_once_downloaded_changes_nothing() {
+        let lab = lab("1.4.0");
+        let installed = install(&lab.binary, &release(&lab, &lab.sha), &lab.keep, || {
+            Ok(None)
+        });
+        assert!(!installed.expect("not a failure"));
+        assert_eq!(
+            version_of(&lab.binary).map(|v| v.to_string()).as_deref(),
+            Some("1.3.0")
+        );
+        assert!(!lab.keep.exists());
+        assert!(leftovers(&lab.binary).is_empty());
+    }
+
+    #[test]
     fn a_binary_reporting_another_version_changes_nothing() {
         let lab = lab("6.6.6");
-        let err = install(&lab.binary, &release(&lab, &lab.sha), &lab.keep).expect_err("refused");
+        let err =
+            install(&lab.binary, &release(&lab, &lab.sha), &lab.keep, wanted).expect_err("refused");
         assert!(err.to_string().contains("reports version 6.6.6"));
         assert_eq!(
             version_of(&lab.binary).map(|v| v.to_string()).as_deref(),
@@ -299,7 +382,7 @@ mod tests {
         let lab = lab("1.4.0");
         let mut missing = release(&lab, &lab.sha);
         missing.version = Version::parse("1.5.0").expect("version");
-        assert!(install(&lab.binary, &missing, &lab.keep).is_err());
+        assert!(install(&lab.binary, &missing, &lab.keep, wanted).is_err());
         assert_eq!(
             version_of(&lab.binary).map(|v| v.to_string()).as_deref(),
             Some("1.3.0")
@@ -309,7 +392,7 @@ mod tests {
     #[test]
     fn rollback_puts_the_kept_binary_back() {
         let lab = lab("1.4.0");
-        install(&lab.binary, &release(&lab, &lab.sha), &lab.keep).expect("installed");
+        install(&lab.binary, &release(&lab, &lab.sha), &lab.keep, wanted).expect("installed");
         let restored = rollback(&lab.binary, &lab.keep).expect("rolled back");
         assert_eq!(restored.to_string(), "1.3.0");
         assert_eq!(
@@ -346,7 +429,7 @@ mod tests {
             asset,
             sha256: &sha256,
         };
-        install(&binary, &release, &keep).expect("installed");
+        install(&binary, &release, &keep, wanted).expect("installed");
         assert_eq!(version_of(&binary).expect("version"), release.version);
         assert_eq!(
             version_of(&keep).expect("kept"),

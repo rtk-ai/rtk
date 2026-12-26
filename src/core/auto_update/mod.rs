@@ -36,6 +36,8 @@ const CHECK_EVERY: u64 = 24 * HOUR;
 const RETRY_AFTER_FAILURE: u64 = 6 * HOUR;
 const RETRY_OUT_OF_REACH: u64 = HOUR;
 const OUT_OF_REACH_BEFORE_NOTICE: u64 = 14 * 24 * HOUR;
+const UNSIGNED_BEFORE_NOTICE: u64 = 7 * 24 * HOUR;
+const ROOT_ELSEWHERE: &str = "rtk runs as root with the data folder of another user";
 const STATE_LOCK_TRIES: u32 = 100;
 const STATE_LOCK_PAUSE: Duration = Duration::from_millis(20);
 
@@ -51,6 +53,8 @@ pub struct State {
     pub skipped: Vec<String>,
     #[serde(default)]
     pub next_check: u64,
+    #[serde(default)]
+    pub next_look: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_of_reach_since: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,6 +69,8 @@ pub struct State {
     pub latest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub announced: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsigned_since: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -106,7 +112,18 @@ pub fn load_state() -> State {
     state_path()
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .map(readable_fields)
         .unwrap_or_default()
+}
+
+fn readable_fields(saved: serde_json::Value) -> State {
+    let serde_json::Value::Object(mut fields) = saved else {
+        return State::default();
+    };
+    fields.retain(|name, value| {
+        serde_json::from_value::<State>(serde_json::json!({ name: value })).is_ok()
+    });
+    serde_json::from_value(fields.into()).unwrap_or_default()
 }
 
 fn save_state(state: &State) -> Result<()> {
@@ -124,6 +141,9 @@ fn save_state(state: &State) -> Result<()> {
 
 fn lock_file(name: &str) -> Result<std::fs::File> {
     let folder = dir().context("could not resolve rtk's data folder")?;
+    if root_in_the_folder_of_another_user(&folder) {
+        anyhow::bail!(ROOT_ELSEWHERE);
+    }
     std::fs::create_dir_all(&folder).with_context(|| format!("create {}", folder.display()))?;
     let path = folder.join(name);
     std::fs::OpenOptions::new()
@@ -134,7 +154,30 @@ fn lock_file(name: &str) -> Result<std::fs::File> {
         .with_context(|| format!("open {}", path.display()))
 }
 
-fn update_state(change: impl FnOnce(&mut State)) -> Result<()> {
+#[cfg(unix)]
+fn root_in_the_folder_of_another_user(folder: &Path) -> bool {
+    rustix::process::getuid().is_root()
+        && [Some(folder.to_path_buf()), user_dirs::home()]
+            .into_iter()
+            .flatten()
+            .any(|place| owner(&place).is_some_and(|uid| uid != 0))
+}
+
+#[cfg(unix)]
+fn owner(folder: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    folder
+        .ancestors()
+        .find_map(|p| std::fs::metadata(p).ok())
+        .map(|m| m.uid())
+}
+
+#[cfg(not(unix))]
+fn root_in_the_folder_of_another_user(_folder: &Path) -> bool {
+    false
+}
+
+fn lock_state() -> Result<std::fs::File> {
     let lock = lock_file("state.lock")?;
     let mut tries = 0;
     while lock.try_lock().is_err() {
@@ -144,6 +187,11 @@ fn update_state(change: impl FnOnce(&mut State)) -> Result<()> {
         }
         std::thread::sleep(STATE_LOCK_PAUSE);
     }
+    Ok(lock)
+}
+
+fn update_state(change: impl FnOnce(&mut State)) -> Result<()> {
+    let _lock = lock_state()?;
     let mut state = load_state();
     change(&mut state);
     save_state(&state)
@@ -162,15 +210,39 @@ fn installs(state: &State) -> bool {
     state.enabled == Some(true) && turned_off_by_setting().is_none()
 }
 
+fn since(first: Option<u64>, now: u64) -> u64 {
+    first.filter(|first| *first <= now).unwrap_or(now)
+}
+
+fn reason(error: &anyhow::Error) -> String {
+    if http::quotes_the_server(error) {
+        return "the server sent an answer rtk could not read".to_string();
+    }
+    format!("{error:#}")
+}
+
+fn left_unsigned(state: &State, now: u64) -> bool {
+    state
+        .unsigned_since
+        .is_some_and(|since| now.saturating_sub(since) >= UNSIGNED_BEFORE_NOTICE)
+}
+
 pub fn turned_off_by_setting() -> Option<String> {
     if user_env::var(DISABLE_ENV).is_some_and(|v| !v.is_empty() && v != "0") {
         return Some(DISABLE_ENV.to_string());
     }
-    config::Config::load()
-        .ok()
-        .filter(|c| c.update.auto == Some(false))
-        .map(|_| "`[update] auto = false` in config.toml".to_string())
-        .or_else(available::checks_turned_off)
+    turned_off_in_config("auto", |update| update.auto).or_else(available::checks_turned_off)
+}
+
+fn turned_off_in_config(
+    key: &str,
+    setting: impl Fn(&config::UpdateConfig) -> Option<bool>,
+) -> Option<String> {
+    match config::Config::load_update() {
+        Ok(update) => (setting(&update) == Some(false))
+            .then(|| format!("`[update] {key} = false` in config.toml")),
+        Err(_) => Some("config.toml, which rtk could not read".to_string()),
+    }
 }
 
 pub fn current_version() -> Option<Version> {
@@ -271,6 +343,9 @@ fn owned_and_writable(_path: &Path) -> bool {
 }
 
 pub fn availability() -> std::result::Result<PathBuf, String> {
+    if cfg!(windows) {
+        return Err("automatic updates are not supported on Windows yet".to_string());
+    }
     if feed::compiled_keys().is_empty() {
         return Err("this build of rtk carries no update key".to_string());
     }
@@ -282,6 +357,9 @@ pub fn availability() -> std::result::Result<PathBuf, String> {
     }
     if asset().is_none() {
         return Err("no rtk release is published for this computer".to_string());
+    }
+    if dir().is_some_and(|folder| root_in_the_folder_of_another_user(&folder)) {
+        return Err(ROOT_ELSEWHERE.to_string());
     }
     match source() {
         Source::Managed(path) => Ok(path),
@@ -307,6 +385,7 @@ pub fn record_choice(enabled: bool) -> Result<()> {
         state.next_check = 0;
         state.failures = 0;
         state.out_of_reach_since = None;
+        state.unsigned_since = None;
     })
 }
 
@@ -314,21 +393,40 @@ fn now_secs() -> u64 {
     u64::try_from(chrono::Utc::now().timestamp()).unwrap_or_default()
 }
 
-fn due(state: &State, now: u64) -> bool {
-    now >= state.next_check || state.next_check - now > CHECK_EVERY
+fn due(next: u64, now: u64) -> bool {
+    now >= next || next - now > CHECK_EVERY
+}
+
+fn only_looks(state: &State) -> bool {
+    state.enabled == Some(true) && (!installs(state) || availability().is_err())
+}
+
+fn turn(state: &mut State, only_looks: bool) -> &mut u64 {
+    if only_looks {
+        &mut state.next_look
+    } else {
+        &mut state.next_check
+    }
 }
 
 pub fn start_if_due() {
     let now = now_secs();
-    let state = load_state();
-    if due(&state, now) && (installs(&state) || available::on()) && claim(now) {
+    let mut state = load_state();
+    let only_looks = only_looks(&state);
+    if due(*turn(&mut state, only_looks), now)
+        && (installs(&state) || available::on())
+        && claim(now, only_looks)
+    {
         let _ = spawn_detached();
     }
 }
 
-fn claim(now: u64) -> bool {
-    try_update_state(|state| due(state, now).then(|| state.next_check = now + RETRY_OUT_OF_REACH))
-        .is_some()
+fn claim(now: u64, only_looks: bool) -> bool {
+    try_update_state(|state| {
+        let next = turn(state, only_looks);
+        due(*next, now).then(|| *next = now + RETRY_OUT_OF_REACH)
+    })
+    .is_some()
 }
 
 fn spawn_detached() -> Result<()> {
@@ -363,17 +461,20 @@ pub fn run() -> Result<String> {
     if lock.try_lock().is_err() {
         return Ok("another update check is running".to_string());
     }
-    let mut state = load_state();
+    let mut state = State {
+        notice: None,
+        ..load_state()
+    };
     let seen = tells.then(|| look(&mut state, available::LATEST));
-    let outcome = if installs(&state) {
-        let outcome = availability()
-            .map_err(anyhow::Error::msg)
-            .and_then(|binary| check(&binary, &feed::compiled_keys(), &REMOTE, &mut state));
+    let replaceable = installs(&state).then(availability).and_then(Result::ok);
+    let outcome = if let Some(binary) = replaceable {
+        let outcome = check(&binary, &feed::compiled_keys(), &REMOTE, &mut state);
         record(&mut state, &outcome, now_secs());
         outcome
     } else {
         let outcome = seen.unwrap_or_else(|| Ok("nothing to do".to_string()));
-        record_look(&mut state, &outcome, now_secs());
+        let only_looks = only_looks(&state);
+        record_look(&mut state, &outcome, now_secs(), only_looks);
         outcome
     };
     update_state(|latest| merge_check(latest, state))?;
@@ -388,14 +489,14 @@ fn look(state: &mut State, url: &str) -> Result<String> {
     })
 }
 
-fn record_look(state: &mut State, outcome: &Result<String>, now: u64) {
+fn record_look(state: &mut State, outcome: &Result<String>, now: u64, only_looks: bool) {
     state.last_check = Some(now_text());
     let (result, wait) = match outcome {
         Ok(line) => (line.clone(), CHECK_EVERY),
-        Err(e) => (format!("failed: {e:#}"), RETRY_AFTER_FAILURE),
+        Err(e) => (format!("failed: {}", reason(e)), RETRY_AFTER_FAILURE),
     };
     state.last_result = Some(result);
-    state.next_check = now + wait;
+    *turn(state, only_looks) = now + wait;
 }
 
 fn merge_check(latest: &mut State, checked: State) {
@@ -403,8 +504,10 @@ fn merge_check(latest: &mut State, checked: State) {
     latest.last_check = checked.last_check;
     latest.last_result = checked.last_result;
     latest.next_check = checked.next_check;
+    latest.next_look = checked.next_look;
     latest.failures = checked.failures;
     latest.out_of_reach_since = checked.out_of_reach_since;
+    latest.unsigned_since = checked.unsigned_since;
     if checked.notice.is_some() {
         latest.notice = checked.notice;
     }
@@ -438,6 +541,8 @@ fn check_at(
     {
         Ok(pair) => pair,
         Err(e) if http::is_not_found(&e) => {
+            state.unsigned_since =
+                available::newer_than(state, current).map(|_| since(state.unsigned_since, now));
             return Ok(format!(
                 "the latest release has no signed update feed yet; rtk {current} stays"
             ));
@@ -445,6 +550,7 @@ fn check_at(
         Err(e) => return Err(e),
     };
     let feed = feed::verify(feed_text.as_bytes(), &signature, keys)?;
+    state.unsigned_since = None;
     let decision = feed::decide(
         &feed,
         &feed::Inputs {
@@ -465,7 +571,7 @@ fn check_at(
         )),
         Decision::Install(candidate) => {
             let keep = kept_binary().context("could not resolve rtk's data folder")?;
-            install::install(
+            let installed = install::install(
                 binary,
                 &install::Release {
                     base: remote.releases,
@@ -474,7 +580,16 @@ fn check_at(
                     sha256: &candidate.sha256,
                 },
                 &keep,
+                || {
+                    let lock = lock_state()?;
+                    Ok(installs(&load_state()).then_some(lock))
+                },
             )?;
+            if !installed {
+                return Ok(format!(
+                    "automatic updates were turned off during the check; rtk {current} stays"
+                ));
+            }
             let proxy = update_proxy(&candidate);
             state.notice = Some(format!(
                 "rtk updated itself from {current} to {}{proxy}. Undo: rtk auto-update rollback · turn off: rtk auto-update off",
@@ -499,7 +614,7 @@ fn update_proxy(candidate: &feed::Candidate) -> String {
     };
     match proxy_download::install_signed(&candidate.version.to_string(), sha256) {
         Ok(_) => "; rtk-proxy updated, it switches when the daemon next starts".to_string(),
-        Err(e) => format!("; rtk-proxy not updated: {e:#}"),
+        Err(e) => format!("; rtk-proxy not updated: {}", reason(&e)),
     }
 }
 
@@ -533,24 +648,27 @@ fn record(state: &mut State, outcome: &Result<String>, now: u64) {
         }
         Err(e) => e,
     };
-    state.last_result = Some(format!("failed: {error:#}"));
+    let why = reason(error);
+    state.last_result = Some(format!("failed: {why}"));
     if http::is_out_of_reach(error) {
         state.next_check = now + RETRY_OUT_OF_REACH;
-        let since = *state.out_of_reach_since.get_or_insert(now);
+        let since = since(state.out_of_reach_since, now);
+        state.out_of_reach_since = Some(since);
         if now.saturating_sub(since) >= OUT_OF_REACH_BEFORE_NOTICE {
             state.out_of_reach_since = Some(now);
             state.notice = Some(format!(
-                "rtk has not been able to check for updates since {}: {error:#}. See rtk auto-update status",
+                "rtk has not been able to check for updates since {}: {why}. See rtk auto-update status",
                 day(since)
             ));
         }
         return;
     }
     state.next_check = now + RETRY_AFTER_FAILURE;
+    state.out_of_reach_since = None;
     state.failures = state.failures.saturating_add(1);
     if state.failures == FAILURES_BEFORE_NOTICE {
         state.notice = Some(format!(
-            "rtk could not update itself {FAILURES_BEFORE_NOTICE} times in a row: {error:#}. See rtk auto-update status"
+            "rtk could not update itself {FAILURES_BEFORE_NOTICE} times in a row: {why}. See rtk auto-update status"
         ));
     }
 }
@@ -566,15 +684,23 @@ pub fn rollback() -> Result<String> {
         anyhow::bail!("an update is running; try again in a minute");
     }
     let current = env!("CARGO_PKG_VERSION");
-    let restored = install::rollback(&binary, &keep)?;
+    let restored = install::version_of(&keep).context("the kept previous rtk does not run")?;
     if restored.to_string() == current {
         return Ok(format!("rtk {restored} is already the previous version"));
     }
+    let skipped_before = load_state().skipped;
     update_state(|state| {
         if !state.skipped.iter().any(|v| v == current) {
             state.skipped.push(current.to_string());
         }
+        state.notice = None;
     })?;
+    if let Err(e) = install::rollback(&binary, &keep) {
+        if install::version_of(&binary) == current_version() {
+            update_state(|state| state.skipped = skipped_before)?;
+        }
+        return Err(e);
+    }
     Ok(format!(
         "rtk {restored} is back; rtk {current} will not be installed again automatically"
     ))
@@ -711,15 +837,77 @@ mod tests {
     }
 
     #[test]
+    fn being_refused_or_a_clock_set_back_restarts_the_out_of_reach_count() {
+        let offline = || -> Result<String> { Err(ureq::Error::HostNotFound.into()) };
+        let mut state = State::default();
+        record(&mut state, &offline(), HOUR);
+        record(&mut state, &Err(anyhow::anyhow!("refused")), 2 * HOUR);
+        assert_eq!(state.out_of_reach_since, None);
+        record(&mut state, &offline(), 900 * HOUR);
+        record(&mut state, &offline(), 10 * HOUR);
+        assert_eq!(state.out_of_reach_since, Some(10 * HOUR));
+    }
+
+    #[test]
+    fn a_folder_rtk_cannot_write_is_a_failure_not_an_absent_network() {
+        let io = |kind| -> Result<String> {
+            Err(anyhow::Error::new(std::io::Error::from(kind)).context("create a folder"))
+        };
+        let mut state = State::default();
+        record(&mut state, &io(std::io::ErrorKind::PermissionDenied), HOUR);
+        assert_eq!((state.failures, state.out_of_reach_since), (1, None));
+        record(&mut state, &io(std::io::ErrorKind::ConnectionReset), HOUR);
+        assert_eq!((state.failures, state.out_of_reach_since), (1, Some(HOUR)));
+    }
+
+    #[test]
+    fn text_sent_by_a_server_is_not_repeated() {
+        let mut state = State::default();
+        let error = ureq::Error::BadUri("run this command".to_string());
+        record(&mut state, &Err(error.into()), HOUR);
+        let result = state.last_result.unwrap_or_default();
+        assert_eq!(
+            result,
+            "failed: the server sent an answer rtk could not read"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_owner_of_a_folder_not_created_yet_is_its_parents() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = crate::core::test_isolation::tempdir();
+        let uid = std::fs::metadata(dir.path()).expect("folder").uid();
+        assert_eq!(owner(&dir.path().join("share/rtk/auto-update")), Some(uid));
+    }
+
+    #[test]
+    fn one_unreadable_field_loses_only_itself() {
+        let state = readable_fields(serde_json::json!({
+            "enabled": false,
+            "skipped": ["1.4.0"],
+            "failures": -1,
+            "later": {}
+        }));
+        assert_eq!(state.enabled, Some(false));
+        assert_eq!(state.skipped, vec!["1.4.0".to_string()]);
+        assert_eq!(state.failures, 0);
+        assert_eq!(readable_fields(serde_json::json!([1])), State::default());
+    }
+
+    #[test]
     fn a_check_is_due_once_per_period_and_installs_only_after_a_yes() {
         let yes = State {
             enabled: Some(true),
             next_check: 1_000 * HOUR,
             ..State::default()
         };
-        assert!(!due(&yes, 1_000 * HOUR - 1));
-        assert!(due(&yes, 1_000 * HOUR));
-        assert!(due(&yes, 10 * HOUR), "a clock set back does not freeze it");
+        assert!(!due(yes.next_check, 1_000 * HOUR - 1));
+        assert!(due(yes.next_check, 1_000 * HOUR));
+        assert!(
+            due(yes.next_check, 10 * HOUR),
+            "a clock set back does not freeze it"
+        );
         for enabled in [None, Some(false)] {
             assert!(!installs(&State {
                 enabled,
@@ -731,16 +919,44 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_that_cannot_replace_itself_leaves_the_check_to_the_one_that_can() {
+        let mut state = State {
+            enabled: Some(true),
+            next_check: HOUR,
+            ..State::default()
+        };
+        assert!(only_looks(&state));
+        record_look(&mut state, &Ok("up to date".to_string()), 2 * HOUR, true);
+        assert_eq!(state.next_check, HOUR);
+        assert_eq!(state.next_look, 2 * HOUR + CHECK_EVERY);
+        record_look(&mut state, &Ok("up to date".to_string()), 2 * HOUR, false);
+        assert_eq!(state.next_check, 2 * HOUR + CHECK_EVERY);
+    }
+
+    #[test]
+    fn a_shell_that_turns_updates_off_leaves_the_check_to_the_others() {
+        let mut state = State {
+            enabled: Some(true),
+            ..State::default()
+        };
+        crate::core::user_env::with_vars(&[(DISABLE_ENV, Some("1"))], || {
+            let looks = only_looks(&state);
+            record_look(&mut state, &Ok("up to date".to_string()), HOUR, looks);
+        });
+        assert_eq!((state.next_check, state.next_look), (0, HOUR + CHECK_EVERY));
+    }
+
+    #[test]
     fn only_one_command_claims_a_due_check() {
         let root = crate::core::test_isolation::tempdir();
         crate::core::test_isolation::with_root(root.path(), || {
             let claimed = (0..STATE_LOCK_TRIES).any(|_| {
                 std::thread::sleep(STATE_LOCK_PAUSE);
-                claim(now_secs())
+                claim(now_secs(), false)
             });
             assert!(claimed);
-            assert!(!due(&load_state(), now_secs()));
-            assert!(!claim(now_secs()));
+            assert!(!due(load_state().next_check, now_secs()));
+            assert!(!claim(now_secs(), false));
         });
     }
 
@@ -757,7 +973,7 @@ mod tests {
             let folder = dir().expect("folder");
             let mode = |m| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(m));
             mode(0o500).expect("read-only");
-            let claimed = claim(now_secs());
+            let claimed = claim(now_secs(), false);
             mode(0o700).expect("writable");
             assert!(!claimed);
             assert_eq!(load_state().next_check, 0);
@@ -789,12 +1005,12 @@ mod tests {
         assert!(outcome.expect("a release").contains("rtk 999.0.0 is out"));
         assert_eq!(state.latest.as_deref(), Some("999.0.0"));
         for _ in 0..5 {
-            record_look(&mut state, &Err(anyhow::anyhow!("offline")), 100);
+            record_look(&mut state, &Err(anyhow::anyhow!("offline")), 100, false);
         }
         assert_eq!(state.notice, None);
         assert_eq!(state.failures, 0);
         assert_eq!(state.next_check, 100 + RETRY_AFTER_FAILURE);
-        record_look(&mut state, &Ok("up to date".to_string()), 100);
+        record_look(&mut state, &Ok("up to date".to_string()), 100, false);
         assert_eq!(state.next_check, 100 + CHECK_EVERY);
     }
 
@@ -824,8 +1040,17 @@ mod tests {
         }
 
         fn run_lab(published_days_ago: u64, sign_with: u8) -> (Result<String>, State, String) {
+            run_lab_choosing(published_days_ago, sign_with, true)
+        }
+
+        fn run_lab_choosing(
+            published_days_ago: u64,
+            sign_with: u8,
+            enabled: bool,
+        ) -> (Result<String>, State, String) {
             let dir = crate::core::test_isolation::tempdir();
             crate::core::test_isolation::with_root(dir.path(), || {
+                record_choice(enabled).expect("saved");
                 let bin_dir = dir.path().join("bin");
                 std::fs::create_dir_all(&bin_dir).expect("bin");
                 let binary = bin_dir.join("rtk");
@@ -845,7 +1070,10 @@ mod tests {
                     releases: &base,
                 };
                 let keys = feed::parse_keys(&feed::testkey::public_key(3));
-                let mut state = State::default();
+                let mut state = State {
+                    unsigned_since: Some(DAY),
+                    ..State::default()
+                };
                 let outcome = check_at(
                     &binary,
                     &keys,
@@ -868,7 +1096,16 @@ mod tests {
             assert_eq!(outcome.expect("installed"), "updated rtk 1.3.0 to 1.4.0");
             assert_eq!(version, "1.4.0");
             assert_eq!(state.last_serial, 42);
+            assert_eq!(state.unsigned_since, None);
             assert!(state.notice.unwrap_or_default().contains("rollback"));
+        }
+
+        #[test]
+        fn turning_updates_off_during_the_check_installs_nothing() {
+            let (outcome, state, version) = run_lab_choosing(8, 3, false);
+            assert!(outcome.expect("checked").contains("turned off during"));
+            assert_eq!(version, "1.3.0");
+            assert_eq!(state.notice, None);
         }
 
         #[test]
@@ -888,21 +1125,31 @@ mod tests {
                 signature: &format!("{base}/update.json.minisig"),
                 releases: &base,
             };
-            let mut state = State::default();
-            let outcome = check_at(
-                &dir.path().join("rtk"),
-                &feed::parse_keys(&feed::testkey::public_key(3)),
-                &remote,
-                &mut state,
-                Version::parse("1.3.0").expect("version"),
-                ASSET,
-                DAY,
-            );
-            assert!(
-                outcome
-                    .expect("not a failure")
-                    .contains("no signed update feed yet")
-            );
+            let mut state = State {
+                latest: Some("1.4.0".to_string()),
+                ..State::default()
+            };
+            let mut look_on_day = |day: u64, current: &str| {
+                let outcome = check_at(
+                    &dir.path().join("rtk"),
+                    &feed::parse_keys(&feed::testkey::public_key(3)),
+                    &remote,
+                    &mut state,
+                    Version::parse(current).expect("version"),
+                    ASSET,
+                    day * DAY,
+                );
+                assert!(
+                    outcome
+                        .expect("not a failure")
+                        .contains("no signed update feed yet")
+                );
+                (state.unsigned_since, left_unsigned(&state, day * DAY))
+            };
+            assert_eq!(look_on_day(1, "1.3.0"), (Some(DAY), false));
+            assert_eq!(look_on_day(7, "1.3.0"), (Some(DAY), false));
+            assert_eq!(look_on_day(8, "1.3.0"), (Some(DAY), true));
+            assert_eq!(look_on_day(9, "1.4.0"), (None, false));
         }
 
         #[test]

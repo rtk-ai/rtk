@@ -53,7 +53,7 @@ pub fn run(command: Option<&AutoUpdateSubcommand>) -> Result<()> {
 
 fn turn_on() -> Result<()> {
     if let Some(why) = auto_update::turned_off_by_setting() {
-        anyhow::bail!("automatic updates are turned off by {why}; remove that setting first")
+        anyhow::bail!("automatic updates are turned off by {why}; change that first")
     }
     let binary = auto_update::availability()
         .map_err(|why| anyhow::anyhow!("automatic updates are not available here: {why}"))?;
@@ -71,16 +71,21 @@ fn turn_off() -> Result<()> {
 }
 
 fn status_lines(state: &State) -> Vec<String> {
+    let available = auto_update::availability();
+    let turned_off = auto_update::turned_off_by_setting();
     let choice = match state.enabled {
         Some(true) => "on",
         Some(false) => "off",
-        None => "not chosen yet (`rtk init` asks once)",
+        None if available.is_ok() && turned_off.is_none() => {
+            "not chosen yet (`rtk init` asks once)"
+        }
+        None => "not chosen yet",
     };
     let mut lines = vec![format!("Automatic updates: {choice}")];
-    if let Some(why) = auto_update::turned_off_by_setting() {
+    if let Some(why) = turned_off {
         lines.push(format!("  Turned off by: {why}"));
     }
-    lines.push(match auto_update::availability() {
+    lines.push(match available {
         Ok(binary) => format!("  This rtk:   {} (rtk can replace it)", binary.display()),
         Err(why) => format!("  Not available here: {why}"),
     });
@@ -135,6 +140,14 @@ mod tests {
     fn a_test_build_explains_why_it_cannot_update_itself() {
         let lines = status_lines(&State::default()).join("\n");
         assert!(lines.contains("not chosen yet"));
-        assert!(lines.contains("Not available here: this build of rtk carries no update key"));
+        let why = if cfg!(windows) {
+            "automatic updates are not supported on Windows yet"
+        } else {
+            "this build of rtk carries no update key"
+        };
+        assert!(
+            lines.contains(&format!("Not available here: {why}")),
+            "{lines}"
+        );
     }
 }

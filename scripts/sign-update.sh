@@ -40,6 +40,7 @@ for tool in gh jq minisign; do
     command -v "$tool" >/dev/null 2>&1 || { echo "missing tool: $tool" >&2; exit 1; }
 done
 [ -n "$SECRET_KEY" ] && [ -f "$SECRET_KEY" ] || { echo "-s <minisign secret key> is required" >&2; exit 1; }
+[ -n "$PUBLIC_KEY" ] && [ -f "$PUBLIC_KEY" ] || { echo "-p <minisign public key> is required" >&2; exit 1; }
 case "$MIN_AGE_DAYS" in ''|*[!0-9]*) echo "--min-age-days takes a whole number" >&2; exit 1 ;; esac
 
 if command -v sha256sum >/dev/null 2>&1; then
@@ -88,9 +89,7 @@ jq -s --argjson serial "$(date +%s)" --argjson min_age_days "$MIN_AGE_DAYS" \
     '{schema: 1, serial: $serial, min_age_days: $min_age_days, releases: .}' "$RELEASES" > "$FEED"
 
 minisign -S -s "$SECRET_KEY" -m "$FEED" -t "rtk update feed $(jq -r .serial "$FEED")"
-if [ -n "$PUBLIC_KEY" ]; then
-    minisign -V -p "$PUBLIC_KEY" -m "$FEED"
-fi
+minisign -V -p "$PUBLIC_KEY" -m "$FEED"
 
 cp "$FEED" "$FEED.minisig" .
 echo "Wrote update.json and update.json.minisig"

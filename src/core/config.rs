@@ -394,6 +394,25 @@ impl Config {
         }
     }
 
+    pub fn load_update() -> Result<UpdateConfig> {
+        let path = get_config_path()?;
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(&path).is_err() =>
+            {
+                return Ok(UpdateConfig::default());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let value: toml::Value = toml::from_str(&content)?;
+        match value.get("update") {
+            Some(update) => Ok(UpdateConfig::deserialize(update.clone())?),
+            None => Ok(UpdateConfig::default()),
+        }
+    }
+
     fn from_toml(content: &str) -> Result<Self> {
         let value: toml::Value = toml::from_str(content)?;
         let explicit: Vec<String> = value

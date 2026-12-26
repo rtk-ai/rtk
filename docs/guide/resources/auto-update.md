@@ -25,7 +25,7 @@ You see it, your agent's model never does:
 - **in a terminal**, after `rtk --version`, `rtk gain` and `rtk init`, and in `rtk auto-update status`. When an agent runs these commands, the notice is not printed;
 - **in your agent**, once per release: Claude Code, Codex, Copilot CLI, Factory Droid and Gemini CLI with a command they run, OpenCode 2.x, Mistral Vibe and Antigravity when they start (run `rtk init` again for these three if you set them up with an older rtk). Cursor, Trae, VS Code Copilot Chat and the rules-file integrations have no message that only you would see, so they show nothing.
 
-Homebrew and winget can take a few days to offer a release after it is out. If automatic updates are on, RTK does not ask you to upgrade: it tells you once it has updated itself. It does tell you about a new major version, which it never installs on its own.
+Homebrew and winget can take a few days to offer a release after it is out. If automatic updates are on, RTK does not ask you to upgrade: it tells you once it has updated itself. It does tell you about a new major version, which it never installs on its own, and about a new release when none has been signed for 7 days, since it cannot install those.
 
 To turn the check and the notice off, set `RTK_NO_UPDATE_CHECK=1`, or:
 
@@ -34,7 +34,7 @@ To turn the check and the notice off, set `RTK_NO_UPDATE_CHECK=1`, or:
 check = false
 ```
 
-This also turns automatic updates off, since they need the check. Nothing is checked on CI unless you turned automatic updates on.
+This also turns automatic updates off, since they need the check. Nothing is checked on the CI services RTK recognizes (GitHub Actions, GitLab CI and most others that set `CI`) unless you turned automatic updates on.
 
 ## Automatic updates
 
@@ -75,10 +75,11 @@ The check:
 
 A check that cannot reach GitHub is tried again after an hour; one that was refused (bad signature, bad checksum) after six hours.
 
-Two cases start no check, so an update waits for the next rtk command run outside them:
+Three cases start no check, so an update waits for the next rtk command run outside them:
 
 - commands an agent runs in a sandbox that cannot write RTK's data folder;
-- RTK's agent hooks, which run on every tool call.
+- RTK's agent hooks, which run on every tool call;
+- `sudo rtk …` when it keeps your home folder, so that root never takes over your files.
 
 Nothing else is sent: the requests are plain downloads from GitHub, with no identifier and no usage data.
 
@@ -117,6 +118,8 @@ export RTK_NO_AUTO_UPDATE=1          # nothing is installed while this is set
 [update]
 auto = false
 ```
+
+Turning updates off while a check is running stops it before it replaces anything. If RTK cannot read `config.toml`, it neither checks nor installs until the file is fixed, since your choice may be in it.
 
 `rtk init -g --uninstall` also turns updates off. You are still told about new versions: see [New version notice](#new-version-notice) to stop that too.
 
