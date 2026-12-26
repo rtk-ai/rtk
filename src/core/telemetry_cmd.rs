@@ -99,7 +99,7 @@ pub fn telemetry_disabled_by_env() -> bool {
     user_env::var(TELEMETRY_DISABLED_ENV).unwrap_or_default() == TELEMETRY_DISABLED_VALUE
 }
 
-const WHAT_IS_COLLECTED: [&str; 3] = [
+pub(crate) const WHAT_IS_COLLECTED: [&str; 3] = [
     "  What:    command names (not arguments), token savings, OS, version,",
     "           installed agents, CI flag, hook and engine counts,",
     "           LLM proxy tokens and estimated cost per provider",

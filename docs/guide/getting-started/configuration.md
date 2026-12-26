@@ -95,6 +95,7 @@ since the agent must type `rtk` itself. `rtk init` prints a note when it does th
 | `RTK_RECALL_DB` | Override the recall database path |
 | `RTK_TEE=0` | Legacy alias of `RTK_RECALL=0` (still honored) |
 | `RTK_TEE_DIR` | Override the tee directory (tee mode) |
+| `RTK_INIT_PROJECTS` | Override the file where `rtk init` lists the projects it set up, which `rtk init -g --uninstall` cleans |
 | `RTK_TELEMETRY_DISABLED=1` | Disable telemetry |
 | `RTK_HOOK_AUDIT=1` | Enable hook audit logging |
 | `RTK_SUPPRESS_HOOK_WARNING=1` | Suppress the missing-hook warning only (not the outdated-hook upgrade prompt); `true`, `yes`, `on` also accepted |
@@ -192,7 +193,7 @@ RTK_DISABLED=1 git rebase main
 
 ## Telemetry
 
-Telemetry is **off by default** and only runs after you opt in — `rtk init` asks once (`[y/N]`, default no), or run `rtk telemetry enable`. Once enabled, RTK sends at most one anonymous ping per day. No personal data, no file paths, no command content.
+Telemetry is **off by default** and only runs after you opt in — `rtk init` asks, or run `rtk telemetry enable`. Once enabled, RTK sends at most one anonymous ping per day. No personal data, no file paths, no command content.
 
 Data sent: device hash, version, OS, architecture, command count/24h, top commands, savings %.
 
