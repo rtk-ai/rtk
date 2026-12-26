@@ -3907,6 +3907,9 @@ mod tests {
             "pnpm --filter @app list",
             "pnpm -w install",
             "pnpm -r outdated",
+            "pnpm -r typecheck",
+            "pnpm --filter @app typecheck",
+            "pnpm -w typecheck",
         ] {
             assert!(
                 matches!(
@@ -3918,6 +3921,61 @@ mod tests {
                 ),
                 "{cmd} must classify as rtk pnpm, got: {:?}",
                 classify_command(cmd)
+            );
+        }
+    }
+
+    #[test]
+    fn test_classify_and_rewrite_pnpm_typecheck() {
+        for (raw, expected) in [
+            ("pnpm typecheck", "rtk pnpm typecheck"),
+            (
+                "pnpm typecheck --pretty false",
+                "rtk pnpm typecheck --pretty false",
+            ),
+            ("pnpm -r typecheck", "rtk pnpm -r typecheck"),
+            (
+                "pnpm --filter @acme/web typecheck",
+                "rtk pnpm --filter @acme/web typecheck",
+            ),
+            (
+                "pnpm -F @acme/web typecheck",
+                "rtk pnpm -F @acme/web typecheck",
+            ),
+            ("pnpm -w typecheck", "rtk pnpm -w typecheck"),
+            ("pnpm run typecheck", "rtk pnpm run typecheck"),
+            ("pnpm -r run typecheck", "rtk pnpm -r run typecheck"),
+            ("pnpm run-script typecheck", "rtk pnpm run-script typecheck"),
+        ] {
+            assert!(
+                matches!(
+                    classify_command(raw),
+                    Classification::Supported {
+                        rtk_equivalent: "rtk pnpm",
+                        ..
+                    }
+                ),
+                "{raw} must classify as rtk pnpm, got: {:?}",
+                classify_command(raw)
+            );
+            assert_eq!(
+                rewrite_command_no_prefixes(raw, &[]),
+                Some(expected.to_string()),
+                "unexpected rewrite for {raw}"
+            );
+        }
+
+        // Prefix lookalikes (`typechecker`, `typecheck:watch`) are distinct scripts
+        // and must not false-match the shorthand `typecheck` branch.
+        for distinct_script in [
+            "pnpm typechecker",
+            "pnpm typecheck:watch",
+            "pnpm typecheck-all",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(distinct_script, &[]),
+                None,
+                "{distinct_script} must not rewrite via shorthand typecheck"
             );
         }
     }
@@ -7321,6 +7379,7 @@ mod tests {
             "outdated",
             "run",
             "run-script",
+            "typecheck",
         ];
         for command in commands {
             assert_eq!(
