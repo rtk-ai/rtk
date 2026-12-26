@@ -272,11 +272,12 @@ pub fn run_trust(list: bool, yes: bool) -> Result<()> {
     let mut found_any = false;
     let mut enabled_any = false;
     let mut had_error = false;
-    for (scope, filter_path) in gated_filter_paths_labeled() {
+    let filter_paths = gated_filter_paths_labeled();
+    for (scope, filter_path) in &filter_paths {
         if !filter_path.exists() {
             continue;
         }
-        let bytes = std::fs::read(&filter_path)
+        let bytes = std::fs::read(filter_path)
             .with_context(|| format!("Failed to read {}", filter_path.display()))?;
         let content = String::from_utf8_lossy(&bytes);
 
@@ -296,7 +297,7 @@ pub fn run_trust(list: bool, yes: bool) -> Result<()> {
         found_any = true;
 
         if matches!(
-            check_trust(&filter_path).unwrap_or(TrustStatus::Untrusted),
+            check_trust(filter_path).unwrap_or(TrustStatus::Untrusted),
             TrustStatus::Trusted | TrustStatus::EnvOverride
         ) {
             eprintln!("  {} already trusted.", filter_path.display());
@@ -304,7 +305,7 @@ pub fn run_trust(list: bool, yes: bool) -> Result<()> {
             continue;
         }
 
-        print_filter_notice(&filter_path, scope, &filters);
+        print_filter_notice(filter_path, scope, &filters);
         print_risk_summary(&content);
 
         if !(yes || confirm_enable_at_tty()?) {
@@ -312,7 +313,7 @@ pub fn run_trust(list: bool, yes: bool) -> Result<()> {
             continue;
         }
         let hash = crate::hooks::integrity::compute_hash_bytes(&bytes);
-        trust_filter_with_hash(&filter_path, &hash)?;
+        trust_filter_with_hash(filter_path, &hash)?;
         enabled_any = true;
         eprintln!("  Enabled — revoke with `rtk untrust`.");
     }
@@ -375,9 +376,12 @@ pub fn run_trust(list: bool, yes: bool) -> Result<()> {
         if had_error {
             anyhow::bail!("Filter file present but not valid TOML — see the error above.");
         }
-        anyhow::bail!(
-            "No custom filters or pipeline found (.rtk/filters.toml, ~/.config/rtk/filters.toml, .rtk/pipeline.toml)"
-        );
+        let searched = filter_paths
+            .iter()
+            .map(|(_, path)| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        anyhow::bail!("No custom filters or pipeline found ({searched}, .rtk/pipeline.toml)");
     }
     if !enabled_any {
         if !interactive {
@@ -568,6 +572,16 @@ mod tests {
             assert!(paths[1].ends_with("filters.toml"));
             assert!(paths[1].is_absolute());
         }
+    }
+
+    #[test]
+    fn test_trust_reports_resolved_global_filter_path_when_empty() {
+        let temp = TempDir::new().unwrap();
+        crate::core::test_isolation::with_root(temp.path(), || {
+            let global = user_dirs::config().unwrap().join("filters.toml");
+            let error = run_trust(false, false).unwrap_err().to_string();
+            assert!(error.contains(&global.display().to_string()), "{error}");
+        });
     }
 
     #[test]

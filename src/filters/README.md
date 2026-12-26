@@ -90,7 +90,7 @@ flowchart TD
     end
 
     subgraph RUNTIME ["rtk my-tool args"]
-        R["TomlFilterRegistry::load()\n1. .rtk/filters.toml\n2. ~/.config/rtk/filters.toml\n3. BUILTIN_TOML\n4. passthrough"] --> S
+        R["TomlFilterRegistry::load()\n1. .rtk/filters.toml\n2. user-global filters.toml\n3. BUILTIN_TOML\n4. passthrough"] --> S
         S{"match_command\nmatches?"} -->|"no match"| T[["exec raw (passthrough)"]]
         S -->|"match"| U["exec command\ncapture stdout"]
         U --> V["8-stage pipeline\nstrip_ansi → replace → match_output\n→ strip/keep_lines → truncate\n→ tail_lines → max_lines → on_empty"]
@@ -108,7 +108,7 @@ flowchart LR
     P1{"1. .rtk/filters.toml\n(project-local)"}
     P1 -->|"match"| WIN["apply filter"]
     P1 -->|"no match"| P2
-    P2{"2. ~/.config/rtk/filters.toml\n(user-global)"}
+    P2{"2. filters.toml next to config.toml\n(user-global)"}
     P2 -->|"match"| WIN
     P2 -->|"no match"| P3
     P3{"3. BUILTIN_TOML\n(binary)"}
@@ -127,7 +127,10 @@ First match wins. A project filter with the same name as a built-in shadows the 
 You can add your own filters in two places (both use the format above):
 
 - **Project-local** — `.rtk/filters.toml` (committed with a repo, applies in that project)
-- **User-global** — `~/.config/rtk/filters.toml` (applies in every project)
+- **User-global** — `filters.toml` next to `config.toml` applies to every project. Run `rtk config` to see the config file path.
+  - Linux — `~/.config/rtk/filters.toml` by default, or `$XDG_CONFIG_HOME/rtk/filters.toml` if `XDG_CONFIG_HOME` is an absolute path
+  - macOS — `~/Library/Application Support/rtk/filters.toml`
+  - Windows — `%APPDATA%\rtk\filters.toml`
 
 Because a filter can rewrite or hide the command output an agent sees, **custom filter files are not applied until you trust them**. An untrusted (or edited) filter file is skipped **silently** on the command path — RTK never prints a warning around a rewritten command. You discover and enable untrusted filters through commands you run deliberately:
 
