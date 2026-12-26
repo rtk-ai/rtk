@@ -712,6 +712,16 @@ pub(crate) enum RedirectPolicy {
     SkipLeading,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PipePolicy {
+    /// Split on every `|`.
+    Split,
+    /// Stop segmenting at the first `|`.
+    Stop,
+    /// Keep complete pipelines intact; split only on chain operators.
+    Keep,
+}
+
 /// What counts as the end of a segment, and what the segment keeps.
 ///
 /// The permission gate, analytics classification and the rewrite each need a
@@ -724,7 +734,7 @@ pub(crate) struct Policy {
     /// `&`, `(` and `)` end a segment.
     group_boundaries: bool,
     redirects: RedirectPolicy,
-    stop_at_pipe: bool,
+    pipes: PipePolicy,
 }
 
 impl Policy {
@@ -733,7 +743,7 @@ impl Policy {
         newline: NewlineMode::Conservative,
         group_boundaries: true,
         redirects: RedirectPolicy::Excise,
-        stop_at_pipe: false,
+        pipes: PipePolicy::Split,
     };
 
     /// The permission gate's look for a quoted shell wrapper: its boundaries,
@@ -749,12 +759,22 @@ impl Policy {
         newline: NewlineMode::None,
         group_boundaries: false,
         redirects: RedirectPolicy::Keep,
-        stop_at_pipe: false,
+        pipes: PipePolicy::Split,
+    };
+
+    /// Discovery/analytics chain splitting: keeps each pipeline as one unit.
+    pub(crate) const CHAIN: Self = Self {
+        pipes: PipePolicy::Keep,
+        ..Self::CLASSIFY
     };
 
     pub(crate) const fn stopping_at_pipe(self, stop_at_pipe: bool) -> Self {
         Self {
-            stop_at_pipe,
+            pipes: if stop_at_pipe {
+                PipePolicy::Stop
+            } else {
+                PipePolicy::Split
+            },
             ..self
         }
     }
@@ -802,7 +822,8 @@ pub(crate) fn segment(cmd: &str, policy: Policy) -> Vec<Segment<'_>> {
     let mut i = 0;
     while let Some(tok) = tokens.get(i) {
         let is_boundary = match tok.kind {
-            TokenKind::Operator | TokenKind::Pipe(_) => true,
+            TokenKind::Operator => true,
+            TokenKind::Pipe(_) => policy.pipes != PipePolicy::Keep,
             TokenKind::Shellism => {
                 policy.group_boundaries && matches!(tok.value.as_str(), "&" | "(" | ")")
             }
@@ -812,7 +833,7 @@ pub(crate) fn segment(cmd: &str, policy: Policy) -> Vec<Segment<'_>> {
         if is_boundary {
             let end = seg_end.take().unwrap_or(tok.offset);
             push_segment(&mut out, trimmed, seg_start, end);
-            if policy.stop_at_pipe && matches!(tok.kind, TokenKind::Pipe(_)) {
+            if policy.pipes == PipePolicy::Stop && matches!(tok.kind, TokenKind::Pipe(_)) {
                 return out;
             }
             seg_start = tok.offset + tok.value.len();
@@ -862,22 +883,22 @@ pub(crate) fn segment(cmd: &str, policy: Policy) -> Vec<Segment<'_>> {
 /// Segments `cmd` for the **permission gate** (`permissions.rs::check_command_with_rules`):
 /// every segment this returns is independently checked against deny/ask/allow
 /// rules, so this is deliberately the most paranoid of the three compound-command
-/// segmenters in this codebase — see [`split_on_operators`] (analytics/discovery
+/// segmenters in this codebase — see [`split_on_chain_operators`] (analytics/discovery
 /// classification) and `registry.rs::rewrite_compound`'s inline token walk (actual
 /// rewrite) for the other two, which intentionally segment the same kind of input
 /// differently:
 ///
-/// | | here (permission gate) | [`split_on_operators`] (analytics) | `rewrite_compound` (rewrite) |
+/// | | here (permission gate) | [`split_on_chain_operators`] (analytics) | `rewrite_compound` (rewrite) |
 /// |---|---|---|---|
 /// | `&&` / `\|\|` / `;` / `;;` / `;&` / `;;&` | splits | splits | splits |
-/// | `\|` | always splits | stops at first `\|` | pipeline handled specially |
+/// | `\|` | always splits | keeps the whole pipeline | pipeline handled specially |
 /// | background `&` | splits (Shellism boundary) | does not split | splits |
 /// | `( ... )` grouping | splits (Shellism boundary) | does not split | does not split standalone |
 /// | trailing redirect | truncates the segment | kept | kept (rewritten output preserves it) |
 /// | leading redirect | stepped over with its attached operand, rest kept | kept | kept |
 /// | lone `\r` (no following `\n`) | splits | does not split | does not split |
 ///
-/// Like [`split_on_operators`] but also breaks on newline, background `&`,
+/// Like [`split_on_chain_operators`] but also breaks on pipelines, newline, background `&`,
 /// subshell `( ... )`, and a lone `\r` (`NewlineMode::Conservative`), and
 /// truncates each segment at the first redirect that follows command text —
 /// deliberately conservative so a hidden command can't evade the gate by
@@ -900,11 +921,26 @@ pub fn split_for_wrappers(cmd: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Split a shell command on chain operators (`&&`, `||`, `;`, and the `case`
+/// terminators `;;`, `;&`, `;;&`), respecting quoted strings and preserving
+/// each pipeline as a single segment.
+///
+/// For classification only — unlike [`split_for_permissions`] this never
+/// splits on background `&`/`( ... )` or truncates at a redirect (see that
+/// function's comparison table), so it must not be repurposed for
+/// permission/security decisions.
+pub fn split_on_chain_operators(cmd: &str) -> Vec<&str> {
+    segment(cmd, Policy::CHAIN)
+        .into_iter()
+        .map(|s| s.text)
+        .collect()
+}
+
 /// Split a shell command on operators (`&&`, `||`, `;`, and the `case`
 /// terminators `;;`, `;&`, `;;&`) and optionally pipes
 /// (`|`), quote-aware. `stop_at_pipe: true` returns only segments before the
 /// first `|` (rewrite's left-side-only case); `false` splits through pipes
-/// too (permission checking, every segment validated).
+/// too (exclusion/wrapper scanning, every segment checked).
 ///
 /// For classification only — unlike [`split_for_permissions`] this never
 /// splits on background `&`/`( ... )` or truncates at a redirect (see that
@@ -1815,6 +1851,29 @@ mod tests {
         assert!(split_on_operators("  ", true).is_empty());
     }
 
+    #[test]
+    fn test_split_on_chain_operators_preserves_pipelines() {
+        assert_eq!(split_on_chain_operators("a | b | c"), vec!["a | b | c"]);
+        assert_eq!(
+            split_on_chain_operators("a && b | c ; d"),
+            vec!["a", "b | c", "d"]
+        );
+    }
+
+    #[test]
+    fn test_split_on_chain_operators_quoted() {
+        assert_eq!(
+            split_on_chain_operators(r#"echo "a && b" && cargo test"#),
+            vec![r#"echo "a && b""#, "cargo test"]
+        );
+    }
+
+    #[test]
+    fn test_split_on_chain_operators_empty() {
+        assert!(split_on_chain_operators("").is_empty());
+        assert!(split_on_chain_operators("  ").is_empty());
+    }
+
     // --- contains_unattestable_construct (security) -------------------------
 
     #[test]
@@ -2104,7 +2163,7 @@ mod tests {
             "ls\r\nls -la",
         ] {
             let trimmed = cmd.trim();
-            for policy in [Policy::PERMISSIONS, Policy::CLASSIFY] {
+            for policy in [Policy::PERMISSIONS, Policy::CLASSIFY, Policy::CHAIN] {
                 for seg in segment(cmd, policy) {
                     assert_eq!(
                         &trimmed[seg.start..seg.end],
