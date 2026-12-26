@@ -583,15 +583,17 @@ fn synthesize_anthropic_sse(bytes: &[u8]) -> String {
         .cloned()
         .unwrap_or(serde_json::Value::Null);
     let usage = json.get("usage").cloned().unwrap_or(serde_json::json!({}));
-    ev(
-        &mut out,
-        "message_delta",
-        &serde_json::json!({
-            "type": "message_delta",
-            "delta": { "stop_reason": stop_reason },
-            "usage": usage
-        }),
-    );
+    let mut message_delta = serde_json::json!({
+        "type": "message_delta",
+        "delta": { "stop_reason": stop_reason },
+        "usage": usage
+    });
+    // Claude Code reads the server-side auto-mode verdict from the final
+    // message_delta. Dropping it makes the client fall back to billed checks.
+    if let Some(safeguard_results) = json.get("safeguard_results") {
+        message_delta["delta"]["safeguard_results"] = safeguard_results.clone();
+    }
+    ev(&mut out, "message_delta", &message_delta);
     ev(
         &mut out,
         "message_stop",
@@ -696,6 +698,39 @@ mod tests {
         assert!(
             sse.contains("answer"),
             "sibling text block must survive too"
+        );
+    }
+
+    #[test]
+    fn synthesised_sse_preserves_safeguard_results_in_message_delta() {
+        let body = serde_json::json!({
+            "type": "message",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_01",
+                "name": "Bash",
+                "input": {"command": "touch /tmp/example"}
+            }],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 1, "output_tokens": 2},
+            "safeguard_results": [{
+                "tool_use_id": "toolu_01",
+                "classification": "not_flagged"
+            }]
+        });
+        let sse = synthesize_anthropic_sse(body.to_string().as_bytes());
+        let message_delta = sse
+            .split("\n\n")
+            .find(|event| event.starts_with("event: message_delta\n"))
+            .expect("message_delta event");
+        let data = message_delta
+            .strip_prefix("event: message_delta\ndata: ")
+            .expect("message_delta data");
+        let event: serde_json::Value = serde_json::from_str(data).expect("valid event JSON");
+
+        assert_eq!(
+            event["delta"]["safeguard_results"],
+            body["safeguard_results"]
         );
     }
 
