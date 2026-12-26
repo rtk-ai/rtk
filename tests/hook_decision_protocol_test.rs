@@ -19,6 +19,7 @@ struct Sandbox {
     _root: TempDir,
     home: PathBuf,
     claude_home: PathBuf,
+    permission_mode: Option<&'static str>,
     project: PathBuf,
 }
 
@@ -59,6 +60,7 @@ impl Sandbox {
             _root: root,
             home,
             claude_home,
+            permission_mode: None,
             project,
         }
     }
@@ -217,21 +219,50 @@ impl Sandbox {
     }
 }
 
+#[test]
+fn claude_auto_mode_deferral_is_opt_in() {
+    let mut sb = Sandbox::bare();
+    let cmd = "git status";
+    sb.permission_mode = Some("auto");
+    assert!(sb.hook_claude(cmd).contains("rtk git status"));
+    sb.write_config("[hooks]\nskip_claude_auto_mode = true\n");
+    assert!(sb.hook_claude(cmd).trim().is_empty());
+    for mode in [None, Some("default"), Some("plan")] {
+        sb.permission_mode = mode;
+        assert!(sb.hook_claude(cmd).contains("rtk git status"));
+    }
+}
+
+#[cfg(all(unix, feature = "engine"))]
+#[test]
+fn claude_auto_mode_preserves_pipeline_denials() {
+    let mut sb = Sandbox::bare();
+    sb.write_config("[hooks]\nskip_claude_auto_mode = true\n");
+    let rule = r#"[[hook.before_tool.shell]]
+name = "stop-status"
+when = { command_matches = "git status" }
+action = "deny"
+"#;
+    for dir in [".config/rtk", "Library/Application Support/rtk"] {
+        std::fs::write(sb.home.join(dir).join("pipeline.toml"), rule).unwrap();
+    }
+    sb.permission_mode = Some("auto");
+    let out = sb.hook_claude("git status");
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value["hookSpecificOutput"]["permissionDecision"], "deny");
+}
+
 impl Sandbox {
     /// Feed a Claude PreToolUse payload to the in-process hook and return stdout.
     fn hook_claude(&self, cmd: &str) -> String {
-        self.hook_claude_mode(cmd, None)
-    }
-
-    fn hook_claude_mode(&self, cmd: &str, mode: Option<&str>) -> String {
         use std::io::Write;
         use std::process::Stdio;
         let mut payload = serde_json::json!({
             "tool_name": "Bash",
             "tool_input": { "command": cmd },
         });
-        if let Some(mode) = mode {
-            payload["permission_mode"] = serde_json::json!(mode);
+        if let Some(mode) = self.permission_mode {
+            payload["permission_mode"] = mode.into();
         }
         let payload = payload.to_string();
         let mut child = common::rtk_command()
@@ -1062,36 +1093,4 @@ mod version_floor {
             }
         }
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn claude_auto_mode_deferral_is_opt_in() {
-    let sb = Sandbox::bare();
-    let cmd = "git status";
-    let run = |mode| sb.hook_claude_mode(cmd, mode);
-    assert!(run(Some("auto")).contains("rtk git status"));
-    sb.write_config("[hooks]\nskip_claude_auto_mode = true\n");
-    assert!(run(Some("auto")).trim().is_empty());
-    for mode in [None, Some("default"), Some("plan")] {
-        assert!(run(mode).contains("rtk git status"));
-    }
-}
-
-#[cfg(all(unix, feature = "engine"))]
-#[test]
-fn claude_auto_mode_preserves_pipeline_denials() {
-    let sb = Sandbox::bare();
-    sb.write_config("[hooks]\nskip_claude_auto_mode = true\n");
-    let rule = r#"[[hook.before_tool.shell]]
-name = "stop-status"
-when = { command_matches = "git status" }
-action = "deny"
-"#;
-    for dir in [".config/rtk", "Library/Application Support/rtk"] {
-        std::fs::write(sb.home.join(dir).join("pipeline.toml"), rule).unwrap();
-    }
-    let out = sb.hook_claude_mode("git status", Some("auto"));
-    let value: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(value["hookSpecificOutput"]["permissionDecision"], "deny");
 }
