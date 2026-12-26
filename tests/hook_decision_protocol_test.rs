@@ -19,6 +19,7 @@ struct Sandbox {
     _root: TempDir,
     home: PathBuf,
     claude_home: PathBuf,
+    permission_mode: Option<&'static str>,
     project: PathBuf,
 }
 
@@ -59,6 +60,7 @@ impl Sandbox {
             _root: root,
             home,
             claude_home,
+            permission_mode: None,
             project,
         }
     }
@@ -217,16 +219,60 @@ impl Sandbox {
     }
 }
 
+#[test]
+fn claude_auto_mode_rewrites_by_default() {
+    let mut sb = Sandbox::bare();
+    let cmd = "git status";
+    sb.permission_mode = Some("auto");
+    assert!(sb.hook_claude(cmd).contains("rtk git status"));
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_auto_mode_deferral_is_opt_in() {
+    let mut sb = Sandbox::bare();
+    let cmd = "git status";
+    sb.permission_mode = Some("auto");
+    sb.write_config("[hooks]\nskip_claude_auto_mode = true\n");
+    assert!(sb.hook_claude(cmd).trim().is_empty());
+    for mode in [None, Some("default"), Some("plan")] {
+        sb.permission_mode = mode;
+        assert!(sb.hook_claude(cmd).contains("rtk git status"));
+    }
+}
+
+#[cfg(all(unix, feature = "engine"))]
+#[test]
+fn claude_auto_mode_preserves_pipeline_denials() {
+    let mut sb = Sandbox::bare();
+    sb.write_config("[hooks]\nskip_claude_auto_mode = true\n");
+    let rule = r#"[[hook.before_tool.shell]]
+name = "stop-status"
+when = { command_matches = "git status" }
+action = "deny"
+"#;
+    for dir in [".config/rtk", "Library/Application Support/rtk"] {
+        std::fs::write(sb.home.join(dir).join("pipeline.toml"), rule).unwrap();
+    }
+    sb.permission_mode = Some("auto");
+    let out = sb.hook_claude("git status");
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value["hookSpecificOutput"]["permissionDecision"], "deny");
+}
+
 impl Sandbox {
     /// Feed a Claude PreToolUse payload to the in-process hook and return stdout.
     fn hook_claude(&self, cmd: &str) -> String {
         use std::io::Write;
         use std::process::Stdio;
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "tool_name": "Bash",
             "tool_input": { "command": cmd },
-        })
-        .to_string();
+        });
+        if let Some(mode) = self.permission_mode {
+            payload["permission_mode"] = mode.into();
+        }
+        let payload = payload.to_string();
         let mut child = common::rtk_command()
             .args(["hook", "claude"])
             .current_dir(&self.project)

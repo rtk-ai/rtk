@@ -149,6 +149,7 @@ fn shell_gate(v: &Value) -> bool {
             log(v, "shell", cmd, &rule, "passthrough");
             true
         }
+        ShellHookDecision::Swap { .. } if super::defer_auto_bash(v) => false,
         ShellHookDecision::Swap { command, rule } => {
             let verdict = permissions::check_command_for(cmd, permissions::Host::Claude);
             let (excluded, transparent) = crate::core::config::hook_rewrite_params();
