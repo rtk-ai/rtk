@@ -635,10 +635,13 @@ fn sanitize_log_field(s: &str) -> String {
 }
 
 fn audit_log_inner(action: &str, original: &str, rewritten: &str) -> Option<()> {
-    let home = user_dirs::home()?;
-    let dir = home.join(".local").join("share").join("rtk");
-    crate::core::utils::create_private_dir(&dir).ok()?;
-    let path = dir.join("hook-audit.log");
+    let path = user_dirs::hook_audit_log()?;
+    let dir = path.parent()?;
+    // RTK_AUDIT_DIR can name a directory the user already has: leave its
+    // permissions alone, and make only a directory created here private.
+    if !dir.is_dir() {
+        crate::core::utils::create_private_dir(dir).ok()?;
+    }
     let mut file = crate::core::utils::open_private(
         std::fs::OpenOptions::new().create(true).append(true),
         &path,
@@ -2764,10 +2767,53 @@ mod tests {
 
     /// Where `audit_log` writes under a test's own root.
     fn audit_log_under(root: &std::path::Path) -> std::path::PathBuf {
-        root.join(".local")
-            .join("share")
-            .join("rtk")
-            .join("hook-audit.log")
+        root.join("rtk").join("hook-audit.log")
+    }
+
+    #[test]
+    fn test_audit_log_stays_where_an_earlier_version_started_it() {
+        let root = test_isolation::tempdir();
+        let earlier = root.path().join(".local/share/rtk");
+        std::fs::create_dir_all(&earlier).expect("earlier directory");
+        std::fs::write(earlier.join("hook-audit.log"), "earlier\n").expect("earlier log");
+        test_isolation::with_root(root.path(), || {
+            user_env::with_vars(
+                &[
+                    ("RTK_HOOK_AUDIT", Some("1")),
+                    ("RTK_AUDIT_DIR", None),
+                    ("XDG_DATA_HOME", None),
+                ],
+                || audit_log("rewrite", "git status", "rtk git status"),
+            );
+        });
+        let content = std::fs::read_to_string(earlier.join("hook-audit.log")).expect("log");
+        assert_eq!(content.lines().count(), 2, "{content}");
+        assert!(!audit_log_under(root.path()).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_audit_log_leaves_an_existing_directory_as_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = test_isolation::tempdir();
+        let chosen = root.path().join("shared");
+        std::fs::create_dir(&chosen).expect("chosen directory");
+        std::fs::set_permissions(&chosen, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        test_isolation::with_root(root.path(), || {
+            user_env::with_vars(
+                &[
+                    ("RTK_HOOK_AUDIT", Some("1")),
+                    ("RTK_AUDIT_DIR", chosen.to_str()),
+                ],
+                || audit_log("rewrite", "git status", "rtk git status"),
+            );
+        });
+        assert!(chosen.join("hook-audit.log").exists());
+        let mode = std::fs::metadata(&chosen)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
     }
 
     #[test]
