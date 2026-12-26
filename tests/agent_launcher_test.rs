@@ -3,6 +3,8 @@
 mod common;
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
@@ -61,6 +63,54 @@ fn the_launcher_only_starts_the_proxy_for_its_own_route() {
             stderr.contains("proxy unavailable"),
             needs_proxy,
             "route {existing:?}: {stderr}"
+        );
+    }
+}
+
+/// The SessionStart hook restarts a dead daemon only where RTK was set up, and
+/// for `rtk claude` the launcher is the only one that can say so.
+#[test]
+fn a_session_on_the_daemon_carries_its_address_for_the_hook() {
+    let daemon = TcpListener::bind("127.0.0.1:0").expect("bind a fake daemon");
+    let addr = daemon.local_addr().expect("fake daemon address");
+    std::thread::spawn(move || {
+        for stream in daemon.incoming() {
+            let mut stream = stream.expect("accept a health check");
+            let _ = stream.read(&mut [0u8; 1024]);
+            let body = r#"{"service":"rtk-proxy"}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let dir = common::tempdir();
+    let claude = dir.path().join("claude");
+    fs::write(&claude, "#!/bin/sh\nprintf '%s' \"$RTK_PROXY_BIND\"\n").expect("write claude");
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).expect("make executable");
+
+    // The padding tells an address the launcher set from one merely inherited.
+    let inherited = format!(" {addr} ");
+    let ours = addr.to_string();
+    for (existing, bind) in [
+        (None, &ours),
+        (Some(format!("http://localhost:{}", addr.port())), &ours),
+        (Some("https://gateway.example/v1".to_string()), &inherited),
+    ] {
+        let mut cmd = common::rtk_command();
+        cmd.arg("claude")
+            .env("PATH", dir.path())
+            .env("RTK_PROXY_BIND", &inherited);
+        if let Some(url) = &existing {
+            cmd.env("ANTHROPIC_BASE_URL", url);
+        }
+        let output = cmd.output().expect("launch claude");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            **bind,
+            "{existing:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }
