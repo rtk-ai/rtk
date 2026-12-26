@@ -1,4 +1,7 @@
+mod bounded;
 use anyhow::{Context, Result};
+pub(crate) use bounded::Forwarded;
+use bounded::{Mode as CaptureMode, capture};
 use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::process::{Command, Stdio};
@@ -708,48 +711,47 @@ impl CaptureResult {
     }
 }
 
+/// Streams visible filter output in full if either stdout or stderr exceeds `RAW_CAP` (10 MiB per
+/// pipe), preserving the exit code and avoiding partial JSON in filters.
 pub fn exec_capture(cmd: &mut Command) -> Result<CaptureResult> {
     cmd.stdin(Stdio::null());
     show_usage_if_asked(cmd)?;
-    capture(cmd)
+    capture(cmd, CaptureMode::Visible)
 }
 
 /// Like [`exec_capture`] but inherits stdin so a wrapped engine can read a piped stdin, and
 /// without the usage guard: its callers pass the caller's argv through verbatim or decide on
 /// it first.
 pub fn exec_capture_stdin(cmd: &mut Command) -> Result<CaptureResult> {
-    cmd.stdin(Stdio::inherit());
-    capture(cmd)
+    capture(cmd.stdin(Stdio::inherit()), CaptureMode::Visible)
 }
 
-/// Buffered capture with verbatim decoded streams, stdin and cancellation relay.
-///
-/// Unlike the line-oriented streaming runner, this preserves CRLF and a missing
-/// final newline and does not cap either stream. The caller must emit the result,
-/// flush its output, then call [`die_by_relayed_signal`], as the shared runner does.
+/// Captures command output with stdin and relay support, retaining original CRLF endings, any
+/// final newline, and cancellation, with transparent overflow passthrough.
 pub fn exec_capture_stdin_with_relay(cmd: &mut Command) -> Result<CaptureResult> {
-    cmd.stdin(Stdio::inherit())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let child = cmd.spawn().context("Failed to spawn process")?;
-    let _relay = signal_relay::Relay::install(child.id());
-    let output = child
-        .wait_with_output()
-        .context("Failed to capture process output")?;
-    Ok(CaptureResult {
-        stdout: super::utils::decode_process_output(&output.stdout),
-        stderr: super::utils::decode_process_output(&output.stderr),
-        exit_code: status_to_exit_code(output.status),
-    })
+    capture_with_relay(cmd, true)
 }
 
-/// Like [`exec_capture`] without the usage guard, for an argv whose `--help`, `--version` or
-/// `-h` is not the caller asking the tool for its usage: a probe RTK runs for itself, or a
-/// command whose flags RTK does not read. A caller that has already answered the usage
-/// question on the caller's own argv uses it too.
-pub fn exec_capture_unguarded(cmd: &mut Command) -> Result<CaptureResult> {
+pub(crate) fn capture_with_relay(cmd: &mut Command, inherit_stdin: bool) -> Result<CaptureResult> {
+    cmd.stdin(if inherit_stdin {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    });
+    capture(cmd, CaptureMode::WithRelay)
+}
+
+/// Drains both pipes for internal capture probes, fails explicitly above the cap, and never
+/// prints probe output.
+pub(crate) fn exec_probe(cmd: &mut Command) -> Result<CaptureResult> {
     cmd.stdin(Stdio::null());
-    capture(cmd)
+    capture(cmd, CaptureMode::Probe)
+}
+
+/// For a visible command whose arguments the caller has already checked, exec_capture_unguarded
+/// skips help handling.
+pub fn exec_capture_unguarded(cmd: &mut Command) -> Result<CaptureResult> {
+    capture(cmd.stdin(Stdio::null()), CaptureMode::Visible)
 }
 
 /// A usage page is not the output a filter reads: handed one, a filter built for the tool's
@@ -770,39 +772,6 @@ fn show_usage_if_asked(cmd: &mut Command) -> Result<()> {
     std::process::exit(crate::core::utils::exit_code_from_status(&status, &program));
 }
 
-/// Run `cmd` to completion, decode what it wrote, and report the exit code.
-///
-/// A process killed by a signal has no exit code of its own, and returning
-/// only the synthesized `128 + signal` hides why it died. `exit_code_from_output`
-/// announces that on stderr, so callers moving here from a hand-rolled
-/// `.output()` keep the diagnostic instead of losing it. The program name is
-/// used as the label so no call site has to pass one.
-fn capture(cmd: &mut Command) -> Result<CaptureResult> {
-    let raw = capture_raw(cmd)?;
-    Ok(CaptureResult {
-        stdout: super::utils::decode_process_output(&raw.stdout),
-        stderr: super::utils::decode_process_output(&raw.stderr),
-        exit_code: raw.exit_code,
-    })
-}
-
-/// Run `cmd` to completion and return its raw bytes plus a signal-aware exit code.
-/// The single spot that turns an `ExitStatus` into a code via
-/// [`exit_code_from_output`](super::utils::exit_code_from_output) — so the
-/// `process terminated by signal N` diagnostic is emitted uniformly whether the
-/// caller decodes the bytes ([`capture`]) or keeps them raw ([`exec_capture_bytes`]),
-/// instead of the raw path silently dropping it.
-fn capture_raw(cmd: &mut Command) -> Result<CaptureBytes> {
-    let program = cmd.get_program().to_string_lossy().into_owned();
-    let output = cmd.output().context("Failed to execute command")?;
-    let exit_code = super::utils::exit_code_from_output(&output, &program);
-    Ok(CaptureBytes {
-        stdout: output.stdout,
-        stderr: output.stderr,
-        exit_code,
-    })
-}
-
 /// Raw-byte capture result, for callers that must control decoding themselves —
 /// e.g. non-UTF-8 output that [`exec_capture`]'s `from_utf8_lossy` would corrupt.
 pub struct CaptureBytes {
@@ -817,16 +786,43 @@ impl CaptureBytes {
     }
 }
 
-/// Like [`exec_capture`] but returns raw bytes so the caller decides how to decode.
+/// Retains uncapped exact bytes for raw-byte git callers that require verbatim, potentially non-
+/// UTF-8 output without truncation or streaming fallback.
 pub fn exec_capture_bytes(cmd: &mut Command) -> Result<CaptureBytes> {
     cmd.stdin(Stdio::null());
-    capture_raw(cmd)
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let output = cmd.output().context("Failed to execute command")?;
+    let exit_code = super::utils::exit_code_from_output(&output, &program);
+    Ok(CaptureBytes {
+        stdout: output.stdout,
+        stderr: output.stderr,
+        exit_code,
+    })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use std::process::Command;
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_probe_fails_without_exposing_a_partial_record() {
+        let result = exec_probe(Command::new("sh").args(["-c", "head -c 10485761 /dev/zero"]));
+        assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_capture_keeps_all_bytes_beyond_the_text_budget() {
+        let result = exec_capture_bytes(
+            Command::new("sh").args(["-c", "head -c 10485761 /dev/zero; printf '\\377'"]),
+        )
+        .unwrap();
+        assert_eq!(result.stdout.len(), RAW_CAP + 2);
+        assert_eq!(result.stdout.last(), Some(&255));
+        assert!(result.success());
+    }
 
     #[test]
     fn test_read_lines_lossy_preserves_lines_after_invalid_utf8() {
