@@ -4,6 +4,7 @@ use crate::core::filter::{self, FilterLevel, Language};
 use crate::core::guard::never_worse;
 use crate::core::shell::quote_word;
 use crate::core::tracking::{self, estimate_tokens};
+use crate::core::utils::resolve_native_path;
 use anyhow::{Context, Result};
 use std::borrow::Cow;
 use std::fs;
@@ -20,12 +21,17 @@ pub fn run(
     verbose: u8,
 ) -> Result<()> {
     let timer = tracking::TimedExecution::start();
+    let resolved = resolve_native_path(file);
+    let file = &*resolved;
 
     // The one core touch: `rtk read` evaluates the pipeline's
     // `hook.before_tool.read` rules before printing. A deny/route rule prints
     // its message instead of the file — covering `cat big.java` too, since
     // the rewrite turns it into `rtk read big.java`.
     let whole_file = max_lines.is_none() && head_lines.is_none() && tail_lines.is_none();
+    // The hook sees the resolved path (`D:/x`, with `/` separators), so rules written with the
+    // `/d/x` spelling or with backslashes (`D:\x`) do not match; write them against `D:/x`.
+    // If the file does not exist the original path stays unchanged, so `/d/...` can match then.
     if let Some(decision) = crate::core::pipeline_config::before_read_decision(file, whole_file) {
         println!("{}", decision.message);
         use std::io::Write;
@@ -553,6 +559,33 @@ fn main() {{
         run(
             file.path(),
             FilterLevel::Minimal,
+            None,
+            None,
+            None,
+            false,
+            0,
+        )?;
+        Ok(())
+    }
+
+    /// #5506: `cat /d/x` is rewritten to `rtk read /d/x`; a native Windows binary cannot open
+    /// that spelling, so `run` must resolve it to `D:/x` first.
+    #[cfg(windows)]
+    #[test]
+    fn test_read_resolves_posix_drive_path() -> Result<()> {
+        let mut file = NamedTempFile::with_suffix(".txt")?;
+        writeln!(file, "hello")?;
+        let native = file.path().to_str().expect("utf8 path").replace('\\', "/");
+        let (drive, rest) = native.split_once(':').expect("drive prefix");
+        let posix = format!("/{}{}", drive.to_ascii_lowercase(), rest);
+        assert!(
+            !Path::new(&posix).exists(),
+            "{posix} must only exist after resolution"
+        );
+
+        run(
+            Path::new(&posix),
+            FilterLevel::None,
             None,
             None,
             None,
