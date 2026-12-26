@@ -3092,7 +3092,7 @@ fn run_cli() -> Result<i32> {
             let explicit_agent =
                 agent.is_some() || gemini || codex || copilot || opencode || claude_md;
             if show {
-                hooks::init::show_config(codex, agent == Some(AgentTarget::Omp))?;
+                hooks::init::show_config(codex, agent == Some(AgentTarget::Omp), copilot)?;
             } else if uninstall && copilot {
                 if global {
                     hooks::init::uninstall_copilot_global(ctx)?;
