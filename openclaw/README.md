@@ -92,7 +92,7 @@ No minimum. `RTK_REWRITE_HOST` travels in the environment rather than in argv pr
 
 ## What gets rewritten
 
-Whatever `rtk rewrite` rewrites; the plugin has no guards of its own. See [what RTK covers](https://www.rtk-ai.app/docs/resources/what-rtk-covers/) for the commands, and [How command rewriting works](https://github.com/rtk-ai/rtk/blob/develop/src/discover/README.md#how-command-rewriting-works) for what stays raw (pipeline stages, heredocs, commands already using `rtk`, commands without a filter).
+Whatever `rtk rewrite` rewrites; the plugin has no guards of its own. See [what RTK covers](https://www.rtk-ai.app/docs/resources/what-rtk-covers/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=coverage) for the commands, and [How command rewriting works](https://github.com/rtk-ai/rtk/blob/develop/src/discover/README.md#how-command-rewriting-works) for what stays raw (pipeline stages, heredocs, commands already using `rtk`, commands without a filter).
 
 ## License
 

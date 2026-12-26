@@ -15,9 +15,9 @@
 </p>
 
 <p align="center">
-  <a href="https://www.rtk-ai.app">Site</a> &bull;
+  <a href="https://www.rtk-ai.app?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=header-website">Site</a> &bull;
   <a href="#instalacao">Instalar</a> &bull;
-  <a href="https://www.rtk-ai.app/docs/resources/troubleshooting/">Solução de problemas</a> &bull;
+  <a href="https://www.rtk-ai.app/docs/resources/troubleshooting/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=header-troubleshooting">Solução de problemas</a> &bull;
   <a href="docs/contributing/ARCHITECTURE.md">Arquitetura</a> &bull;
   <a href="https://discord.gg/RySmvNF5kF">Discord</a>
 </p>
