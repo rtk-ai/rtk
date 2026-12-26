@@ -16,6 +16,7 @@ use super::lexer::{
     redirect_has_file_target, resolve_word_text, shell_split, split_on_operators, tokenize,
     tokenize_with_newlines, words_and_spans,
 };
+use super::powershell;
 use super::rules::{IGNORED_EXACT, IGNORED_PREFIXES, RULES, RtkRule};
 use super::shell_wrapper::parse_shell_wrapper;
 
@@ -195,6 +196,15 @@ pub fn classify_command(cmd: &str) -> Classification {
     let cmd_clean = split_env_prefix(trimmed).1;
     if cmd_clean.is_empty() {
         return Classification::Ignored;
+    }
+
+    if let Some(cmdlet) = translate_cmdlet(cmd_clean).map(|(cmdlet, _)| cmdlet) {
+        return Classification::Supported {
+            rtk_equivalent: cmdlet.rtk_cmd,
+            category: cmdlet.category(),
+            estimated_savings_pct: cmdlet.savings_pct(),
+            status: super::report::RtkStatus::Existing,
+        };
     }
 
     // Normalize absolute binary paths: /usr/bin/grep → grep (#485)
@@ -1610,6 +1620,18 @@ fn rewrite_compound(
     if any_changed { Some(result) } else { None }
 }
 
+/// Translate a PowerShell cmdlet, returning the redirect to put back after it.
+///
+/// Output sent to a file is data the user keeps, so only a redirect of stderr
+/// leaves the command eligible.
+fn translate_cmdlet(cmd: &str) -> Option<(powershell::Translation, &str)> {
+    let (cmd_part, redirect) = strip_trailing_redirects(cmd);
+    if !matches!(redirect.trim(), "" | "2>&1" | "2>$null" | "2>/dev/null") {
+        return None;
+    }
+    Some((powershell::translate(cmd_part)?, redirect))
+}
+
 fn rewrite_line_range(cmd: &str) -> Option<String> {
     for re in [&*HEAD_N, &*HEAD_LINES, &*HEAD_N_SPACE, &*HEAD_LINES_SPACE] {
         if let Some(caps) = re.captures(cmd) {
@@ -2235,6 +2257,17 @@ fn rewrite_segment_inner(
             return None;
         }
         return rewrite_line_range(cmd_part).map(|r| join_redirect_suffix(&r, redirect_suffix));
+    }
+
+    if let Some((cmdlet, redirect_suffix)) = translate_cmdlet(trimmed) {
+        // A PowerShell pipeline passes objects, and a native program breaks that.
+        if context != RewriteContext::Normal
+            || is_excluded(cmd_part, excluded)
+            || cmdlet.aliases.iter().any(|a| is_excluded(a, excluded))
+        {
+            return None;
+        }
+        return Some(join_redirect_suffix(&cmdlet.rewritten, redirect_suffix));
     }
 
     // Most cat flags (-v, -A, -e, -t, -s, -b, --show-all, etc.) have different
@@ -3366,93 +3399,81 @@ mod tests {
         assert!(!search_uses_pattern_file("grep -F pattern"));
     }
 
-    // PowerShell cmdlet rules. `classify_command` resolves with
-    // `matches.last()`, so a specific pattern placed before the broader one it
-    // refines is dead code -- these pin the resolution, not just the patterns.
+    // --- PowerShell cmdlets (translation itself is tested in `powershell`) ---
+
     #[test]
-    fn test_classify_powershell_gci() {
-        assert_eq!(
-            classify_command("Get-ChildItem src"),
-            Classification::Supported {
-                rtk_equivalent: "rtk ls",
-                category: "Files",
-                estimated_savings_pct: 75.0,
-                status: RtkStatus::Existing,
-            }
-        );
+    fn test_powershell_cmdlets_classify_and_rewrite_alike() {
+        let all = if cfg!(windows) { " -a" } else { "" };
+        for (cmd, rtk_cmd, args) in [
+            ("Get-ChildItem src", "rtk ls", format!("{all} src")),
+            ("get-childitem src", "rtk ls", format!("{all} src")),
+            ("dir src", "rtk ls", format!("{all} src")),
+            ("gci src -Recurse", "rtk tree", format!("{all} src")),
+            ("Get-ChildItem Env:", "rtk env", String::new()),
+            ("Get-Content notes.txt", "rtk read", " notes.txt".into()),
+            ("Select-String foo src", "rtk grep", " -HniE foo src".into()),
+            (
+                "Select-String -Pattern foo src 2>&1",
+                "rtk grep",
+                " -HniE foo src 2>&1".into(),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    classify_command(cmd),
+                    Classification::Supported { rtk_equivalent, .. } if rtk_equivalent == rtk_cmd
+                ),
+                "{cmd}"
+            );
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(format!("{rtk_cmd}{args}")),
+                "{cmd}"
+            );
+        }
     }
 
     #[test]
-    fn test_classify_powershell_gci_recurse_beats_plain_gci() {
-        assert_eq!(
-            classify_command("Get-ChildItem -Recurse src"),
-            Classification::Supported {
-                rtk_equivalent: "rtk tree",
-                category: "Files",
-                estimated_savings_pct: 85.0,
-                status: RtkStatus::Existing,
-            }
-        );
+    fn test_untranslatable_powershell_cmdlets_are_unsupported() {
+        for cmd in [
+            "Get-ChildItem Env:PATH",
+            "gci src -Filter *.rs",
+            "Get-ChildItem src > files.txt",
+            "sls deploy function",
+        ] {
+            assert!(
+                matches!(classify_command(cmd), Classification::Unsupported { .. }),
+                "{cmd}"
+            );
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
     }
 
     #[test]
-    fn test_classify_powershell_gci_env_beats_plain_gci() {
-        assert_eq!(
-            classify_command("Get-ChildItem Env:"),
-            Classification::Supported {
-                rtk_equivalent: "rtk env",
-                category: "System",
-                estimated_savings_pct: 88.0,
-                status: RtkStatus::Existing,
+    fn test_powershell_cmdlets_keep_their_objects() {
+        for cmd in [
+            "Get-ChildItem src | Select-Object Name",
+            "Get-Content a.txt | head -5",
+            "git status | Select-String foo a.txt",
+            "(Get-ChildItem src).Count",
+            "$files = Get-ChildItem src",
+        ] {
+            let rewritten = rewrite_command_no_prefixes(cmd, &[]).unwrap_or_default();
+            for rtk_cmd in ["rtk ls", "rtk read", "rtk grep"] {
+                assert!(!rewritten.contains(rtk_cmd), "{cmd} -> {rewritten}");
             }
-        );
+        }
     }
 
     #[test]
-    fn test_classify_powershell_alias_gci_matches_full_cmdlet() {
-        assert_eq!(
-            classify_command("gci src"),
-            classify_command("Get-ChildItem src")
-        );
-    }
-
-    #[test]
-    fn test_classify_powershell_get_content() {
-        assert_eq!(
-            classify_command("Get-Content notes.txt"),
-            Classification::Supported {
-                rtk_equivalent: "rtk read",
-                category: "Files",
-                estimated_savings_pct: 50.0,
-                status: RtkStatus::Existing,
-            }
-        );
-    }
-
-    #[test]
-    fn test_classify_powershell_get_content_head_beats_plain() {
-        assert_eq!(
-            classify_command("Get-Content -Head 50 notes.txt"),
-            Classification::Supported {
-                rtk_equivalent: "rtk read",
-                category: "Files",
-                estimated_savings_pct: 60.0,
-                status: RtkStatus::Existing,
-            }
-        );
-    }
-
-    #[test]
-    fn test_classify_powershell_select_string() {
-        assert_eq!(
-            classify_command("Select-String -Pattern foo src"),
-            Classification::Supported {
-                rtk_equivalent: "rtk grep",
-                category: "Search",
-                estimated_savings_pct: 80.0,
-                status: RtkStatus::Existing,
-            }
-        );
+    fn test_powershell_cmdlets_honour_exclusions() {
+        for excluded in ["gc", "Get-Content", "cat"] {
+            assert_eq!(
+                rewrite_command_no_prefixes("gc notes.txt", &[excluded.to_string()]),
+                None,
+                "{excluded}"
+            );
+        }
     }
 
     #[test]

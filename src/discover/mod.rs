@@ -2,6 +2,7 @@
 
 pub mod fish_script;
 pub mod lexer;
+mod powershell;
 pub mod provider;
 pub mod registry;
 mod report;
