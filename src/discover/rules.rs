@@ -1184,6 +1184,9 @@ pub const IGNORED_PREFIXES: &[&str] = &[
     "pwd",
     "bash ",
     "sh ",
+    "powershell ",
+    "pwsh ",
+    "cmd ",
     "then\n",
     "then ",
     "else\n",
@@ -1197,5 +1200,17 @@ pub const IGNORED_PREFIXES: &[&str] = &[
 ];
 
 pub const IGNORED_EXACT: &[&str] = &[
-    "cd", "echo", "true", "false", "wait", "pwd", "bash", "sh", "fi", "done",
+    "cd",
+    "echo",
+    "true",
+    "false",
+    "wait",
+    "pwd",
+    "bash",
+    "sh",
+    "fi",
+    "done",
+    "powershell",
+    "pwsh",
+    "cmd",
 ];
