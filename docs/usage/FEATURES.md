@@ -873,7 +873,7 @@ Automatically detects prettier, black, ruff format and rustfmt. Applies a unifie
 | `rtk pnpm outdated` | Outdated packages: `pkg: old -> new` |
 | `rtk pnpm install` | Filters progress bars |
 | `rtk pnpm build` | Delegates to the Next.js filter |
-| `rtk pnpm typecheck` | Delegates to the tsc filter |
+| `rtk pnpm typecheck` | Runs the project's typecheck script through pnpm |
 
 Unrecognized subcommands are passed directly to pnpm (passthrough).
 

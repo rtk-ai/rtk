@@ -247,10 +247,18 @@ section "Pnpm"
 
 assert_help    "rtk pnpm"                     rtk pnpm
 assert_help    "rtk pnpm build"               rtk pnpm build
-assert_help    "rtk pnpm typecheck"           rtk pnpm typecheck
 
 if command -v pnpm >/dev/null 2>&1; then
     assert_ok  "rtk pnpm help"                rtk pnpm help
+    pnpm_typecheck_fixture() (
+        local fixture
+        fixture=$(mktemp -d) || exit 1
+        trap 'rm -rf -- "$fixture"' EXIT
+        cd "$fixture" || exit 1
+        printf '%s\n' '{"name":"smoke","scripts":{"typecheck":"echo project-typecheck"}}' > package.json
+        rtk pnpm typecheck
+    )
+    assert_contains "rtk pnpm typecheck" "project-typecheck" pnpm_typecheck_fixture
 fi
 
 # ── 10. Grep ─────────────────────────────────────────
