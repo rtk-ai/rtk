@@ -1191,6 +1191,8 @@ rtk discover --limit 20               # Max commands per section
 rtk discover --format json            # JSON export
 ```
 
+Run `rtk gain --misses --top 10` to scan all projects over 30 days or filter with `--project`. Run `rtk discover --misses` for the current working directory by default, keeping `--all`, `--limit`, and `--since`. Both commands support text and JSON output, rank by recorded UTF-8 result bytes, and exclude missing sizes from totals. Results distinguish defer, unknown history, and unsupported today. Rankings skip covered, denied, bypassed, and compound calls.
+
 **Options:**
 
 | Option | Short | Description |

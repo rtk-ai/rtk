@@ -141,6 +141,14 @@ struct GainArgs {
     /// Show parse failure log (commands that fell back to raw execution)
     #[arg(short = 'F', long)]
     failures: bool,
+    /// Rank Claude Code Bash calls by observed result bytes, split by hook evidence
+    #[arg(long, conflicts_with_all = ["graph", "history", "quota", "daily", "weekly", "monthly", "all",
+        "failures", "recalls", "reset", "watch", "text", "by_method", "by_rule", "by_layer", "by_pipeline",
+        "pipeline", "shadow"])]
+    misses: bool,
+    /// Maximum commands to show per section when used with --misses.
+    #[arg(long, requires = "misses")]
+    top: Option<usize>,
     /// Show recall efficiency per filter (elisions vs agent recalls)
     #[arg(long)]
     recalls: bool,
@@ -751,6 +759,9 @@ enum Commands {
 
     /// Discover missed RTK savings from Claude Code history
     Discover {
+        /// Rank Claude Code Bash calls by observed result bytes, split by hook evidence
+        #[arg(long)]
+        misses: bool,
         /// Filter by project path (substring match; case-insensitive on Windows)
         #[arg(short, long)]
         project: Option<String>,
@@ -3252,6 +3263,8 @@ fn run_cli() -> Result<i32> {
                 all,
                 format,
                 failures,
+                misses,
+                top,
                 recalls,
                 reset,
                 yes,
@@ -3264,6 +3277,10 @@ fn run_cli() -> Result<i32> {
                 pipeline,
                 shadow,
             } = *gain_args;
+            if misses {
+                discover::misses::run(None, !project, 30, top.unwrap_or(15), &format, cli.verbose)?;
+                return Ok(0);
+            }
             // The attribution arms must not drop flags the user passed:
             // `--reset --yes --by-method` must reset, and `--format json`
             // must print JSON, not styled text.
@@ -3558,8 +3575,14 @@ fn run_cli() -> Result<i32> {
             all,
             since,
             format,
+            misses,
         } => {
-            discover::run(project.as_deref(), all, since, limit, &format, cli.verbose)?;
+            let run = if misses {
+                discover::misses::run
+            } else {
+                discover::run
+            };
+            run(project.as_deref(), all, since, limit, &format, cli.verbose)?;
             0
         }
 
