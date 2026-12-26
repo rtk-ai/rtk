@@ -7,15 +7,17 @@ use crate::core::user_dirs;
 use crate::core::user_env;
 use crate::core::utils::strip_leading_bom;
 use crate::discover::lexer::{
-    is_word_boundary_whitespace, split_for_permissions, split_for_wrappers,
+    TokenKind, is_word_boundary_whitespace, redirect_takes_operand, resolve_word_text,
+    split_for_permissions, split_for_wrappers, tokenize,
 };
 use crate::discover::registry;
 #[cfg(test)]
 use crate::discover::registry::MAX_MATCHING_PEELS;
 use crate::discover::registry::{MatchingReadings, matching_readings};
 use crate::discover::shell_wrapper::{is_shell_wrapper_candidate, parse_shell_wrapper};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Verdict from checking a command against Claude Code's permission rules.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -132,8 +134,8 @@ impl DenyRules {
 /// One Claude settings scan, shared by the verdict and lazy wrap attestation.
 ///
 /// The settings files [`load_permission_rules`] reads are the rules RTK can
-/// see, not all of Claude Code's: `--settings`, `--disallowedTools`, managed
-/// settings and the project the agent has `cd`'d away from never reach the
+/// see, not all of Claude Code's: `--settings`, `--disallowedTools` and the
+/// project the agent has `cd`'d away from never reach the
 /// hook, which is why every wrap is also an explicit ask. Within what RTK can
 /// see, an empty deny list is evidence only when RTK read and parsed every
 /// one of those files. A file it had to skip may name the rule that matters.
@@ -178,18 +180,32 @@ impl ClaudeHookPermissions {
 
 /// Read the Claude hook's rules once, retaining the raw deny-entry and read
 /// status needed if the decision later considers a fish wrap.
-pub(crate) fn check_claude_hook_command(cmd: &str) -> ClaudeHookPermissions {
+pub(crate) fn check_claude_hook_command(cmd: &str, cwd: Option<&str>) -> ClaudeHookPermissions {
     let mut scan = SettingsScan::default();
     let (deny_rules, ask_rules, allow_rules) =
-        load_permission_rules_tracking(&get_settings_paths(), &mut scan);
+        load_permission_rules_tracking_files(&get_settings_files(), &mut scan);
     let (_, transparent_prefixes) = crate::core::config::hook_rewrite_params();
-    let verdict = check_command_with_rules_and_prefixes(
+    let mut verdict = check_command_with_rules_and_prefixes(
         cmd,
         &deny_rules,
         &ask_rules,
         &allow_rules,
         &transparent_prefixes,
     );
+    if !matches!(verdict, PermissionVerdict::Deny | PermissionVerdict::Defer)
+        && !scan.read_deny_rules.is_empty()
+    {
+        let cwd_path = cwd
+            .map(PathBuf::from)
+            .or_else(|| user_dirs::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let home = user_dirs::home();
+        match scan_read_command(cmd, &scan.read_deny_rules, &cwd_path, home.as_deref()) {
+            ReadScan::Denied => verdict = PermissionVerdict::Deny,
+            ReadScan::Unresolved => verdict = PermissionVerdict::Defer,
+            ReadScan::Clear => {}
+        }
+    }
     ClaudeHookPermissions { verdict, scan }
 }
 
@@ -199,6 +215,9 @@ struct SettingsScan {
     every_file_read: bool,
     /// At least one entry appears under `permissions.deny`, whatever its tool.
     any_deny_entry: bool,
+    /// `Read(...)` entries from `permissions.deny`, kept with the directory a
+    /// settings-relative `/` pattern is anchored at.
+    read_deny_rules: Vec<ReadDenyRule>,
 }
 
 impl Default for SettingsScan {
@@ -206,6 +225,7 @@ impl Default for SettingsScan {
         Self {
             every_file_read: true,
             any_deny_entry: false,
+            read_deny_rules: Vec::new(),
         }
     }
 }
@@ -455,14 +475,16 @@ fn check_shell_wrapper_permissions(
 /// 2. `$PROJECT_ROOT/.claude/settings.local.json`
 /// 3. `~/.claude/settings.json`
 /// 4. `~/.claude/settings.local.json`
+/// 5. the platform's Claude Code `managed-settings.json`
 ///
 /// Missing and empty files are skipped. A file that exists but cannot be read
 /// or parsed may hold deny rules that can no longer be applied, so it fails
 /// closed: a warning is printed and every command gets at least `Ask`.
 fn load_permission_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
-    load_permission_rules_from(&get_settings_paths())
+    load_permission_rules_tracking_files(&get_settings_files(), &mut SettingsScan::default())
 }
 
+#[cfg(test)]
 fn load_permission_rules_from(paths: &[PathBuf]) -> (Vec<String>, Vec<String>, Vec<String>) {
     load_permission_rules_tracking(paths, &mut SettingsScan::default())
 }
@@ -475,15 +497,34 @@ fn load_permission_rules_from(paths: &[PathBuf]) -> (Vec<String>, Vec<String>, V
 /// "RTK saw none" — see [`ClaudeHookPermissions::deny_rules`]. The rules
 /// themselves are unaffected: the fail-closed `ask *` a skipped file
 /// contributes is the same either way.
+#[cfg(test)]
 fn load_permission_rules_tracking(
     paths: &[PathBuf],
+    scan: &mut SettingsScan,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let files = paths
+        .iter()
+        .map(|path| SettingsFile {
+            read_anchor: path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("/")),
+            path: path.clone(),
+        })
+        .collect::<Vec<_>>();
+    load_permission_rules_tracking_files(&files, scan)
+}
+
+fn load_permission_rules_tracking_files(
+    files: &[SettingsFile],
     scan: &mut SettingsScan,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut deny_rules = Vec::new();
     let mut ask_rules = Vec::new();
     let mut allow_rules = Vec::new();
 
-    for path in paths {
+    for file in files {
+        let path = &file.path;
         let content = match std::fs::read_to_string(path) {
             Ok(content) => content,
             // A file that is not there denies nothing. One that is there and
@@ -532,6 +573,11 @@ fn load_permission_rules_tracking(
         append_bash_rules(permissions.get("deny"), &mut deny_rules);
         append_bash_rules(permissions.get("ask"), &mut ask_rules);
         append_bash_rules(permissions.get("allow"), &mut allow_rules);
+        append_read_deny_rules(
+            permissions.get("deny"),
+            &file.read_anchor,
+            &mut scan.read_deny_rules,
+        );
     }
 
     (deny_rules, ask_rules, allow_rules)
@@ -553,14 +599,555 @@ fn append_bash_rules(rules_value: Option<&Value>, target: &mut Vec<String>) {
     }
 }
 
-/// Return the ordered list of Claude Code settings file paths to check.
-fn get_settings_paths() -> Vec<PathBuf> {
-    get_settings_paths_from(find_project_root(), resolve_claude_dir().ok())
+/// One `Read(...)` pattern from `permissions.deny` and the directory Claude
+/// Code anchors its settings-relative `/` form at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadDenyRule {
+    pattern: String,
+    anchor: PathBuf,
+}
+
+/// Extract Read-scoped deny patterns from a JSON array and append them to `target`.
+fn append_read_deny_rules(
+    rules_value: Option<&Value>,
+    anchor: &Path,
+    target: &mut Vec<ReadDenyRule>,
+) {
+    let Some(arr) = rules_value.and_then(|v| v.as_array()) else {
+        return;
+    };
+    for rule in arr {
+        let Some(rule) = rule.as_str() else {
+            continue;
+        };
+        // A bare `Read` removes the path specifier entirely: it denies every
+        // read, so spell it as the absolute match-everything glob.
+        let pattern = if rule == "Read" {
+            Some("//**")
+        } else {
+            rule.strip_prefix("Read(").and_then(|s| s.strip_suffix(')'))
+        };
+        if let Some(pattern) = pattern {
+            target.push(ReadDenyRule {
+                pattern: pattern.to_string(),
+                anchor: anchor.to_path_buf(),
+            });
+        }
+    }
+}
+
+/// One settings file plus the anchor for its `/relative` Read patterns. User
+/// settings anchor at the Claude configuration directory; project and managed
+/// settings anchor at the primary project directory when Claude reports it.
+struct SettingsFile {
+    path: PathBuf,
+    read_anchor: PathBuf,
+}
+
+/// Return the ordered Claude Code settings files to check, each with the
+/// anchor its Read patterns use.
+fn get_settings_files() -> Vec<SettingsFile> {
+    let project_root = find_project_root();
+    let project_anchor = user_dirs::env_path("CLAUDE_PROJECT_DIR")
+        .map(PathBuf::from)
+        .or_else(|| project_root.clone())
+        .or_else(|| user_dirs::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let mut files = Vec::new();
+
+    if let Some(root) = project_root {
+        for file in [SETTINGS_JSON, SETTINGS_LOCAL_JSON] {
+            files.push(SettingsFile {
+                path: root.join(CLAUDE_DIR).join(file),
+                read_anchor: project_anchor.clone(),
+            });
+        }
+    }
+    if let Ok(claude_dir) = resolve_claude_dir() {
+        for file in [SETTINGS_JSON, SETTINGS_LOCAL_JSON] {
+            files.push(SettingsFile {
+                path: claude_dir.join(file),
+                read_anchor: claude_dir.clone(),
+            });
+        }
+    }
+    files.push(SettingsFile {
+        path: managed_settings_path(),
+        read_anchor: project_anchor,
+    });
+    files
+}
+
+fn managed_settings_path() -> PathBuf {
+    if let Some(dir) = user_dirs::env_path("CLAUDE_CODE_MANAGED_SETTINGS_PATH")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir).join("managed-settings.json");
+    }
+    default_managed_settings_path()
+}
+
+#[cfg(test)]
+fn default_managed_settings_path() -> PathBuf {
+    crate::core::test_isolation::root().join("managed-settings.json")
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
+fn default_managed_settings_path() -> PathBuf {
+    PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json")
+}
+
+#[cfg(all(not(test), target_os = "windows"))]
+fn default_managed_settings_path() -> PathBuf {
+    PathBuf::from(r"C:\Program Files\ClaudeCode\managed-settings.json")
+}
+
+#[cfg(all(not(test), not(target_os = "macos"), not(target_os = "windows")))]
+fn default_managed_settings_path() -> PathBuf {
+    PathBuf::from("/etc/claude-code/managed-settings.json")
+}
+
+/// What a shell command's file operands show about the configured Read denies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadScan {
+    /// No statically resolved operand is denied, and nothing needs runtime expansion.
+    Clear,
+    /// At least one statically resolved operand is denied.
+    Denied,
+    /// A word that may be a path needs shell expansion RTK cannot perform, so
+    /// the original command must reach Claude Code's own permission check.
+    Unresolved,
+}
+
+enum ShellItem {
+    Word(String),
+    Redirect(String),
+    Boundary,
+}
+
+fn flush_shell_word(
+    cmd: &str,
+    start: &mut Option<usize>,
+    end: &mut usize,
+    items: &mut Vec<ShellItem>,
+) {
+    if let Some(start_offset) = start.take() {
+        items.push(ShellItem::Word(cmd[start_offset..*end].to_string()));
+    }
+}
+
+/// Coalesce adjacent lexer fragments into shell words while retaining the
+/// operators needed to tell command position and redirection operands apart.
+fn shell_items(cmd: &str) -> Vec<ShellItem> {
+    let mut items = Vec::new();
+    let mut word_start = None;
+    let mut word_end = 0;
+    for tok in tokenize(cmd) {
+        if tok.kind == TokenKind::Redirect {
+            flush_shell_word(cmd, &mut word_start, &mut word_end, &mut items);
+            items.push(ShellItem::Redirect(tok.value));
+            continue;
+        }
+        if matches!(tok.kind, TokenKind::Operator | TokenKind::Pipe(_)) {
+            flush_shell_word(cmd, &mut word_start, &mut word_end, &mut items);
+            items.push(ShellItem::Boundary);
+            continue;
+        }
+        if word_start.is_some_and(|_| tok.offset != word_end) {
+            flush_shell_word(cmd, &mut word_start, &mut word_end, &mut items);
+        }
+        if word_start.is_none() {
+            word_start = Some(tok.offset);
+        }
+        word_end = tok.offset + tok.value.len();
+    }
+    flush_shell_word(cmd, &mut word_start, &mut word_end, &mut items);
+    items
+}
+
+struct ReadOperand {
+    raw: String,
+    text: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RedirectOperand {
+    None,
+    File,
+    HeredocDelimiter,
+}
+
+#[derive(Default)]
+struct ExtractedReadOperands {
+    operands: Vec<ReadOperand>,
+    unresolved: bool,
+}
+
+fn push_read_operand(raw: &str, extracted: &mut ExtractedReadOperands) {
+    if raw.is_empty() {
+        return;
+    }
+    if has_dynamic_expansion(raw) {
+        extracted.unresolved = true;
+        return;
+    }
+    let text = resolve_word_text(raw);
+    if text.is_empty() {
+        return;
+    }
+    extracted.operands.push(ReadOperand {
+        raw: raw.to_string(),
+        text,
+    });
+}
+
+/// Extract every word that could name a file without knowing which command
+/// consumes it: positional arguments, input-redirection targets, and the value
+/// of long `--flag=value` forms. This intentionally over-approximates file
+/// operands; a false positive leaves the original command in place, while a
+/// false negative would hide a denied read inside an RTK rewrite.
+fn extract_read_operands(cmd: &str) -> ExtractedReadOperands {
+    let mut extracted = ExtractedReadOperands::default();
+    let mut command_position = true;
+    let mut redirect_operand = RedirectOperand::None;
+
+    for item in shell_items(cmd) {
+        match item {
+            ShellItem::Boundary => {
+                command_position = true;
+                redirect_operand = RedirectOperand::None;
+            }
+            ShellItem::Redirect(value) => {
+                redirect_operand = if value
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .starts_with("<<")
+                {
+                    RedirectOperand::HeredocDelimiter
+                } else if redirect_takes_operand(&value) {
+                    RedirectOperand::File
+                } else {
+                    RedirectOperand::None
+                };
+            }
+            ShellItem::Word(raw) if redirect_operand != RedirectOperand::None => {
+                let file_operand = redirect_operand == RedirectOperand::File;
+                redirect_operand = RedirectOperand::None;
+                if file_operand {
+                    push_read_operand(&raw, &mut extracted);
+                }
+            }
+            ShellItem::Word(raw) if command_position => {
+                if is_assignment_word(&raw) {
+                    continue;
+                }
+                command_position = false;
+            }
+            ShellItem::Word(raw) => {
+                if raw == "--" {
+                    continue;
+                }
+                if raw.starts_with("--") {
+                    if let Some((_, value)) = raw.split_once('=') {
+                        push_read_operand(value, &mut extracted);
+                    }
+                    continue;
+                }
+                if raw.starts_with('-') && raw != "-" {
+                    if let Some(value) = raw.strip_prefix("-f")
+                        && !value.is_empty()
+                    {
+                        push_read_operand(value, &mut extracted);
+                    }
+                    continue;
+                }
+                push_read_operand(&raw, &mut extracted);
+            }
+        }
+    }
+    extracted
+}
+
+fn is_assignment_word(raw: &str) -> bool {
+    let Some((name, _)) = raw.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// Quote-aware detection of runtime expansion in a shell word. Quoted `*` and
+/// `?` are literal; inside double quotes `$` and backticks still expand.
+fn has_dynamic_expansion(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut quote = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(b'\'') => {
+                if b == b'\'' {
+                    quote = None;
+                }
+            }
+            Some(b'"') => match b {
+                b'\\' => i += 1,
+                b'"' => quote = None,
+                b'$' | b'`' => return true,
+                _ => {}
+            },
+            _ => match b {
+                b'\\' => i += 1,
+                b'\'' | b'"' => quote = Some(b),
+                b'$' | b'`' | b'*' | b'?' | b'[' | b'{' | b'}' => return true,
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    false
+}
+
+struct CompiledReadRule {
+    root: String,
+    matcher: Gitignore,
+}
+
+fn compile_read_rules(
+    rules: &[ReadDenyRule],
+    cwd: &str,
+    home: Option<&str>,
+) -> Vec<CompiledReadRule> {
+    rules
+        .iter()
+        .filter_map(|rule| compile_read_rule(rule, cwd, home))
+        .collect()
+}
+
+fn compile_read_rule(
+    rule: &ReadDenyRule,
+    cwd: &str,
+    home: Option<&str>,
+) -> Option<CompiledReadRule> {
+    let pattern = rule.pattern.trim();
+    if pattern.is_empty() {
+        return None;
+    }
+
+    let (root, line) = if pattern.starts_with("//") {
+        // Claude writes absolute paths with one extra slash: Read(//home/u/x)
+        // names /home/u/x. Keep that leading slash in the gitignore pattern.
+        (
+            "/".to_string(),
+            normalize_pattern_absolute_posix(&pattern[1..])?,
+        )
+    } else if pattern == "~" || pattern.starts_with("~/") {
+        let home = home?;
+        let suffix = pattern.get(1..).unwrap_or_default();
+        let joined = format!("{}{}", home.trim_end_matches('/'), suffix);
+        ("/".to_string(), normalize_pattern_absolute_posix(&joined)?)
+    } else if pattern.starts_with('/') {
+        let anchor = normalize_path_string(&rule.anchor).unwrap_or_else(|| cwd.to_string());
+        let joined = format!(
+            "{}/{}",
+            anchor.trim_end_matches('/'),
+            pattern.trim_start_matches('/')
+        );
+        ("/".to_string(), normalize_pattern_absolute_posix(&joined)?)
+    } else {
+        (cwd.to_string(), relative_read_pattern(pattern)?)
+    };
+
+    let mut builder = GitignoreBuilder::new(Path::new(&root));
+    builder.add_line(None, &line).ok()?;
+    let matcher = builder.build().ok()?;
+    if matcher.is_empty() {
+        return None;
+    }
+    Some(CompiledReadRule { root, matcher })
+}
+
+/// Claude documents `dir/**` as matching that directory at any depth. The
+/// gitignore matcher anchors such a pattern at the cwd instead, so preserve
+/// Claude's one-component form by adding the `**/` prefix Claude describes.
+fn relative_read_pattern(pattern: &str) -> Option<String> {
+    let mut line = pattern;
+    while let Some(rest) = line.strip_prefix("./") {
+        line = rest;
+    }
+    if line.is_empty() {
+        return None;
+    }
+    if let Some(base) = line.strip_suffix("/**")
+        && !base.is_empty()
+        && !base.contains('/')
+        && !base.contains(['*', '?', '['])
+    {
+        return Some(format!("**/{line}"));
+    }
+    Some(line.to_string())
+}
+
+fn scan_read_command(
+    cmd: &str,
+    rules: &[ReadDenyRule],
+    cwd: &Path,
+    home: Option<&Path>,
+) -> ReadScan {
+    if rules.is_empty() {
+        return ReadScan::Clear;
+    }
+    let extracted = extract_read_operands(cmd);
+    let mut unresolved = extracted.unresolved;
+    if extracted.operands.is_empty() {
+        return if unresolved {
+            ReadScan::Unresolved
+        } else {
+            ReadScan::Clear
+        };
+    }
+    let Some(cwd) = normalize_path_string(cwd) else {
+        return ReadScan::Unresolved;
+    };
+    let home_string = home.and_then(normalize_path_string);
+    let compiled = compile_read_rules(rules, &cwd, home_string.as_deref());
+    if compiled.is_empty() {
+        return ReadScan::Clear;
+    }
+
+    for operand in &extracted.operands {
+        match resolve_operand_path(operand, &cwd, home_string.as_deref()) {
+            Ok(path)
+                if compiled
+                    .iter()
+                    .any(|rule| compiled_read_rule_matches(rule, &path)) =>
+            {
+                return ReadScan::Denied;
+            }
+            Ok(_) => {}
+            Err(()) => unresolved = true,
+        }
+    }
+
+    if unresolved {
+        ReadScan::Unresolved
+    } else {
+        ReadScan::Clear
+    }
+}
+
+fn compiled_read_rule_matches(rule: &CompiledReadRule, candidate: &str) -> bool {
+    if rule.root != "/" && !path_within(&rule.root, candidate) {
+        return false;
+    }
+    rule.matcher
+        .matched(Path::new(candidate), false)
+        .is_ignore()
+}
+
+fn path_within(root: &str, path: &str) -> bool {
+    if root == "/" {
+        return path.starts_with('/');
+    }
+    let root = root.trim_end_matches('/');
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn resolve_operand_path(
+    operand: &ReadOperand,
+    cwd: &str,
+    home: Option<&str>,
+) -> Result<String, ()> {
+    let expanded = if operand.raw.starts_with('~') {
+        if operand.text == "~" {
+            home.ok_or(())?.to_string()
+        } else if let Some(rest) = operand.text.strip_prefix("~/") {
+            format!("{}/{}", home.ok_or(())?.trim_end_matches('/'), rest)
+        } else {
+            // `~user` needs the system account database; leave it for the host.
+            return Err(());
+        }
+    } else {
+        operand.text.clone()
+    };
+    let combined = if is_shell_absolute(&expanded) {
+        expanded
+    } else {
+        format!("{}/{}", cwd.trim_end_matches('/'), expanded)
+    };
+    normalize_absolute_posix(&combined).ok_or(())
+}
+
+fn is_shell_absolute(path: &str) -> bool {
+    if !cfg!(windows) {
+        return path.starts_with('/');
+    }
+    let path = path.replace('\\', "/");
+    path.starts_with('/') || has_windows_drive_prefix(&path)
+}
+
+fn has_windows_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
+}
+
+fn normalize_path_string(path: &Path) -> Option<String> {
+    normalize_absolute_posix(path.to_string_lossy().as_ref())
+}
+
+/// Normalize a rule pattern without turning backslashes into separators:
+/// in a gitignore pattern they are escapes, even though Windows paths are
+/// otherwise written in POSIX form for these rules.
+fn normalize_pattern_absolute_posix(input: &str) -> Option<String> {
+    normalize_absolute_posix_in(input, false)
+}
+
+/// Lexical absolute-path normalization that does not require the path to
+/// exist. Windows drive paths are represented in the same `/c/...` spelling
+/// Claude's `//c/...` rule syntax uses, so one matcher serves both spellings.
+fn normalize_absolute_posix(input: &str) -> Option<String> {
+    normalize_absolute_posix_in(input, cfg!(windows))
+}
+
+fn normalize_absolute_posix_in(input: &str, windows_separators: bool) -> Option<String> {
+    let mut input = if windows_separators {
+        input.replace('\\', "/")
+    } else {
+        input.to_string()
+    };
+    if has_windows_drive_prefix(&input) {
+        let drive = input.as_bytes()[0].to_ascii_lowercase() as char;
+        input = format!("/{drive}{}", &input[2..]);
+    }
+    if !input.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in input.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(format!("/{}", parts.join("/")))
+    }
 }
 
 /// Assemble the settings paths for a project root and a resolved Claude config dir.
 ///
 /// `claude_dir` is already resolved, so it honors `CLAUDE_CONFIG_DIR` when set.
+#[cfg(test)]
 fn get_settings_paths_from(
     project_root: Option<PathBuf>,
     claude_dir: Option<PathBuf>,
@@ -949,6 +1536,162 @@ fn split_compound_command(cmd: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_rule(pattern: &str) -> ReadDenyRule {
+        ReadDenyRule {
+            pattern: pattern.to_string(),
+            anchor: PathBuf::from("/repo"),
+        }
+    }
+
+    fn scan_read(cmd: &str, rules: &[ReadDenyRule]) -> ReadScan {
+        scan_read_command(
+            cmd,
+            rules,
+            Path::new("/repo"),
+            Some(Path::new("/home/user")),
+        )
+    }
+
+    #[test]
+    fn read_rules_are_collected_from_deny_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"permissions":{
+                "deny":["Read(./.env)","Read","Bash(cat *)"],
+                "ask":["Read(./ask-only)"],
+                "allow":["Read(./allow-only)"]
+            }}"#,
+        )
+        .expect("write settings");
+        let files = vec![SettingsFile {
+            read_anchor: tmp.path().to_path_buf(),
+            path,
+        }];
+        let mut scan = SettingsScan::default();
+        let _ = load_permission_rules_tracking_files(&files, &mut scan);
+        assert_eq!(
+            scan.read_deny_rules,
+            vec![
+                ReadDenyRule {
+                    pattern: "./.env".to_string(),
+                    anchor: tmp.path().to_path_buf(),
+                },
+                ReadDenyRule {
+                    pattern: "//**".to_string(),
+                    anchor: tmp.path().to_path_buf(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_settings_files_include_the_managed_settings_file() {
+        assert!(get_settings_files().iter().any(|file| {
+            file.path
+                .file_name()
+                .is_some_and(|n| n == "managed-settings.json")
+        }));
+    }
+
+    #[test]
+    fn read_scan_matches_static_file_operands() {
+        let rules = vec![read_rule("//**/.env"), read_rule("~/.ssh/**")];
+        for cmd in [
+            "cat .env",
+            "cat ./.env",
+            "cat sub/../.env",
+            "cat /repo/.env",
+            "printf key | cat .env",
+            "head -5 .env",
+            "grep KEY .env",
+            "rg KEY .env",
+            "wc -l .env",
+            "cat ~/.ssh/id_test",
+        ] {
+            assert_eq!(scan_read(cmd, &rules), ReadScan::Denied, "{cmd}");
+        }
+        assert_eq!(scan_read("cat README.md", &rules), ReadScan::Clear);
+    }
+
+    #[test]
+    fn read_scan_sees_redirection_and_file_flag_values() {
+        let rules = vec![read_rule("//**/.env")];
+        for cmd in [
+            "cat < .env",
+            "cat<.env",
+            "wc -l < .env",
+            "grep -f .env x",
+            "grep -f.env x",
+            "rg --file=.env",
+            "rg --file=.env x",
+            "rg --file .env",
+            "rg --file .env x",
+        ] {
+            assert_eq!(scan_read(cmd, &rules), ReadScan::Denied, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_heredoc_delimiter_is_not_a_file_operand() {
+        let rules = vec![read_rule("//**/EOF")];
+        assert_eq!(scan_read("cat <<EOF", &rules), ReadScan::Clear);
+    }
+
+    #[test]
+    fn read_scan_defers_runtime_expansion() {
+        let rules = vec![read_rule("//**/.env"), read_rule("~/.ssh/**")];
+        for cmd in [
+            "cat $HOME/.ssh/id_test",
+            "cat .e*",
+            "cat {.env,foo}",
+            "cat \"$(echo .env)\"",
+        ] {
+            assert_eq!(scan_read(cmd, &rules), ReadScan::Unresolved, "{cmd}");
+        }
+        assert_eq!(
+            scan_read("cat '$HOME/.ssh/id_test'", &rules),
+            ReadScan::Clear
+        );
+    }
+
+    #[test]
+    fn a_bare_read_rule_denies_every_file_operand() {
+        assert_eq!(
+            scan_read("cat README.md", &[read_rule("//**")]),
+            ReadScan::Denied
+        );
+    }
+
+    #[test]
+    fn read_scan_is_clear_without_read_rules() {
+        assert_eq!(scan_read("cat $HOME/.ssh/id_test", &[]), ReadScan::Clear);
+    }
+
+    #[test]
+    fn read_rule_relative_forms_use_claude_gitignore_semantics() {
+        assert_eq!(
+            scan_read("cat sub/.env", &[read_rule(".env")]),
+            ReadScan::Denied
+        );
+        assert_eq!(
+            scan_read("cat .env", &[read_rule("./.env")]),
+            ReadScan::Denied
+        );
+        assert_eq!(
+            scan_read("cat sub/secrets/key", &[read_rule("secrets/**")]),
+            ReadScan::Denied
+        );
+    }
+
+    #[test]
+    fn read_rule_slash_form_is_settings_anchored() {
+        let rules = vec![read_rule("/secrets/**")];
+        assert_eq!(scan_read("cat secrets/key", &rules), ReadScan::Denied);
+        assert_eq!(scan_read("cat sub/secrets/key", &rules), ReadScan::Clear);
+    }
 
     #[test]
     fn test_get_settings_paths_uses_the_resolved_claude_dir() {
