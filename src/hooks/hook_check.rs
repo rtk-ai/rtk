@@ -30,6 +30,7 @@ const AGENT_PROBES: &[AgentProbe] = &[
     ("opencode", super::init::opencode::is_configured),
     ("antigravity", super::init::antigravity::is_configured),
     ("droid", super::init::droid::is_configured),
+    ("zcode", super::init::zcode::is_configured),
     ("trae", super::init::trae::is_configured),
     ("hermes", super::init::hermes::is_configured),
     ("pi", super::init::pi::is_configured),

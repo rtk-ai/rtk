@@ -250,6 +250,7 @@ In a terminal, `rtk init -g` shows a menu of the agents it can set up for your u
 | **Codex** | `rtk init -g --codex` | hook |
 | **Mistral Vibe** | `rtk init -g --agent vibe` | hook |
 | **Factory Droid** | `rtk init -g --agent droid` | hook |
+| **ZCode** | `rtk init -g --agent zcode` | hook |
 | **Trae** | `rtk init --agent trae` (or `-g`) | hook |
 | **OpenCode** (1.18.29+) | `rtk init -g --opencode` | plugin |
 | **OpenClaw** | `openclaw plugins install ./openclaw` | plugin |

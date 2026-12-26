@@ -69,6 +69,8 @@ pub enum ConfigFormat {
     ClaudeNested,
     /// Same nesting, but the event map is the whole file with no `hooks` key.
     BareNested,
+    /// ZCode runtime config: enabled process hooks grouped under `hooks.events`.
+    ZcodeEvents,
     /// `{"version": 1, "hooks": {"<event>": [{command, matcher}]}}` — one flat
     /// entry per hook rather than a matcher group.
     FlatEntries,
@@ -191,6 +193,18 @@ const DROID_TOOLS: &[(&str, Subject)] = &[
     ("WebSearch", Subject::Web),
     ("FetchUrl", Subject::Web),
     ("Task", Subject::Subagent),
+];
+
+const ZCODE_TOOLS: &[(&str, Subject)] = &[
+    ("Bash", Subject::Shell),
+    ("Read", Subject::Read),
+    ("Write", Subject::Write),
+    ("Edit", Subject::Edit),
+    ("ApplyPatch", Subject::Edit),
+    ("Grep", Subject::Search),
+    ("Glob", Subject::Search),
+    ("WebFetch", Subject::Web),
+    ("Agent", Subject::Subagent),
 ];
 
 const VIBE_TOOLS: &[(&str, Subject)] = &[
@@ -564,6 +578,22 @@ pub static HARNESSES: &[HarnessProfile] = &[
         wiring: Some(Wiring {
             path: ".factory/hooks.json",
             format: ConfigFormat::BareNested,
+            before_tool: Some("PreToolUse"),
+            after_tool: Some("PostToolUse"),
+            session_start: Some("SessionStart"),
+            matcher: MatcherStyle::Alternation,
+        }),
+    },
+    HarnessProfile {
+        id: "zcode",
+        events: &[BEFORE_REPLACE_INPUT, AFTER_APPEND_ONLY],
+        tool_names: ZCODE_TOOLS,
+        session_start: true,
+        directive_channels: &[Channel::SessionStart],
+        base_url_config: None,
+        wiring: Some(Wiring {
+            path: ".zcode/cli/config.json",
+            format: ConfigFormat::ZcodeEvents,
             before_tool: Some("PreToolUse"),
             after_tool: Some("PostToolUse"),
             session_start: Some("SessionStart"),
@@ -1198,6 +1228,7 @@ mod tests {
         );
         assert_eq!(got("codex"), vec![("PreToolUse", "^(?:Bash)$".to_string())]);
         assert_eq!(got("droid"), vec![("PreToolUse", "Execute".to_string())]);
+        assert_eq!(got("zcode"), vec![("PreToolUse", "Bash".to_string())]);
         assert_eq!(got("trae"), vec![("PreToolUse", "RunCommand".to_string())]);
         assert_eq!(
             got("vibe"),

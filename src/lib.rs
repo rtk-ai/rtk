@@ -62,6 +62,8 @@ pub enum AgentTarget {
     Hermes,
     /// Factory Droid CLI
     Droid,
+    /// ZCode CLI
+    Zcode,
     /// Mistral Vibe CLI
     Vibe,
     /// Oh My Pi (OMP)
@@ -1300,6 +1302,8 @@ enum HookCommands {
     Copilot,
     /// Process Factory Droid PreToolUse hook (reads JSON from stdin)
     Droid,
+    /// Process ZCode PreToolUse hook (reads JSON from stdin)
+    Zcode,
     /// Process Google Antigravity PreToolUse hook (reads JSON from stdin)
     Antigravity,
     /// Process Mistral Vibe CLI pre_tool hook (reads JSON from stdin)
@@ -2390,6 +2394,9 @@ where
     } else if agent == Some(AgentTarget::Droid) {
         hooks::init::uninstall_droid(global, ctx)?;
         Ok(0)
+    } else if agent == Some(AgentTarget::Zcode) {
+        hooks::init::uninstall_zcode(global, ctx)?;
+        Ok(0)
     } else if agent == Some(AgentTarget::Vibe) {
         hooks::init::uninstall_vibe(ctx)?;
         Ok(0)
@@ -3181,6 +3188,8 @@ fn run_cli() -> Result<i32> {
                     hooks::init::run_hermes_mode(ctx)?;
                 } else if agent == Some(AgentTarget::Droid) {
                     hooks::init::run_droid_mode(global, ctx)?;
+                } else if agent == Some(AgentTarget::Zcode) {
+                    hooks::init::run_zcode_mode(global, ctx)?;
                 } else if agent == Some(AgentTarget::Vibe) {
                     hooks::init::run_vibe_mode(global, hook_only, patch_mode, ctx)?;
                 } else {
@@ -3760,6 +3769,10 @@ fn run_cli() -> Result<i32> {
             }
             HookCommands::Droid => {
                 hooks::hook_cmd::run_droid()?;
+                0
+            }
+            HookCommands::Zcode => {
+                hooks::hook_cmd::run_zcode()?;
                 0
             }
             HookCommands::Antigravity => {
