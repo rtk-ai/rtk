@@ -9,3 +9,4 @@
 - `curl_cmd.rs` truncates long responses, saves full output to file for recovery
 - `wget_cmd.rs` wraps wget with output filtering
 - `psql_cmd.rs` filters PostgreSQL query output
+- `netlify_cmd.rs` filters Netlify CLI output: deploy keeps IDs/URLs/status/errors and drops banners, progress and per-file upload lines; `logs` reuses `rtk log`; `api` reuses `rtk json`; `env:set`/`env:get` keep the confirmation; `status`/`link` compact key/value lines
