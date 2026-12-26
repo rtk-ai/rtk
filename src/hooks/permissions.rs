@@ -79,14 +79,12 @@ pub fn check_command_for_agent(cmd: &str, host: Host, agent: Option<&str>) -> Pe
 
 /// Whether one of the user's `ask` rules is what makes this command ask, as
 /// opposed to a construct RTK cannot attest (a shell wrapper, a substitution).
-#[cfg(feature = "engine")]
 pub(crate) fn ask_rule_applies(cmd: &str, host: Host, prefixes: &[String]) -> bool {
     let (deny_rules, ask_rules, allow_rules) = load_rules_for(host);
     ask_rule_decides(cmd, &deny_rules, &ask_rules, &allow_rules, prefixes)
 }
 
-#[cfg(feature = "engine")]
-fn ask_rule_decides(
+pub(crate) fn ask_rule_decides(
     cmd: &str,
     deny_rules: &[String],
     ask_rules: &[String],
@@ -162,6 +160,8 @@ impl DenyRules {
 ///   OpenClaw matches its exec checks against the returned string.
 pub(crate) struct ClaudeHookPermissions {
     pub(crate) verdict: PermissionVerdict,
+    /// One of the user's ask rules decided `verdict` (#4644).
+    pub(crate) ask_rule: bool,
     scan: SettingsScan,
 }
 
@@ -190,7 +190,19 @@ pub(crate) fn check_claude_hook_command(cmd: &str) -> ClaudeHookPermissions {
         &allow_rules,
         &transparent_prefixes,
     );
-    ClaudeHookPermissions { verdict, scan }
+    let ask_rule = verdict == PermissionVerdict::Ask
+        && ask_rule_decides(
+            cmd,
+            &deny_rules,
+            &ask_rules,
+            &allow_rules,
+            &transparent_prefixes,
+        );
+    ClaudeHookPermissions {
+        verdict,
+        ask_rule,
+        scan,
+    }
 }
 
 /// What [`load_permission_rules_tracking`] saw besides the rules themselves.
