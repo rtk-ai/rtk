@@ -75,12 +75,16 @@ fn too_old_opencode(banner: Option<&str>) -> Option<String> {
 // The history-based test below verifies that this list remains append-only
 // for every revision in the current checkout's ancestor history.
 pub(super) fn resolve_opencode_dir() -> Result<PathBuf> {
-    resolve_home_subdir(CONFIG_DIR).map(|p| p.join(OPENCODE_SUBDIR))
+    match user_dirs::xdg_config_home() {
+        Some(config) => Ok(config.join(OPENCODE_SUBDIR)),
+        // No XDG_CONFIG_HOME and no home: report the missing home as before.
+        None => resolve_home_subdir(CONFIG_DIR).map(|p| p.join(OPENCODE_SUBDIR)),
+    }
 }
 
 // Pi coding agent support
 
-/// Return OpenCode plugin path: ~/.config/opencode/plugins/rtk.ts
+/// Return OpenCode plugin path: $XDG_CONFIG_HOME/opencode/plugins/rtk.ts (default ~/.config)
 pub(super) fn opencode_plugin_path(opencode_dir: &Path) -> PathBuf {
     opencode_dir.join(PLUGIN_SUBDIR).join(OPENCODE_PLUGIN_FILE)
 }
@@ -202,6 +206,7 @@ pub fn is_configured() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::user_env;
     use tempfile::TempDir;
 
     // One shape, two loaders: the 2.x loader reads `id` and `setup()` off the
@@ -216,6 +221,35 @@ mod tests {
         assert!(OPENCODE_PLUGIN.contains("\"execute.before\""));
         assert!(OPENCODE_PLUGIN.contains("\"tool.execute.before\""));
         assert!(!OPENCODE_PLUGIN.contains("export default RtkOpenCodePlugin("));
+    }
+
+    // OpenCode reads its global config from $XDG_CONFIG_HOME/opencode, so the
+    // plugin has to land there, not in ~/.config, when the variable is set.
+    #[test]
+    fn opencode_dir_follows_xdg_config_home() {
+        let tmp = test_isolation::tempdir();
+        let home = tmp.path().join("home");
+        let xdg = tmp.path().join("xdg");
+        test_isolation::with_root(&home, || {
+            assert_eq!(
+                resolve_opencode_dir().unwrap(),
+                home.join(".config").join("opencode")
+            );
+            user_env::with_path("XDG_CONFIG_HOME", Some(&xdg), || {
+                assert_eq!(resolve_opencode_dir().unwrap(), xdg.join("opencode"));
+                assert_eq!(
+                    prepare_opencode_plugin_path().unwrap(),
+                    xdg.join("opencode").join("plugins").join("rtk.ts")
+                );
+            });
+            // A relative value is not a valid XDG base directory.
+            user_env::with_path("XDG_CONFIG_HOME", Some("relative/dir"), || {
+                assert_eq!(
+                    resolve_opencode_dir().unwrap(),
+                    home.join(".config").join("opencode")
+                );
+            });
+        });
     }
 
     // The floor decides whether init writes the plugin at all.
