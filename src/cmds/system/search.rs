@@ -3,6 +3,9 @@
 //! Runs the agent's exact engine (grep or rg) — never substituting one for the other — and
 //! compresses its output by grouping matches by file, capping, and teeing overflow.
 
+use super::search_walk::{
+    self, RecursionMode, WalkOptions, WalkOutcome, WalkedExecConfig, WalkedFilteredCapture,
+};
 use crate::core::arg_tokenizer::{self, Dialect, Flag, Grammar, Token, TokenKind, ValueSpec};
 use crate::core::guard::never_worse;
 use crate::core::shell::{display_args, with_args};
@@ -78,16 +81,18 @@ const GREP_FLAGS: &[Flag] = &[
     Flag::pair("D", "devices").takes(VALUE),
     DIRECTORIES,
     Flag::long("exclude").takes(VALUE),
-    Flag::long("exclude-dir").takes(VALUE),
+    EXCLUDE_DIR,
     Flag::long("exclude-from").takes(VALUE),
     FILE,
-    Flag::long("group-separator").takes(VALUE),
+    GROUP_SEPARATOR,
     GREP_HELP,
     Flag::long("include").takes(VALUE),
     Flag::long("label").takes(VALUE),
     LINE_NUMBER,
     Flag::pair("m", "max-count").takes(VALUE),
     GREP_NO_FILENAME,
+    NO_GROUP_SEPARATOR,
+    NO_MESSAGES,
     RECURSIVE,
     REGEXP,
     VERSION,
@@ -145,7 +150,7 @@ const RG_FLAGS: &[Flag] = &[
 ];
 
 /// grep's file-list flags: every output line is one plain path (see [`is_bare_file_list`]).
-const GREP_FILE_LISTS: &[Flag] = &[FILES_WITH_MATCHES, Flag::pair("L", "files-without-match")];
+const GREP_FILE_LISTS: &[Flag] = &[FILES_WITH_MATCHES, FILES_WITHOUT_MATCH];
 
 /// rg's file-list flags; `--files` lists what rg would search, with no pattern. rg's
 /// `--files-without-match` has no short spelling: rg's `-L` is `--follow`.
@@ -164,13 +169,13 @@ const GREP_SHAPES: &[Flag] = &[
     COUNT,
     // rg's `-T` is `--type-not`.
     Flag::pair("T", "initial-tab"),
-    Flag::pair("Z", "null"),
+    GREP_NULL,
     // rg's `-z` is `--search-zip`.
-    Flag::pair("z", "null-data"),
+    GREP_NULL_DATA,
     ONLY_MATCHING,
     QUIET,
     // A second long spelling of `-q`/`--quiet`.
-    Flag::long("silent"),
+    SILENT,
 ];
 
 /// rg's other output-shape flags; see [`GREP_SHAPES`].
@@ -224,6 +229,22 @@ const RG_HELP: Flag = Flag::pair("h", "help");
 const VERSION: Flag = Flag::pair("V", "version");
 /// `-l`/`--files-with-matches`, both engines.
 const FILES_WITH_MATCHES: Flag = Flag::pair("l", "files-with-matches");
+/// grep's `-L`/`--files-without-match`; rg's `-L` is `--follow`.
+const FILES_WITHOUT_MATCH: Flag = Flag::pair("L", "files-without-match");
+/// grep's `--exclude-dir=GLOB`.
+const EXCLUDE_DIR: Flag = Flag::long("exclude-dir").takes(VALUE);
+/// grep's `--group-separator=SEP`.
+const GROUP_SEPARATOR: Flag = Flag::long("group-separator").takes(VALUE);
+/// grep's `--no-group-separator`.
+const NO_GROUP_SEPARATOR: Flag = Flag::long("no-group-separator");
+/// grep's `-s`/`--no-messages`.
+const NO_MESSAGES: Flag = Flag::pair("s", "no-messages");
+/// grep's `-Z`/`--null`.
+const GREP_NULL: Flag = Flag::pair("Z", "null");
+/// grep's `-z`/`--null-data`; rg's `-z` is `--search-zip`.
+const GREP_NULL_DATA: Flag = Flag::pair("z", "null-data");
+/// grep's `--silent` (alias of `-q`/`--quiet`).
+const SILENT: Flag = Flag::long("silent");
 /// `-b`/`--byte-offset`, both engines.
 const BYTE_OFFSET: Flag = Flag::pair("b", "byte-offset");
 /// `-c`/`--count`, both engines.
@@ -284,15 +305,10 @@ fn extract_pattern_path(
     engine: Engine,
 ) -> (Vec<String>, Vec<String>, Vec<String>, bool, DetectedFlags) {
     let mut e_patterns: Vec<String> = Vec::new();
-    let mut patterns_from_file = false;
     let mut positionals: Vec<String> = Vec::new();
     let mut flags: Vec<String> = Vec::new();
     let mut has_format_flag = false;
-    // `None` until the user says either way; the last spelling wins, as both engines do.
-    let mut show_file_flag: Option<bool> = None;
-    let mut show_line_flag: Option<bool> = None;
-    let mut recursive = false;
-    let mut context = false;
+    let mut detected = DetectedFlags::default();
     let mut i = 0;
 
     while i < tokens.len() {
@@ -305,35 +321,21 @@ fn extract_pattern_path(
             }
             TokenKind::Long => {
                 if t.is(&FILE) {
-                    patterns_from_file = true;
+                    detected.patterns_from_file = true;
+                    if t.value(tokens) == Some("-") {
+                        detected.pattern_file_stdin = true;
+                    }
                 }
                 if is_format_flag_token(engine, t) {
                     has_format_flag = true;
                 }
-                if is_show_file_token(t) {
-                    show_file_flag = Some(true);
-                }
-                if recursion_set_by(engine, t, tokens) == Some(true) {
-                    recursive = true;
-                }
-                if is_show_line_on_token(t) {
-                    show_line_flag = Some(true);
-                }
+                detected.observe_token(engine, t, tokens);
                 // Neither negation is forwarded: RTK forces `-nH` so it can parse the output,
                 // and the user's `--no-filename`/`--no-line-number` would win as the later
                 // flag, leaving nothing parseable and forcing a second run of the whole search.
-                if is_show_file_off_token(engine, t) {
-                    show_file_flag = Some(false);
+                if is_show_file_off_token(engine, t) || is_show_line_off_token(engine, t) {
                     i += 1;
                     continue;
-                }
-                if is_show_line_off_token(engine, t) {
-                    show_line_flag = Some(false);
-                    i += 1;
-                    continue;
-                }
-                if is_context_token(engine, t) {
-                    context = true;
                 }
                 match t.attached {
                     Some(v) => flags.push(format!("--{}={v}", t.text)),
@@ -368,22 +370,7 @@ fn extract_pattern_path(
                 // Letter by letter, so `-hH` and `-Hh` land where the engine lands them: the
                 // later spelling wins.
                 for c in cluster {
-                    if is_show_file_token(c) {
-                        show_file_flag = Some(true);
-                    } else if is_show_file_off_token(engine, c) {
-                        show_file_flag = Some(false);
-                    }
-                    if is_show_line_on_token(c) {
-                        show_line_flag = Some(true);
-                    } else if is_show_line_off_token(engine, c) {
-                        show_line_flag = Some(false);
-                    }
-                    if recursion_set_by(engine, c, tokens) == Some(true) {
-                        recursive = true;
-                    }
-                }
-                if cluster.iter().any(|c| is_context_token(engine, c)) {
-                    context = true;
+                    detected.observe_token(engine, c, tokens);
                 }
                 let (bool_chars, value_char) = match cluster.split_last() {
                     Some((last, rest)) if last.value_spec().is_some() => (rest, Some(last)),
@@ -415,7 +402,10 @@ fn extract_pattern_path(
                         }
                     } else {
                         if vt.is(&FILE) {
-                            patterns_from_file = true;
+                            detected.patterns_from_file = true;
+                            if value == Some("-") {
+                                detected.pattern_file_stdin = true;
+                            }
                         }
                         flags.push(format!("-{}", vt.text));
                         if let Some(v) = value {
@@ -434,19 +424,12 @@ fn extract_pattern_path(
     // `-e`/`--regexp` and `-f`/`--file` both supply the patterns, so every positional is a
     // path. Taking the first one as the pattern instead left `paths` empty, which made the
     // engine read stdin (a hang under an agent harness) or walk the cwd.
-    let (patterns, paths) = if !e_patterns.is_empty() || patterns_from_file {
+    let (patterns, paths) = if !e_patterns.is_empty() || detected.patterns_from_file {
         (e_patterns, positionals)
     } else {
         let paths = positionals.iter().skip(1).cloned().collect();
         let patterns = positionals.into_iter().take(1).collect();
         (patterns, paths)
-    };
-
-    let detected = DetectedFlags {
-        show_file: show_file_flag,
-        show_line: show_line_flag.unwrap_or(false),
-        recursive,
-        context,
     };
 
     (patterns, paths, flags, has_format_flag, detected)
@@ -874,80 +857,179 @@ pub fn run(
     let (patterns, paths, extra_args, extra_args_has_format_flag, detected_flags) =
         extract_pattern_path(&tokens, engine);
 
-    if patterns.is_empty() {
-        // `rg --files` lists paths without a pattern; fold it like `-l`.
-        let fold = tokens_are_bare_file_list(engine, &tokens);
-        return passthrough(&timer, engine, args, &real_cmd, false, fold);
-    }
-
-    let pattern_display = if patterns.len() == 1 {
-        patterns[0].clone()
+    let (walk_outcome, walk_group_separator) = if engine == Engine::Grep
+        && let Some(mode) = detected_flags.active_recursion
+        && (!patterns.is_empty() || detected_flags.patterns_from_file)
+    {
+        let (exclude_dirs, group_sep) = extract_grep_walk_extras(&tokens);
+        let opts = WalkOptions {
+            mode,
+            ignore_dirs: config::filter_ignore_dirs(),
+            exclude_dirs,
+            git_global: true,
+        };
+        (search_walk::walk_grep_operands(&paths, &opts), group_sep)
     } else {
-        patterns.join("|")
+        (WalkOutcome::NoDirectories, None)
     };
 
-    let path_display = paths.join(" ");
-
-    if verbose > 0 {
-        eprintln!("grep: '{}' in {}", pattern_display, path_display);
-    }
-
-    let reads_piped_stdin =
-        stdin_is_readable() && (paths.is_empty() || paths.iter().any(|path| path == "-"));
-
-    // format/shape flags (-c/-l/-o/...): already-minimal native output, passthrough.
-    if extra_args_has_format_flag {
+    let (result, walked_skipped) = if let WalkOutcome::Walked(walked) = walk_outcome {
         let fold = tokens_are_bare_file_list(engine, &tokens);
-        return passthrough(&timer, engine, args, &real_cmd, reads_piped_stdin, fold);
-    }
+        let context_group_sep = (detected_flags.context && !detected_flags.suppress_group_sep)
+            .then(|| walk_group_separator.as_deref().unwrap_or("--"));
+        let walked_cfg = WalkedExecConfig {
+            extra_args: &extra_args,
+            patterns: &patterns,
+            raw_args: args,
+            real_cmd: &real_cmd,
+            show_file: detected_flags.show_file,
+            wants_show_file: wants_show_file(&paths, detected_flags.recursive),
+            quiet: detected_flags.quiet,
+            null_sep: detected_flags.null_sep,
+            no_messages: detected_flags.no_messages,
+            context_group_sep,
+            pattern_file_stdin: detected_flags.pattern_file_stdin,
+            fold_file_list: fold,
+            chunk_budget: search_walk::DEFAULT_CHUNK_BUDGET,
+        };
+        let passthrough_walked = |fold_fallback: bool| -> Result<i32> {
+            if let Some(code) =
+                search_walk::run_walked_passthrough(&timer, &walked, &walked_cfg, fold_path_prefix)?
+            {
+                return Ok(code);
+            }
+            passthrough(&timer, engine, args, &real_cmd, false, fold_fallback)
+        };
 
-    if reads_piped_stdin {
-        if engine == Engine::Grep
-            && !grep_supports_flags(&[engine.parse_flags(), &["--line-buffered"]].concat())
-        {
-            return passthrough(&timer, engine, args, &real_cmd, true, false);
+        if patterns.is_empty() || extra_args_has_format_flag {
+            return passthrough_walked(fold);
         }
-        return run_streaming_search(
-            &timer,
-            engine,
-            &extra_args,
-            &patterns,
-            &paths,
-            max_results,
-            &real_cmd,
-            detected_flags,
-        );
-    }
 
-    let result = engine_capture(engine, &extra_args, &patterns, &paths)?;
+        if verbose > 0 {
+            eprintln!("grep: '{}' in {}", patterns.join("|"), paths.join(" "));
+        }
+
+        if walked.operands.is_empty() {
+            let exit_code = if walked.errors.is_empty() { 1 } else { 2 };
+            search_walk::emit_walk_errors(&walked.errors, detected_flags.no_messages);
+            search_walk::emit_disclosure(
+                walked.skipped,
+                args,
+                detected_flags.quiet,
+                detected_flags.null_sep,
+                false,
+            );
+            timer.track(&real_cmd, &rtk_label, "", "");
+            return Ok(exit_code);
+        }
+
+        let (mut result, invocation_error) = match search_walk::capture_walked_filtered(
+            engine.parse_flags(),
+            &walked,
+            &walked_cfg,
+            is_unsupported_parse_flag_stderr,
+        )? {
+            WalkedFilteredCapture::Captured(res, inv_err) => (res, inv_err),
+            WalkedFilteredCapture::NeedsSingleProcessStdin => {
+                return passthrough(&timer, engine, args, &real_cmd, false, false);
+            }
+            WalkedFilteredCapture::UnsupportedParseFlags => return passthrough_walked(false),
+        };
+
+        if unparsed_signal(&result.stdout) > 0 {
+            return passthrough_walked(false);
+        }
+
+        if !walked.errors.is_empty() {
+            search_walk::emit_walk_errors(&walked.errors, detected_flags.no_messages);
+            result.exit_code = search_walk::merge_exit_code(result.exit_code, 2);
+        }
+
+        let skipped = if invocation_error && result.stdout.is_empty() {
+            0
+        } else {
+            walked.skipped
+        };
+        (result, skipped)
+    } else {
+        if patterns.is_empty() {
+            // `rg --files` lists paths without a pattern; fold it like `-l`.
+            let fold = tokens_are_bare_file_list(engine, &tokens);
+            return passthrough(&timer, engine, args, &real_cmd, false, fold);
+        }
+
+        if verbose > 0 {
+            eprintln!("grep: '{}' in {}", patterns.join("|"), paths.join(" "));
+        }
+
+        let reads_piped_stdin =
+            stdin_is_readable() && (paths.is_empty() || paths.iter().any(|path| path == "-"));
+
+        // format/shape flags (-c/-l/-o/...): already-minimal native output, passthrough.
+        if extra_args_has_format_flag {
+            let fold = tokens_are_bare_file_list(engine, &tokens);
+            return passthrough(&timer, engine, args, &real_cmd, reads_piped_stdin, fold);
+        }
+
+        if reads_piped_stdin {
+            if engine == Engine::Grep
+                && !grep_supports_flags(&[engine.parse_flags(), &["--line-buffered"]].concat())
+            {
+                return passthrough(&timer, engine, args, &real_cmd, true, false);
+            }
+            return run_streaming_search(
+                &timer,
+                engine,
+                &extra_args,
+                &patterns,
+                &paths,
+                max_results,
+                &real_cmd,
+                detected_flags,
+            );
+        }
+
+        let result = engine_capture(engine, &extra_args, &patterns, &paths)?;
+
+        // Unparseable shape re-runs verbatim below (with its own stderr), so handle it
+        // before surfacing this run's stderr (#2333).
+        if unparsed_signal(&result.stdout) > 0 {
+            return passthrough(&timer, engine, args, &real_cmd, false, false);
+        }
+
+        // BusyBox/non-GNU grep rejects RTK's injected parse aids (BusyBox: `--null`) with
+        // exit 2 and no stdout; fall back to the agent's original command verbatim (#5192).
+        if engine == Engine::Grep
+            && result.exit_code == 2
+            && result.stdout.trim().is_empty()
+            && is_unsupported_parse_flag_stderr(&result.stderr)
+        {
+            return passthrough(&timer, engine, args, &real_cmd, false, false);
+        }
+
+        (result, 0)
+    };
 
     let exit_code = result.exit_code;
-    let raw_output = result.stdout.clone();
-
-    // Unparseable shape re-runs verbatim below (with its own stderr), so handle it
-    // before surfacing this run's stderr (#2333).
-    if unparsed_signal(&raw_output) > 0 {
-        return passthrough(&timer, engine, args, &real_cmd, false, false);
-    }
-
-    // BusyBox/non-GNU grep rejects RTK's injected parse aids (BusyBox: `--null`) with
-    // exit 2 and no stdout; fall back to the agent's original command verbatim (#5192).
-    if engine == Engine::Grep
-        && exit_code == 2
-        && raw_output.trim().is_empty()
-        && is_unsupported_parse_flag_stderr(&result.stderr)
-    {
-        return passthrough(&timer, engine, args, &real_cmd, false, false);
-    }
+    let raw_output = result.stdout;
 
     if !result.stderr.is_empty() {
         eprint!("{}", result.stderr);
     }
 
-    if result.stdout.trim().is_empty() {
+    if raw_output.trim().is_empty() {
+        search_walk::emit_disclosure(
+            walked_skipped,
+            args,
+            detected_flags.quiet,
+            detected_flags.null_sep,
+            false,
+        );
         timer.track(&real_cmd, &rtk_label, &raw_output, "");
         return Ok(exit_code);
     }
+
+    let pattern_display = patterns.join("|");
 
     let context_re = if context_only {
         Regex::new(&format!(
@@ -1094,6 +1176,14 @@ pub fn run(
     };
 
     print!("{}", output);
+    search_walk::emit_disclosure(
+        walked_skipped,
+        args,
+        detected_flags.quiet,
+        detected_flags.null_sep,
+        !output.is_empty() && !output.ends_with('\n'),
+    );
+    // Track pre-disclosure output so uncapped walked runs never book negative savings.
     timer.track(&real_cmd, &rtk_label, &raw_output, &output);
 
     Ok(exit_code)
@@ -1165,29 +1255,66 @@ fn is_show_file_token(token: &Token<'_>) -> bool {
     token.is(&WITH_FILENAME)
 }
 
-/// Whether `token` sets grep's directory action, and if so whether that action is recursion:
-/// `-r`/`--recursive` and `-R`/`--dereference-recursive` recurse, and `-d`/`--directories`
-/// recurses for `recurse` and not for `read` or `skip`. grep keeps the last one: `-r -d read`
-/// reads a directory operand as a file, and `-d read -r` walks it. grep also takes any prefix
-/// that names one action alone, so `rec` is `recurse` and `re` is an error.
-///
-/// Recursion is not a filename request: it only makes the prefix the default, and an explicit
-/// `-h` still wins whichever side of it the recursion flag is typed on (see [`wants_show_file`]
-/// for when it counts). ripgrep has none of these spellings (`-r` is `--replace` and `-d` is
-/// `--max-depth`, see [`RG_GRAMMAR`]), so an rg token never sets it. `token` is read with
-/// `engine`'s grammar ([`tokenize_search_args`]).
-fn recursion_set_by(engine: Engine, token: &Token<'_>, tokens: &[Token<'_>]) -> Option<bool> {
-    if engine == Engine::Rg {
-        return None;
-    }
+/// Whether a grep token sets the directory action: `-r`/`--recursive`/`-d rec..` select
+/// [`RecursionMode::NoFollow`], `-R`/`--dereference-recursive` selects
+/// [`RecursionMode::FollowSymlinks`], and `-d read`/`skip`/invalid clears recursion (`Some(None)`).
+fn recursion_action_of(token: &Token<'_>, tokens: &[Token<'_>]) -> Option<Option<RecursionMode>> {
     match token.flag() {
-        Some(&DEREFERENCE_RECURSIVE | &RECURSIVE) => Some(true),
+        Some(&DEREFERENCE_RECURSIVE) => Some(Some(RecursionMode::FollowSymlinks)),
+        Some(&RECURSIVE) => Some(Some(RecursionMode::NoFollow)),
         Some(&DIRECTORIES) => {
             let action = token.value(tokens).unwrap_or_default();
-            Some(action.len() >= "rec".len() && "recurse".starts_with(action))
+            if action.len() >= "rec".len() && "recurse".starts_with(action) {
+                Some(Some(RecursionMode::NoFollow))
+            } else {
+                Some(None)
+            }
         }
         _ => None,
     }
+}
+
+/// True for `-q`/`--quiet` (both engines) or grep's `--silent`.
+fn is_quiet_token(token: &Token<'_>) -> bool {
+    matches!(token.flag(), Some(&QUIET | &SILENT))
+}
+
+/// True for grep flags that suppress `--` context group separators between matches/chunks.
+fn suppresses_group_separator(token: &Token<'_>) -> bool {
+    matches!(
+        token.flag(),
+        Some(
+            &FILES_WITH_MATCHES
+                | &FILES_WITHOUT_MATCH
+                | &COUNT
+                | &QUIET
+                | &SILENT
+                | &NO_GROUP_SEPARATOR
+        )
+    )
+}
+
+/// Extracts `--exclude-dir=GLOB` patterns and the last `--group-separator=SEP`
+/// value from already-tokenized grep args. Only called for recursive grep runs.
+fn extract_grep_walk_extras(tokens: &[Token<'_>]) -> (Vec<String>, Option<String>) {
+    let mut exclude_dirs = Vec::new();
+    let mut group_separator = None;
+    for t in tokens {
+        match t.flag() {
+            Some(&EXCLUDE_DIR) => {
+                if let Some(v) = t.value(tokens) {
+                    exclude_dirs.push(v.to_string());
+                }
+            }
+            Some(&GROUP_SEPARATOR) => {
+                if let Some(v) = t.value(tokens) {
+                    group_separator = Some(v.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    (exclude_dirs, group_separator)
 }
 
 /// True for `-n`/`--line-number` (identical meaning for both engines).
@@ -1238,11 +1365,66 @@ struct DetectedFlags {
     show_file: Option<bool>,
     /// `-n`/`--line-number`, unless negated by `-N`/`--no-line-number`.
     show_line: bool,
-    /// grep's `-r`/`-R` in either spelling: not a filename request, only a reason to show one by
-    /// default, so it feeds `show_file`'s fallback ([`wants_show_file`]) rather than overriding it.
+    /// Sticky flag for grep's `-r`/`-R`/`-d recurse`: stays `true` even if a later `-d read`
+    /// or `-d skip` cancels traversal, preserving `#5308` BSD `wants_show_file` parity.
     recursive: bool,
+    /// Active recursive traversal mode for `Engine::Grep` (last-action-wins): `Some(NoFollow)`
+    /// for `-r`/`--recursive`/`-d recurse`, `Some(FollowSymlinks)` for `-R`/
+    /// `--dereference-recursive`, and `None` when a later `-d read` or `-d skip` wins.
+    active_recursion: Option<RecursionMode>,
     /// `-A`/`-B`/`-C` or their long forms.
     context: bool,
+    /// `-f`/`--file` supplied patterns from a file.
+    patterns_from_file: bool,
+    /// `-f -` / `--file=-` reads patterns from stdin.
+    pattern_file_stdin: bool,
+    /// `-q`/`--quiet`/`--silent`.
+    quiet: bool,
+    /// grep's `-Z`/`--null` or `-z`/`--null-data` (NUL-delimited stdout -> disclosure to stderr).
+    null_sep: bool,
+    /// grep's `-s`/`--no-messages`.
+    no_messages: bool,
+    /// Flags that suppress `--` context group separators (`-l`, `-L`, `-c`, `-q`, `--silent`,
+    /// `--no-group-separator`).
+    suppress_group_sep: bool,
+}
+
+impl DetectedFlags {
+    fn observe_token(&mut self, engine: Engine, token: &Token<'_>, tokens: &[Token<'_>]) {
+        if is_show_file_token(token) {
+            self.show_file = Some(true);
+        } else if is_show_file_off_token(engine, token) {
+            self.show_file = Some(false);
+        }
+        if is_show_line_on_token(token) {
+            self.show_line = true;
+        } else if is_show_line_off_token(engine, token) {
+            self.show_line = false;
+        }
+        if is_context_token(engine, token) {
+            self.context = true;
+        }
+        if is_quiet_token(token) {
+            self.quiet = true;
+        }
+        if engine == Engine::Grep {
+            if matches!(token.flag(), Some(&GREP_NULL | &GREP_NULL_DATA)) {
+                self.null_sep = true;
+            }
+            if token.is(&NO_MESSAGES) {
+                self.no_messages = true;
+            }
+            if suppresses_group_separator(token) {
+                self.suppress_group_sep = true;
+            }
+            if let Some(action) = recursion_action_of(token, tokens) {
+                if action.is_some() {
+                    self.recursive = true;
+                }
+                self.active_recursion = action;
+            }
+        }
+    }
 }
 
 /// Test-only convenience wrapper; the production call site gets this from the
@@ -2367,6 +2549,110 @@ mod tests {
         assert!(!detected_for(Engine::Rg, &["-r", "X", "-d", "1"]).recursive);
     }
 
+    #[test]
+    fn active_recursion_tracks_last_directory_action_separately_from_sticky_recursive() {
+        let cases: &[(&[&str], Option<RecursionMode>, bool)] = &[
+            (&["-r"], Some(RecursionMode::NoFollow), true),
+            (&["--recursive"], Some(RecursionMode::NoFollow), true),
+            (&["-d", "recurse"], Some(RecursionMode::NoFollow), true),
+            (&["-d", "rec"], Some(RecursionMode::NoFollow), true),
+            (&["-R"], Some(RecursionMode::FollowSymlinks), true),
+            (
+                &["--dereference-recursive"],
+                Some(RecursionMode::FollowSymlinks),
+                true,
+            ),
+            (&["-d", "read", "-r"], Some(RecursionMode::NoFollow), true),
+            (
+                &["-d", "skip", "-R"],
+                Some(RecursionMode::FollowSymlinks),
+                true,
+            ),
+            (&["-r", "-R"], Some(RecursionMode::FollowSymlinks), true),
+            (&["-R", "-r"], Some(RecursionMode::NoFollow), true),
+            (&["-rR"], Some(RecursionMode::FollowSymlinks), true),
+            (&["-Rr"], Some(RecursionMode::NoFollow), true),
+            (&["-r", "-d", "read"], None, true),
+            (&["-r", "-d", "skip"], None, true),
+            (&["-R", "-d", "read"], None, true),
+            (&["-rd", "skip"], None, true),
+            (&["-d", "recurse", "-d", "read"], None, true),
+            (&["-r", "-d", "bogus"], None, true),
+            (&["--recursive", "--directories=read"], None, true),
+            (
+                &["--dereference-recursive", "--directories", "skip"],
+                None,
+                true,
+            ),
+            (&["-r", "--directories=read"], None, true),
+            (&["-R", "--directories=skip"], None, true),
+        ];
+        for &(args, expected_mode, expected_sticky) in cases {
+            let d = detected(args);
+            assert_eq!(d.active_recursion, expected_mode, "active for {args:?}");
+            assert_eq!(d.recursive, expected_sticky, "sticky for {args:?}");
+        }
+        for args in [&["-r", "X"][..], &["-d", "recurse"][..], &["-R"][..]] {
+            assert_eq!(detected_for(Engine::Rg, args).active_recursion, None);
+        }
+    }
+
+    #[test]
+    fn detected_walk_flags_and_extras_honor_grep_grammar() {
+        for args in [&["-f", "-"][..], &["-f-"], &["--file=-"], &["--file", "-"]] {
+            assert!(detected(args).pattern_file_stdin, "{args:?}");
+        }
+        let f_file = detected(&["-f", "pats.txt"]);
+        assert!(f_file.patterns_from_file && !f_file.pattern_file_stdin);
+
+        for args in [&["-q"][..], &["--quiet"], &["--silent"], &["-rq"]] {
+            assert!(detected(args).quiet, "{args:?}");
+        }
+        for args in [
+            &["-Z"][..],
+            &["--null"],
+            &["-rZ"],
+            &["-z"],
+            &["--null-data"],
+            &["-rz"],
+        ] {
+            assert!(detected(args).null_sep, "{args:?}");
+        }
+        assert!(!detected_for(Engine::Rg, &["-Z"]).null_sep);
+        assert!(!detected_for(Engine::Rg, &["-z"]).null_sep);
+
+        for args in [&["-s"][..], &["--no-messages"], &["-rs"]] {
+            assert!(detected(args).no_messages, "{args:?}");
+        }
+        for args in [
+            &["-l"][..],
+            &["-L"],
+            &["-c"],
+            &["-q"],
+            &["--no-group-separator"],
+        ] {
+            assert!(detected(args).suppress_group_sep, "{args:?}");
+        }
+        assert!(!detected(&["-o"]).suppress_group_sep);
+
+        let tokens = tokenize_search_args(
+            &[
+                "-r",
+                "--exclude-dir=build_*",
+                "--exclude-dir",
+                "vendor/",
+                "--group-separator=###",
+                "-e",
+                "--exclude-dir=fake",
+                ".",
+            ],
+            Engine::Grep,
+        );
+        let (ex, sep) = extract_grep_walk_extras(&tokens);
+        assert_eq!(ex, vec!["build_*", "vendor/"]);
+        assert_eq!(sep.as_deref(), Some("###"));
+    }
+
     /// Recursion prefixes the filename for every operand, as BSD grep does: a lone file as well
     /// as a directory or no operand at all.
     #[test]
@@ -2652,6 +2938,8 @@ mod tests {
                         "initial-tab",
                         "line-number",
                         "no-filename",
+                        "no-group-separator",
+                        "no-messages",
                         "null",
                         "null-data",
                         "only-matching",
@@ -2666,7 +2954,8 @@ mod tests {
                 (
                     TokenKind::Short,
                     &[
-                        "b", "c", "H", "h", "L", "l", "n", "o", "q", "R", "r", "T", "V", "Z", "z",
+                        "b", "c", "H", "h", "L", "l", "n", "o", "q", "R", "r", "s", "T", "V", "Z",
+                        "z",
                     ],
                     None,
                 ),

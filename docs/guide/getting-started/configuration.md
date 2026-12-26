@@ -36,7 +36,7 @@ pro_hint = true             # rtk gain mentions RTK Pro once a day after your fi
 [filters]
 # These apply to file-reading commands (ls, find, grep, cat/rtk read).
 # Paths matching these patterns are excluded from output, keeping noise low.
-ignore_dirs = [".git", "node_modules", "target", "__pycache__", ".venv", "vendor"]
+ignore_dirs = [".git", "node_modules", "target", "__pycache__", ".venv", "vendor", ".claude/worktrees"]
 ignore_files = ["*.lock", "*.min.js", "*.min.css"]
 
 [retriever]
