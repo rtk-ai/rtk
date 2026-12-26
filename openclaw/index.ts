@@ -40,6 +40,8 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { delimiter, join } from "node:path";
 
 /**
  * Tells RTK that OpenClaw applies its own exec policy to the rewritten
@@ -51,13 +53,28 @@ const RTK_REWRITE_HOST = "openclaw";
 
 let rtkAvailable: boolean | null = null;
 
+function rtkRuns(): boolean {
+  try {
+    execFileSync("rtk", ["--version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function checkRtk(): boolean {
   if (rtkAvailable !== null) return rtkAvailable;
-  try {
-    execFileSync("which", ["rtk"], { stdio: "ignore" });
-    rtkAvailable = true;
-  } catch {
-    rtkAvailable = false;
+  rtkAvailable = rtkRuns();
+  // A gateway started without WinGet's folder on PATH does not see an rtk
+  // installed by WinGet. The rewritten command starts with a bare `rtk`, and
+  // OpenClaw gives the commands it runs this process's environment, so add the
+  // folder to PATH rather than call rtk by its full path here only.
+  if (!rtkAvailable && process.env.LOCALAPPDATA) {
+    const links = join(process.env.LOCALAPPDATA, "Microsoft", "WinGet", "Links");
+    if (existsSync(join(links, "rtk.exe"))) {
+      process.env.PATH = [process.env.PATH, links].filter(Boolean).join(delimiter);
+      rtkAvailable = rtkRuns();
+    }
   }
   return rtkAvailable;
 }
