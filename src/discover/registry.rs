@@ -2308,6 +2308,13 @@ fn rewrite_segment_inner(
 /// Rewrite the command part of a segment (trailing redirects already split
 /// off) with `rule`, or `None` when this rule does not rewrite it.
 fn rewrite_command_part(rule: &RtkRule, cmd_part: &str) -> Option<String> {
+    // With no typed CLI subcommand, a configured task can already own this
+    // name. Do not send a native Drush invocation to that task.
+    #[cfg(feature = "engine")]
+    if rule.rtk_cmd == "rtk ddev" && crate::core::task_cmd::resolve_task("ddev").is_some() {
+        return None;
+    }
+
     if rule.rtk_cmd == "rtk cargo"
         && cmd_part
             .strip_prefix("cargo")
