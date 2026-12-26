@@ -237,7 +237,7 @@ Nothing changes for the developer. No secret value ever leaves the machine. The 
 
 ## Works in your agent
 
-RTK supports 18 AI coding tools. With a **hook** or **plugin**, `rtk init` installs it and compression is automatic. With a **rules file**, RTK asks the model to prefer `rtk` commands instead.
+RTK supports 19 AI coding tools. With a **hook** or **plugin**, `rtk init` installs it and compression is automatic. With a **rules file**, RTK asks the model to prefer `rtk` commands instead.
 
 In a terminal, `rtk init -g` shows a menu of the agents it can set up for your user account, with the ones on your computer already ticked, so you can set up several at once. Each line below sets up one agent directly, which is also what scripts and CI jobs use.
 
@@ -245,6 +245,7 @@ In a terminal, `rtk init -g` shows a menu of the agents it can set up for your u
 |------|---------|-----|
 | **Claude Code** | `rtk init -g --agent claude` | hook |
 | **GitHub Copilot** (VS Code, CLI) | `rtk init -g --copilot` | hook |
+| **WorkBuddy** | `rtk init -g --agent workbuddy --auto-patch` | native hook ([details](hooks/workbuddy/README.md)) |
 | **Cursor** | `rtk init -g --agent cursor` | hook |
 | **Gemini CLI** | `rtk init -g --gemini` | hook |
 | **Codex** | `rtk init -g --codex` | hook |

@@ -48,6 +48,7 @@ const AGENT_PROBES: &[AgentProbe] = &[
         super::init::instructions_agents::is_kilocode_configured,
     ),
     ("kimi", super::init::instructions_agents::is_kimi_configured),
+    ("workbuddy", super::init::workbuddy::is_configured),
 ];
 
 const CLAUDE_AGENT: &str = "claude";
