@@ -168,14 +168,27 @@ pub(super) fn patch_agents_md(path: &Path, rtk_md_ref: &str, ctx: InitContext) -
     }
 
     // ISSUE #892: Check for both relative and absolute @RTK.md references
-    if content.contains(RTK_MD_REF) || content.contains(rtk_md_ref) {
+    if has_rtk_reference(&content, &[RTK_MD_REF, rtk_md_ref]) {
         if verbose > 0 {
             eprintln!("{} reference already present in AGENTS.md", rtk_md_ref);
         }
         // ISSUE #892: Migrate old relative @RTK.md to absolute path if needed
-        if rtk_md_ref != RTK_MD_REF && content.contains(RTK_MD_REF) && !content.contains(rtk_md_ref)
+        if rtk_md_ref != RTK_MD_REF
+            && has_rtk_reference(&content, &[RTK_MD_REF])
+            && !has_rtk_reference(&content, &[rtk_md_ref])
         {
-            content = content.replace(RTK_MD_REF, rtk_md_ref);
+            // Replace only the reference line; whole-file replace rewrote
+            // unrelated user prose that merely mentioned @RTK.md (#4650).
+            content = content
+                .split_inclusive('\n')
+                .map(|line| {
+                    if normalize_reference_line(line) == RTK_MD_REF {
+                        line.replacen(RTK_MD_REF, rtk_md_ref, 1)
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect::<String>();
             if dry_run {
                 println!(
                     "[dry-run] would migrate {} to {} in {}",
@@ -232,10 +245,17 @@ pub(super) fn patch_agents_md(path: &Path, rtk_md_ref: &str, ctx: InitContext) -
     Ok(true)
 }
 
+/// A reference occupies a whole line once U+FEFF characters at the start of
+/// the line (a BOM some Windows editors prepend) and then the surrounding
+/// whitespace are removed.
+pub(super) fn normalize_reference_line(line: &str) -> &str {
+    line.trim_start_matches('\u{FEFF}').trim()
+}
+
 pub(super) fn has_rtk_reference(content: &str, refs: &[&str]) -> bool {
     content
         .lines()
-        .map(str::trim)
+        .map(normalize_reference_line)
         .any(|line| refs.contains(&line))
 }
 
@@ -259,10 +279,7 @@ pub(super) fn remove_rtk_reference_from_agents(
 
     let new_content = content
         .lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            !refs.contains(&trimmed)
-        })
+        .filter(|line| !refs.contains(&normalize_reference_line(line)))
         .collect::<Vec<_>>()
         .join("\n");
     let cleaned = clean_double_blanks(&new_content);
@@ -294,8 +311,10 @@ pub(super) fn remove_rtk_reference_from_agents(
 /// Strip the inline RTK block from an instructions file's content, returning the cleaned
 /// text and whether a block was removed.
 pub(super) fn remove_rtk_block(content: &str) -> (String, bool) {
-    if let (Some(start), Some(end)) = (content.find(RTK_BLOCK_START), content.find(RTK_BLOCK_END)) {
-        let end_pos = end + RTK_BLOCK_END.len();
+    if let Some(start) = content.find(RTK_BLOCK_START)
+        && let Some(relative_end) = content[start..].find(RTK_BLOCK_END)
+    {
+        let end_pos = start + relative_end + RTK_BLOCK_END.len();
         let before = content[..start].trim_end();
         let after = content[end_pos..].trim_start();
 
@@ -333,6 +352,44 @@ pub(super) fn remove_rtk_block(content: &str) -> (String, bool) {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_remove_rtk_block_ignores_end_marker_before_start() {
+        let before =
+            format!("# My rules\n\nThe closing marker is `{RTK_BLOCK_END}`.\nKeep these notes.");
+        let input = format!("{before}\n\n{RTK_INSTRUCTIONS}\n\nMore user content.");
+
+        let (cleaned, removed) = remove_rtk_block(&input);
+
+        assert!(removed);
+        assert_eq!(cleaned, format!("{before}\n\nMore user content."));
+        assert_eq!(remove_rtk_block(&cleaned), (cleaned.clone(), false));
+    }
+
+    #[test]
+    fn test_remove_rtk_block_preserves_unmatched_markers() {
+        for input in [
+            "# User rules\n".to_string(),
+            format!("# User rules\n{RTK_BLOCK_END}\nKeep this.\n"),
+            format!("# User rules\n{RTK_BLOCK_START} v2 -->\nKeep this.\n"),
+            format!(
+                "# User rules\n{RTK_BLOCK_END}\nKeep this.\n{RTK_BLOCK_START} v2 -->\nUnfinished.\n"
+            ),
+        ] {
+            assert_eq!(remove_rtk_block(&input), (input.clone(), false));
+        }
+    }
+
+    #[test]
+    fn test_remove_rtk_block_stops_at_first_end_marker() {
+        let after = format!("The closing marker is `{RTK_BLOCK_END}`.\nKeep these notes.");
+        let input = format!("# My rules\n\n{RTK_INSTRUCTIONS}\n\n{after}\n");
+
+        let (cleaned, removed) = remove_rtk_block(&input);
+
+        assert!(removed);
+        assert_eq!(cleaned, format!("# My rules\n\n{after}\n"));
+    }
 
     #[test]
     fn test_upsert_rtk_block_appends_when_missing() {
@@ -424,5 +481,114 @@ mod tests {
         let content = fs::read_to_string(&agents_md).unwrap();
         assert!(!content.contains("old"));
         assert_eq!(content.matches("@RTK.md").count(), 1);
+    }
+
+    #[test]
+    fn test_reference_requires_a_whole_line_not_a_mention() {
+        let prose = "Please read @RTK.md before editing this file.\n";
+        assert!(!has_rtk_reference(prose, &[RTK_MD_REF]));
+        assert!(has_rtk_reference(
+            "Notes\n@RTK.md\nMore notes\n",
+            &[RTK_MD_REF]
+        ));
+    }
+
+    #[test]
+    fn test_bom_prefixed_reference_is_still_a_reference() {
+        assert!(has_rtk_reference("\u{feff}@RTK.md\n", &[RTK_MD_REF]));
+        // BOM can precede indentation; normalize the BOM before trimming (#5206).
+        assert!(has_rtk_reference("\u{feff}  @RTK.md  \n", &[RTK_MD_REF]));
+    }
+
+    #[test]
+    fn test_prose_only_mention_still_gets_a_reference_line() {
+        // A prose mention is not a reference: init must still add a whole line.
+        let temp = TempDir::new().unwrap();
+        let agents_md = temp.path().join("AGENTS.md");
+        fs::write(&agents_md, "Read @RTK.md for details.\n").unwrap();
+
+        let added = patch_agents_md(&agents_md, RTK_MD_REF, InitContext::default()).unwrap();
+
+        assert!(added);
+        let content = fs::read_to_string(&agents_md).unwrap();
+        assert!(content.lines().any(|line| line == RTK_MD_REF), "{content}");
+        assert!(
+            content.starts_with("Read @RTK.md for details."),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn test_migration_does_not_rewrite_user_prose() {
+        // #4650: the old whole-file replace rewrote "Read @RTK.md" in prose.
+        let temp = TempDir::new().unwrap();
+        let agents_md = temp.path().join("AGENTS.md");
+        let absolute = "/home/user/.config/rtk/RTK.md";
+        fs::write(&agents_md, "Read @RTK.md for details.\n\n@RTK.md\n").unwrap();
+
+        let migrated = patch_agents_md(&agents_md, absolute, InitContext::default()).unwrap();
+
+        assert!(migrated);
+        let content = fs::read_to_string(&agents_md).unwrap();
+        assert!(
+            content.contains("Read @RTK.md for details."),
+            "user prose was rewritten: {content}"
+        );
+        assert!(content.contains(&format!("\n{absolute}\n")));
+    }
+
+    #[test]
+    fn test_migration_ignores_absolute_ref_mentioned_in_prose() {
+        let temp = TempDir::new().expect("create temp dir");
+        let agents_md = temp.path().join("AGENTS.md");
+        let absolute = "@/home/user/.codex/RTK.md";
+        fs::write(
+            &agents_md,
+            format!("rules\n@RTK.md\nWe used {absolute} before.\n"),
+        )
+        .expect("write AGENTS.md");
+
+        let migrated =
+            patch_agents_md(&agents_md, absolute, InitContext::default()).expect("patch AGENTS.md");
+
+        assert!(migrated);
+        assert_eq!(
+            fs::read_to_string(&agents_md).expect("read AGENTS.md"),
+            format!("rules\n{absolute}\nWe used {absolute} before.\n")
+        );
+    }
+
+    #[test]
+    fn test_migration_skipped_when_absolute_line_present() {
+        let temp = TempDir::new().expect("create temp dir");
+        let agents_md = temp.path().join("AGENTS.md");
+        let absolute = "@/home/user/.codex/RTK.md";
+        let content = format!("@RTK.md\n{absolute}\n");
+        fs::write(&agents_md, &content).expect("write AGENTS.md");
+
+        let migrated =
+            patch_agents_md(&agents_md, absolute, InitContext::default()).expect("patch AGENTS.md");
+
+        assert!(!migrated);
+        assert_eq!(
+            fs::read_to_string(&agents_md).expect("read AGENTS.md"),
+            content
+        );
+    }
+
+    #[test]
+    fn test_remove_reference_with_bom() {
+        let temp = TempDir::new().unwrap();
+        let agents_md = temp.path().join("AGENTS.md");
+        fs::write(&agents_md, format!("\u{feff}{RTK_MD_REF}\nOther rules\n")).unwrap();
+
+        let removed =
+            remove_rtk_reference_from_agents(&agents_md, &[RTK_MD_REF], InitContext::default())
+                .unwrap();
+
+        assert!(removed);
+        // Existing remover joins `lines()` with "\n", so the final newline is
+        // not preserved; that behavior is out of scope for #4650.
+        assert_eq!(fs::read_to_string(&agents_md).unwrap(), "Other rules");
     }
 }

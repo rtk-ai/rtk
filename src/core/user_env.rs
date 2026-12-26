@@ -48,6 +48,26 @@ pub fn var_os(name: &str) -> Option<OsString> {
     }
 }
 
+/// Every variable as the platform holds it.
+///
+/// In a test build, only what the calling thread set.
+#[cfg(feature = "engine")]
+pub fn vars_os() -> Vec<(OsString, OsString)> {
+    #[cfg(not(test))]
+    {
+        std::env::vars_os().collect()
+    }
+    #[cfg(test)]
+    {
+        SET.with(|set| {
+            set.borrow()
+                .iter()
+                .map(|(name, value)| (OsString::from(name), value.clone()))
+                .collect()
+        })
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static SET: RefCell<HashMap<String, OsString>> = RefCell::new(HashMap::new());

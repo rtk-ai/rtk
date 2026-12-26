@@ -34,7 +34,7 @@ Paths use the Linux spelling. The user directory is the platform config dir: `~/
 
 ```text
 schema_version = 1
-[pipeline]                         # name, extends, enabled
+[pipeline]                         # name, extends, enabled, rtk_min
 
 [[hook.before_tool.<subject>]]     # rules — before a tool runs
 [[hook.after_tool.<subject>]]      # rules — after a tool ran
@@ -47,6 +47,7 @@ schema_version = 1
 [upstream.<name>]                  # model endpoints
 [override.<name>]                  # patch an inherited rule or directive
 [guards]                           # global safety limits
+[dependency.<name>]                # a local service rtk init can install
 ```
 
 A minimal file uses one or two of these.
@@ -58,6 +59,28 @@ A minimal file uses one or two of these.
 | `name` | optional for your files; `rtk:*` for built-ins |
 | `extends` | a built-in name or a list of them: `"rtk:default"`, `["rtk:delegate-reads", "rtk:terse"]`. Left to right; a shared ancestor is inherited once; the same rule name from two parents is an error unless the rules are identical. Built-ins only — local files compose by being loaded, not by extending each other. Omit for a standalone file. |
 | `enabled` | `false` turns the whole file off without moving it. Default `true`. |
+| `rtk_min` | the oldest rtk version this file is written for, like `"1.4.0"`. An rtk that knows the key but is older still loads the file and warns (W027) that parts of it may not load or work; it never refuses the file for this alone, and a key or section it does not know is a W027 warning too, ignored, instead of an error. RTK Pro compares the OSS core version it embeds (`core X.Y.Z` in `rtk --version`). Released rtk up to 1.3.x does not know the key and refuses the whole file (E002), its `deny` rules included: setting `rtk_min` makes every rtk 1.3.x and older skip the file, so set it only on a file that needs a newer rtk anyway. |
+
+### `[dependency.<name>]`
+
+A local service the pipeline's upstream needs, such as a decision model on this computer. Only `rtk init` installs it, after a yes in a terminal (the answer defaults to No); with no terminal it only says how to install it. Nothing at tool-call time installs, starts or stops it: when it is not running, an upstream that calls it fails and the rules that need it stay off.
+
+| Key | Value |
+|---|---|
+| `npm` | one exact package version, like `"@scope/name@1.2.3"` |
+| `integrity` | the package's sha512, from `npm view <package> dist.integrity` |
+| `npm_lock` | the `package-lock.json` from `npm install <package> --save-exact --package-lock-only` in an empty folder. Every package is pinned by its sha512 and installed with `npm ci --ignore-scripts` |
+| `scripts` | optional: the locked packages whose install script runs. No other install script runs |
+| `node` | optional: the lowest Node.js major version |
+| `files` | optional: plain-named files written next to the packages, like a small server script. A recipe cannot ship `package.json` or a lockfile |
+| `run` | the command that starts the service, like `["node", "server.mjs"]`. A file shipped in `files` is run from the install folder |
+| `listen` | the local address it answers on: `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>` |
+| `env` | optional: variables the service runs with. It cannot set `PATH` |
+| `about`, `needs` | optional: one line each, shown before the user answers |
+
+After the yes, rtk installs it into its data folder (`dependencies/<name>`). `npm ci` runs with your environment minus agent API keys, as when you run npm yourself, so a company registry and the variables your `.npmrc` uses keep working; the install scripts the recipe lists get only `HOME`, `TMPDIR`, the locale and `PATH`, and no npm config. rtk then registers a user service that starts it now and at every login: a launchd user agent on macOS, a systemd user service on Linux. Where neither is available, rtk prints the command to start it. An upstream whose `base_url` points at `listen` and that names an `api_key_env` gets that variable set to `local` in Claude Code's settings, so rtk calls it. `rtk init -g --uninstall` removes the service and that variable, and keeps the installed files.
+
+A problem in the recipe is an error (E021) and the file is not loaded. A key this rtk does not know is a warning (W026): the file loads, and rtk does not install that dependency. rtk 1.3 and older do not know `[dependency]` and refuse the whole file.
 
 ## The tree — where a rule lives
 
@@ -232,7 +255,7 @@ mode   = "swap"
 
 With `swap` and `answer` there is no agent writing the question, so RTK asks one. With [`context = true`](./tasks.md#tasks) on the task, it is built from what the agent is doing — the user's request, the agent's current step and its recent calls. Without it, a generic question asks for what matters, keeping exact names, numbers and error lines.
 
-- **`swap`** needs nothing from the hook: the agent's own call runs the task, and the command keeps its exit code. If the worker fails, the command's own output is shown. Agents that cannot replace a command show the swapped command as a suggestion instead.
+- **`swap`** needs nothing from the hook: the agent's own call runs the task, and the command keeps its exit code. If the worker fails, the command's own output is shown. The task answers once the command exits, so a command that streams until stopped, such as `tail -f` or a dev server, shows nothing while it runs: aim `swap` rules at commands that finish. A task that cannot run the command — not a `digest`, or no upstream — leaves it to run as if the rule had not matched, and `validate` reports the rule (W023, W007). The agent checks its permission rules against the swapped command, not the original, so RTK leaves a command with no filter as typed when an `ask` rule covers it, and an `ask` rule on a filtered command still asks. An allow rule on `rtk` covers a swapped command, as it covers any command RTK rewrites. RTK cannot read rules passed on the agent's command line, such as `--disallowedTools`, and those do not match a swapped command. The task runs the command in a child `sh`, so RTK leaves it to run as typed when that would change what it does: a `cd`, a program not on `PATH` (a shell function, an alias, a keyword such as `[[`). A function or alias with the same name as a program on `PATH`, or bash-only syntax in its arguments, cannot be seen from the hook: aim `swap` rules at real commands. A line RTK has no filter for also stays as typed when `[hooks] exclude_commands` names a command in it, even behind a wrapper such as `env`, `time` or `xargs` or inside a group, or when it runs `rtk` itself, such as `rtk bypass`. Agents that cannot replace a command show the swapped command as a suggestion instead.
 - **`answer`** waits for the worker inside the hook, bounded by the upstream's `timeout_secs` — set it low. If anything fails (no key, timeout, empty answer), the original call runs as if the rule had not matched. After an answered read the agent can still read exact lines with `offset` and `limit`, since a ranged read is not `whole_file`.
 - Any other combination is refused (E005): `swap` is for commands only, and `answer` on a shell command is what `swap` does without blocking the hook.
 
