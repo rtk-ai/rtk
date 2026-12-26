@@ -5,6 +5,7 @@ pub mod args_utils;
 pub mod ask;
 #[cfg(feature = "engine")]
 pub mod call_context;
+pub mod child_command;
 #[cfg(feature = "engine")]
 pub mod classify;
 pub mod config;
@@ -18,6 +19,7 @@ pub mod filter;
 pub mod guard;
 pub mod http;
 pub mod invocation;
+pub mod operand_glob;
 #[cfg(feature = "engine")]
 pub mod pipeline_catalog;
 #[cfg(feature = "engine")]
@@ -37,6 +39,7 @@ pub mod plugins_cmd;
 pub mod process;
 #[cfg(feature = "engine")]
 pub mod proxy_download;
+pub mod raw_text;
 pub mod retriever;
 pub mod runner;
 pub mod shell;
