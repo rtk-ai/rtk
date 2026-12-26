@@ -1,0 +1,11 @@
+[1m[92m    Checking[0m demo v0.1.0 (/work/demo)
+[1m[91merror[E0308][0m[1m[97m: mismatched types[0m
+ [1m[96m--> [0msrc\main.rs:6:18
+  [1m[96m|[0m
+[1m[96m6[0m [1m[96m|[0m     let s: i32 = "x";
+  [1m[96m|[0m            [1m[96m---[0m   [1m[91m^^^[0m [1m[91mexpected `i32`, found `&str`[0m
+  [1m[96m|[0m            [1m[96m|[0m
+  [1m[96m|[0m            [1m[96mexpected due to this[0m
+
+[1m[97mFor more information about this error, try `rustc --explain E0308`.[0m
+[1m[91merror[0m: could not compile `demo` (bin "demo") due to 1 previous error

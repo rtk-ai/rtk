@@ -1,0 +1,17 @@
+[1m[92m    Checking[0m demo v0.1.0 (/work/demo)
+[1m[93mwarning[0m[1m[97m: unneeded `return` statement[0m
+ [1m[96m--> [0msrc\main.rs:2:5
+  [1m[96m|[0m
+[1m[96m2[0m [1m[96m|[0m     return 2;
+  [1m[96m|[0m     [1m[93m^^^^^^^^[0m
+  [1m[96m|[0m
+  [1m[96m= [0m[1m[97mhelp[0m: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#needless_return
+  [1m[96m= [0m[1m[97mnote[0m: `#[warn(clippy::needless_return)]` on by default
+[1m[96mhelp[0m: remove `return`
+  [1m[96m|[0m
+[1m[96m2[0m [91m- [0m    [91mreturn 2;[0m
+[1m[96m2[0m [92m+ [0m    [92m2[0m
+  [1m[96m|[0m
+
+[1m[93mwarning[0m: `demo` (bin "demo") generated 1 warning (run `cargo clippy --fix --bin "demo" -p demo -- ` to apply 1 suggestion)
+[1m[92m    Finished[0m `dev` profile [unoptimized + debuginfo] target(s) in 0.10s
