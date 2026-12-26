@@ -49,6 +49,23 @@ brew install rtk-ai/tap/rtk
 winget install rtk-ai.rtk
 ```
 
+### Codex reports `Access is denied` after a winget upgrade
+
+The elevated Windows sandbox runs commands under a separate local account. A
+winget install or upgrade can replace `rtk.exe` without the read and execute
+access that `CodexSandboxUsers` has on its package directory. The Codex hook
+leaves the original command in place when it detects this mismatch.
+
+To restore RTK filtering, run these commands in PowerShell under the account
+that installed RTK. The grant applies to the executable. Check it again after
+the next upgrade if filtering stops.
+
+```powershell
+$rtkExe = (Get-Command rtk.exe -CommandType Application).Source
+icacls.exe $rtkExe
+icacls.exe $rtkExe /grant "${env:COMPUTERNAME}\CodexSandboxUsers:(RX)"
+```
+
 ## Cargo
 
 :::caution[Name collision risk]
