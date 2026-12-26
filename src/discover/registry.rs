@@ -3334,6 +3334,7 @@ mod tests {
                 "rtk trunk",
                 "rtk wc",
                 "rtk yamllint",
+                "rtk yarn",
             ]
         );
     }
@@ -6347,6 +6348,44 @@ mod tests {
             rewrite_command_no_prefixes("python -m pytest -x tests/", &[]),
             Some("rtk pytest -x tests/".into())
         );
+    }
+
+    #[test]
+    fn test_rewrite_yarn_install_family() {
+        for command in [
+            "yarn",
+            "yarn install",
+            "yarn install --frozen-lockfile",
+            "yarn add react",
+            "yarn remove lodash",
+            "yarn upgrade",
+            "yarn up",
+            "yarn dedupe",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &[]),
+                Some(format!("rtk {}", command)),
+                "{command} should be rewritten"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rewrite_yarn_scripts_untouched() {
+        for command in [
+            "yarn test",
+            "yarn build",
+            "yarn run lint",
+            "yarn installer",
+            "yarnpkg install",
+        ] {
+            assert!(
+                !rewrite_command_no_prefixes(command, &[])
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("rtk yarn")),
+                "{command} must not be rewritten to rtk yarn"
+            );
+        }
     }
 
     #[test]
