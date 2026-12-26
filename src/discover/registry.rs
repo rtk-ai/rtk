@@ -94,6 +94,13 @@ static GIT_GLOBAL_OPT: LazyLock<Regex> = LazyLock::new(|| {
 static PNPM_GLOBAL_OPT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:(?:-r|--recursive|-w|--workspace-root|--filter(?:=\S+|\s+\S+)|-F(?:=\S+|\s+\S+))\s+)+").unwrap()
 });
+// npm global directory flags before the subcommand: --prefix DIR/--prefix=DIR/-C DIR.
+static NPM_GLOBAL_DIR_OPT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:(?:--prefix(?:=\S+|\s+\S+)|-C(?:=\S+|\s+\S+))\s+)+").unwrap()
+});
+// terraform -chdir=DIR before the subcommand.
+static TERRAFORM_GLOBAL_DIR_OPT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:(?:-chdir(?:=\S+|\s+\S+))\s+)+").unwrap());
 // Issue #1362: each capture expects a SINGLE file argument (`\S+$`). Multi-file
 // invocations like `head -3 a b c` fail to match so the segment is passed through
 // to the native `head`/`tail` binary — which already handles multi-file with
@@ -201,6 +208,17 @@ pub fn classify_command(cmd: &str) -> Classification {
     let cmd_normalized = strip_absolute_path(cmd_clean);
     // Strip git global options: git -C /tmp status → git status (#163)
     let cmd_normalized = strip_git_global_opts(&cmd_normalized);
+    // Strip npm global directory options so `npm --prefix web run lint` routes
+    // like `npm run lint`; the rewrite keeps the original flag text.
+    let cmd_npm_stripped = strip_npm_global_opts(&cmd_normalized);
+    let has_npm_global_opts = cmd_npm_stripped != cmd_normalized;
+    let cmd_normalized = if has_npm_global_opts && matches_npm_rule(&cmd_npm_stripped) {
+        cmd_npm_stripped
+    } else {
+        cmd_normalized
+    };
+    // Strip terraform's global -chdir flag before matching the subcommand.
+    let cmd_normalized = strip_terraform_global_opts(&cmd_normalized);
     // Normalize PHP tool paths: vendor/bin/phpunit, bin/phpunit, or composer
     // custom bin-dir → phpunit (so one rule matches every Composer layout).
     let cmd_normalized = normalize_php_tool_command(&cmd_normalized);
@@ -248,7 +266,20 @@ pub fn classify_command(cmd: &str) -> Classification {
 
     // Fast check with RegexSet — take the last (most specific) match
     let matches: Vec<usize> = REGEX_SET.matches(cmd_clean).into_iter().collect();
-    if let Some(&idx) = matches.last() {
+    let matched_idx = matches.last().copied().map(|last| {
+        if has_npm_global_opts {
+            // Prefer `rtk npm` for prefixed npm commands so --prefix/-C stays in
+            // the rewritten command (tool-specific rules cannot accept it).
+            matches
+                .iter()
+                .copied()
+                .find(|&i| RULES[i].rtk_cmd == "rtk npm")
+                .unwrap_or(last)
+        } else {
+            last
+        }
+    });
+    if let Some(idx) = matched_idx {
         let rule = &RULES[idx];
 
         // Extract subcommand for savings override and status detection
@@ -444,6 +475,36 @@ fn strip_git_global_opts(cmd: &str) -> String {
     let after_git = &cmd[4..]; // skip "git "
     let stripped = GIT_GLOBAL_OPT.replace(after_git, "");
     format!("git {}", stripped.trim())
+}
+
+/// Strip npm global directory options before the subcommand.
+/// `npm --prefix web run lint` → `npm run lint` (classification only; the rewrite
+/// keeps the original prefix flags).
+fn strip_npm_global_opts(cmd: &str) -> String {
+    if !cmd.starts_with("npm ") {
+        return cmd.to_string();
+    }
+    let after_npm = cmd[4..].trim_start();
+    let stripped = NPM_GLOBAL_DIR_OPT.replace(after_npm, "");
+    format!("npm {}", stripped.trim())
+}
+
+/// Strip terraform's global `-chdir` option before the subcommand.
+fn strip_terraform_global_opts(cmd: &str) -> String {
+    if !cmd.starts_with("terraform ") {
+        return cmd.to_string();
+    }
+    let after_terraform = cmd[10..].trim_start();
+    let stripped = TERRAFORM_GLOBAL_DIR_OPT.replace(after_terraform, "");
+    format!("terraform {}", stripped.trim())
+}
+
+/// True when `cmd` matches the `rtk npm` rule pattern.
+fn matches_npm_rule(cmd: &str) -> bool {
+    REGEX_SET
+        .matches(cmd)
+        .into_iter()
+        .any(|idx| RULES[idx].rtk_cmd == "rtk npm")
 }
 
 fn normalize_cargo_command(cmd: &str) -> String {
@@ -7354,6 +7415,35 @@ mod tests {
         assert_eq!(
             rewrite_command_no_prefixes("npm exec vitest", &[]),
             Some("rtk vitest".to_string()),
+        );
+    }
+
+    #[test]
+    fn test_rewrite_npm_global_directory_flags() {
+        for cmd in [
+            "npm --prefix web run lint",
+            "npm --prefix=web run lint",
+            "npm -C web run lint",
+            "npm --prefix web run test",
+        ] {
+            let expected = format!("rtk {cmd}");
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(expected),
+                "failed for {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rewrite_terraform_global_chdir_flag() {
+        assert_eq!(
+            rewrite_command_no_prefixes("terraform -chdir=infra plan", &[]),
+            Some("rtk terraform -chdir=infra plan".to_string())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("terraform plan", &[]),
+            Some("rtk terraform plan".to_string())
         );
     }
 
