@@ -802,20 +802,6 @@ pub(crate) fn extract_bash_pattern(rule: &str) -> &str {
     rule
 }
 
-/// Strips a leading `rtk ` invocation from a permission-check segment.
-///
-/// Permission rules (e.g. `Bash(grep *)`) are written against the
-/// underlying tool the user actually typed, but once an agent host has
-/// seen RTK's rewritten form it sometimes issues `rtk grep …` directly on
-/// a later turn — a segment that no longer looks like the original tool
-/// invocation to either RTK's own matcher or the host's native one, so
-/// deny/ask/allow rules alike silently stop applying (rtk-ai/rtk#3152).
-/// Normalizing here — right before matching — keeps the deny/ask/allow
-/// checks meaningful regardless of which form the command arrives in.
-fn normalize_for_matching(segment: &str) -> &str {
-    segment.strip_prefix("rtk ").unwrap_or(segment)
-}
-
 /// Check if `cmd` matches a Claude Code permission pattern.
 ///
 /// `split_for_permissions` does not treat `{`/`}` as boundaries, so
