@@ -220,15 +220,21 @@ impl Sandbox {
 impl Sandbox {
     /// Feed a Claude PreToolUse payload to the in-process hook and return stdout.
     fn hook_claude(&self, cmd: &str) -> String {
+        self.claude_call(cmd, "", "")
+    }
+
+    fn claude_call(&self, cmd: &str, mode: &str, id: &str) -> String {
         use std::io::Write;
         use std::process::Stdio;
         let payload = serde_json::json!({
             "tool_name": "Bash",
+            "tool_use_id": id,
             "tool_input": { "command": cmd },
         })
         .to_string();
         let mut child = common::rtk_command()
             .args(["hook", "claude"])
+            .env("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", mode)
             .current_dir(&self.project)
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
@@ -1055,4 +1061,15 @@ mod version_floor {
             }
         }
     }
+}
+
+#[test]
+fn claude_code_mode_keeps_script_input_raw() {
+    let sandbox = Sandbox::with_rules(&[], &[], &[]);
+    let command = "grep needle big.json";
+    for (mode, id) in [("1", "toolu_regular"), ("0", "toolu_cc_inner"), ("1", "")] {
+        let reply = sandbox.claude_call(command, mode, id);
+        assert!(reply.contains("rtk grep"), "{mode} {id}: {reply}");
+    }
+    assert_eq!(sandbox.claude_call(command, "1", "toolu_cc_inner"), "");
 }
