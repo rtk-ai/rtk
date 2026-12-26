@@ -183,3 +183,157 @@ fn explicit_stdin_dash_still_condenses() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("-x") || stdout.contains("+y"), "{stdout}");
 }
+
+#[cfg(unix)]
+#[test]
+fn brief_flag_passes_through_to_native_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&a, "one\n").unwrap();
+    fs::write(&b, "two\n").unwrap();
+
+    let output = common::rtk_command()
+        .args([
+            DIFF_SUBCOMMAND,
+            "-q",
+            &a.display().to_string(),
+            &b.display().to_string(),
+        ])
+        .output()
+        .expect("run rtk diff -q");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("differ"),
+        "expected native diff -q output, got: {stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unified_flag_passes_through_to_native_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&a, "alpha\nbeta\n").unwrap();
+    fs::write(&b, "alpha\ngamma\n").unwrap();
+
+    let output = common::rtk_command()
+        .args([
+            DIFF_SUBCOMMAND,
+            "-u",
+            &a.display().to_string(),
+            &b.display().to_string(),
+        ])
+        .output()
+        .expect("run rtk diff -u");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("--- ") && stdout.contains("+++ ") && stdout.contains("@@ "),
+        "expected native unified diff output, got: {stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn recursive_brief_flag_passes_through_to_native_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let d1 = dir.path().join("d1");
+    let d2 = dir.path().join("d2");
+    fs::create_dir(&d1).unwrap();
+    fs::create_dir(&d2).unwrap();
+    fs::write(d1.join("same.txt"), "ok\n").unwrap();
+    fs::write(d2.join("same.txt"), "ok\n").unwrap();
+
+    let same = common::rtk_command()
+        .args([
+            DIFF_SUBCOMMAND,
+            "-rq",
+            &d1.display().to_string(),
+            &d2.display().to_string(),
+        ])
+        .output()
+        .expect("run rtk diff -rq on identical dirs");
+    assert_eq!(same.status.code(), Some(0));
+    assert!(same.stdout.is_empty());
+
+    fs::write(d2.join("only_in_d2.txt"), "extra\n").unwrap();
+    let diff = common::rtk_command()
+        .args([
+            DIFF_SUBCOMMAND,
+            "-rq",
+            &d1.display().to_string(),
+            &d2.display().to_string(),
+        ])
+        .output()
+        .expect("run rtk diff -rq on different dirs");
+    assert_eq!(diff.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&diff.stdout);
+    assert!(
+        stdout.contains("only_in_d2.txt"),
+        "expected native diff -rq output, got: {stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stdin_operand_with_file_passes_through_to_native_diff() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("f.txt");
+    fs::write(&file, "same\n").unwrap();
+
+    let mut child = common::rtk_command()
+        .args([DIFF_SUBCOMMAND, "-", &file.display().to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rtk diff - file");
+    child
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(b"same\n")
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("wait for rtk diff - file");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn double_dash_preserves_hyphen_prefixed_filenames() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("-a.txt");
+    let b = dir.path().join("-b.txt");
+    fs::write(&a, "one\n").unwrap();
+    fs::write(&b, "one\n").unwrap();
+
+    let output = common::rtk_command()
+        .current_dir(dir.path())
+        .args([DIFF_SUBCOMMAND, "--", "-a.txt", "-b.txt"])
+        .output()
+        .expect("run rtk diff -- -a.txt -b.txt");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(IDENTICAL_MESSAGE), "{stdout}");
+}

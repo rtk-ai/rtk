@@ -41,6 +41,35 @@ pub fn restore_double_dash_with_raw(parsed_args: &[String], raw_args: &[String])
     raw_args[user_region_start..].to_vec()
 }
 
+/// `OsString`-preserving variant of [`restore_double_dash`] for commands that
+/// accept arbitrary OS file paths without forcing UTF-8 conversion.
+pub fn restore_double_dash_os(parsed_args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    restore_double_dash_os_with_raw(parsed_args, &raw_args)
+}
+
+pub fn restore_double_dash_os_with_raw(
+    parsed_args: &[std::ffi::OsString],
+    raw_args: &[std::ffi::OsString],
+) -> Vec<std::ffi::OsString> {
+    let raw_dash_count = raw_args.iter().filter(|a| a.as_os_str() == "--").count();
+    let parsed_dash_count = parsed_args.iter().filter(|a| a.as_os_str() == "--").count();
+
+    if raw_dash_count <= parsed_dash_count {
+        return parsed_args.to_vec();
+    }
+
+    let missing_dashes = raw_dash_count - parsed_dash_count;
+    let user_region_len = parsed_args.len() + missing_dashes;
+
+    if raw_args.len() <= user_region_len {
+        return parsed_args.to_vec();
+    }
+
+    let user_region_start = raw_args.len() - user_region_len;
+    raw_args[user_region_start..].to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +273,45 @@ mod tests {
             restore_with_raw(&parsed, &raw),
             vec!["--", "file1", "file2", "file3"]
         );
+    }
+
+    // ============ OsString variant ============
+
+    #[test]
+    fn test_os_single_dash_swallowed() {
+        use std::ffi::OsString;
+
+        let raw: Vec<OsString> = ["rtk", "diff", "--", "-a.txt", "-b.txt"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let parsed: Vec<OsString> = ["-a.txt", "-b.txt"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let expected: Vec<OsString> = ["--", "-a.txt", "-b.txt"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(restore_double_dash_os_with_raw(&parsed, &raw), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_os_preserves_non_utf8_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let non_utf8 = OsString::from_vec(vec![b'-', 0xff, 0xfe]);
+        let raw = vec![
+            OsString::from("rtk"),
+            OsString::from("diff"),
+            OsString::from("--"),
+            non_utf8.clone(),
+            OsString::from("b.txt"),
+        ];
+        let parsed = vec![non_utf8.clone(), OsString::from("b.txt")];
+        let expected = vec![OsString::from("--"), non_utf8, OsString::from("b.txt")];
+        assert_eq!(restore_double_dash_os_with_raw(&parsed, &raw), expected);
     }
 }
