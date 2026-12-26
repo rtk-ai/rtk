@@ -196,9 +196,17 @@ Under the EU General Data Protection Regulation, you have the right to:
 
 ## Erasure Procedure
 
-1. Run `rtk telemetry forget` — this disables telemetry, deletes your device salt, ping marker, and local tracking database (`history.db`), then sends an erasure request to the server.
+Stop other RTK commands before erasure, and do not replace the configured store or its directory while cleanup runs. Cleanup checks for active SQLite writers but is not an interprocess deletion barrier.
+
+1. Run `rtk telemetry forget` — this disables telemetry, deletes your device salt, ping marker, local tracking database (`history.db`), recall database (including SQLite sidecars), and legacy/posthook tee logs, then sends an erasure request to the server.
 2. If the server is unreachable, the CLI prints your full device hash and fallback instructions to email contact@rtk-ai.app for manual erasure.
 3. You can also email contact@rtk-ai.app directly to request manual erasure.
+
+Recovery cleanup uses `RTK_RECALL_DB` / `[retriever].database_path` and `RTK_TEE_DIR` / `[retriever].tee_directory` (including migrated `[tee].directory`), falling back to the standard recall database and tee directory. Both backends are cleared regardless of the current recovery mode or disable switches. Missing files are harmless. Cleanup removes top-level tee files named `<epoch>_<sanitized-slug>.log` and files matching `<epoch-ms>_<pid>-<sequence>_<sanitized-slug>.log` directly inside the `posthook` subdirectory. Unrelated files and other subdirectories are preserved. File symlinks and symlinked tee or `posthook` directories are refused and cleanup failures return a nonzero exit status.
+
+If the configuration cannot be read or parsed, RTK still attempts to erase the device salt, ping marker and default tracking history and to request server erasure. It skips recovery cleanup and exits with an error. Fix the configuration and rerun `rtk telemetry forget`. If only saving consent fails, RTK warns and continues cleaning both stores using the paths it already read.
+
+Future commands can store output again. Run `rtk config recall disabled` to disable recovery.
 
 ## Data Handling
 

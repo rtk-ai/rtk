@@ -1488,23 +1488,33 @@ wrap_fish_scripts = false   # Opt in to handing a fish script back as `rtk run -
 
 ### Raw output recovery
 
-When a command fails (or a filter truncates a list), RTK saves the complete raw output in a local SQLite database, addressed by content hash. This lets the LLM retrieve the output without re-running the command.
+When a command fails or a filter truncates a list, RTK saves output up to the configured cap in a local SQLite database. Each capture has its own reference, so the LLM can read the saved output for that run.
 
 **How it works:**
 1. The command fails (exit code != 0) or the output is truncated
 2. RTK stores the raw output (gzip) in `~/.local/share/rtk/recall.db`
-3. A hint with the hash is shown: `[full output: rtk recall <hash>]` or `[+N hidden: rtk recall <hash>]`
-4. `rtk recall <hash>` returns the missing part (delta); `--full` returns the complete output
+3. RTK prints a hint with the capture reference, either `[full output: rtk recall <reference>] (unfiltered; potentially sensitive)` or `[+N hidden: rtk recall <reference>] (unfiltered; potentially sensitive)`
+4. `rtk recall <reference>` returns the saved portion that was hidden. `--full` returns all bytes retained for the capture.
+
+Recovered output, in SQLite and legacy tee files, is not redacted: fields absent
+from a summary may remain in recovery storage. Review it before sharing.
+`RTK_RECALL=0` or `rtk config recall disabled` stops future storage without
+removing existing copies. The same notice follows tee hints, outside the brackets
+to preserve the quoted command or path.
 
 **Commands:**
 ```bash
-rtk recall <hash>            # Part not shown (delta)
-rtk recall <hash> --full     # Complete output
-rtk recall <hash> --grep RE  # Filter by regex
-rtk recall --list            # List entries
-rtk gain --recalls           # Retrieval rate per filter
-rtk config recall <mode>     # Change mode without editing the config (sqlite|tee|disabled)
+rtk recall <reference>            # Retained hidden output
+rtk recall <reference> --full     # All retained output
+rtk recall <reference> --grep RE  # Filter by regex
+rtk recall --list                 # List recent references
+rtk recall --gc                   # Apply retention and compact SQLite
+rtk recall --purge                # Remove retained output and compact SQLite
+rtk gain --recalls                # Retrieval rate per filter
+rtk config recall <mode>          # Change mode (sqlite|tee|disabled)
 ```
+
+Use the complete `c_...` reference from the hint. Legacy hashes and their unique prefixes still resolve while their output is retained.
 
 `rtk gain --recalls` keeps data strictly separated by mode: an exact rate in sqlite mode
 (reads go through `rtk recall`), an approximation (`≥`) in tee mode (only bash reads
@@ -1517,9 +1527,20 @@ that hides output the agent comes back for.
 |---------|---------|-------------|
 | `retriever.mode` | `"sqlite"` | `"sqlite"`, `"tee"` (legacy files), `"disabled"` |
 | `retriever.max_entries` | `200` | FIFO eviction beyond this |
+| `retriever.max_total_bytes` | `0` | Combined encoded blob bytes (0 = no aggregate limit) |
 | `retriever.retention_days` | `30` | Old entries are purged |
 | `retriever.max_entry_bytes` | `10 MB` | Truncated beyond this (at the last complete line) |
 | Minimum size | 500 bytes | Failures that are too short are not saved |
+
+For example, `max_total_bytes = 104857600` limits gzip blobs (or raw blobs when
+compression is off) to 100 MiB, excluding SQLite pages, indexes and WAL files.
+An individual blob larger than the budget is rejected without a recovery hint.
+`--gc` applies retention without waiting for a write; `--purge` removes all stored
+output. Both compact the configured recall database (`RTK_RECALL_DB` takes
+precedence), even when capture is disabled, while preserving recall statistics,
+tracking history and tee files. Active readers can delay WAL compaction; retry
+`--gc` after they finish. Purging does not promise secure erasure from backups or
+filesystem snapshots.
 
 The `"tee"` mode keeps the legacy behavior (`.log` files in `~/.local/share/rtk/tee/`, rotation via `tee_max_files`). A legacy `[tee]` section in the config is mapped automatically (see above).
 

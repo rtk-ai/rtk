@@ -376,7 +376,7 @@ impl Config {
     pub fn load() -> Result<Self> {
         let path = get_config_path()?;
 
-        if path.exists() {
+        if path.try_exists()? {
             let content = std::fs::read_to_string(&path)?;
             Self::from_toml(&content)
         } else {
