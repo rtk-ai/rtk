@@ -3553,6 +3553,44 @@ fn run_status(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
     Ok(0)
 }
 
+/// True when `git add` was asked to report what it does: `--dry-run` stages nothing, so the
+/// file list git prints is the command's only result, and `--verbose` names each file the
+/// staged-diff summary would not. The last spelling wins, as in git (`-n --no-dry-run` stages).
+fn add_asked_for_report(tokens: &[Token<'_>]) -> bool {
+    let mut dry_run = false;
+    let mut verbose = false;
+    for token in arg_tokenizer::before_dashdash(tokens) {
+        match token.flag() {
+            Some(&DRY_RUN) => dry_run = true,
+            Some(&NO_DRY_RUN) => dry_run = false,
+            Some(&VERBOSE) => verbose = true,
+            Some(&NO_VERBOSE) => verbose = false,
+            _ => {}
+        }
+    }
+    dry_run || verbose
+}
+
+/// `git add --no-dry-run`.
+const NO_DRY_RUN: Flag = Flag::long("no-dry-run");
+
+/// `git add --no-verbose`.
+const NO_VERBOSE: Flag = Flag::long("no-verbose");
+
+/// The `git add` flags RTK checks for, and the ones that take a value (from `git add -h`), so
+/// that a value spelled like a flag is not read as one.
+const ADD_GRAMMAR: Grammar = Grammar::new(
+    Dialect::Posix,
+    &[&[
+        DRY_RUN,
+        NO_DRY_RUN,
+        VERBOSE,
+        NO_VERBOSE,
+        Flag::long("chmod").takes(VALUE),
+        Flag::long("pathspec-from-file").takes(VALUE),
+    ]],
+);
+
 fn run_add(args: &[String], verbose: u8, global_args: &[String]) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
 
@@ -3575,6 +3613,22 @@ fn run_add(args: &[String], verbose: u8, global_args: &[String]) -> Result<i32> 
     }
 
     let raw_output = format!("{}\n{}", result.stdout, result.stderr);
+
+    let tokens = arg_tokenizer::tokenize_grammar(args, &ADD_GRAMMAR);
+    if add_asked_for_report(&tokens) {
+        print!("{}", result.stdout);
+        if !result.stderr.trim().is_empty() {
+            eprintln!("{}", result.stderr.trim());
+        }
+        let tracked = with_args("git add", &display_args(args));
+        timer.track(
+            &tracked,
+            &tracking::passthrough_label(&tracked),
+            &raw_output,
+            &raw_output,
+        );
+        return Ok(result.exit_code);
+    }
 
     if result.success() {
         // Count what was added
@@ -4686,10 +4740,10 @@ fn worktree_asked_for_report(tokens: &[Token<'_>]) -> bool {
         .any(|t| matches!(t.flag(), Some(&DRY_RUN | &VERBOSE)))
 }
 
-/// `git worktree`'s `-n`/`--dry-run`.
+/// `-n`/`--dry-run` of `git add` and `git worktree`.
 const DRY_RUN: Flag = Flag::pair("n", "dry-run");
 
-/// `git worktree`'s `-v`/`--verbose`.
+/// `-v`/`--verbose` of `git add` and `git worktree`.
 const VERBOSE: Flag = Flag::pair("v", "verbose");
 
 /// The `git worktree` flags RTK checks for. Both are booleans and nothing else is declared, so
@@ -6708,6 +6762,44 @@ mod tests {
         }
         // A worktree path spelled like the flag is a path, not a request.
         assert!(!report(&["remove", "--", "-n"]));
+    }
+
+    #[test]
+    fn test_add_asked_for_report() {
+        let report = |args: &[&str]| {
+            let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            add_asked_for_report(&arg_tokenizer::tokenize_grammar(&owned, &ADD_GRAMMAR))
+        };
+        assert!(!report(&[]));
+        assert!(!report(&["."]));
+        assert!(!report(&["-A"]));
+        assert!(!report(&["-u", "src/"]));
+        for spelling in [
+            &["--dry-run", "."][..],
+            &["-n", "."][..],
+            &["-An"][..],
+            &["-nv", "."][..],
+            &["--verbose", "f.txt"][..],
+            &["-v", "f.txt"][..],
+        ] {
+            assert!(report(spelling), "{spelling:?} asks for a report");
+        }
+        // The last spelling wins, as in git.
+        assert!(!report(&["-n", "--no-dry-run", "."]));
+        assert!(report(&["--no-dry-run", "-n", "."]));
+        // A pathspec spelled like the flag is a path, not a request.
+        assert!(!report(&["--", "-n"]));
+        // A value-taking flag's value is not a flag either.
+        assert!(!report(&["--pathspec-from-file", "-n"]));
+    }
+
+    #[test]
+    fn test_run_add_dry_run_propagates_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let global = vec!["-C".to_string(), dir.path().to_string_lossy().into_owned()];
+        let args = vec!["--dry-run".to_string(), ".".to_string()];
+        let code = run_add(&args, 0, &global).expect("run_add --dry-run");
+        assert_ne!(code, 0, "git add --dry-run failure must propagate");
     }
 
     #[test]
@@ -9818,6 +9910,26 @@ To https://github.com/foo/bar.git
                     None,
                 ),
                 (TokenKind::Short, &["u"][..], None),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_add_grammar_matches_its_table() {
+        assert_takes_value_table(
+            &ADD_GRAMMAR,
+            &[
+                (
+                    TokenKind::Long,
+                    &["chmod", "pathspec-from-file"],
+                    Some(ValueSpec::value()),
+                ),
+                (
+                    TokenKind::Long,
+                    &["dry-run", "no-dry-run", "verbose", "no-verbose"],
+                    None,
+                ),
+                (TokenKind::Short, &["n", "v"], None),
             ],
         );
     }
