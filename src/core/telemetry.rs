@@ -127,7 +127,7 @@ const PUBLIC_TOOL_NAMES: &str = "
     mise mix mkdir mocha mongosh msbuild mv mvn mvnd mypy mysql mysqldump nc ncat nest netlify
     netstat next ng nim ninja nix nix-build nix-env nix-shell node nohup nomad nox npm npx
     nslookup nuget nvm nx oc ollama open opencode openssl osascript oxlint packer pacman pandoc
-    paratest parcel pbcopy pbpaste pdflatex pdm perl pest pg_dump pg_restore php phpstan phpt
+    paratest parcel pbcopy pbpaste pdflatex pdftotext pdm perl pest pg_dump pg_restore php phpstan phpt
     phpunit ping pint pio pip pipe pipeline pipenv pipx playwright plugins pnpm pod podman poetry
     port posthook powershell pre-commit prettier printf prisma proxy ps psql pulumi pwd pwsh
     pylint pyright pytest python python3 quarto rails rake react-native read rebar3 recall

@@ -559,6 +559,12 @@ enum Commands {
         args: Vec<String>,
     },
 
+    /// Run Poppler pdftotext with opt-in 8192-byte stdout preview
+    Pdftotext {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+
     /// Word/line/byte count with compact output (strips paths and padding)
     Wc {
         /// Arguments passed to wc (files, flags like -l, -w, -c)
@@ -3235,6 +3241,7 @@ fn run_cli() -> Result<i32> {
 
         Commands::Nix { args } => nix_cmd::run(&args, cli.verbose)?,
 
+        Commands::Pdftotext { args } => cmds::system::pdftotext::run(&args)?,
         Commands::Wc { args } => wc_cmd::run(&args, cli.verbose)?,
 
         Commands::Gain(gain_args) => {
@@ -4147,6 +4154,7 @@ fn is_operational_command(cmd: &Commands) -> bool {
             | Commands::Rg { .. }
             | Commands::AstGrep { .. }
             | Commands::Wget { .. }
+            | Commands::Pdftotext { .. }
             | Commands::Wc { .. }
             | Commands::Jest { .. }
             | Commands::Vitest { .. }
@@ -4832,6 +4840,7 @@ mod tests {
             "oc",
             "grep",
             "wget",
+            "pdftotext",
             "wc",
             "jest",
             "vitest",
