@@ -94,7 +94,7 @@ struct Cli {
     #[command(subcommand)]
     command: Commands,
 
-    /// Verbosity level (-v, -vv, -vvv) — only recognized before the subcommand
+    /// Verbosity level (-v, -vv, -vvv) — recognized before the subcommand (and after `init`)
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
 
@@ -545,6 +545,13 @@ enum Commands {
         /// Use a reviewed pipeline from rtk-ai.app/pipelines by name, installed pinned to its reviewed commit: with -g for your user account, without -g for this project only (.rtk/pipelines/, kept out of your commits)
         #[arg(long, value_name = "NAME", conflicts_with_all = ["show", "uninstall"])]
         pipeline: Option<String>,
+
+        /// Verbosity level (-v, -vv), added to any -v given before `init`
+        // `init` passes nothing to a child command, so unlike `rtk grep -v` its
+        // own `-v` cannot shadow a forwarded flag. Without it, the `--dry-run`
+        // hint above was rejected as written: `rtk init --dry-run -v`.
+        #[arg(short, long, action = clap::ArgAction::Count)]
+        verbose: u8,
     },
 
     /// Download with compact output (strips progress bars)
@@ -1828,6 +1835,12 @@ fn run_bunx_tool(args: &[String], verbose: u8, skip_env: bool) -> Result<i32> {
     }
 }
 
+/// Verbosity for `rtk init`: the top-level `rtk -v init` plus `init`'s own `-v`, so
+/// `rtk init --dry-run -v` shows the same content as `rtk -v init --dry-run`.
+fn init_verbosity(top_level: u8, after_init: u8) -> u8 {
+    top_level.saturating_add(after_init)
+}
+
 /// `awareness.level` for `rtk init`. A malformed config.toml falls back to `default` with a
 /// warning instead of silently installing the wrong awareness file.
 fn configured_awareness_level() -> core::config::AwarenessLevel {
@@ -3065,9 +3078,10 @@ fn run_cli() -> Result<i32> {
             copilot,
             dry_run,
             pipeline,
+            verbose,
         } => {
             let ctx = hooks::init::InitContext {
-                verbose: cli.verbose,
+                verbose: init_verbosity(cli.verbose, verbose),
                 dry_run,
                 awareness: if show || uninstall {
                     core::config::AwarenessLevel::default()
@@ -4448,6 +4462,41 @@ mod tests {
         match cli.command {
             Commands::Init { agent, .. } => {
                 assert_eq!(agent, Some(AgentTarget::Hermes));
+            }
+            _ => panic!("Expected Init command"),
+        }
+    }
+
+    /// The `--dry-run` help says "combine with -v"; `rtk init --dry-run -v` used to fail with
+    /// "unexpected argument '-v' found" because `-v` was only accepted before the subcommand.
+    #[test]
+    fn test_try_parse_init_dry_run_verbose_after_init() {
+        let cli = try_parse_cli_from(["rtk", "init", "--dry-run", "-v"]).unwrap();
+        match cli.command {
+            Commands::Init {
+                dry_run, verbose, ..
+            } => {
+                assert!(dry_run);
+                assert_eq!(init_verbosity(cli.verbose, verbose), 1);
+            }
+            _ => panic!("Expected Init command"),
+        }
+    }
+
+    #[test]
+    fn test_try_parse_init_verbose_counts_both_sides() {
+        let cli = try_parse_cli_from(["rtk", "-v", "init", "-g", "--dry-run"]).unwrap();
+        match cli.command {
+            Commands::Init { verbose, .. } => {
+                assert_eq!(init_verbosity(cli.verbose, verbose), 1);
+            }
+            _ => panic!("Expected Init command"),
+        }
+
+        let cli = try_parse_cli_from(["rtk", "-v", "init", "--dry-run", "-vv"]).unwrap();
+        match cli.command {
+            Commands::Init { verbose, .. } => {
+                assert_eq!(init_verbosity(cli.verbose, verbose), 3);
             }
             _ => panic!("Expected Init command"),
         }
