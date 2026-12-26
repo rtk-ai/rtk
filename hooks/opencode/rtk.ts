@@ -62,6 +62,27 @@ function reachableAsRtk(bin: string, exts: string[]): boolean {
 }
 
 /**
+ * Reads an environment variable by name. An exact match always wins. Only on
+ * Windows does a differently-cased key count, which is how Windows itself
+ * resolves `Path` vs `PATH`; POSIX environments are case-sensitive, so there
+ * the exact name is the only name. `platform` is a parameter so the fallback
+ * can be tested on either kind of host.
+ */
+export function envVar(
+  env: Record<string, string | undefined>,
+  name: string,
+  platform: string = process.platform,
+): string | undefined {
+  if (env[name] !== undefined) return env[name]
+  if (platform !== "win32") return undefined
+  const upper = name.toUpperCase()
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === upper) return env[key]
+  }
+  return undefined
+}
+
+/**
  * Resolves the rtk binary that OpenCode's shell will run.
  *
  * The rewrite stays a bare `rtk …` and the shell hooks only append rtk's
@@ -76,17 +97,24 @@ function reachableAsRtk(bin: string, exts: string[]): boolean {
  * Dock, a Linux desktop entry) that does not source the shell profile (#4462).
  *
  * A directory named `rtk` is skipped rather than returned.
+ *
+ * On Windows, PATH, PATHEXT and RTK_BIN are read case-insensitively (#4625):
+ * Windows stores them with its own casing (`Path`, `PathExt`), and OpenCode's
+ * Bun runtime exposes `process.env` with that native casing, so
+ * `process.env.PATH` is undefined there even though the variable is set. Node
+ * and PowerShell paper over the difference; Bun does not. Off Windows the
+ * lookup stays case-sensitive.
  */
 export function resolveRtkPath(): string | null {
   if (cachedRtkPath && existsSync(cachedRtkPath)) return cachedRtkPath
 
   const exts = process.platform === "win32"
-    ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";")
+    ? (envVar(process.env, "PATHEXT") ?? ".EXE;.CMD;.BAT;.COM").split(";")
     : [""]
-  const rtkBinEnv = process.env.RTK_BIN
+  const rtkBinEnv = envVar(process.env, "RTK_BIN")
 
   // 1. System PATH
-  const pathDirs = (process.env.PATH ?? "").split(delimiter).filter(Boolean)
+  const pathDirs = (envVar(process.env, "PATH") ?? "").split(delimiter).filter(Boolean)
   const pathMatch = probeDirsForRtk(pathDirs, exts)
   if (pathMatch) {
     if (rtkBinEnv && rtkBinEnv !== pathMatch) {
