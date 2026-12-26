@@ -1,9 +1,11 @@
 //! Shows users how many tokens RTK has saved them over time.
 
 use crate::core::display_helpers::{format_duration, print_period_table};
-use crate::core::tracking::{DayStats, MonthStats, ParseFailureSummary, Tracker, WeekStats};
+use crate::core::tracking::{
+    CommandQuery, CommandStats, DayStats, MonthStats, ParseFailureSummary, Tracker, WeekStats,
+};
 use crate::core::user_dirs;
-use crate::core::utils::{format_tokens, truncate};
+use crate::core::utils::{format_signed_tokens, format_tokens, truncate};
 use crate::hooks::hook_check;
 use anyhow::{Context, Result};
 use chrono::Local;
@@ -680,6 +682,7 @@ fn warn_hook_issues() {
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     project: bool, // added: per-project scope flag
+    commands: &CommandQuery,
     graph: bool,
     history: bool,
     quota: bool,
@@ -720,8 +723,11 @@ pub fn run(
     let default_view_requested =
         !daily && !weekly && !monthly && !all && !history && !graph && !quota && format == "text";
     let stdout_is_tty = std::io::stdout().is_terminal();
-    let auto_watch =
-        !text && default_view_requested && stdout_is_tty && crate::llm_proxy::is_reachable();
+    let auto_watch = !text
+        && commands.is_default()
+        && default_view_requested
+        && stdout_is_tty
+        && crate::llm_proxy::is_reachable();
 
     match watch_dispatch(watch, auto_watch, stdout_is_tty) {
         WatchDispatch::Tui => return super::gain_tui::run(project_scope.as_deref()),
@@ -742,6 +748,7 @@ pub fn run(
                 monthly,
                 all,
                 project_scope.as_deref(), // added: pass project scope
+                commands,
             );
         }
         "csv" => {
@@ -752,13 +759,14 @@ pub fn run(
                 monthly,
                 all,
                 project_scope.as_deref(), // added: pass project scope
+                commands,
             );
         }
         _ => {} // Continue with text format
     }
 
     let summary = tracker
-        .get_summary_filtered(project_scope.as_deref()) // changed: use filtered variant
+        .get_summary_with_commands(project_scope.as_deref(), commands)
         .context("Failed to load token savings summary from database")?;
 
     if crate::core::tee_file::legacy_tee_migration_pending() {
@@ -824,7 +832,7 @@ pub fn run(
             "Tokens saved",
             format!(
                 "{} ({:.1}%)",
-                format_tokens(summary.total_saved),
+                format_signed_tokens(summary.total_saved),
                 summary.avg_savings_pct
             ),
         );
@@ -1052,6 +1060,7 @@ pub fn run(
             println!("{}", styled(by_command_header, true));
 
             // added: dynamic column widths for clean alignment
+            let rank_width = (summary.by_command.len().to_string().len() + 1).max(3);
             let cmd_width = 24usize;
             let impact_width = 10usize;
             let count_width = summary
@@ -1064,7 +1073,7 @@ pub fn run(
             let saved_width = summary
                 .by_command
                 .iter()
-                .map(|(_, _, saved, _, _)| format_tokens(*saved).len())
+                .map(|(_, _, saved, _, _)| format_signed_tokens(*saved).len())
                 .max()
                 .unwrap_or(5)
                 .max(5);
@@ -1076,7 +1085,7 @@ pub fn run(
                 .unwrap_or(6)
                 .max(6);
 
-            let table_width = 3
+            let table_width = rank_width
                 + 2
                 + cmd_width
                 + 2
@@ -1091,7 +1100,7 @@ pub fn run(
                 + impact_width;
             println!("{}", "─".repeat(table_width));
             println!(
-                "{:>3}  {:<cmd_width$}  {:>count_width$}  {:>saved_width$}  {:>6}  {:>time_width$}  {:<impact_width$}",
+                "{:>rank_width$}  {:<cmd_width$}  {:>count_width$}  {:>saved_width$}  {:>6}  {:>time_width$}  {:<impact_width$}",
                 "#",
                 "Command",
                 "Count",
@@ -1110,17 +1119,17 @@ pub fn run(
             let max_saved = summary
                 .by_command
                 .iter()
-                .map(|(_, _, saved, _, _)| *saved)
+                .map(|(_, _, saved, _, _)| saved.unsigned_abs())
                 .max()
                 .unwrap_or(1);
 
             for (idx, (cmd, count, saved, pct, avg_time)) in summary.by_command.iter().enumerate() {
-                let row_idx = format!("{:>2}.", idx + 1);
+                let row_idx = format!("{:>width$}.", idx + 1, width = rank_width - 1);
                 let cmd_cell = style_command_cell(&truncate_for_column(cmd, cmd_width)); // added: colored command
                 let count_cell = format!("{:>count_width$}", count, count_width = count_width);
                 let saved_cell = format!(
                     "{:>saved_width$}",
-                    format_tokens(*saved),
+                    format_signed_tokens(*saved),
                     saved_width = saved_width
                 );
                 let pct_plain = format!("{:>6}", format!("{pct:.1}%"));
@@ -1137,6 +1146,31 @@ pub fn run(
                 );
             }
             println!("{}", "─".repeat(table_width));
+            println!();
+        } else if commands.filter.is_some() || commands.exclude.is_some() {
+            println!("No commands match the By Command filters.");
+            println!();
+        }
+
+        let regressions = tracker.get_regressions_filtered(project_scope.as_deref())?;
+        if !regressions.is_empty() {
+            println!(
+                "{}",
+                styled("Regressions (largest net losses, up to 10)", true)
+            );
+            println!(
+                "{:<24}  {:>5}  {:>10}  {:>8}",
+                "Command", "Count", "Saved", "Total%"
+            );
+            for (cmd, count, saved, pct, _) in &regressions {
+                println!(
+                    "{}  {:>5}  {:>10}  {:>7.1}%",
+                    truncate_for_column(cmd, 24),
+                    count,
+                    format_signed_tokens(*saved),
+                    pct
+                );
+            }
             println!();
         }
 
@@ -1164,12 +1198,12 @@ pub fn run(
                         "•"
                     };
                     println!(
-                        "{} {} {:<25} -{:.0}% ({})",
+                        "{} {} {:<25} {:.0}% ({})",
                         time,
                         sign,
                         cmd_short,
                         rec.savings_pct,
-                        format_tokens(rec.saved_tokens)
+                        format_signed_tokens(rec.saved_tokens)
                     );
                 }
                 println!();
@@ -1194,7 +1228,7 @@ pub fn run(
             print_kpi("Estimated monthly quota", format_tokens(quota_tokens));
             print_kpi(
                 "Tokens saved (lifetime)",
-                format_tokens(summary.total_saved),
+                format_signed_tokens(summary.total_saved),
             );
             print_kpi("Quota preserved", format!("{:.1}%", quota_pct));
             println!();
@@ -1449,16 +1483,26 @@ fn style_command_cell(cmd: &str) -> String {
 }
 
 /// Render a proportional bar chart segment (TTY-aware). // added
-fn mini_bar(value: usize, max: usize, width: usize) -> String {
+fn mini_bar(value: i64, max: u64, width: usize) -> String {
     if max == 0 || width == 0 {
         return String::new();
     }
-    let filled = ((value as f64 / max as f64) * width as f64).round() as usize;
-    let filled = filled.min(width);
-    let mut bar = "█".repeat(filled);
-    bar.push_str(&"░".repeat(width - filled));
+    let bar_width = width - usize::from(value < 0);
+    let filled = ((value.unsigned_abs() as f64 / max as f64) * bar_width as f64).round() as usize;
+    let filled = filled.min(bar_width);
+    let mut bar = if value < 0 {
+        "-".to_string()
+    } else {
+        String::new()
+    };
+    bar.push_str(&"█".repeat(filled));
+    bar.push_str(&"░".repeat(bar_width - filled));
     if std::io::stdout().is_terminal() {
-        bar.cyan().to_string()
+        if value < 0 {
+            bar.red().to_string()
+        } else {
+            bar.cyan().to_string()
+        }
     } else {
         bar
     }
@@ -1650,33 +1694,36 @@ fn shorten_path(path: &str) -> String {
     }
 }
 
-fn print_ascii_graph(data: &[(String, usize)]) {
-    if data.is_empty() {
-        return;
-    }
-
-    let max_val = data.iter().map(|(_, v)| *v).max().unwrap_or(1);
-    let width = 40;
+fn print_ascii_graph(data: &[(String, i64)]) {
+    let max_val = data
+        .iter()
+        .map(|(_, v)| v.unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    // A shared zero axis makes a loss visible without relying on terminal colors.
+    let has_losses = data.iter().any(|(_, value)| *value < 0);
+    let width = if has_losses { 20 } else { 40 };
 
     for (date, value) in data {
         let date_short = if date.len() >= 10 { &date[5..10] } else { date };
-
         let bar_len = if max_val > 0 {
-            ((*value as f64 / max_val as f64) * width as f64) as usize
+            ((value.unsigned_abs() as f64 / max_val as f64) * width as f64).round() as usize
         } else {
             0
+        }
+        .min(width);
+        let bar = "█".repeat(bar_len);
+        let spaces = " ".repeat(width - bar_len);
+        let graph = if has_losses {
+            if *value < 0 {
+                format!("{}{}│{}", spaces, bar, " ".repeat(width))
+            } else {
+                format!("{}│{}{}", " ".repeat(width), bar, spaces)
+            }
+        } else {
+            format!("│{}{}", bar, spaces)
         };
-
-        let bar: String = "█".repeat(bar_len);
-        let spaces: String = " ".repeat(width - bar_len);
-
-        println!(
-            "{} │{}{} {}",
-            date_short,
-            bar,
-            spaces,
-            format_tokens(*value)
-        );
+        println!("{} {} {}", date_short, graph, format_signed_tokens(*value));
     }
 }
 
@@ -1705,6 +1752,8 @@ fn print_monthly(tracker: &Tracker, project_scope: Option<&str>) -> Result<()> {
 struct ExportData {
     summary: ExportSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
+    by_command: Option<Vec<ExportCommand>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     output_accounting: Option<crate::core::tracking::OutputAccounting>,
     #[serde(skip_serializing_if = "Option::is_none")]
     commands: Option<Vec<crate::core::tracking::InvocationRecord>>,
@@ -1723,11 +1772,32 @@ struct ExportSummary {
     total_commands: usize,
     total_input: usize,
     total_output: usize,
-    total_saved: usize,
+    total_saved: i64,
     avg_savings_pct: f64,
     total_time_ms: u64,
     avg_time_ms: u64,
     oversized_excluded: usize,
+}
+
+#[derive(Serialize)]
+struct ExportCommand {
+    command: String,
+    count: usize,
+    saved_tokens: i64,
+    savings_pct: f64,
+    avg_time_ms: u64,
+}
+
+impl From<CommandStats> for ExportCommand {
+    fn from((command, count, saved_tokens, savings_pct, avg_time_ms): CommandStats) -> Self {
+        Self {
+            command,
+            count,
+            saved_tokens,
+            savings_pct,
+            avg_time_ms,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1739,9 +1809,10 @@ fn export_json(
     monthly: bool,
     all: bool,
     project_scope: Option<&str>, // added: project scope
+    commands: &CommandQuery,
 ) -> Result<()> {
     let summary = tracker
-        .get_summary_filtered(project_scope) // changed: use filtered variant
+        .get_summary_with_commands(project_scope, commands)
         .context("Failed to load token savings summary from database")?;
 
     let export = ExportData {
@@ -1763,6 +1834,17 @@ fn export_json(
             total_time_ms: summary.total_time_ms,
             avg_time_ms: summary.avg_time_ms,
             oversized_excluded: summary.oversized_excluded,
+        },
+        by_command: if !all && !daily && !weekly && !monthly {
+            Some(
+                summary
+                    .by_command
+                    .into_iter()
+                    .map(ExportCommand::from)
+                    .collect(),
+            )
+        } else {
+            None
         },
         daily: if all || daily {
             Some(tracker.get_all_days_filtered(project_scope)?) // changed: use filtered
@@ -1794,7 +1876,21 @@ fn export_csv(
     monthly: bool,
     all: bool,
     project_scope: Option<&str>, // added: project scope
+    commands: &CommandQuery,
 ) -> Result<()> {
+    if !all && !daily && !weekly && !monthly {
+        println!("command,count,saved_tokens,savings_pct,avg_time_ms");
+        for (command, count, saved, ratio, avg_time) in
+            tracker.get_by_command(project_scope, commands)?
+        {
+            println!(
+                "{},{count},{saved},{ratio:.2},{avg_time}",
+                escape_csv_field(&command)
+            );
+        }
+        return Ok(());
+    }
+
     if all || daily {
         let days = tracker.get_all_days_filtered(project_scope)?; // changed: use filtered
         println!("# Daily Data");
@@ -1862,6 +1958,14 @@ fn export_csv(
     }
 
     Ok(())
+}
+
+fn escape_csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_owned()
+    }
 }
 
 /// Lightweight scan of recent Claude Code sessions for RTK_DISABLED= overuse.
@@ -2207,6 +2311,18 @@ mod tests {
             watch_dispatch(false, false, false),
             WatchDispatch::Text
         ));
+    }
+
+    #[test]
+    fn test_signed_impact_bars_are_bounded_and_identify_losses() {
+        let bar = |value, max, width| crate::core::utils::strip_ansi(&mini_bar(value, max, width));
+        assert_eq!(bar(-100, 100, 5), "-████");
+        assert_eq!(bar(100, 100, 5), "█████");
+        assert_eq!(bar(0, 100, 5), "░░░░░");
+        assert_eq!(bar(-100, 100, 1), "-");
+        assert_eq!(bar(-100, 100, 0), "");
+        assert_eq!(bar(0, 0, 5), "");
+        assert_eq!(bar(i64::MIN, i64::MIN.unsigned_abs(), 5), "-████");
     }
 
     #[test]

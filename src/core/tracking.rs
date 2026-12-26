@@ -168,7 +168,7 @@ pub struct CommandRecord {
     /// RTK command that was executed (e.g., "rtk ls")
     pub rtk_cmd: String,
     /// Number of tokens saved (input - output)
-    pub saved_tokens: usize,
+    pub saved_tokens: i64,
     /// Savings percentage ((saved / input) * 100)
     pub savings_pct: f64,
 }
@@ -351,17 +351,17 @@ pub struct GainSummary {
     /// Total output tokens across all commands
     pub total_output: usize,
     /// Total tokens saved (input - output)
-    pub total_saved: usize,
+    pub total_saved: i64,
     /// Average savings percentage across all commands
     pub avg_savings_pct: f64,
     /// Total execution time of the timed commands (milliseconds); see [`DayStats::timed_commands`]
     pub total_time_ms: u64,
     /// Average execution time per timed command (milliseconds)
     pub avg_time_ms: u64,
-    /// Top 10 commands by tokens saved: (cmd, count, saved, weighted_rate, avg_time_ms)
-    pub by_command: Vec<(String, usize, usize, f64, u64)>,
+    /// Selected commands: (cmd, count, saved, weighted_rate, avg_time_ms)
+    pub by_command: Vec<CommandStats>,
     /// Last 30 days of activity: (date, saved_tokens)
-    pub by_day: Vec<(String, usize)>,
+    pub by_day: Vec<(String, i64)>,
     /// Rows left out of the totals above: input over [`HEADLINE_INPUT_CAP_TOKENS`]
     pub oversized_excluded: usize,
 }
@@ -395,7 +395,7 @@ pub struct DayStats {
     /// Total output tokens for this day
     pub output_tokens: usize,
     /// Total tokens saved this day
-    pub saved_tokens: usize,
+    pub saved_tokens: i64,
     /// Savings percentage for this day
     pub savings_pct: f64,
     /// Total execution time of this day's timed commands (milliseconds)
@@ -429,7 +429,7 @@ pub struct WeekStats {
     /// Total output tokens for this week
     pub output_tokens: usize,
     /// Total tokens saved this week
-    pub saved_tokens: usize,
+    pub saved_tokens: i64,
     /// Savings percentage for this week
     pub savings_pct: f64,
     /// Total execution time of this week's timed commands (milliseconds)
@@ -455,7 +455,7 @@ pub struct MonthStats {
     /// Total output tokens for this month
     pub output_tokens: usize,
     /// Total tokens saved this month
-    pub saved_tokens: usize,
+    pub saved_tokens: i64,
     /// Savings percentage for this month
     pub savings_pct: f64,
     /// Total execution time of this month's timed commands (milliseconds)
@@ -475,9 +475,52 @@ pub struct MonthStats {
 /// Do NOT aggregate this column with `AVG()` — that would produce an unweighted mean that
 /// under-weights high-volume commands. Always recompute it as
 /// `CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) / SUM(input_tokens) * 100.0 ELSE 0.0 END`
-/// instead. `saved_tokens` is signed, so the rate can be negative where the 3rd field, being
-/// unsigned, is clamped to 0.
-type CommandStats = (String, usize, usize, f64, u64);
+/// instead. Both saved tokens and the weighted rate retain negative net savings.
+pub type CommandStats = (String, usize, i64, f64, u64);
+
+/// Metric used to rank command groups.
+#[derive(Debug, Default, Clone, Copy, PartialEq, clap::ValueEnum)]
+pub enum CommandSort {
+    #[default]
+    Saved,
+    Count,
+    Ratio,
+}
+
+/// Selection for the By Command table only; summary totals retain their scope.
+#[derive(Debug)]
+pub struct CommandQuery {
+    pub sort: CommandSort,
+    pub reverse: bool,
+    /// Maximum groups to return; zero removes the limit.
+    pub limit: usize,
+    /// Case-sensitive literal substring to include in the full recorded name.
+    pub filter: Option<String>,
+    /// Case-sensitive literal substring to exclude from the full recorded name.
+    pub exclude: Option<String>,
+}
+
+impl CommandQuery {
+    pub fn is_default(&self) -> bool {
+        self.sort == CommandSort::Saved
+            && !self.reverse
+            && self.limit == 10
+            && self.filter.is_none()
+            && self.exclude.is_none()
+    }
+}
+
+impl Default for CommandQuery {
+    fn default() -> Self {
+        Self {
+            sort: CommandSort::Saved,
+            reverse: false,
+            limit: 10,
+            filter: None,
+            exclude: None,
+        }
+    }
+}
 
 /// Whether a stored row's elapsed time belongs to a filtered command run or to the lifetime of
 /// an unfiltered child process. A filtered `rtk <command>` label is timed even with zero input,
@@ -1040,8 +1083,8 @@ impl Tracker {
         // Signed, so a command that emitted MORE than the wrapped command records the
         // truth (a negative saving / negative pct) instead of `saturating_sub` clamping
         // to 0 and reporting a fake "0% — did nothing". SQLite INTEGER/REAL both hold
-        // negatives. Aggregate readers clamp these to 0 for their unsigned token-count
-        // API, but per-command `savings_pct` keeps the honest negative.
+        // negatives, as do the aggregate readers. Zero input has an undefined savings
+        // rate, represented consistently as 0.0 while retaining the signed delta.
         let saved = input_tokens as i64 - output_tokens as i64;
         let pct = if input_tokens > 0 {
             (saved as f64 / input_tokens as f64) * 100.0
@@ -1753,11 +1796,20 @@ impl Tracker {
     /// When `project_path` is `Some`, matches the exact working directory
     /// or any subdirectory (prefix match with path separator).
     pub fn get_summary_filtered(&self, project_path: Option<&str>) -> Result<GainSummary> {
+        self.get_summary_with_commands(project_path, &CommandQuery::default())
+    }
+
+    /// Get scoped summary totals with an independently selected command table.
+    pub fn get_summary_with_commands(
+        &self,
+        project_path: Option<&str>,
+        commands: &CommandQuery,
+    ) -> Result<GainSummary> {
         let (project_exact, project_glob) = project_filter_params(project_path); // added
         let mut total_commands = 0usize;
         let mut total_input = 0usize;
         let mut total_output = 0usize;
-        let mut total_saved = 0usize;
+        let mut total_saved = 0i64;
         let mut total_time_ms = 0u64;
         let mut oversized_excluded = 0usize;
         let mut timed_commands = 0usize;
@@ -1774,9 +1826,7 @@ impl Tracker {
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)? as usize,
                 row.get::<_, i64>(2)? as usize,
-                // saved_tokens may be negative (a command that worsened output); clamp
-                // to 0 for the unsigned aggregate so it never wraps to a huge usize.
-                row.get::<_, i64>(3)?.max(0) as usize,
+                row.get::<_, i64>(3)?,
                 row.get::<_, i64>(4)? as u64,
             ))
         })?;
@@ -1805,7 +1855,7 @@ impl Tracker {
 
         let avg_time_ms = average_time_ms(total_time_ms, timed_commands);
 
-        let by_command = self.get_by_command(project_path)?; // added: pass project filter
+        let by_command = self.get_by_command(project_path, commands)?;
         let by_day = self.get_by_day(project_path)?; // added: pass project filter
 
         Ok(GainSummary {
@@ -1822,44 +1872,94 @@ impl Tracker {
         })
     }
 
-    fn get_by_command(
+    /// Filter, rank, and limit command groups without changing their recorded metrics.
+    pub fn get_by_command(
         &self,
-        project_path: Option<&str>, // added
+        project_path: Option<&str>,
+        query: &CommandQuery,
     ) -> Result<Vec<CommandStats>> {
-        let (project_exact, project_glob) = project_filter_params(project_path); // added
+        let (project_exact, project_glob) = project_filter_params(project_path);
         let timing = timing_sql("rtk_cmd");
-        let mut stmt = self.conn.prepare(
-            &format!(
-                "SELECT rtk_cmd, COUNT(*), SUM(saved_tokens),
-                    CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END,
+        let order_by = match query.sort {
+            CommandSort::Saved => "SUM(saved_tokens)",
+            CommandSort::Count => "COUNT(*)",
+            CommandSort::Ratio => "weighted_rate",
+        };
+        let direction = if query.reverse { "ASC" } else { "DESC" };
+        let limit = if query.limit == 0 {
+            -1
+        } else {
+            i64::try_from(query.limit).unwrap_or(i64::MAX)
+        };
+        // Only closed enum values select SQL syntax; all user text remains bound data.
+        let sql = format!(
+            "SELECT rtk_cmd, COUNT(*), SUM(saved_tokens),
+                    CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END AS weighted_rate,
                     COALESCE(AVG(CASE WHEN {timing} = 1 THEN exec_time_ms END), 0.0)
              FROM commands
              WHERE (?1 IS NULL OR project_path = ?1 OR project_path GLOB ?2)
+               AND (?3 IS NULL OR instr(rtk_cmd, ?3) > 0)
+               AND (?4 IS NULL OR instr(rtk_cmd, ?4) = 0)
              GROUP BY rtk_cmd
-             ORDER BY SUM(saved_tokens) DESC
-             LIMIT 10"
-            ), // added: project filter in WHERE
+             ORDER BY {order_by} {direction}, rtk_cmd ASC
+             LIMIT ?5"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![
+                project_exact,
+                project_glob,
+                query.filter,
+                query.exclude,
+                limit
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)? as usize,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, f64>(4)? as u64,
+                ))
+            },
         )?;
 
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// The ten largest net-regressing command groups, independent of the top savers.
+    pub fn get_regressions_filtered(
+        &self,
+        project_path: Option<&str>,
+    ) -> Result<Vec<CommandStats>> {
+        let (project_exact, project_glob) = project_filter_params(project_path);
+        let mut stmt = self.conn.prepare(
+            "SELECT rtk_cmd, COUNT(*), SUM(saved_tokens),
+                    CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END,
+                    AVG(exec_time_ms)
+             FROM commands
+             WHERE (?1 IS NULL OR project_path = ?1 OR project_path GLOB ?2)
+             GROUP BY rtk_cmd
+             HAVING SUM(saved_tokens) < 0
+             ORDER BY SUM(saved_tokens) ASC, rtk_cmd ASC
+             LIMIT 10",
+        )?;
         let rows = stmt.query_map(params![project_exact, project_glob], |row| {
-            // added: params
             Ok((
-                row.get::<_, String>(0)?,
+                row.get(0)?,
                 row.get::<_, i64>(1)? as usize,
-                // SUM(saved_tokens): clamp a net-negative group to 0 (unsigned field).
-                row.get::<_, i64>(2)?.max(0) as usize,
-                row.get::<_, f64>(3)?,
+                row.get(2)?,
+                row.get(3)?,
                 row.get::<_, f64>(4)? as u64,
             ))
         })?;
-
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     fn get_by_day(
         &self,
         project_path: Option<&str>, // added
-    ) -> Result<Vec<(String, usize)>> {
+    ) -> Result<Vec<(String, i64)>> {
         let (project_exact, project_glob) = project_filter_params(project_path); // added
         let mut stmt = self.conn.prepare(
             "SELECT DATE(timestamp), SUM(saved_tokens)
@@ -1872,11 +1972,7 @@ impl Tracker {
 
         let rows = stmt.query_map(params![project_exact, project_glob], |row| {
             // added: params
-            // SUM(saved_tokens) per day: clamp a net-negative day to 0 (unsigned field).
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?.max(0) as usize,
-            ))
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;
 
         let mut result: Vec<_> = rows.collect::<Result<Vec<_>, _>>()?;
@@ -1937,7 +2033,7 @@ impl Tracker {
             |row| {
                 // added: params
                 let input = row.get::<_, i64>(2)? as usize;
-                let saved = row.get::<_, i64>(4)?.max(0) as usize; // clamp net-negative group
+                let saved = row.get::<_, i64>(4)?;
                 let commands = row.get::<_, i64>(1)? as usize;
                 let total_time = row.get::<_, i64>(5)? as u64;
                 let timed_commands = row.get::<_, i64>(6)? as usize;
@@ -2020,7 +2116,7 @@ impl Tracker {
             |row| {
                 // added: params
                 let input = row.get::<_, i64>(3)? as usize;
-                let saved = row.get::<_, i64>(5)?.max(0) as usize; // clamp net-negative group
+                let saved = row.get::<_, i64>(5)?;
                 let commands = row.get::<_, i64>(2)? as usize;
                 let total_time = row.get::<_, i64>(6)? as u64;
                 let timed_commands = row.get::<_, i64>(7)? as usize;
@@ -2103,7 +2199,7 @@ impl Tracker {
             |row| {
                 // added: params
                 let input = row.get::<_, i64>(2)? as usize;
-                let saved = row.get::<_, i64>(4)?.max(0) as usize; // clamp net-negative group
+                let saved = row.get::<_, i64>(4)?;
                 let commands = row.get::<_, i64>(1)? as usize;
                 let total_time = row.get::<_, i64>(5)? as u64;
                 let timed_commands = row.get::<_, i64>(6)? as usize;
@@ -2181,7 +2277,7 @@ impl Tracker {
                         .map(|dt| dt.with_timezone(&Utc))
                         .unwrap_or_else(|_| Utc::now()),
                     rtk_cmd: row.get(1)?,
-                    saved_tokens: row.get::<_, i64>(2)?.max(0) as usize, // clamp negative
+                    saved_tokens: row.get::<_, i64>(2)?,
                     savings_pct: row.get(3)?,
                 })
             },
@@ -3252,12 +3348,122 @@ fn parse_stored_timestamp(ts: &str) -> Option<DateTime<Utc>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn command_selection_preserves_timed_only_averages() {
+        let tracker = Tracker::new_in_memory().unwrap();
+        tracker
+            .record("fixture", "rtk git status", 100, 20, 20)
+            .unwrap();
+        tracker
+            .record("fixture", "rtk:passthrough", 100, 20, 900)
+            .unwrap();
+        let query = CommandQuery {
+            filter: Some("passthrough".into()),
+            limit: 0,
+            ..Default::default()
+        };
+        let summary = tracker.get_summary_with_commands(None, &query).unwrap();
+        assert_eq!((summary.total_input, summary.total_output), (200, 40));
+        assert_eq!((summary.total_time_ms, summary.avg_time_ms), (20, 20));
+        assert_eq!(summary.by_command.len(), 1);
+        assert_eq!(summary.by_command[0].4, 0);
+    }
+
+    #[test]
+    fn signed_summary_keeps_output_and_excludes_passthrough_timing() {
+        let tracker = Tracker::new_in_memory().unwrap();
+        tracker
+            .record("fixture", "rtk git status", 100, 140, 20)
+            .unwrap();
+        tracker
+            .record("fixture", "rtk:passthrough", 10, 30, 900)
+            .unwrap();
+        let summary = tracker.get_summary().unwrap();
+        assert_eq!(
+            (
+                summary.total_input,
+                summary.total_output,
+                summary.total_saved
+            ),
+            (110, 170, -60)
+        );
+        assert_eq!((summary.total_time_ms, summary.avg_time_ms), (20, 20));
+        let passthrough = summary
+            .by_command
+            .iter()
+            .find(|row| row.0 == "rtk:passthrough")
+            .unwrap();
+        assert_eq!((passthrough.2, passthrough.4), (-20, 0));
+    }
+
     use super::*;
     use crate::core::db::testing::{
         application_id, enable_wal, failing_step, spawn_waiter, user_version,
     };
     use crate::core::db::{schema_object_exists, table_exists};
     use crate::core::test_isolation;
+
+    #[test]
+    fn command_query_defaults_allow_automatic_dashboard_only_when_unmodified() {
+        assert!(CommandQuery::default().is_default());
+        for query in [
+            CommandQuery {
+                sort: CommandSort::Count,
+                ..Default::default()
+            },
+            CommandQuery {
+                reverse: true,
+                ..Default::default()
+            },
+            CommandQuery {
+                limit: 0,
+                ..Default::default()
+            },
+            CommandQuery {
+                filter: Some("git".into()),
+                ..Default::default()
+            },
+            CommandQuery {
+                exclude: Some("git".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(!query.is_default());
+        }
+    }
+
+    #[test]
+    fn signed_periods_preserve_input_eligibility_boundary() {
+        let tracker = Tracker::new_in_memory().unwrap();
+        tracker
+            .record("eligible", "rtk eligible", 7500, 7600, 5)
+            .unwrap();
+        tracker
+            .record("oversized", "rtk oversized", 7501, 0, 20)
+            .unwrap();
+        let summary = tracker.get_summary().unwrap();
+        assert_eq!(summary.total_commands, 1);
+        assert_eq!(summary.total_saved, -100);
+        assert_eq!(summary.oversized_excluded, 1);
+        for (commands, input, saved) in [
+            {
+                let row = &tracker.get_all_days().unwrap()[0];
+                (row.commands, row.input_tokens, row.saved_tokens)
+            },
+            {
+                let row = &tracker.get_by_week().unwrap()[0];
+                (row.commands, row.input_tokens, row.saved_tokens)
+            },
+            {
+                let row = &tracker.get_by_month().unwrap()[0];
+                (row.commands, row.input_tokens, row.saved_tokens)
+            },
+        ] {
+            assert_eq!(commands, 1);
+            assert_eq!(input, 7500);
+            assert_eq!(saved, -100);
+        }
+    }
 
     // Fixed timestamps bypass record(), which uses the wall clock and prunes old
     // rows. The in-memory tracker still creates the real production schema.
@@ -4210,17 +4416,100 @@ mod tests {
             rec.savings_pct
         );
 
-        // Aggregate telemetry also reflects the regression as negative, and the unsigned
-        // summary counter clamps rather than wrapping to a huge usize.
+        // Aggregate telemetry and gain both retain the same negative net saving.
         assert!(
             tracker.overall_savings_pct().expect("overall pct") < 0.0,
             "overall savings must be negative for a net regression"
         );
         let summary = tracker.get_summary().expect("summary");
         assert_eq!(
-            summary.total_saved, 0,
-            "unsigned aggregate clamps a negative saving to 0 (never wraps)"
+            summary.total_saved, -50,
+            "gain and telemetry must agree on the signed total"
         );
+    }
+
+    #[test]
+    fn test_signed_net_savings_across_readers() {
+        let tracker = Tracker::new_in_memory().expect("create tracker");
+        tracker
+            .record("cmd", "rtk mixed", 100, 50, 5)
+            .expect("saving");
+        tracker
+            .record("cmd", "rtk mixed", 100, 200, 7)
+            .expect("regression");
+        let summary = tracker.get_summary().expect("summary");
+        assert_eq!(summary.total_saved, -50);
+        assert_eq!(summary.avg_savings_pct, -25.0);
+        assert_eq!(summary.by_command[0].2, -50);
+        assert_eq!(summary.by_command[0].3, -25.0);
+        assert_eq!(summary.by_day[0].1, -50);
+        assert_eq!(tracker.get_all_days().expect("daily")[0].saved_tokens, -50);
+        assert_eq!(tracker.get_by_week().expect("weekly")[0].saved_tokens, -50);
+        assert_eq!(
+            tracker.get_by_month().expect("monthly")[0].saved_tokens,
+            -50
+        );
+        assert!(
+            tracker
+                .get_recent(10)
+                .expect("history")
+                .iter()
+                .any(|r| r.saved_tokens == -100)
+        );
+    }
+
+    #[test]
+    fn test_signed_savings_positive_zero_and_empty_cases() {
+        for (rows, expected, pct) in [
+            (vec![], 0, 0.0),
+            (vec![(100, 50), (100, 120)], 30, 15.0),
+            (vec![(100, 50), (100, 150)], 0, 0.0),
+            (vec![(0, 20), (0, 0)], -20, 0.0),
+        ] {
+            let tracker = Tracker::new_in_memory().expect("create tracker");
+            for (input, output) in &rows {
+                tracker
+                    .record("cmd", "rtk mixed", *input, *output, 0)
+                    .expect("record");
+            }
+            let summary = tracker.get_summary().expect("summary");
+            assert_eq!(summary.total_saved, expected);
+            assert_eq!(summary.avg_savings_pct, pct);
+            assert_eq!(
+                tracker.total_tokens_saved().expect("telemetry total"),
+                expected
+            );
+            assert_eq!(
+                tracker.overall_savings_pct().expect("telemetry percentage"),
+                pct
+            );
+            if !rows.is_empty() {
+                assert_eq!(summary.by_command[0].2, expected);
+                assert_eq!(summary.by_command[0].3, pct);
+                for (saved, rate) in tracker
+                    .get_all_days()
+                    .expect("daily")
+                    .iter()
+                    .map(|d| (d.saved_tokens, d.savings_pct))
+                    .chain(
+                        tracker
+                            .get_by_week()
+                            .expect("weekly")
+                            .iter()
+                            .map(|w| (w.saved_tokens, w.savings_pct)),
+                    )
+                    .chain(
+                        tracker
+                            .get_by_month()
+                            .expect("monthly")
+                            .iter()
+                            .map(|m| (m.saved_tokens, m.savings_pct)),
+                    )
+                {
+                    assert_eq!((saved, rate), (expected, pct));
+                }
+            }
+        }
     }
 
     // avg_savings_per_command keeps the honest signed value: a command whose filter
@@ -5747,7 +6036,7 @@ mod tests {
             .expect("Failed to insert large invocation");
 
         let by_cmd = tracker
-            .get_by_command(Some(project))
+            .get_by_command(Some(project), &CommandQuery::default())
             .expect("Failed to get by_command stats");
 
         let entry = by_cmd
@@ -5783,7 +6072,9 @@ mod tests {
             .record("grep tiny", "rtk grep", 100, 90, 5)
             .expect("record tiny");
 
-        let by_command = tracker.get_by_command(None).expect("get_by_command");
+        let by_command = tracker
+            .get_by_command(None, &CommandQuery::default())
+            .expect("get_by_command");
 
         let (_cmd, count, saved, pct, _avg_time) = by_command
             .iter()
