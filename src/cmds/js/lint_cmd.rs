@@ -3,7 +3,7 @@
 use crate::cmds::python::sqlfluff_cmd;
 use crate::core::config;
 use crate::core::shell::{display_args, quote_program, with_args};
-use crate::core::stream::exec_capture;
+use crate::core::stream::{CaptureResult, exec_capture};
 use crate::core::tracking;
 use crate::core::truncate::{CAP_ERRORS, CAP_WARNINGS};
 use crate::core::utils::{MissingTool, resolved_command, tool_exec, truncate};
@@ -12,6 +12,7 @@ use crate::ruff_cmd;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::process::Command;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct EslintMessage {
@@ -111,82 +112,29 @@ pub fn run(runner: Option<&str>, args: &[String], verbose: u8) -> Result<i32> {
 
     let (linter, explicit) = detect_linter(effective_args);
 
+    let args = &effective_args[usize::from(explicit)..];
+    if linter == "ruff" {
+        if args.first().is_some_and(|arg| arg == "check") {
+            return ruff_cmd::run(args, verbose);
+        }
+        let mut check = vec![String::from("check")];
+        check.extend_from_slice(args);
+        return ruff_cmd::run(&check, verbose);
+    }
+
     // sqlfluff owns its own argv and its own rendering: routing, format-flag
     // detection and failure handling live in `sqlfluff_cmd::plan` so this entry
     // point and `rtk sqlfluff ...` cannot drift apart.
-    let sqlfluff =
-        (linter == "sqlfluff").then(|| sqlfluff_cmd::plan_for_lint(&effective_args[1..]));
-
-    // Python linter use resolved_command() directly (they're on PATH via pip/pipx)
-    // JS linters use package_manager_exec (npx/pnpm exec)
+    let sqlfluff = (linter == "sqlfluff").then(|| sqlfluff_cmd::plan_for_lint(args));
     let mut cmd = if is_python_linter(linter) {
         resolved_command(linter)
     } else {
         tool_exec(runner, linter, MissingTool::Fail)
     };
-
-    // Add format flags based on linter
-    match linter {
-        "eslint" => {
-            cmd.arg("-f").arg("json");
-        }
-        // Force JSON output for ruff check
-        "ruff" if !effective_args.contains(&"--output-format".to_string()) => {
-            cmd.arg("check").arg("--output-format=json");
-        }
-        // Force JSON2 output for pylint
-        "pylint" if !effective_args.contains(&"--output-format".to_string()) => {
-            cmd.arg("--output-format=json2");
-        }
-        // sqlfluff's full argv comes from the plan below, flags included.
-        "sqlfluff" => {}
-        "mypy" => {
-            // mypy uses default text output (no special flags)
-        }
-        _ => {
-            // Other linters: no special formatting
-        }
-    }
-
-    // Add user arguments (skip first if it was the linter name, and skip "check" for ruff if we added it)
-    let start_idx = if !explicit {
-        0
-    } else if linter == "ruff" && !effective_args.is_empty() && effective_args[0] == "ruff" {
-        // Skip "ruff" and "check" if we already added "check"
-        if effective_args.len() > 1 && effective_args[1] == "check" {
-            2
-        } else {
-            1
-        }
-    } else {
-        1
-    };
-
     if let Some(plan) = &sqlfluff {
-        // sqlfluff's argv is planned whole, subcommand and format flags included.
         cmd.args(&plan.args);
     } else {
-        for arg in &effective_args[start_idx..] {
-            // Skip --output-format if we already added it
-            if linter == "ruff" && arg.starts_with("--output-format") {
-                continue;
-            }
-            if linter == "pylint" && arg.starts_with("--output-format") {
-                continue;
-            }
-            cmd.arg(arg);
-        }
-    }
-
-    // Default to current directory if no path specified (for ruff/pylint/mypy/eslint)
-    if matches!(linter, "ruff" | "pylint" | "mypy" | "eslint") {
-        let has_path = effective_args
-            .iter()
-            .skip(start_idx)
-            .any(|a| !a.starts_with('-') && !a.contains('='));
-        if !has_path {
-            cmd.arg(".");
-        }
+        add_lint_args(&mut cmd, linter, args);
     }
 
     if verbose > 0 {
@@ -198,54 +146,70 @@ pub fn run(runner: Option<&str>, args: &[String], verbose: u8) -> Result<i32> {
         linter, linter
     ))?;
 
-    // Check if process was killed by signal (SIGABRT, SIGKILL, etc.)
-    if !result.success() && result.exit_code > 128 {
-        eprintln!("[warn] Linter process terminated abnormally (possibly out of memory)");
-        if !result.stderr.is_empty() {
-            eprintln!(
-                "stderr: {}",
-                result.stderr.lines().take(5).collect::<Vec<_>>().join("\n")
-            );
-        }
+    if result.exit_code > 128 {
+        report_abnormal_exit(&result.stderr);
         return Ok(result.exit_code);
     }
 
     let raw = format!("{}\n{}", result.stdout, result.stderr);
 
-    // Dispatch to appropriate filter based on linter
-    let filtered = if let Some(plan) = &sqlfluff {
-        plan.render(&result.stdout, result.exit_code)
-    } else {
-        match linter {
-            "eslint" => filter_eslint_json(&result.stdout),
-            "ruff" => {
-                // Reuse ruff_cmd's JSON parser
-                if !result.stdout.trim().is_empty() {
-                    ruff_cmd::filter_ruff_check_json(&result.stdout)
-                } else {
-                    "Ruff: No issues found".to_string()
-                }
-            }
-            "pylint" => filter_pylint_json(&result.stdout),
-            "mypy" => mypy_cmd::filter_mypy_output(&raw),
-            _ => filter_generic_lint(&raw),
-        }
-    };
-
+    let filtered = render_lint(linter, &result, &raw, sqlfluff.as_ref());
     let hint = crate::core::tee::tee_and_hint(&raw, "lint", result.exit_code);
     let shown = crate::core::runner::emit_guarded(&filtered, hint.as_deref(), &raw);
 
-    let tracked = with_args(
-        &quote_program(linter),
-        &display_args(&effective_args[start_idx..]),
-    );
+    let tracked = with_args(&quote_program(linter), &display_args(args));
     timer.track(&tracked, &format!("rtk lint {tracked}"), &raw, &shown);
+    Ok(result.exit_code)
+}
 
-    if !result.success() {
-        return Ok(result.exit_code);
+fn add_lint_args(cmd: &mut Command, linter: &str, args: &[String]) {
+    match linter {
+        "eslint" => {
+            cmd.args(["-f", "json"]);
+        }
+        "pylint" if !args.iter().any(|arg| arg == "--output-format") => {
+            cmd.arg("--output-format=json2");
+        }
+        _ => {}
     }
+    cmd.args(
+        args.iter()
+            .filter(|arg| linter != "pylint" || !arg.starts_with("--output-format")),
+    );
+    if matches!(linter, "pylint" | "mypy" | "eslint")
+        && !args
+            .iter()
+            .any(|arg| !arg.starts_with('-') && !arg.contains('='))
+    {
+        cmd.arg(".");
+    }
+}
 
-    Ok(0)
+fn report_abnormal_exit(stderr: &str) {
+    eprintln!("[warn] Linter process terminated abnormally (possibly out of memory)");
+    if !stderr.is_empty() {
+        eprintln!(
+            "stderr: {}",
+            stderr.lines().take(5).collect::<Vec<_>>().join("\n")
+        );
+    }
+}
+
+fn render_lint(
+    linter: &str,
+    result: &CaptureResult,
+    raw: &str,
+    sqlfluff: Option<&sqlfluff_cmd::Invocation>,
+) -> String {
+    if let Some(plan) = sqlfluff {
+        return plan.render(&result.stdout, result.exit_code);
+    }
+    match linter {
+        "eslint" => filter_eslint_json(&result.stdout),
+        "pylint" => filter_pylint_json(&result.stdout),
+        "mypy" => mypy_cmd::filter_mypy_output(raw),
+        _ => filter_generic_lint(raw),
+    }
 }
 
 /// Filter ESLint JSON output - group by rule and file
