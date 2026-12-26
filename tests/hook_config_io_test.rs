@@ -258,18 +258,16 @@ fn codex_status_handles_global_and_local_empty_bom_and_invalid_files() {
 // Cursor's settings live under the home directory, and dirs::home_dir uses the
 // Windows Known Folder API, so HOME cannot point the hook at this sandbox there.
 #[cfg(unix)]
-fn cursor_settings_keep_missing_and_empty_behavior_but_step_aside_on_failures() {
+fn cursor_settings_require_explicit_allow_for_rewrites() {
     let sandbox = HookSandbox::new();
 
     let missing = sandbox.cursor("git status");
-    assert_eq!(missing["permission"], "ask");
-    assert_eq!(missing["updated_input"]["command"], "rtk git status");
+    assert_eq!(missing, serde_json::json!({}));
 
     let settings = sandbox.cursor_settings();
     fs::write(&settings, "  \n").expect("write empty Cursor settings");
     let empty = sandbox.cursor("git status");
-    assert_eq!(empty["permission"], "ask");
-    assert_eq!(empty["updated_input"]["command"], "rtk git status");
+    assert_eq!(empty, serde_json::json!({}));
 
     fs::write(
         &settings,
