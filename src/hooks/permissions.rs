@@ -515,7 +515,7 @@ fn load_permission_rules_tracking(
         let Ok(json) = crate::core::utils::from_json_str::<Value>(content) else {
             eprintln!(
                 "[rtk] warning: failed to parse permissions from {}",
-                path.display()
+                crate::core::tee_file::display_path(path)
             );
             ask_rules.push("*".to_string());
             scan.every_file_read = false;
@@ -551,6 +551,129 @@ fn append_bash_rules(rules_value: Option<&Value>, target: &mut Vec<String>) {
             target.push(extract_bash_pattern(s).to_string());
         }
     }
+}
+
+/// Print a warning for each `Bash(...)` allow rule that grants every `rtk …` command.
+///
+/// `Bash(rtk:*)` reads as "rtk's own commands" but also auto-allows every command
+/// run through rtk, including ones the user never allowed on its own.
+pub fn warn_broad_rtk_allow_rules() {
+    let mut seen_paths: Vec<PathBuf> = Vec::new();
+    for path in get_settings_paths() {
+        // A cwd without `.claude/` above it makes the project root and the
+        // Claude dir the same, so the same file would be warned about twice.
+        if seen_paths.contains(&path) {
+            continue;
+        }
+        seen_paths.push(path.clone());
+        let JsonRead::Parsed(json) = read_json(&path) else {
+            continue;
+        };
+        let Some(allow) = json.pointer("/permissions/allow").and_then(Value::as_array) else {
+            continue;
+        };
+        let display = crate::core::tee_file::display_path(&path);
+        let mut warned: Vec<&str> = Vec::new();
+        for rule in allow.iter().filter_map(Value::as_str) {
+            if !is_broad_rtk_allow_rule(rule) || warned.contains(&rule) {
+                continue;
+            }
+            warned.push(rule);
+            eprintln!(
+                "[rtk] warning: {rule} in {display} allows any command run through rtk, \
+                 including `rtk git push` and `rtk bypass <cmd>`."
+            );
+            eprintln!(
+                "               Ask rules do not apply to it, and deny rules apply only when \
+                 the agent writes the command without `rtk` (#3970, #4644)."
+            );
+        }
+    }
+}
+
+/// A rule is broad when Claude Code would apply it to every `rtk …` command.
+///
+/// Claude Code's verdicts on `rtk git push origin main`:
+/// - `Bash(rtk:*)` (a `prefix:*` rule) checks the command starts with `prefix`;
+///   a `*` inside the prefix is literal, so `Bash(rtk*:*)` and `Bash(*:*)` do not
+///   match, and a leading space (`Bash( rtk:*)`) does not either.
+/// - Any other `*` pattern is a glob over the whitespace-normalized command, so
+///   `Bash(rtk *)`, `Bash(rtk*)`, `Bash(*rtk*)` and `Bash(rtk<TAB>*)` match,
+///   while `Bash(*rtk)` does not.
+/// - A wildcard-free pattern is an exact match (`Bash(rtk)`, `Bash(rtk )`,
+///   `Bash(rtk git push)`), so it never covers every subcommand.
+/// All-`*` globs (`Bash(*)`, `Bash(* *)`) are not about rtk and stay silent.
+fn is_broad_rtk_allow_rule(rule: &str) -> bool {
+    let Some(pattern) = rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) else {
+        return false;
+    };
+    let pattern = normalize_rule_space(pattern);
+    if pattern
+        .split(' ')
+        .all(|token| !token.is_empty() && token.chars().all(|c| c == '*'))
+    {
+        return false;
+    }
+    ["rtk gain", "rtk git push", "rtk cargo test"]
+        .iter()
+        .all(|cmd| rule_matches_command(&pattern, cmd))
+}
+
+fn normalize_rule_space(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if !in_space {
+                out.push(' ');
+                in_space = true;
+            }
+        } else {
+            out.push(c);
+            in_space = false;
+        }
+    }
+    out
+}
+
+/// Claude Code's `Bash(...)` rule verdict for one command, limited to the
+/// shapes the warning distinguishes.
+fn rule_matches_command(pattern: &str, command: &str) -> bool {
+    let command = normalize_rule_space(command);
+    if let Some(prefix) = pattern.strip_suffix(":*") {
+        return !prefix.is_empty() && command.starts_with(prefix);
+    }
+    if pattern.contains('*') {
+        return rule_glob_matches(pattern, &command);
+    }
+    pattern == command
+}
+
+fn rule_glob_matches(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = p;
+            mark = t;
+            p += 1;
+        } else if star != usize::MAX {
+            p = star + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
 }
 
 /// Return the ordered list of Claude Code settings file paths to check.
@@ -606,7 +729,7 @@ fn read_json(path: &std::path::Path) -> JsonRead {
         Err(_) => {
             eprintln!(
                 "[rtk] warning: failed to parse permissions from {}",
-                path.display()
+                crate::core::tee_file::display_path(path)
             );
             JsonRead::Error
         }
@@ -1239,6 +1362,62 @@ mod tests {
     fn test_wildcard_all() {
         assert!(command_matches_pattern("anything at all", "*"));
         assert!(command_matches_pattern("", "*"));
+    }
+
+    #[test]
+    fn test_broad_rtk_allow_rules_are_detected() {
+        for rule in [
+            "Bash(rtk:*)",
+            "Bash(rtk *)",
+            "Bash(rtk\t*)",
+            "Bash(rtk  *)",
+            "Bash(rtk*)",
+            "Bash(*rtk*)",
+        ] {
+            assert!(is_broad_rtk_allow_rule(rule), "{rule} should be broad");
+        }
+    }
+
+    #[test]
+    fn test_non_broad_rtk_allow_rules_are_not_detected() {
+        for rule in [
+            // Exact match: only the bare command.
+            "Bash(rtk)",
+            "Bash(rtk )",
+            "Bash(rtk git push)",
+            // `prefix:*` keeps `*` literal in the prefix; a leading space never matches.
+            "Bash(rtk*:*)",
+            "Bash( rtk:*)",
+            "Bash(*:*)",
+            // Glob that does not cover every subcommand.
+            "Bash(*rtk)",
+            "Bash(rtk git:*)",
+            // Not about rtk at all.
+            "Bash(* *)",
+            "Bash(*)",
+        ] {
+            assert!(!is_broad_rtk_allow_rule(rule), "{rule} must stay silent");
+        }
+    }
+
+    #[test]
+    fn test_narrow_rtk_allow_rules_are_not_flagged() {
+        for rule in [
+            "Bash(rtk git status:*)",
+            "Bash(rtk git:*)",
+            "Bash(rtk git push)",
+            "Bash(rtk gain)",
+            // Only matches the literal bare word, never `rtk gain`.
+            "Bash(*rtk)",
+            "Bash(:rtk)",
+            "Bash(git:*)",
+            "Bash(*)",
+            "Bash(**)",
+            "Read(rtk:*)",
+            "rtk:*",
+        ] {
+            assert!(!is_broad_rtk_allow_rule(rule), "{rule} should be narrow");
+        }
     }
 
     #[test]
