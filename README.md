@@ -247,7 +247,7 @@ In a terminal, `rtk init -g` shows a menu of the agents it can set up for your u
 | **GitHub Copilot** (VS Code, CLI) | `rtk init -g --copilot` | hook |
 | **Cursor** | `rtk init -g --agent cursor` | hook |
 | **Gemini CLI** | `rtk init -g --gemini` | hook |
-| **Codex** | `rtk init -g --codex` | hook |
+| **Codex** (CLI, [VS Code](hooks/codex/README.md#use-rtk-in-the-vs-code-codex-extension)) | `rtk init -g --codex` | hook |
 | **Mistral Vibe** | `rtk init -g --agent vibe` | hook |
 | **Factory Droid** | `rtk init -g --agent droid` | hook |
 | **Trae** | `rtk init --agent trae` (or `-g`) | hook |
