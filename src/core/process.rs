@@ -2,13 +2,13 @@
 //! copies of a program that are running, stop one, and save a download while
 //! hashing it.
 
+use crate::core::child_command::ChildCommand;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::Command;
 
-pub(crate) fn command_for(program: &Path) -> Result<Command> {
+pub(crate) fn command_for(program: &Path) -> Result<ChildCommand> {
     let name = program
         .to_str()
         .with_context(|| format!("{} is not a UTF-8 path", program.display()))?;
