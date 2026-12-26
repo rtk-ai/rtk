@@ -58,6 +58,18 @@ cargo build --release --manifest-path proxy/Cargo.toml   # the daemon
 cargo test --manifest-path proxy/Cargo.toml              # unit + functional + real-binary smoke
 ```
 
+### Optional: faster token counting (`fast-tokenizer`)
+
+Token counts size the ingest filter and CCR decisions. By default they come from
+`tiktoken-rs`. Building with `--features fast-tokenizer` swaps in `bpe-openai`:
+**identical counts** (CI compares the two), about 2.5x faster on text the proxy
+has not seen before, at the price of a **~28 MB larger binary** (it embeds a
+32 MB prebuilt dictionary). Off by default.
+
+```bash
+cargo build --release --manifest-path proxy/Cargo.toml --features fast-tokenizer
+```
+
 Contributing to the daemon: see [`docs/contributing/`](../docs/contributing/TECHNICAL.md).
 
 ## License

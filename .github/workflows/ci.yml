@@ -81,6 +81,10 @@ jobs:
       - run: cargo fmt --manifest-path proxy/Cargo.toml --all --check
       - run: cargo clippy --manifest-path proxy/Cargo.toml --all-targets
       - run: cargo test --manifest-path proxy/Cargo.toml
+      # The opt-in fast tokenizer must keep compiling and keep returning the
+      # default backend's exact counts (its parity tests only exist with it on).
+      - run: cargo clippy --manifest-path proxy/Cargo.toml --all-targets --features fast-tokenizer
+      - run: cargo test --manifest-path proxy/Cargo.toml --lib --features fast-tokenizer tokenizer
 
   # The Apache-2.0 edition. Two things must hold: it builds and passes its own
   # tests, and its dependency graph contains no BUSL crate. The purity check is
