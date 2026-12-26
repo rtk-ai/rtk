@@ -1959,6 +1959,7 @@ fn run_tool(args: &[String], daemon: bool, verbose: u8) -> Result<i32> {
 mod tests {
     use super::*;
     use crate::core::arg_tokenizer::{TokenKind, assert_takes_value_table};
+    use crate::core::tracking::estimate_tokens as count_tokens;
     use flate2::read::GzDecoder;
     use std::io::Read;
 
@@ -2002,10 +2003,6 @@ mod tests {
                 Some(ValueSpec::value()),
             )],
         );
-    }
-
-    fn count_tokens(s: &str) -> usize {
-        s.split_whitespace().count()
     }
 
     /// Cold-preclear finding (upstream PR #3199, fourth review round): the
