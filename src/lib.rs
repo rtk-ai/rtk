@@ -68,7 +68,6 @@ pub enum AgentTarget {
     Omp,
 }
 
-#[cfg(feature = "engine")]
 pub(crate) fn cli_subcommand_names() -> &'static [String] {
     static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
         use clap::CommandFactory;
@@ -2081,7 +2080,8 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
     }
 }
 
-fn fallback_command_args(args: &[String]) -> Option<Vec<String>> {
+/// How many of `args`' first words are RTK's own valueless root options.
+pub(crate) fn leading_root_flags(args: &[String]) -> usize {
     // Derive the valueless root options from the same clap command used to parse Cli.
     // A removed flag must never silently turn a filtered command into raw passthrough.
     let command = rtk_command();
@@ -2110,7 +2110,11 @@ fn fallback_command_args(args: &[String]) -> Option<Vec<String>> {
             break;
         }
     }
+    command_index
+}
 
+fn fallback_command_args(args: &[String]) -> Option<Vec<String>> {
+    let command_index = leading_root_flags(args);
     let command = args.get(command_index)?;
     if command.starts_with('-') {
         return None;
@@ -3796,7 +3800,7 @@ fn run_cli() -> Result<i32> {
                         println!("{}", rewritten);
                         0
                     }
-                    HookDecision::Deny => {
+                    HookDecision::Deny(_) => {
                         eprintln!("Denied by a permission rule: {}", raw);
                         1
                     }

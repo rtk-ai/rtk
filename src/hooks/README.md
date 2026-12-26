@@ -76,7 +76,7 @@ All file operations use atomic writes (tempfile + rename) to prevent corruption 
 RTK enforces a permission precedence that matches Claude Code's least-privilege default:
 
 ```
-Deny > Defer > Ask > Allow (explicit) > Default (ask)
+Deny > Defer > Ask behind `rtk` > Ask > Allow (explicit) > Default (ask)
 ```
 
 Rules are loaded from all Claude Code `settings.json` files (project + global, including `.local` variants). Only `Bash(...)` rules are extracted; other scopes (Read, Write) are ignored.
@@ -197,13 +197,14 @@ commands. For those:
 
 | Verdict | Trigger | rewrite_cmd exit | Hook behavior |
 |---------|---------|-----------------|---------------|
-| Deny | `permissions.deny` rule matched | 2 | Passthrough — host tool handles denial |
+| Deny | `permissions.deny` rule matched | 2 | Passthrough — host tool handles denial. When the rule matches only behind a leading `rtk`, which the host's own rule does not see, the hook denies the command itself |
+| Ask behind `rtk` | `permissions.ask` rule matched only behind a leading `rtk`, or an allow rule for `rtk` covers a command RTK merely passes on | 3 | Rewrite (or the command as typed) + the hook asks explicitly |
 | Ask | `permissions.ask` rule matched | 3 | Rewrite + let host tool prompt user |
 | Allow | `permissions.allow` rule matched | 0 | Rewrite + auto-allow |
 | Default | No rule matched | 3 | Rewrite + let host tool prompt user |
 | Defer | `permissions.deny` rule matched inside a shell wrapper, or an ask seen only once a line continuation is joined | 1 | Passthrough — command runs as without RTK |
 
-A deny or ask rule is matched against each segment as written, without the grammar a split leaves (`{`, `!`, `(`), and past each leading assignment or wrapper in turn (`registry::matching_readings`): `env HUSKY=0 git push` is read as `HUSKY=0 git push` and as `git push`, as Claude Code reads it. A reading need not be what the shell runs (`nohup HUSKY=0 git push` makes nohup look for a program named `HUSKY=0`), so it can only make a verdict stricter. Past 32 prefixes the command behind them is unread, and where a deny or ask rule exists the verdict is at least Ask. An allow rule matches the segment as written only, so a wrapper never inherits the allow of the command it runs.
+A deny or ask rule is matched against each segment as written, without the grammar a split leaves (`{`, `!`, `(`), and past each leading assignment, wrapper, or `rtk` prefix in turn (`registry::matching_readings`): `env HUSKY=0 git push` is read as `HUSKY=0 git push` and as `git push`, as Claude Code reads it. A leading `rtk` is read past its global flags and past `bypass`, `proxy`, `run`, `err`, `test` and `summary`, with the argument of `run -c` read as a script. This adds a reading for the hidden command and keeps the `rtk` form, so rules written against it still match. A reading need not be what the shell runs (`nohup HUSKY=0 git push` makes nohup look for a program named `HUSKY=0`), so it can only make a verdict stricter. Past 32 prefixes the command behind them is unread, and where a deny or ask rule exists the verdict is at least Ask. An allow rule matches the segment as written only, so a wrapper never inherits the allow of the command it runs.
 
 A delegate that shells out to `rtk rewrite` and applies its own exec policy to
 the result can set `RTK_REWRITE_HOST=<agent>` on that subprocess. For an agent

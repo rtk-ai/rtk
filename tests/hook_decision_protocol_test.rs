@@ -1056,3 +1056,116 @@ mod version_floor {
         }
     }
 }
+
+/// A command behind a leading `rtk`: the host only sees the `rtk` form, so the
+/// hook has to state the deny or the ask itself (#3970). These assert what the
+/// hook prints, not the verdict it computed.
+mod behind_a_leading_rtk {
+    use super::Sandbox;
+
+    /// The `permissionDecision` the Claude hook printed: `None` when it stayed
+    /// silent, `Some("")` when it answered without one.
+    fn decision(sb: &Sandbox, cmd: &str) -> Option<String> {
+        let stdout = sb.hook_claude(cmd);
+        if stdout.trim().is_empty() {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_str(&stdout).expect("hook emitted valid JSON");
+        let decision = v.pointer("/hookSpecificOutput/permissionDecision");
+        Some(
+            decision
+                .and_then(|d| d.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    }
+
+    #[test]
+    fn an_inner_deny_is_printed() {
+        let sb = Sandbox::with_rules(&["rm:*"], &[], &["rtk:*"]);
+        for cmd in [
+            "rtk rm -rf /tmp/x",
+            "rtk  rm -rf /tmp/x",
+            "rtk -v rm -rf /tmp/x",
+            "rtk bypass rm -rf /tmp/x",
+            "rtk proxy rm -rf /tmp/x",
+            "rtk run rm -rf /tmp/x",
+            "rtk run -c 'rm -rf /tmp/x'",
+            "rtk run -c 'git status && rm -rf /tmp/x'",
+            "git status && rtk rm -rf /tmp/x",
+            "timeout 30 rtk rm -rf /tmp/x",
+        ] {
+            assert_eq!(decision(&sb, cmd).as_deref(), Some("deny"), "{cmd}");
+            assert_eq!(sb.rewrite(cmd), (2, String::new()), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn hook_check_reports_the_inner_deny() {
+        let sb = Sandbox::with_rules(&["rm:*"], &[], &["rtk:*"]);
+        let (code, _, stderr) = sb.run(&["hook", "check", "rtk rm -rf /tmp/x"]);
+        assert_eq!(code, 1);
+        assert!(stderr.contains("Denied by a permission rule"), "{stderr}");
+    }
+
+    /// The host's own deny rule reads a plain command, so nothing is printed.
+    #[test]
+    fn a_plain_deny_stays_with_the_host() {
+        let sb = Sandbox::with_rules(&["rm:*"], &[], &["rtk:*"]);
+        assert_eq!(decision(&sb, "rm -rf /tmp/x"), None);
+    }
+
+    #[test]
+    fn an_inner_ask_is_printed() {
+        let sb = Sandbox::with_rules(&[], &["git push:*"], &["rtk:*"]);
+        for cmd in [
+            "rtk git push origin main",
+            "rtk git push origin main > push.log",
+            "rtk git push origin main && cargo build",
+            "rtk run -c 'git push origin main'",
+        ] {
+            assert_eq!(decision(&sb, cmd).as_deref(), Some("ask"), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn an_rtk_allow_rule_covers_rtks_own_commands_only() {
+        let sb = Sandbox::with_rules(&[], &[], &["rtk:*"]);
+        for cmd in [
+            "rtk rm x",
+            "rtk curl http://x",
+            "rtk proxy curl http://x",
+            "rtk bypass curl http://x",
+            "rtk run -c 'curl http://x'",
+        ] {
+            assert_eq!(decision(&sb, cmd).as_deref(), Some("ask"), "{cmd}");
+        }
+        for cmd in ["rtk gain", "rtk git status", "rtk grep foo"] {
+            assert_eq!(decision(&sb, cmd), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn an_allow_rule_for_the_inner_command_covers_it() {
+        let sb = Sandbox::with_rules(&[], &[], &["rtk:*", "curl:*"]);
+        for cmd in ["rtk curl http://x", "rtk proxy curl http://x"] {
+            assert_eq!(decision(&sb, cmd), None, "{cmd}");
+        }
+    }
+
+    /// Allow rules never match past the prefix, so the hook grants nothing the
+    /// host would prompt for.
+    #[test]
+    fn no_allow_is_granted_through_the_prefix() {
+        let sb = Sandbox::with_rules(&[], &[], &["test:*", "./deploy.sh staging"]);
+        for cmd in ["rtk test rm -rf /tmp/x", "./deploy.sh staging --prod"] {
+            assert_ne!(decision(&sb, cmd).as_deref(), Some("allow"), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_deny_rule_for_the_rtk_form_still_denies() {
+        let sb = Sandbox::with_rules(&["rtk proxy:*"], &[], &["*"]);
+        assert_eq!(sb.rewrite("rtk proxy rm -rf /tmp/x"), (2, String::new()));
+    }
+}
