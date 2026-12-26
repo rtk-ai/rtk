@@ -19,7 +19,7 @@ const DEFAULT_MAX_ENTRY_BYTES: usize = 10 * 1024 * 1024;
 const DEFAULT_MAX_ENTRIES: usize = 200;
 const DEFAULT_RETENTION_DAYS: u32 = 30;
 pub const MIN_FAILURE_BYTES: usize = 500;
-const HASH_HEX_LEN: usize = 16;
+pub(super) const HASH_HEX_LEN: usize = 16;
 const DEFAULT_TEE_MAX_FILES: usize = 20;
 const DEFAULT_TEE_MAX_FILE_SIZE: usize = 1_048_576;
 
@@ -107,7 +107,7 @@ fn count_lines(bytes: &[u8]) -> usize {
     }
 }
 
-fn slice_from_line(bytes: &[u8], from: usize) -> &[u8] {
+pub(super) fn slice_from_line(bytes: &[u8], from: usize) -> &[u8] {
     if from <= 1 {
         return bytes;
     }
@@ -348,6 +348,8 @@ enum RecallSchema {
     Initial = 1,
     /// `recall.recalled`, for databases created before the column existed.
     Recalled = 2,
+    /// Adds nullable source and loss count columns because old truncated rows cannot be reconstructed.
+    LineCounts = 3,
     // New schema changes go directly above this line.
     Next,
 }
@@ -367,6 +369,7 @@ impl Version for RecallSchema {
 const MIGRATIONS: &[(RecallSchema, Migration)] = &[
     (RecallSchema::Initial, migrate_initial),
     (RecallSchema::Recalled, migrate_recalled),
+    (RecallSchema::LineCounts, migrate_line_counts),
 ];
 
 const _: () = {
@@ -424,6 +427,11 @@ fn migrate_initial(conn: &Connection) -> Result<()> {
 
 fn migrate_recalled(conn: &Connection) -> Result<()> {
     db::add_column_if_missing(conn, "recall", "recalled", "INTEGER NOT NULL DEFAULT 0")
+}
+
+fn migrate_line_counts(conn: &Connection) -> Result<()> {
+    db::add_column_if_missing(conn, "recall", "source_lines", "INTEGER")?;
+    db::add_column_if_missing(conn, "recall", "lost_lines", "INTEGER")
 }
 
 fn stat_family(slug: &str) -> &str {
@@ -684,14 +692,7 @@ pub fn store(
     }
 }
 
-fn store_inner(
-    cfg: &RetrieverConfig,
-    content: &[u8],
-    command: &str,
-    exit_code: Option<i32>,
-    shown_upto: usize,
-) -> Result<StoredRef> {
-    let cap = cfg.max_entry_bytes;
+fn retained_payload(content: &[u8], shown_upto: usize, cap: usize) -> (&[u8], usize, bool) {
     let cut_at_line = |slice: &[u8]| {
         slice[..cap]
             .iter()
@@ -701,7 +702,7 @@ fn store_inner(
     };
     // Over the cap the store keeps the hidden tail rather than the prefix the
     // agent already saw, so the hint can never promise more than recall returns.
-    let (payload, stored_shown_upto, truncated) = if content.len() <= cap {
+    if content.len() <= cap {
         (content, shown_upto, false)
     } else if shown_upto > 1 {
         let hidden = slice_from_line(content, shown_upto);
@@ -712,9 +713,28 @@ fn store_inner(
         }
     } else {
         (&content[..cut_at_line(content)], 1, true)
-    };
+    }
+}
+
+fn store_inner(
+    cfg: &RetrieverConfig,
+    content: &[u8],
+    command: &str,
+    exit_code: Option<i32>,
+    shown_upto: usize,
+) -> Result<StoredRef> {
+    let (payload, stored_offset, truncated) =
+        retained_payload(content, shown_upto, cfg.max_entry_bytes);
     let total_lines = count_lines(payload);
-    let shown_upto = stored_shown_upto;
+    let hidden_lines = total_lines.saturating_sub(stored_offset.saturating_sub(1));
+    let source_lines = if truncated {
+        count_lines(content)
+    } else {
+        total_lines
+    };
+    let lost_lines = source_lines
+        .saturating_sub(shown_upto.saturating_sub(1))
+        .saturating_sub(hidden_lines);
     let hash = content_hash(command, content);
     let (blob, codec): (Vec<u8>, &str) = if cfg.compression {
         match gzip(payload) {
@@ -731,8 +751,8 @@ fn store_inner(
     with_open(cfg, |conn| {
         conn.execute(
         "INSERT INTO recall
-         (hash, command, cwd, exit_code, created_at, total_lines, shown_upto, byte_size, truncated, codec, blob)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         (hash, command, cwd, exit_code, created_at, total_lines, shown_upto, byte_size, truncated, codec, blob, source_lines, lost_lines)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(hash) DO UPDATE SET
              command = excluded.command,
              cwd = excluded.cwd,
@@ -743,7 +763,9 @@ fn store_inner(
              byte_size = excluded.byte_size,
              truncated = excluded.truncated,
              codec = excluded.codec,
-             blob = excluded.blob",
+             blob = excluded.blob,
+             source_lines = excluded.source_lines,
+             lost_lines = excluded.lost_lines",
         params![
             hash,
             command,
@@ -751,11 +773,13 @@ fn store_inner(
             exit_code,
             now_secs(),
             total_lines as i64,
-            shown_upto as i64,
+            stored_offset as i64,
             content.len() as i64,
             truncated as i64,
             codec,
-            blob
+            blob,
+            source_lines as i64,
+            lost_lines as i64
         ],
     )
     .context("insert recall row")?;
@@ -764,7 +788,7 @@ fn store_inner(
 
         Ok(StoredRef {
             hash: hash.clone(),
-            hidden_lines: total_lines.saturating_sub(shown_upto.saturating_sub(1)),
+            hidden_lines,
         })
     })
 }
@@ -960,47 +984,56 @@ fn recall_from(conn: &Connection, args: &RecallArgs, writer: &mut impl Write) ->
     Ok(0)
 }
 
+fn list_number(row: &rusqlite::Row<'_>, name: &str) -> rusqlite::Result<String> {
+    Ok(row
+        .get::<_, Option<i64>>(name)?
+        .map_or_else(|| "-".into(), |n| n.to_string()))
+}
+
+fn list_counts(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
+    let total: i64 = row.get("total_lines")?;
+    let shown: i64 = row.get("shown_upto")?;
+    let hidden = total.saturating_sub(shown.saturating_sub(1)).max(0);
+    let source = list_number(row, "source")?;
+    let lost = list_number(row, "lost")?;
+    Ok(format!("{source:>7} {total:>7} {hidden:>7} {lost:>7}"))
+}
+
+fn list_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
+    let hash: String = row.get("hash")?;
+    let mut command: String = row.get("command")?;
+    if command.chars().count() > 26 {
+        command = command.chars().take(25).chain(['…']).collect();
+    }
+    let counts = list_counts(row)?;
+    let size = crate::core::utils::format_tokens(row.get::<_, i64>("byte_size")?.max(0) as usize);
+    let exit = list_number(row, "exit_code")?;
+    let cut = if row.get::<_, bool>("truncated")? {
+        "yes"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "{hash:<18} {command:<26} {counts} {size:>9} {exit:>5} {cut}"
+    ))
+}
+
 fn list_entries(conn: &Connection) -> Result<i32> {
     let mut stmt = conn.prepare(
-        "SELECT hash, command, total_lines, shown_upto, exit_code, truncated, byte_size \
+        "SELECT hash, command, total_lines, shown_upto, truncated, byte_size,
+                exit_code,
+                CASE WHEN truncated = 0 THEN total_lines ELSE source_lines END AS source,
+                CASE WHEN truncated = 0 THEN 0 ELSE lost_lines END AS lost
          FROM recall ORDER BY created_at DESC LIMIT 50",
     )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, Option<i64>>(4)?,
-            r.get::<_, i64>(5)?,
-            r.get::<_, i64>(6)?,
-        ))
-    })?;
-
+    let rows = stmt.query_map([], list_row)?;
     println!(
-        "{:<18} {:<26} {:>7} {:>7} {:>9} {:>5} TRUNC",
-        "HASH", "COMMAND", "LINES", "HIDDEN", "ORIG", "EXIT"
+        "{:<18} {:<26} {:>7} {:>7} {:>7} {:>7} {:>9} {:>5} TRUNC",
+        "HASH", "COMMAND", "SOURCE", "LINES", "HIDDEN", "LOST", "ORIG", "EXIT"
     );
     let mut n = 0;
     for row in rows {
-        let (hash, command, total, shown, exit, truncated, byte_size) = row?;
-        let hidden = total.saturating_sub(shown.saturating_sub(1)).max(0);
-        let cmd = if command.chars().count() > 26 {
-            let head: String = command.chars().take(25).collect();
-            format!("{head}…")
-        } else {
-            command
-        };
-        println!(
-            "{:<18} {:<26} {:>7} {:>7} {:>9} {:>5} {}",
-            hash,
-            cmd,
-            total,
-            hidden,
-            crate::core::utils::format_tokens(byte_size.max(0) as usize),
-            exit.map(|e| e.to_string()).unwrap_or_else(|| "-".into()),
-            if truncated != 0 { "yes" } else { "" }
-        );
+        println!("{}", row?);
         n += 1;
     }
     if n == 0 {
@@ -1411,6 +1444,37 @@ mod tests {
     }
 
     #[test]
+    fn capped_rows_separate_source_retained_and_missing_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = temp_cfg(dir.path());
+        let input = b"shown\nfirst\nsecond\nthird";
+        for (cap, stored, hidden, lost) in [
+            (8, 1, 1, 2),
+            (19, 3, 3, 0),
+            (input.len(), 4, 3, 0),
+            (100, 4, 3, 0),
+        ] {
+            cfg.max_entry_bytes = cap;
+            let entry = store_inner(&cfg, input, "list", None, 2).unwrap();
+            let conn = open(&cfg).unwrap();
+            let counts: (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT source_lines, total_lines, lost_lines FROM recall WHERE hash=?1",
+                    [&entry.hash],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(counts, (4, stored, lost));
+            let row = load_by_hash(&conn, &entry.hash).unwrap().unwrap();
+            assert_eq!(row.truncated, cap < input.len());
+            if cap >= input.len() {
+                assert_eq!(decode(&row).unwrap(), input);
+            }
+            assert_eq!(entry.hidden_lines, hidden);
+        }
+    }
+
+    #[test]
     fn test_truncation_cap_flagged() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = RetrieverConfig {
@@ -1476,6 +1540,23 @@ mod tests {
     }
 
     #[test]
+    fn legacy_entries_without_a_hidden_tail_show_zero_bytes_and_lines() {
+        let conn = Connection::open_in_memory().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT 'h' AS hash, 'cmd' AS command, 0 AS total_lines, 1 AS shown_upto,
+                    0 AS truncated, 0 AS byte_size, NULL AS exit_code, 0 AS source, 0 AS lost",
+                [],
+                list_row,
+            )
+            .unwrap();
+        assert_eq!(
+            row.split_whitespace().collect::<Vec<_>>(),
+            ["h", "cmd", "0", "0", "0", "0", "0", "-"]
+        );
+    }
+
+    #[test]
     fn test_list_reports_true_size_not_just_stored() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = RetrieverConfig {
@@ -1487,6 +1568,37 @@ mod tests {
             .collect();
         let stored = store_inner(&cfg, &content, "cmd", None, 20).unwrap();
         let conn = open(&cfg).unwrap();
+        assert_eq!(list_entries(&conn).unwrap(), 0);
+        for width in [26, 27] {
+            let command = "文".repeat(width);
+            conn.execute("UPDATE recall SET command=?1", [&command])
+                .unwrap();
+            let row = conn
+                .query_row(
+                    "SELECT *, source_lines AS source, lost_lines AS lost FROM recall",
+                    [],
+                    list_row,
+                )
+                .unwrap();
+            let mut columns = row.split_whitespace();
+            assert_eq!(columns.next(), Some(stored.hash.as_str()));
+            let shown = columns.next().unwrap();
+            assert_eq!(shown.chars().count(), 26);
+            assert_eq!(shown.ends_with('…'), width == 27);
+            assert_eq!(columns.next(), Some("300"));
+            assert_eq!(
+                columns.next().unwrap().parse::<usize>().unwrap(),
+                stored.hidden_lines
+            );
+            assert_eq!(
+                columns.next().unwrap().parse::<usize>().unwrap(),
+                stored.hidden_lines
+            );
+            assert_eq!(
+                columns.next().unwrap().parse::<usize>().unwrap(),
+                281 - stored.hidden_lines
+            );
+        }
         let byte_size: i64 = conn
             .query_row(
                 "SELECT byte_size FROM recall WHERE hash = ?1",

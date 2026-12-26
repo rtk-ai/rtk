@@ -314,8 +314,8 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
         }
     };
 
-    let hint = crate::core::tee::tee_and_hint(&raw, "playwright", result.exit_code);
-    let shown = crate::core::runner::emit_guarded(&filtered, hint.as_deref(), &raw);
+    let shown =
+        crate::core::runner::print_with_hint(&filtered, &raw, &raw, "playwright", result.exit_code);
 
     let tracked = with_args("playwright", &display_args(args));
     if tier == 3 {
