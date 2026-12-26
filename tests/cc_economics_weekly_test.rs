@@ -166,6 +166,26 @@ fn assert_success(out: &Output) {
     );
 }
 
+#[test]
+fn verbose_summary_explains_byte_based_token_estimates() {
+    let sandbox = Sandbox::new();
+    sandbox.seed(&[("2026-09-30", 1)]);
+    let monthly = period_fixture("monthly", "month", "2026-09");
+    sandbox.stub(&[(&monthly, 0)]);
+
+    let out = sandbox
+        .command()
+        .args(["-v", "cc-economics"])
+        .output()
+        .expect("run verbose economics summary");
+    assert_success(&out);
+    let stdout = String::from_utf8(out.stdout).expect("UTF-8 report");
+    assert!(
+        stdout.contains("Saved tokens estimated via bytes/4 heuristic"),
+        "{stdout}"
+    );
+}
+
 fn weekly_rows(out: &Output) -> Vec<Value> {
     assert_success(out);
     let report: Value = serde_json::from_slice(&out.stdout).expect("valid economics JSON");
