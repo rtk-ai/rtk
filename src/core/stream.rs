@@ -806,21 +806,27 @@ pub(crate) mod tests {
     use std::process::Command;
 
     #[cfg(unix)]
+    fn over_budget_input(size: usize) -> tempfile::NamedTempFile {
+        let mut input = tempfile::NamedTempFile::new().unwrap();
+        input.write_all(&vec![0xff; size]).unwrap();
+        input
+    }
+
+    #[cfg(unix)]
     #[test]
     fn oversized_probe_fails_without_exposing_a_partial_record() {
-        let result = exec_probe(Command::new("sh").args(["-c", "head -c 10485761 /dev/zero"]));
-        assert!(result.is_err());
+        let input = over_budget_input(RAW_CAP + 1);
+        let result = exec_probe(Command::new("cat").arg(input.path()));
+        assert!(matches!(result, Err(error) if error.to_string().contains("per-stream limit")));
     }
 
     #[cfg(unix)]
     #[test]
     fn raw_capture_keeps_all_bytes_beyond_the_text_budget() {
-        let result = exec_capture_bytes(
-            Command::new("sh").args(["-c", "head -c 10485761 /dev/zero; printf '\\377'"]),
-        )
-        .unwrap();
+        let input = over_budget_input(RAW_CAP + 2);
+        let result = exec_capture_bytes(Command::new("cat").arg(input.path())).unwrap();
         assert_eq!(result.stdout.len(), RAW_CAP + 2);
-        assert_eq!(result.stdout.last(), Some(&255));
+        assert!(result.stdout.iter().all(|&byte| byte == 0xff));
         assert!(result.success());
     }
 
