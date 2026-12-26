@@ -167,6 +167,46 @@ For Claude Code, `-g` registers the `rtk hook claude` hook in `~/.claude/setting
 
 To skip the menu, name the agent: `rtk init -g --agent claude`. Without a terminal, or in a CI job, a bare `rtk init` sets up Claude Code and says on stderr how to choose another agent. [Supported Agents](supported-agents.md) lists the line for every agent.
 
+### Manual hook setup
+
+By default, Claude Code uses `~/.claude/settings.json`; if `CLAUDE_CONFIG_DIR` is set, use `settings.json` in that directory instead.
+
+Make sure `rtk` is available on your `PATH`, then add the following `PreToolUse` hook to Claude Code's `settings.json`.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rtk hook claude"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+If `settings.json` already contains other settings or hooks, merge this entry into the existing file instead of replacing the file.
+
+To preview the minimal manual hook registration without writing any files, run:
+
+```bash
+rtk init -g --hook-only --no-patch --dry-run
+```
+
+Restart Claude Code, then verify the hook registration:
+
+```bash
+rtk init --show
+```
+
+It should report `[ok] Hook: rtk hook claude (native binary command)`.
+
 ## Uninstall
 
 ```bash
