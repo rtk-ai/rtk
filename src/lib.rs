@@ -2418,10 +2418,20 @@ fn is_native_test_expression(command: &[String]) -> bool {
         // `!` and `(` are shell syntax too, so they only mark a native
         // expression when what they apply to is one.
         Some("!") | Some("(") => is_native_test_expression(&command[1..]),
-        Some(arg) => arg.starts_with('-'),
+        Some(arg) => {
+            arg.starts_with('-')
+                || command
+                    .get(1)
+                    .is_some_and(|operator| TEST_BINARY_OPERATORS.contains(&operator.as_str()))
+        }
         None => false,
     }
 }
+
+/// Operators that make `<operand> <operator> <operand>` a native expression.
+const TEST_BINARY_OPERATORS: &[&str] = &[
+    "=", "!=", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-ef", "-nt", "-ot",
+];
 
 /// Strip the shell grouping a command carries, returning how many negations were
 /// removed along with the command itself.
@@ -4707,6 +4717,20 @@ mod tests {
     fn test_bang_before_operator_is_a_native_expression() {
         let command = vec!["!".to_string(), "-d".to_string(), "dir".to_string()];
         assert!(is_native_test_expression(&command));
+    }
+
+    #[test]
+    fn test_binary_operator_is_native_only_right_after_the_first_operand() {
+        let native = |command: &str| {
+            let command: Vec<String> = command.split(' ').map(String::from).collect();
+            is_native_test_expression(&command)
+        };
+        for command in ["1 -eq 2", "a = b", "! a = b", "( 1 -eq 2 )", "f1 -nt f2"] {
+            assert!(native(command), "{command}");
+        }
+        for command in ["pytest -v", "cargo test -f", "echo a = b", "printf %s ="] {
+            assert!(!native(command), "{command}");
+        }
     }
 
     #[test]
