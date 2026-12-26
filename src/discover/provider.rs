@@ -177,6 +177,64 @@ impl ClaudeProvider {
     }
 }
 
+struct ToolResult {
+    text: Option<(usize, String)>,
+    is_error: bool,
+}
+
+// Keep UTF-8 byte totals across all text blocks for exact result size, and cap the preview at 1,000 chars to bound memory.
+fn result_text(value: &serde_json::Value) -> Option<(usize, String)> {
+    if let Some(text) = value.as_str() {
+        return Some((text.len(), text.chars().take(1000).collect()));
+    }
+    let mut bytes = 0;
+    let mut preview = String::new();
+    let mut remaining = 1000;
+    for block in value.as_array()? {
+        if block.get("type")? != "text" {
+            return None;
+        }
+        let text = block.get("text")?.as_str()?;
+        bytes += text.len();
+        for ch in text.chars().take(remaining) {
+            preview.push(ch);
+            remaining -= 1;
+        }
+    }
+    Some((bytes, preview))
+}
+
+fn bash_command(block: &serde_json::Value) -> Option<(String, String)> {
+    if block.get("type")? != "tool_use" || block.get("name")? != "Bash" {
+        return None;
+    }
+    Some((
+        block.get("id")?.as_str()?.to_owned(),
+        block.pointer("/input/command")?.as_str()?.to_owned(),
+    ))
+}
+
+fn tool_result(block: &serde_json::Value) -> Option<(String, ToolResult)> {
+    if block.get("type")? != "tool_result" {
+        return None;
+    }
+    let id = block.get("tool_use_id")?.as_str()?;
+    let text = block.get("content").and_then(result_text);
+    let is_error = block
+        .get("is_error")
+        .and_then(|e| e.as_bool())
+        .unwrap_or(false);
+    Some((id.to_owned(), ToolResult { text, is_error }))
+}
+
+fn session_entry(line: &str) -> Option<serde_json::Value> {
+    // Pre-filter: skip lines that can't contain Bash tool_use or tool_result
+    if !line.contains("\"Bash\"") && !line.contains("\"tool_result\"") {
+        return None;
+    }
+    serde_json::from_str(line).ok()
+}
+
 impl SessionProvider for ClaudeProvider {
     fn discover_sessions(
         &self,
@@ -200,93 +258,33 @@ impl SessionProvider for ClaudeProvider {
 
         // First pass: collect all tool_use Bash commands with their IDs and sequence
         // Second pass (same loop): collect tool_result output lengths, content, and error status
-        let mut pending_tool_uses: Vec<(String, String, usize)> = Vec::new(); // (tool_use_id, command, sequence)
-        let mut tool_results: HashMap<String, (usize, String, bool)> = HashMap::new(); // (len, content, is_error)
+        let mut pending_tool_uses = Vec::new();
+        let mut tool_results = HashMap::new();
         let mut commands = Vec::new();
-        let mut sequence_counter = 0;
-
         for line in reader.lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(_) => continue,
-            };
-
-            // Pre-filter: skip lines that can't contain Bash tool_use or tool_result
-            if !line.contains("\"Bash\"") && !line.contains("\"tool_result\"") {
+            let Some(entry) = line.ok().and_then(|l| session_entry(&l)) else {
                 continue;
-            }
-
-            let entry: serde_json::Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(_) => continue,
             };
-
-            let entry_type = entry.get("type").and_then(|t| t.as_str()).unwrap_or("");
-
-            match entry_type {
-                "assistant" => {
-                    // Look for tool_use Bash blocks in message.content
-                    if let Some(content) =
-                        entry.pointer("/message/content").and_then(|c| c.as_array())
-                    {
-                        for block in content {
-                            if block.get("type").and_then(|t| t.as_str()) == Some("tool_use")
-                                && block.get("name").and_then(|n| n.as_str()) == Some("Bash")
-                                && let (Some(id), Some(cmd)) = (
-                                    block.get("id").and_then(|i| i.as_str()),
-                                    block.pointer("/input/command").and_then(|c| c.as_str()),
-                                )
-                            {
-                                pending_tool_uses.push((
-                                    id.to_string(),
-                                    cmd.to_string(),
-                                    sequence_counter,
-                                ));
-                                sequence_counter += 1;
-                            }
-                        }
-                    }
+            let Some(content) = entry.pointer("/message/content").and_then(|c| c.as_array()) else {
+                continue;
+            };
+            match entry.get("type").and_then(|t| t.as_str()) {
+                Some("assistant") => {
+                    pending_tool_uses.extend(content.iter().filter_map(bash_command))
                 }
-                "user" => {
-                    // Look for tool_result blocks
-                    if let Some(content) =
-                        entry.pointer("/message/content").and_then(|c| c.as_array())
-                    {
-                        for block in content {
-                            if block.get("type").and_then(|t| t.as_str()) == Some("tool_result")
-                                && let Some(id) = block.get("tool_use_id").and_then(|i| i.as_str())
-                            {
-                                // Get content, length, and error status
-                                let content =
-                                    block.get("content").and_then(|c| c.as_str()).unwrap_or("");
-
-                                let output_len = content.len();
-                                let is_error = block
-                                    .get("is_error")
-                                    .and_then(|e| e.as_bool())
-                                    .unwrap_or(false);
-
-                                // Store first ~1000 chars of content for error detection
-                                let content_preview: String = content.chars().take(1000).collect();
-
-                                tool_results.insert(
-                                    id.to_string(),
-                                    (output_len, content_preview, is_error),
-                                );
-                            }
-                        }
-                    }
-                }
+                Some("user") => tool_results.extend(content.iter().filter_map(tool_result)),
                 _ => {}
             }
         }
 
         // Match tool_uses with their results
-        for (tool_id, command, sequence_index) in pending_tool_uses {
-            let (output_len, output_content, is_error) = tool_results
-                .get(&tool_id)
-                .map(|(len, content, err)| (Some(*len), Some(content.clone()), *err))
-                .unwrap_or((None, None, false));
+        for (sequence_index, (tool_id, command)) in pending_tool_uses.into_iter().enumerate() {
+            let result = tool_results.get(&tool_id);
+            let (output_len, output_content) = result
+                .and_then(|r| r.text.as_ref())
+                .map(|(len, content)| (Some(*len), Some(content.clone())))
+                .unwrap_or_default();
+            let is_error = result.is_some_and(|r| r.is_error);
 
             commands.push(ExtractedCommand {
                 command,
@@ -333,6 +331,19 @@ mod tests {
             cmds[0].output_len.unwrap(),
             "On branch master\nnothing to commit".len()
         );
+    }
+
+    #[test]
+    fn mixed_assistant_content_requires_both_tool_use_and_bash() {
+        let file = make_jsonl(&[
+            r#"{"type":"assistant","message":{"content":[{"type":"text","name":"Bash","id":"a","input":{"command":"false"}},{"type":"tool_use","name":"Other","id":"b","input":{"command":"false"}},{"type":"tool_use","name":"Bash","id":"c","input":{"command":"git diff"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c","content":"ok"}]}}"#,
+        ]);
+        let commands = ClaudeProvider.extract_commands(file.path()).unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].tool_use_id, "c");
+        assert!(!commands[0].is_error);
+        assert_eq!(commands[0].output_len, Some(2));
     }
 
     #[test]
@@ -565,6 +576,27 @@ mod tests {
                 .unwrap_err();
 
         assert!(err.to_string().contains("failed to read"));
+    }
+
+    #[test]
+    fn structured_results_count_utf8_bytes_and_cap_preview_across_blocks() {
+        let blocks = serde_json::json!([
+            {"type":"text","text":"界".repeat(999)},
+            {"type":"text","text":"é🎉"},
+            {"type":"text","text":"end"}
+        ]);
+        let result = serde_json::json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"1","content":blocks,"is_error":true}
+        ]}});
+        let jsonl = make_jsonl(&[
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"1","name":"Bash","input":{"command":"git diff"}}]}}"#,
+            &result.to_string(),
+        ]);
+        let commands = ClaudeProvider.extract_commands(jsonl.path()).unwrap();
+        let first = &commands[0];
+        assert_eq!(first.output_len, Some(3006));
+        assert_eq!(first.output_content, Some(format!("{}é", "界".repeat(999))));
+        assert!(first.is_error);
     }
 
     #[test]
