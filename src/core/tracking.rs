@@ -2590,7 +2590,11 @@ pub(crate) fn get_db_path() -> Result<PathBuf> {
     }
 
     // Priority 3: Default platform-specific location
-    Ok(user_dirs::data_under(".").join(HISTORY_DB))
+    Ok(default_db_path())
+}
+
+pub(crate) fn default_db_path() -> PathBuf {
+    user_dirs::data_under(".").join(HISTORY_DB)
 }
 
 /// Open (creating if needed) the tracking DB, apply pragmas, and run schema
