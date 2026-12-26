@@ -85,7 +85,10 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
         "ruff",
         &display_args(args),
         move |stdout| filter_ruff_output(&owned_args, stdout),
-        runner::RunOptions::stdout_only().clean_outputs(clean_outputs),
+        // Ruff decides whether to read stdin (for example, `check -` or `format -`).
+        runner::RunOptions::stdout_only()
+            .inherit_stdin()
+            .clean_outputs(clean_outputs),
     )
 }
 
