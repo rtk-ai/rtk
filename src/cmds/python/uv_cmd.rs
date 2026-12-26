@@ -8,7 +8,7 @@
 //! tee file, breaking recovery.
 
 use crate::core::runner;
-use crate::core::shell::{display_args, with_args};
+use crate::core::shell::{display_args, spawn_error, with_args};
 use crate::core::stream::{self, FilterMode, StdinMode};
 use crate::core::tracking;
 use crate::core::truncate::{CAP_INVENTORY, CAP_WARNINGS};
@@ -67,7 +67,7 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     }
 
     if runs_unfiltered(args) {
-        let status = cmd.status().context("Failed to run uv")?;
+        let status = cmd.status().map_err(|e| spawn_error(&cmd, e))?;
         timer.track_passthrough(&original_cmd, &tracking::passthrough_label(&original_cmd));
         return Ok(exit_code_from_status(&status, "uv"));
     }
