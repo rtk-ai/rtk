@@ -1,9 +1,17 @@
 # Core Infrastructure
 
-`stream::exec_capture_stdin_with_relay` is an opt-in buffered capture for filters
-that must preserve both decoded streams without line-ending normalization or
-stderr caps. It uses the existing cancellation relay; callers flush output and
-tracking before calling `stream::die_by_relayed_signal`.
+`exec_capture` caps buffered stdout and stderr at `RAW_CAP` (10 MiB per pipe), streaming
+unfiltered output in full with timing-only tracking on raw fallback. Internal probes
+drain both pipes, fail explicitly above the cap, and never print probe output. Callers
+that need uncapped exact bytes should use `exec_capture_bytes`.
+
+The runner uses the same bounded capture for whole-output filters and normalizes line
+endings only after both streams fit.
+
+`stream::exec_capture_stdin_with_relay` captures command output with stdin and relay
+support, retaining original CRLF endings, any final newline, and cancellation, with
+transparent overflow passthrough. Callers flush output and tracking before calling
+`stream::die_by_relayed_signal`.
 
 > See also [docs/contributing/TECHNICAL.md](../../docs/contributing/TECHNICAL.md) for the full architecture overview
 

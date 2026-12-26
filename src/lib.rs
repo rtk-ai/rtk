@@ -2348,6 +2348,9 @@ pub fn entry() -> i32 {
     match run_cli() {
         Ok(code) => code,
         Err(e) => {
+            if let Some(forwarded) = e.downcast_ref::<core::stream::Forwarded>() {
+                return forwarded.0;
+            }
             eprintln!("rtk: {:#}", e);
             1
         }

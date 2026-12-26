@@ -44,6 +44,10 @@ pub fn run_format(args: &[String], verbose: u8) -> Result<i32> {
     let tokens = tokenize_dotnet_args(args);
     let timer = tracking::TimedExecution::start();
     let (report_path, cleanup_report_path) = resolve_format_report_path(&tokens);
+    let _cleanup = TempArtifacts {
+        file: report_path.as_deref().filter(|_| cleanup_report_path),
+        directory: None,
+    };
     let mut cmd = resolved_command("dotnet");
     cmd.env(DOTNET_CLI_UI_LANGUAGE, DOTNET_CLI_UI_LANGUAGE_VALUE);
     cmd.arg("format");
@@ -68,10 +72,6 @@ pub fn run_format(args: &[String], verbose: u8) -> Result<i32> {
 
     let tracked = with_args("dotnet format", &display_args(args));
     timer.track(&tracked, &format!("rtk {tracked}"), &raw, shown);
-
-    if cleanup_report_path && let Some(path) = report_path.as_deref() {
-        cleanup_temp_file(path);
-    }
 
     Ok(result.exit_code)
 }
@@ -149,6 +149,12 @@ fn run_dotnet_with_binlog(subcommand: &str, args: &[String], verbose: u8) -> Res
     // For test commands, prefer user-provided results directory; otherwise create isolated one.
     let (trx_results_dir, cleanup_trx_results_dir) =
         resolve_trx_results_dir(subcommand, &tokens, runner_mode);
+    let cleanup = TempArtifacts {
+        file: Some(&binlog_path),
+        directory: trx_results_dir
+            .as_deref()
+            .filter(|_| cleanup_trx_results_dir),
+    };
 
     let mut cmd = resolved_command("dotnet");
     cmd.env(DOTNET_CLI_UI_LANGUAGE, DOTNET_CLI_UI_LANGUAGE_VALUE);
@@ -272,10 +278,7 @@ fn run_dotnet_with_binlog(subcommand: &str, args: &[String], verbose: u8) -> Res
     let tracked = format!("dotnet {} {}", subcommand, display_args(args));
     timer.track(&tracked, &format!("rtk {tracked}"), &raw, shown);
 
-    cleanup_temp_file(&binlog_path);
-    if cleanup_trx_results_dir && let Some(dir) = trx_results_dir.as_deref() {
-        cleanup_temp_dir(dir);
-    }
+    drop(cleanup);
 
     if verbose > 0 {
         eprintln!("Binlog cleaned up: {}", binlog_path.display());
@@ -480,6 +483,22 @@ fn format_dotnet_format_output(
         summary.files_unchanged
     ));
     output
+}
+
+struct TempArtifacts<'a> {
+    file: Option<&'a Path>,
+    directory: Option<&'a Path>,
+}
+
+impl Drop for TempArtifacts<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.file {
+            cleanup_temp_file(path);
+        }
+        if let Some(dir) = self.directory {
+            cleanup_temp_dir(dir);
+        }
+    }
 }
 
 fn cleanup_temp_file(path: &Path) {
