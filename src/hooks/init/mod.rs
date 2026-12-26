@@ -2195,20 +2195,8 @@ pub fn uninstall_with_patch_mode(
         removed.push("Integrity hash: removed".to_string());
     }
 
-    // 2. Remove RTK.md
-    let rtk_md_path = claude_dir.join(RTK_MD);
-    if rtk_md_path.exists() {
-        if dry_run {
-            println!("[dry-run] would remove RTK.md: {}", rtk_md_path.display());
-        } else {
-            // nosemgrep: filesystem-deletion -- expected in hooks/init uninstall-path cleanup and tests.
-            fs::remove_file(&rtk_md_path)
-                .with_context(|| format!("Failed to remove RTK.md: {}", rtk_md_path.display()))?;
-        }
-        removed.push(format!("RTK.md: {}", rtk_md_path.display()));
-    }
-
-    // 3. Remove @RTK.md reference from CLAUDE.md
+    // 2. Remove @RTK.md reference from CLAUDE.md, preserving the user's file
+    // (including an emptied file and its final newline).
     let claude_md_path = claude_dir.join(CLAUDE_MD);
     if claude_md_path.exists() {
         let content = fs::read_to_string(&claude_md_path)
@@ -2217,14 +2205,8 @@ pub fn uninstall_with_patch_mode(
         let mut claude_md_changed = false;
         let mut working_content = content.clone();
 
-        if has_rtk_reference(&working_content, &[RTK_MD_REF]) {
-            let new_content = working_content
-                .lines()
-                .filter(|line| normalize_reference_line(line) != RTK_MD_REF)
-                .collect::<Vec<_>>()
-                .join("\n");
-
-            working_content = clean_double_blanks(&new_content);
+        if let Some(new_content) = remove_reference_lines(&working_content, &[RTK_MD_REF]) {
+            working_content = clean_double_blanks_preserving_line_endings(&new_content);
             claude_md_changed = true;
             removed.push("CLAUDE.md: removed @RTK.md reference".to_string());
         }
@@ -2240,23 +2222,19 @@ pub fn uninstall_with_patch_mode(
 
         if claude_md_changed {
             let trimmed = working_content.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() && working_content.is_empty() {
                 if dry_run {
                     println!(
-                        "[dry-run] would remove CLAUDE.md (empty after cleanup): {}",
+                        "[dry-run] would empty CLAUDE.md: {}",
                         claude_md_path.display()
                     );
                 } else {
-                    // nosemgrep: filesystem-deletion
-                    fs::remove_file(&claude_md_path).with_context(|| {
-                        format!(
-                            "Failed to remove empty CLAUDE.md: {}",
-                            claude_md_path.display()
-                        )
+                    fs::write(&claude_md_path, &working_content).with_context(|| {
+                        format!("Failed to write CLAUDE.md: {}", claude_md_path.display())
                     })?;
                 }
                 removed.retain(|r| !r.starts_with("CLAUDE.md:"));
-                removed.push("CLAUDE.md: removed (was empty after cleanup)".to_string());
+                removed.push("CLAUDE.md: emptied (file kept)".to_string());
             } else if dry_run {
                 println!(
                     "[dry-run] would update CLAUDE.md: {}",
@@ -2393,6 +2371,55 @@ pub(super) fn clean_double_blanks(content: &str) -> String {
     }
 
     result.join("\n")
+}
+
+/// Remove whole lines equal to one of `refs`, preserving the original line
+/// endings and final newline of the file.
+fn remove_reference_lines(content: &str, refs: &[&str]) -> Option<String> {
+    if !has_rtk_reference(content, refs) {
+        return None;
+    }
+
+    let mut result = String::with_capacity(content.len());
+    for line in content.split_inclusive('\n') {
+        let without_newline = line.strip_suffix('\n').unwrap_or(line);
+        let without_carriage_return = without_newline
+            .strip_suffix('\r')
+            .unwrap_or(without_newline);
+        if refs.contains(&normalize_reference_line(without_carriage_return)) {
+            continue;
+        }
+        result.push_str(line);
+    }
+    Some(result)
+}
+
+/// Collapse runs of more than two blank lines while keeping every retained
+/// line's original terminator (`\n` or `\r\n`) and the final newline.
+fn clean_double_blanks_preserving_line_endings(content: &str) -> String {
+    let newline = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines = Vec::new();
+    let mut blank_lines = 0;
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            blank_lines += 1;
+            if blank_lines > 2 {
+                continue;
+            }
+        } else {
+            blank_lines = 0;
+        }
+        lines.push(line);
+    }
+    let mut result = lines.join(newline);
+    if content.ends_with('\n') && !result.is_empty() && !result.ends_with('\n') {
+        result.push_str(newline);
+    }
+    result
 }
 
 /// Only command hooks belong to RTK; prompt/agent entries are user-owned.
@@ -4962,7 +4989,60 @@ level = "high"
 
             assert_eq!(
                 fs::read_to_string(&claude_md).expect("read retained instructions"),
-                "# Config\n\nMore stuff"
+                "# Config\n\nMore stuff\n"
+            );
+        });
+    }
+
+    #[test]
+    fn test_global_uninstall_preserves_rtk_md_and_claude_md_files() {
+        let temp = TempDir::new().expect("create isolated home");
+        with_claude_dir_override(&temp, |claude_dir| {
+            let rtk_md = claude_dir.join(RTK_MD);
+            let claude_md = claude_dir.join(CLAUDE_MD);
+            fs::write(&rtk_md, "RTK awareness content\n").expect("write RTK.md");
+            fs::write(
+                &claude_md,
+                "# My notes\n\nAlways answer in French.\n\n@RTK.md\n",
+            )
+            .expect("write CLAUDE.md");
+
+            uninstall(
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                InitContext::default(),
+            )
+            .expect("uninstall RTK");
+
+            assert_eq!(
+                fs::read_to_string(&rtk_md).expect("RTK.md must remain"),
+                "RTK awareness content\n"
+            );
+            assert_eq!(
+                fs::read_to_string(&claude_md).expect("CLAUDE.md must remain"),
+                "# My notes\n\nAlways answer in French.\n"
+            );
+
+            fs::write(&claude_md, "@RTK.md\n").expect("write reference-only CLAUDE.md");
+            uninstall(
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                InitContext::default(),
+            )
+            .expect("uninstall reference-only CLAUDE.md");
+
+            assert!(claude_md.exists(), "emptied CLAUDE.md must stay in place");
+            assert_eq!(
+                fs::read_to_string(&claude_md).expect("read emptied CLAUDE.md"),
+                ""
             );
         });
     }
