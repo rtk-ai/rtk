@@ -21,6 +21,40 @@ fn print_instructions_agents_awareness_note(agent: &str, ctx: InitContext) {
     );
 }
 
+const CLINE_RULES: &str = ".clinerules";
+const WINDSURF_RULES: &str = ".windsurfrules";
+const KILOCODE_RULES: &str = ".kilocode/rules/rtk-rules.md";
+
+/// The test the installers below use to tell that a rules file already carries RTK.
+fn rules_mention_rtk(content: &str) -> bool {
+    content.contains("RTK") || content.contains("rtk")
+}
+
+fn project_file_has(name: &str, carries_rtk: impl Fn(&str) -> bool) -> bool {
+    fs::read_to_string(user_dirs::in_working_dir(name)).is_ok_and(|content| carries_rtk(&content))
+}
+
+/// Returns true if this project's `.clinerules` carries the RTK instructions.
+pub fn is_cline_configured() -> bool {
+    project_file_has(CLINE_RULES, rules_mention_rtk)
+}
+
+/// Returns true if this project's `.windsurfrules` carries the RTK instructions.
+pub fn is_windsurf_configured() -> bool {
+    project_file_has(WINDSURF_RULES, rules_mention_rtk)
+}
+
+/// Returns true if this project has the Kilo Code RTK rules file.
+pub fn is_kilocode_configured() -> bool {
+    project_file_has(KILOCODE_RULES, rules_mention_rtk)
+}
+
+/// Returns true if this project's `AGENTS.md` carries the RTK instructions block.
+/// Codex references `@RTK.md` there instead, so the inline block is Kimi's.
+pub fn is_kimi_configured() -> bool {
+    project_file_has(AGENTS_MD, |content| content.contains(RTK_BLOCK_START))
+}
+
 // Cline / Roo Code support
 
 pub(super) fn run_cline_mode(ctx: InitContext) -> Result<()> {
@@ -28,7 +62,7 @@ pub(super) fn run_cline_mode(ctx: InitContext) -> Result<()> {
         verbose, dry_run, ..
     } = ctx;
     // Cline reads .clinerules from the project root (workspace-scoped)
-    let rules_path = PathBuf::from(".clinerules");
+    let rules_path = PathBuf::from(CLINE_RULES);
 
     let existing = fs::read_to_string(&rules_path).unwrap_or_default();
     if existing.contains("RTK") || existing.contains("rtk") {
@@ -76,7 +110,7 @@ pub(super) fn run_windsurf_mode(ctx: InitContext) -> Result<()> {
     } = ctx;
     // Windsurf reads .windsurfrules from the project root (workspace-scoped).
     // Global rules (~/.codeium/windsurf/memories/global_rules.md) are unreliable.
-    let rules_path = PathBuf::from(".windsurfrules");
+    let rules_path = PathBuf::from(WINDSURF_RULES);
 
     let existing = fs::read_to_string(&rules_path).unwrap_or_default();
     if existing.contains("RTK") || existing.contains("rtk") {
@@ -213,11 +247,183 @@ fn run_kimi_mode_at(base_dir: &Path, ctx: InitContext) -> Result<()> {
     Ok(())
 }
 
+pub fn uninstall_windsurf(ctx: InitContext) -> Result<()> {
+    remove_awareness_file(
+        &user_dirs::current_dir()?.join(".windsurfrules"),
+        "Windsurf",
+        ctx,
+    )
+}
+
+pub fn uninstall_cline(ctx: InitContext) -> Result<()> {
+    remove_awareness_file(&user_dirs::current_dir()?.join(".clinerules"), "Cline", ctx)
+}
+
+pub fn uninstall_kilocode(ctx: InitContext) -> Result<()> {
+    remove_awareness_file(
+        &user_dirs::current_dir()?.join(".kilocode/rules/rtk-rules.md"),
+        "Kilo Code",
+        ctx,
+    )
+}
+
+pub fn uninstall_kimi(ctx: InitContext) -> Result<()> {
+    uninstall_kimi_at(&user_dirs::current_dir()?, ctx)
+}
+
+fn strip_awareness(content: &str) -> Option<String> {
+    let at = content.find(RTK_AWARENESS_FULL)?;
+    let before = content[..at].trim_end();
+    let after = content[at + RTK_AWARENESS_FULL.len()..].trim_start();
+    Some(match (before.is_empty(), after.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!("{before}\n"),
+        (true, false) => after.to_string(),
+        (false, false) => format!("{before}\n\n{after}"),
+    })
+}
+
+fn remove_awareness_file(path: &Path, agent: &str, ctx: InitContext) -> Result<()> {
+    let Ok(content) = fs::read_to_string(path) else {
+        println!(
+            "RTK is not set up for {agent} here: {} not found.",
+            path.display()
+        );
+        return Ok(());
+    };
+    let Some(rest) = strip_awareness(&content) else {
+        if content.contains("RTK") || content.contains("rtk") {
+            println!(
+                "[warn] {} mentions RTK, but not in the form `rtk init --agent` writes; nothing was removed. Edit it by hand.",
+                path.display()
+            );
+        } else {
+            println!(
+                "RTK is not set up for {agent} here: {} has no RTK instructions.",
+                path.display()
+            );
+        }
+        return Ok(());
+    };
+    finish_removal(path, &rest, agent, "RTK instructions", ctx)
+}
+
+fn uninstall_kimi_at(base_dir: &Path, ctx: InitContext) -> Result<()> {
+    let path = base_dir.join(AGENTS_MD);
+    let Ok(content) = fs::read_to_string(&path) else {
+        println!(
+            "RTK is not set up for Kimi AI here: {} not found.",
+            path.display()
+        );
+        return Ok(());
+    };
+    let (rest, removed) = remove_rtk_block(&content);
+    if !removed {
+        println!(
+            "RTK is not set up for Kimi AI here: {} has no RTK block.",
+            path.display()
+        );
+        return Ok(());
+    }
+    finish_removal(&path, &rest, "Kimi AI", "RTK block", ctx)
+}
+
+fn finish_removal(
+    path: &Path,
+    rest: &str,
+    agent: &str,
+    what: &str,
+    ctx: InitContext,
+) -> Result<()> {
+    if ctx.dry_run {
+        println!("[dry-run] would remove the {what} from {}", path.display());
+        return Ok(());
+    }
+    let before = fs::read(path).ok();
+    atomic_write(path, rest).with_context(|| format!("Failed to write {}", path.display()))?;
+    println!("RTK uninstalled ({agent}):");
+    if rest.trim().is_empty() {
+        println!(
+            "  - {}: {what} removed; nothing else was in it, the empty file is kept",
+            path.display()
+        );
+    } else {
+        println!("  - {}: {what} removed, the rest kept", path.display());
+    }
+    for line in super::tracked_change_lines(&[(path.to_path_buf(), before)], ctx) {
+        println!("  - {line}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::codex::{codex_rtk_md_content, run_codex_mode_with_paths};
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn uninstall_removes_only_what_init_wrote() {
+        let temp = TempDir::new().unwrap();
+        let rules = temp.path().join(".windsurfrules");
+        fs::write(&rules, format!("# mine\n\n{RTK_AWARENESS_FULL}")).unwrap();
+        remove_awareness_file(&rules, "Windsurf", InitContext::default()).unwrap();
+        assert_eq!(fs::read_to_string(&rules).unwrap(), "# mine\n");
+
+        fs::write(&rules, RTK_AWARENESS_FULL).unwrap();
+        remove_awareness_file(&rules, "Windsurf", InitContext::default()).unwrap();
+        assert_eq!(fs::read_to_string(&rules).unwrap(), "");
+
+        fs::write(&rules, "use rtk git status, my own words\n").unwrap();
+        remove_awareness_file(&rules, "Windsurf", InitContext::default()).unwrap();
+        assert_eq!(
+            fs::read_to_string(&rules).unwrap(),
+            "use rtk git status, my own words\n"
+        );
+    }
+
+    #[test]
+    fn uninstall_dry_run_changes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let rules = temp.path().join(".clinerules");
+        fs::write(&rules, RTK_AWARENESS_FULL).unwrap();
+        let dry = InitContext {
+            dry_run: true,
+            ..Default::default()
+        };
+        remove_awareness_file(&rules, "Cline", dry).unwrap();
+        assert_eq!(fs::read_to_string(&rules).unwrap(), RTK_AWARENESS_FULL);
+    }
+
+    #[test]
+    fn kilocode_and_kimi_uninstall_reverse_their_init() {
+        let temp = TempDir::new().unwrap();
+        run_kilocode_mode_at(temp.path(), InitContext::default()).unwrap();
+        let rules = temp.path().join(".kilocode/rules/rtk-rules.md");
+        remove_awareness_file(&rules, "Kilo Code", InitContext::default()).unwrap();
+        assert_eq!(fs::read_to_string(&rules).unwrap(), "");
+
+        let agents = temp.path().join(AGENTS_MD);
+        fs::write(&agents, "# Team rules\n").unwrap();
+        run_kimi_mode_at(temp.path(), InitContext::default()).unwrap();
+        assert!(
+            fs::read_to_string(&agents)
+                .unwrap()
+                .contains(RTK_BLOCK_START)
+        );
+        uninstall_kimi_at(temp.path(), InitContext::default()).unwrap();
+        assert_eq!(fs::read_to_string(&agents).unwrap(), "# Team rules\n");
+
+        fs::write(&agents, "\n\n\n").unwrap();
+        run_kimi_mode_at(temp.path(), InitContext::default()).unwrap();
+        uninstall_kimi_at(temp.path(), InitContext::default()).unwrap();
+        assert!(agents.is_file());
+        assert!(
+            !fs::read_to_string(&agents)
+                .unwrap()
+                .contains(RTK_BLOCK_START)
+        );
+    }
 
     #[test]
     fn test_kilocode_mode_creates_rules_file() {
