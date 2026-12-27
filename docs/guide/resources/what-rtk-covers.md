@@ -135,6 +135,7 @@ listing into `head`, `tail`, or `cat`.
 | `cat <file>` | Smart file reading via `rtk read` |
 | `head <file>` | First 10 lines via `rtk read --head-lines 10` |
 | `tail -n <N> <file>` | Last N lines via `rtk read --tail-lines <N>` |
+| `tail -c <N> <file>` | Last N bytes via `rtk read --tail-bytes <N>` |
 
 ## Cloud and Infrastructure
 

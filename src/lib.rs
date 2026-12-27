@@ -211,8 +211,11 @@ enum Commands {
         #[arg(long, conflicts_with_all = ["max_lines", "tail_lines"])]
         head_lines: Option<usize>,
         /// Keep only last N lines
-        #[arg(long, conflicts_with_all = ["max_lines", "head_lines"])]
+        #[arg(long, conflicts_with_all = ["max_lines", "head_lines", "tail_bytes"])]
         tail_lines: Option<usize>,
+        /// Keep only the last N bytes (byte-exact; requires --level none and -n off)
+        #[arg(long, conflicts_with_all = ["max_lines", "head_lines", "tail_lines", "line_numbers"])]
+        tail_bytes: Option<usize>,
         /// Show line numbers
         #[arg(short = 'n', long)]
         line_numbers: bool,
@@ -2599,6 +2602,7 @@ fn run_cli() -> Result<i32> {
             max_lines,
             head_lines,
             tail_lines,
+            tail_bytes,
             line_numbers,
         } => {
             let mut had_error = false;
@@ -2615,6 +2619,7 @@ fn run_cli() -> Result<i32> {
                         max_lines,
                         head_lines,
                         tail_lines,
+                        tail_bytes,
                         line_numbers,
                         cli.verbose,
                     )
@@ -2625,6 +2630,7 @@ fn run_cli() -> Result<i32> {
                         max_lines,
                         head_lines,
                         tail_lines,
+                        tail_bytes,
                         line_numbers,
                         cli.verbose,
                     )

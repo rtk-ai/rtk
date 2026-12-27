@@ -165,6 +165,14 @@ static TAIL_LINES_EQ: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^tail\s+--lines=(\d+)\s+(\S+)$").unwrap());
 static TAIL_LINES_SPACE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^tail\s+--lines\s+(\d+)\s+(\S+)$").unwrap());
+static TAIL_C_SPACE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^tail\s+-c\s+(\d+)\s+(\S+)$").unwrap());
+static TAIL_C_ATTACHED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^tail\s+-c(\d+)\s+(\S+)$").unwrap());
+static TAIL_BYTES_EQ: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^tail\s+--bytes=(\d+)\s+(\S+)$").unwrap());
+static TAIL_BYTES_SPACE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^tail\s+--bytes\s+(\d+)\s+(\S+)$").unwrap());
 
 #[derive(Debug, Clone, Copy)]
 struct GolangciRunParts<'a> {
@@ -1641,6 +1649,21 @@ fn rewrite_line_range(cmd: &str) -> Option<String> {
             let file = caps.get(2)?.as_str();
             if is_single_file_operand(file) {
                 return Some(format!("rtk read {} --tail-lines {}", file, n));
+            }
+            return None;
+        }
+    }
+    for re in [
+        &*TAIL_C_SPACE,
+        &*TAIL_C_ATTACHED,
+        &*TAIL_BYTES_EQ,
+        &*TAIL_BYTES_SPACE,
+    ] {
+        if let Some(caps) = re.captures(cmd) {
+            let n = caps.get(1)?.as_str();
+            let file = caps.get(2)?.as_str();
+            if is_single_file_operand(file) {
+                return Some(format!("rtk read {} --tail-bytes {}", file, n));
             }
             return None;
         }
@@ -5754,11 +5777,37 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrite_tail_other_flag_skipped() {
+    fn test_rewrite_tail_c_flags() {
         assert_eq!(
             rewrite_command_no_prefixes("tail -c 100 src/main.rs", &[]),
-            None
+            Some("rtk read src/main.rs --tail-bytes 100".into())
         );
+        assert_eq!(
+            rewrite_command_no_prefixes("tail -c100 src/main.rs", &[]),
+            Some("rtk read src/main.rs --tail-bytes 100".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("tail --bytes=100 src/main.rs", &[]),
+            Some("rtk read src/main.rs --tail-bytes 100".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("tail --bytes 100 src/main.rs", &[]),
+            Some("rtk read src/main.rs --tail-bytes 100".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_tail_other_flag_skipped() {
+        // Offset-from-start, suffixes, globs, and multi-file tail -c stay native.
+        for cmd in [
+            "tail -c +100 src/main.rs",
+            "tail -c 100K src/main.rs",
+            "tail -c 100 src/*.rs",
+            "tail -c 100 a.log b.log",
+            "tail -q -n 10 src/main.rs",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
     }
 
     #[test]
