@@ -181,11 +181,14 @@ fn extract_failures_from_json(json: &VitestJsonOutput) -> (Vec<TestFailure>, Opt
         }
     }
 
-    let failed_suites = json
-        .num_failed_suites
-        .max(json.num_runtime_errors)
-        .max(assertion_suites + setup_failures);
-    let run_failure = if failed_suites > assertion_suites || json.num_runtime_errors > 0 {
+    let run_failure = if setup_failures > 0
+        || json.num_runtime_errors > 0
+        || (assertion_suites == 0 && json.num_failed_suites > 0)
+    {
+        let failed_suites = json
+            .num_failed_suites
+            .max(json.num_runtime_errors)
+            .max(assertion_suites + setup_failures);
         Some(format!("SUITES FAILED ({failed_suites})"))
     } else if json.success == Some(false) && json.num_failed_tests == 0 {
         Some("RUN FAILED".to_string())
@@ -1014,6 +1017,22 @@ Scope: all 6 workspace projects
         let output = format_test_output("jest", None, report, report, false, 0);
         assert!(output.text.starts_with("SUITES FAILED (1)"));
         assert!(output.text.contains("setup.test.ts"));
+    }
+
+    #[test]
+    fn vitest_nested_assertions_do_not_signal_a_separate_suite_error() {
+        let report = r#"{
+            "numTotalTests":1, "numPassedTests":0, "numFailedTests":1,
+            "numTotalTestSuites":3, "numFailedTestSuites":3, "success":false,
+            "testResults":[{"name":"nested.test.js","status":"failed","assertionResults":[
+                {"fullName":"outer inner sum","status":"failed","failureMessages":["wrong sum"]}
+            ]}]
+        }"#;
+        let output = format_test_output("vitest", Some(report), "", "", false, 0);
+        assert_eq!(
+            output.text,
+            "PASS (0) FAIL (1)\n\n1. outer inner sum\n   wrong sum"
+        );
     }
 
     #[test]
