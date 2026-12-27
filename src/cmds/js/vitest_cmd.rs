@@ -30,6 +30,11 @@ struct VitestJsonOutput {
     num_failed_tests: usize,
     #[serde(rename = "numPendingTests", default)]
     num_pending_tests: usize,
+    #[serde(rename = "numFailedTestSuites", default)]
+    num_failed_suites: usize,
+    #[serde(rename = "numRuntimeErrorTestSuites", default)]
+    num_runtime_errors: usize,
+    success: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,13 +57,41 @@ struct VitestTest {
     failure_messages: Vec<String>,
 }
 
+pub struct VitestRun {
+    tests: TestResult,
+    run_failure: Option<String>,
+}
+
+impl VitestRun {
+    fn with_run_status(&self, counts: String) -> String {
+        match &self.run_failure {
+            Some(reason) => format!("{reason} | {counts}"),
+            None => counts,
+        }
+    }
+}
+
+impl TokenFormatter for VitestRun {
+    fn format_compact(&self) -> String {
+        self.with_run_status(self.tests.format_compact())
+    }
+
+    fn format_verbose(&self) -> String {
+        self.with_run_status(self.tests.format_verbose())
+    }
+
+    fn format_ultra(&self) -> String {
+        self.with_run_status(self.tests.format_ultra())
+    }
+}
+
 /// Parser for Vitest JSON output
 pub struct VitestParser;
 
 impl OutputParser for VitestParser {
-    type Output = TestResult;
+    type Output = VitestRun;
 
-    fn parse(input: &str) -> ParseResult<TestResult> {
+    fn parse(input: &str) -> ParseResult<VitestRun> {
         // Tier 1: Try JSON parsing (with extraction fallback for pnpm/dotenv prefixes)
         let json_result = serde_json::from_str::<VitestJsonOutput>(input).or_else(|first_err| {
             // Fallback: Try extracting JSON object from prefixed output
@@ -71,8 +104,7 @@ impl OutputParser for VitestParser {
 
         match json_result {
             Ok(json) => {
-                let failures = extract_failures_from_json(&json);
-
+                let (failures, run_failure) = extract_failures_from_json(&json);
                 let result = TestResult {
                     total: json.num_total_tests,
                     passed: json.num_passed_tests,
@@ -82,14 +114,21 @@ impl OutputParser for VitestParser {
                     failures,
                 };
 
-                ParseResult::Full(result)
+                ParseResult::Full(VitestRun {
+                    tests: result,
+                    run_failure,
+                })
             }
             Err(e) => {
                 // Tier 2: Try regex extraction (only fires if user overrides --reporter flag)
                 match extract_stats_regex(input) {
-                    Some(result) => {
-                        ParseResult::Degraded(result, vec![format!("JSON parse failed: {}", e)])
-                    }
+                    Some(result) => ParseResult::Degraded(
+                        VitestRun {
+                            tests: result,
+                            run_failure: None,
+                        },
+                        vec![format!("JSON parse failed: {}", e)],
+                    ),
                     None => {
                         // Tier 3: Passthrough
                         ParseResult::Passthrough(truncate_passthrough(input))
@@ -101,7 +140,9 @@ impl OutputParser for VitestParser {
 }
 
 /// Extract failures from JSON structure
-fn extract_failures_from_json(json: &VitestJsonOutput) -> Vec<TestFailure> {
+fn extract_failures_from_json(json: &VitestJsonOutput) -> (Vec<TestFailure>, Option<String>) {
+    let mut assertion_suites = 0;
+    let mut setup_failures = 0;
     let mut failures = Vec::new();
 
     for file in &json.test_results {
@@ -122,11 +163,15 @@ fn extract_failures_from_json(json: &VitestJsonOutput) -> Vec<TestFailure> {
                 });
             }
         }
-        let file_error = file.message.as_str().filter(|m| !m.trim().is_empty());
-        if let Some(message) = file_error
-            && failures.len() == reported
-            && file.status.as_str() == Some("failed")
-        {
+        if failures.len() > reported {
+            assertion_suites += 1;
+        } else if file.status.as_str() == Some("failed") {
+            setup_failures += 1;
+            let message = file
+                .message
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Test suite failed");
             failures.push(TestFailure {
                 test_name: file.name.clone(),
                 file_path: file.name.clone(),
@@ -136,7 +181,18 @@ fn extract_failures_from_json(json: &VitestJsonOutput) -> Vec<TestFailure> {
         }
     }
 
-    failures
+    let failed_suites = json
+        .num_failed_suites
+        .max(json.num_runtime_errors)
+        .max(assertion_suites + setup_failures);
+    let run_failure = if failed_suites > assertion_suites || json.num_runtime_errors > 0 {
+        Some(format!("SUITES FAILED ({failed_suites})"))
+    } else if json.success == Some(false) && json.num_failed_tests == 0 {
+        Some("RUN FAILED".to_string())
+    } else {
+        None
+    };
+    (failures, run_failure)
 }
 
 fn without_dependency_frames(message: &str) -> String {
@@ -660,7 +716,7 @@ mod tests {
         assert_eq!(result.tier(), 1);
         assert!(result.is_ok());
 
-        let data = result.unwrap();
+        let data = result.unwrap().tests;
         assert_eq!(data.total, 13);
         assert_eq!(data.passed, 13);
         assert_eq!(data.failed, 0);
@@ -679,7 +735,7 @@ mod tests {
         assert_eq!(result.tier(), 2); // Degraded
         assert!(result.is_ok());
 
-        let data = result.unwrap();
+        let data = result.unwrap().tests;
         assert_eq!(data.passed, 13);
         assert_eq!(data.failed, 0);
     }
@@ -712,7 +768,7 @@ Scope: all 6 workspace projects
         assert_eq!(result.tier(), 1, "Should succeed with Tier 1 (full parse)");
         assert!(result.is_ok());
 
-        let data = result.unwrap();
+        let data = result.unwrap().tests;
         assert_eq!(data.total, 13);
         assert_eq!(data.passed, 13);
         assert_eq!(data.failed, 0);
@@ -729,7 +785,7 @@ Scope: all 6 workspace projects
         assert_eq!(result.tier(), 1, "Should succeed with Tier 1 (full parse)");
         assert!(result.is_ok());
 
-        let data = result.unwrap();
+        let data = result.unwrap().tests;
         assert_eq!(data.total, 5);
         assert_eq!(data.passed, 4);
         assert_eq!(data.failed, 1);
@@ -745,7 +801,7 @@ Scope: all 6 workspace projects
         assert_eq!(result.tier(), 1, "Should succeed with Tier 1 (full parse)");
         assert!(result.is_ok());
 
-        let data = result.unwrap();
+        let data = result.unwrap().tests;
         assert_eq!(data.total, 2);
         assert_eq!(data.passed, 2);
     }
@@ -893,6 +949,74 @@ Scope: all 6 workspace projects
     }
 
     #[test]
+    fn jest_reports_suite_failures_without_counting_them_as_assertions() {
+        let report = r#"{
+            "numTotalTests": 0, "numPassedTests": 0, "numFailedTests": 0,
+            "numFailedTestSuites": 1, "numRuntimeErrorTestSuites": 1, "success": false,
+            "testResults": [{"name":"auth.test.ts","status":"failed","assertionResults":[],
+                             "message":"Cannot find module './missing-config'"}]
+        }"#;
+
+        let output = format_test_output("jest", None, report, report, false, 0);
+        assert_eq!(
+            output.text,
+            "SUITES FAILED (1) | PASS (0) FAIL (0)\n\n1. auth.test.ts\n   Cannot find module './missing-config'"
+        );
+    }
+
+    #[test]
+    fn jest_keeps_run_failures_when_no_assertion_explains_them() {
+        for (fields, expected) in [
+            (r#""numFailedTestSuites":2"#, "SUITES FAILED (2)"),
+            (r#""numRuntimeErrorTestSuites":1"#, "SUITES FAILED (1)"),
+            (r#""success":false"#, "RUN FAILED"),
+            (r#""success":true"#, "PASS (0) FAIL (0)"),
+        ] {
+            let report = format!(
+                r#"{{"numTotalTests":0,"numPassedTests":0,"numFailedTests":0,"testResults":[],{fields}}}"#
+            );
+            let output = format_test_output("jest", None, &report, &report, false, 0);
+            assert!(output.text.starts_with(expected), "{}", output.text);
+        }
+    }
+
+    #[test]
+    fn jest_distinguishes_setup_failures_from_multiple_assertions_in_one_suite() {
+        let report = r#"{
+            "numTotalTests":2, "numPassedTests":0, "numFailedTests":2,
+            "numFailedTestSuites":2, "success":false,
+            "testResults":[
+                {"name":"math.test.ts","status":"failed","assertionResults":[
+                    {"fullName":"add","status":"failed","failureMessages":["wrong sum"]},
+                    {"fullName":"sub","status":"failed","failureMessages":["wrong difference"]}
+                ]},
+                {"name":"api.test.ts","status":"failed","message":"Missing module","assertionResults":[]}
+            ]
+        }"#;
+        let output = format_test_output("jest", None, report, report, false, 0);
+        assert!(
+            output
+                .text
+                .starts_with("SUITES FAILED (2) | PASS (0) FAIL (2)")
+        );
+        assert_eq!(output.text.matches("Missing module").count(), 1);
+        assert!(output.text.contains("wrong sum"));
+        assert!(output.text.contains("wrong difference"));
+    }
+
+    #[test]
+    fn jest_retains_the_name_of_a_failed_suite_without_a_message() {
+        let report = r#"{
+            "numTotalTests":0, "numPassedTests":0, "numFailedTests":0,
+            "testResults":[{"name":"setup.test.ts","status":"failed","assertionResults":[]}]
+        }"#;
+
+        let output = format_test_output("jest", None, report, report, false, 0);
+        assert!(output.text.starts_with("SUITES FAILED (1)"));
+        assert!(output.text.contains("setup.test.ts"));
+    }
+
+    #[test]
     fn test_vitest_reads_report_file_instead_of_stdout() {
         let stdout = "JSON report written to /project/.vitest/json/output.json\n";
         let report = r#"{"numTotalTests": 3, "numPassedTests": 2, "numFailedTests": 1, "numPendingTests": 0, "testResults": [{"name": "math.test.ts", "assertionResults": [{"fullName": "math adds", "status": "failed", "failureMessages": ["expected 3 to be 4"]}]}]}"#;
@@ -916,7 +1040,7 @@ Scope: all 6 workspace projects
 
         assert_eq!(
             filtered.text,
-            "PASS (0) FAIL (0)\n\n1. /repo/tests/a.test.js\n   Cannot find module '../src/does-not-exist.js' imported from /repo/tests/a.test.js"
+            "SUITES FAILED (1) | PASS (0) FAIL (0)\n\n1. /repo/tests/a.test.js\n   Cannot find module '../src/does-not-exist.js' imported from /repo/tests/a.test.js"
         );
     }
 
@@ -926,7 +1050,10 @@ Scope: all 6 workspace projects
 
         let filtered = format_test_output("vitest", Some(report), "", report, false, 0);
 
-        assert_eq!(filtered.text, "PASS (1) FAIL (0)");
+        assert_eq!(
+            filtered.text,
+            "SUITES FAILED (1) | PASS (1) FAIL (0)\n\n1. sum.test.js\n   Test suite failed"
+        );
     }
 
     #[test]
