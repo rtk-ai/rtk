@@ -357,14 +357,15 @@ rtk git worktree        # Compact worktree
 
 Note: Git passthrough works for ALL subcommands, even those not explicitly listed.
 
-### GitHub (26-87% savings)
+### GitHub (79-87% savings)
 ```bash
 rtk gh pr view <num>    # Compact PR view (87%)
 rtk gh pr checks        # Compact PR checks (79%)
 rtk gh run list         # Compact workflow runs (82%)
 rtk gh issue list       # Compact issue list (80%)
-rtk gh api              # Compact API responses (26%)
 ```
+
+`rtk gh api` is a passthrough (0% savings) on purpose: compacting API JSON destroys values, so filter at the source with `--jq` instead (e.g. `rtk gh api repos/o/r --jq '.stargazers_count'`).
 
 ### JavaScript/TypeScript Tooling (70-90% savings)
 ```bash
@@ -432,7 +433,7 @@ rtk init --global       # Add RTK to ~/.claude/CLAUDE.md
 | Tests | vitest, playwright, cargo test | 90-99% |
 | Build | next, tsc, lint, prettier | 70-87% |
 | Git | status, log, diff, add, commit | 59-80% |
-| GitHub | gh pr, gh run, gh issue | 26-87% |
+| GitHub | gh pr, gh run, gh issue | 79-87% |
 | Package Managers | pnpm, npm, npx | 70-90% |
 | Files | ls, read, grep, find | 60-75% |
 | Infrastructure | docker, kubectl | 85% |

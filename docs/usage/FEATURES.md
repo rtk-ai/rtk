@@ -581,7 +581,7 @@ rtk gh <subcommand> [args...]
 | `rtk gh pr checks` | CI check status |
 | `rtk gh issue list` | Compact issue list |
 | `rtk gh run list` | Workflow run status |
-| `rtk gh api <endpoint>` | Compact API response |
+| `rtk gh api <endpoint>` | Passthrough, no compaction (use `--jq` to filter) |
 
 **Before / After:**
 ```

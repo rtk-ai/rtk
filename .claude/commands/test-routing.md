@@ -119,7 +119,7 @@ if [[ " ${RTK_COMMANDS[@]} " =~ " ${COMMAND} " ]]; then
             ;;
         gh)
             echo "Filter: GitHub CLI (pr, issue, run)"
-            echo "Token savings: 26-87% depending on subcommand"
+            echo "Token savings: 79-87% for pr/issue/run (gh api is passthrough)"
             ;;
         pnpm)
             echo "Filter: pnpm package manager"
@@ -187,7 +187,7 @@ if rtk --help | grep -E "^  $COMMAND" >/dev/null 2>&1; then
             echo "Startup Time: <10ms"
             ;;
         gh)
-            echo "Expected Token Savings: 26-87%"
+            echo "Expected Token Savings: 79-87%"
             echo "Startup Time: <10ms"
             ;;
         *)
