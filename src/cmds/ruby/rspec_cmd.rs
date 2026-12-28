@@ -7,8 +7,8 @@
 
 use crate::core::runner;
 use crate::core::shell::display_args;
-use crate::core::truncate::{CAP_WARNINGS, reduced};
-use crate::core::utils::{fallback_tail, ruby_exec, truncate};
+use crate::core::truncate::{CAP_ERRORS, CAP_WARNINGS, reduced};
+use crate::core::utils::{fallback_tail, ruby_exec, strip_ansi, truncate};
 use anyhow::Result;
 use regex::Regex;
 use serde::Deserialize;
@@ -16,6 +16,10 @@ use std::sync::LazyLock;
 
 // rspec failures carry full backtraces — show fewer than a generic warning list.
 const MAX_RSPEC_FAILURES: usize = reduced(CAP_WARNINGS, 5);
+// errors outside examples are multi-line blocks that often repeat one cause (a broken
+// spec helper fails every file) — show fewer than a list of one-line errors.
+const MAX_RSPEC_OUTSIDE_ERRORS: usize = reduced(CAP_ERRORS, 10);
+const MAX_RSPEC_OUTSIDE_ERROR_LINES: usize = CAP_WARNINGS;
 
 // ── Noise-stripping regex patterns ──────────────────────────────────────────
 
@@ -31,6 +35,11 @@ static RE_SCREENSHOT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"saved screenshot to (.+)").unwrap());
 static RE_RSPEC_SUMMARY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(\d+) examples?, (\d+) failures?").unwrap());
+static RE_OUTSIDE_ERROR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(An error occurred (in|while) |While loading .+ RSpec will now quit)").unwrap()
+});
+static RE_EXCEPTION_CLASS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Z]\w*(::[A-Z]\w*)*:$").unwrap());
 
 // ── JSON structures matching RSpec's --format json output ───────────────────
 
@@ -227,10 +236,7 @@ fn build_rspec_summary(rspec: &RspecOutput) -> String {
     result.push_str(&format!(" ({:.2}s)\n", s.duration));
 
     if s.errors_outside_of_examples_count > 0 {
-        for message in rspec.messages.iter().flatten() {
-            result.push_str(message.trim());
-            result.push('\n');
-        }
+        push_outside_errors(&mut result, rspec.messages.as_deref().unwrap_or_default());
     }
 
     let failures: Vec<&RspecExample> = rspec
@@ -287,6 +293,61 @@ fn build_rspec_summary(rspec: &RspecOutput) -> String {
     result.trim().to_string()
 }
 
+/// Append errors raised outside examples (load errors, suite/context hooks), capped.
+fn push_outside_errors(result: &mut String, errors: &[String]) {
+    for error in errors.iter().take(MAX_RSPEC_OUTSIDE_ERRORS) {
+        result.push_str(&compact_outside_error(error));
+    }
+    if errors.len() > MAX_RSPEC_OUTSIDE_ERRORS {
+        result.push_str(&format!(
+            "... +{} more errors\n",
+            errors.len() - MAX_RSPEC_OUTSIDE_ERRORS
+        ));
+    }
+}
+
+/// Reduce an error raised outside examples to the file or hook that failed, the
+/// exception, and the first backtrace line that belongs to the project.
+fn compact_outside_error(error: &str) -> String {
+    let error = strip_ansi(error);
+    let (backtrace, body): (Vec<&str>, Vec<&str>) = error
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .partition(|l| l.starts_with('#'));
+    let Some((header, details)) = body.split_first() else {
+        return String::new();
+    };
+
+    let snippet = details.iter().position(|l| l.starts_with("Failure/Error:"));
+    // RSpec omits the class line for its own exceptions (failed expectations)
+    let exception = details
+        .iter()
+        .position(|l| RE_EXCEPTION_CLASS.is_match(l))
+        .or(snippet.map(|i| i + 1))
+        .unwrap_or(0);
+    let exception = &details[exception..];
+
+    let mut kept = vec![*header];
+    kept.extend(snippet.map(|i| details[i]));
+    kept.extend(exception.iter().take(MAX_RSPEC_OUTSIDE_ERROR_LINES));
+    let hidden = exception
+        .len()
+        .saturating_sub(MAX_RSPEC_OUTSIDE_ERROR_LINES);
+    let more = format!("... +{} more lines", hidden);
+    if hidden > 0 {
+        kept.push(&more);
+    }
+    kept.extend(
+        backtrace
+            .iter()
+            .find(|l| l.starts_with("# ./") && !is_gem_backtrace(l)),
+    );
+
+    kept.iter()
+        .map(|l| format!("{}\n", truncate(l.trim(), 200)))
+        .collect()
+}
+
 /// State machine text fallback parser for when JSON is unavailable.
 fn filter_rspec_text(output: &str) -> String {
     #[derive(PartialEq)]
@@ -301,6 +362,9 @@ fn filter_rspec_text(output: &str) -> String {
     let mut failures: Vec<String> = Vec::new();
     let mut current_failure = String::new();
     let mut summary_line = String::new();
+    let mut outside_errors: Vec<String> = Vec::new();
+    let mut in_outside_error = false;
+    let mut in_backtrace = false;
 
     for line in output.lines() {
         let trimmed = line.trim();
@@ -314,6 +378,20 @@ fn filter_rspec_text(output: &str) -> String {
                 } else if RE_RSPEC_SUMMARY.is_match(trimmed) {
                     summary_line = trimmed.to_string();
                     state = State::Summary;
+                } else if RE_OUTSIDE_ERROR.is_match(trimmed) {
+                    outside_errors.push(format!("{}\n", line));
+                    in_outside_error = true;
+                    in_backtrace = false;
+                } else if in_outside_error && let Some(error) = outside_errors.last_mut() {
+                    // The block ends at the first text after its "# file:line" backtrace
+                    if line.starts_with('#') {
+                        in_backtrace = true;
+                    } else if in_backtrace && !trimmed.is_empty() {
+                        in_outside_error = false;
+                        continue;
+                    }
+                    error.push_str(line);
+                    error.push('\n');
                 }
             }
             State::Failures => {
@@ -366,10 +444,10 @@ fn filter_rspec_text(output: &str) -> String {
 
     // If we found a summary line, build result
     if !summary_line.is_empty() {
-        if failures.is_empty() {
-            return format!("RSpec: {}", summary_line);
-        }
         let mut result = format!("RSpec: {}\n", summary_line);
+        if summary_line.contains("outside of examples") {
+            push_outside_errors(&mut result, &outside_errors);
+        }
         for (i, failure) in failures.iter().take(MAX_RSPEC_FAILURES).enumerate() {
             result.push_str(&format!("{}. ✗ {}\n", i + 1, failure));
             if i < failures.len().min(MAX_RSPEC_FAILURES) - 1 {
@@ -699,6 +777,135 @@ mod tests {
         assert!(result.contains("2 passed"));
         assert!(
             result.contains("RuntimeError: suite teardown failed"),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn test_filter_rspec_text_load_errors() {
+        let text = r#"
+An error occurred while loading ./spec/a_spec.rb. - Did you mean?
+                    rspec ./spec/b_spec.rb
+
+Failure/Error: require "missing_gem"
+
+LoadError:
+  cannot load such file -- missing_gem
+# ./spec/a_spec.rb:1:in `<top (required)>'
+
+While loading ./spec/b_spec.rb a `raise SyntaxError` occurred, RSpec will now quit.
+Failure/Error: __send__(method, file)
+
+SyntaxError:
+  /app/spec/b_spec.rb:3: syntax error, unexpected end-of-input
+# /usr/local/lib/ruby/gems/3.3.0/gems/rspec-core-3.13.7/lib/rspec/core/runner.rb:102:in `setup'
+
+Finished in 0.00012 seconds (files took 0.36436 seconds to load)
+0 examples, 0 failures, 2 errors occurred outside of examples
+"#;
+        assert_eq!(
+            filter_rspec_text(&strip_noise(text)),
+            "RSpec: 0 examples, 0 failures, 2 errors occurred outside of examples
+An error occurred while loading ./spec/a_spec.rb. - Did you mean?
+Failure/Error: require \"missing_gem\"
+LoadError:
+cannot load such file -- missing_gem
+# ./spec/a_spec.rb:1:in `<top (required)>'
+While loading ./spec/b_spec.rb a `raise SyntaxError` occurred, RSpec will now quit.
+Failure/Error: __send__(method, file)
+SyntaxError:
+/app/spec/b_spec.rb:3: syntax error, unexpected end-of-input"
+        );
+    }
+
+    #[test]
+    fn test_filter_rspec_text_hook_error_between_groups() {
+        let text = r#"
+Ok
+  works
+
+An error occurred in an `after(:context)` hook.
+Failure/Error: after(:context) { raise ArgumentError, "ctx" }
+
+ArgumentError:
+  ctx
+# ./spec/c_spec.rb:3:in `block (2 levels) in <top (required)>'
+
+Second
+  runs
+
+Failures:
+
+  1) Second runs
+     Failure/Error: expect(1).to eq(2)
+     # ./spec/c_spec.rb:7
+
+2 examples, 1 failure, 1 error occurred outside of examples
+"#;
+        let result = filter_rspec_text(text);
+        assert!(
+            result.contains("ArgumentError:\nctx\n# ./spec/c_spec.rb:3"),
+            "{result}"
+        );
+        assert!(result.contains("1. ✗ 1) Second runs"), "{result}");
+        assert!(!result.contains("Second\nruns"), "{result}");
+    }
+
+    #[test]
+    fn test_filter_rspec_outside_errors_are_capped() {
+        let messages: Vec<String> = (1..=100)
+            .map(|i| {
+                format!(
+                    "\nAn error occurred while loading ./spec/m{i}_spec.rb.\n\
+                     Failure/Error: require \"rails_helper\"\n\nLoadError:\n  \
+                     cannot load such file -- missing_gem\n\
+                     # ./spec/rails_helper.rb:3:in `<top (required)>'\n\
+                     # ./spec/m{i}_spec.rb:1:in `<top (required)>'\n"
+                )
+            })
+            .collect();
+        let json = serde_json::json!({
+            "examples": [],
+            "messages": messages,
+            "summary": {"duration": 0.01, "example_count": 0, "failure_count": 0,
+                        "pending_count": 0, "errors_outside_of_examples_count": 100}
+        });
+        let text = format!(
+            "{}\n0 examples, 0 failures, 100 errors occurred outside of examples\n",
+            messages.concat()
+        );
+
+        for result in [
+            filter_rspec_output(&json.to_string()),
+            filter_rspec_text(&text),
+        ] {
+            assert_eq!(result.matches("An error occurred").count(), 10, "{result}");
+            assert!(result.contains("./spec/m10_spec.rb"), "{result}");
+            assert!(result.ends_with("... +90 more errors"), "{result}");
+            assert_eq!(result.lines().count(), 52, "{result}");
+        }
+    }
+
+    #[test]
+    fn test_filter_rspec_outside_error_lines_are_capped() {
+        let error = format!(
+            "\nAn error occurred while loading ./spec/a_spec.rb.\nFailure/Error:\n  \
+             call(\n    1\n  )\n\nFoo::BarError:\n{}# ./spec/a_spec.rb:1\n",
+            "  detail\n".repeat(30)
+        );
+        let json = serde_json::json!({
+            "examples": [],
+            "messages": [error, "\n"],
+            "summary": {"duration": 0.01, "example_count": 0, "failure_count": 0,
+                        "pending_count": 0, "errors_outside_of_examples_count": 1}
+        });
+        let result = filter_rspec_output(&json.to_string());
+        assert!(
+            result.contains("a_spec.rb.\nFailure/Error:\nFoo::BarError:\ndetail\n"),
+            "{result}"
+        );
+        assert!(
+            result.ends_with("... +21 more lines\n# ./spec/a_spec.rb:1"),
             "{result}"
         );
     }
