@@ -38,7 +38,7 @@ This also turns automatic updates off, since they need the check. Nothing is che
 
 ## Automatic updates
 
-Automatic updates are **highly recommended**, and **off until you say yes**. `rtk init` asks once per computer, right before the telemetry question, and the answer defaults to No. RTK keeps your answer in its data folder and never asks again. You can change it at any time with `rtk auto-update on` or `rtk auto-update off`.
+Automatic updates are **highly recommended**, and never start without your answer. `rtk init` asks once per computer, right before the telemetry question, with Yes already selected: press Enter to accept, or choose No. RTK keeps your answer in its data folder and never asks again. If you leave the question with Esc, nothing is recorded, updates stay off, and the next `rtk init` asks again. An `rtk init` that runs without a terminal asks nothing, so updates stay off. You can change it at any time with `rtk auto-update on` or `rtk auto-update off`.
 
 ## Who can use them
 

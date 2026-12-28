@@ -1,7 +1,9 @@
 //! The automatic-update question of `rtk init`. It is asked once per
 //! computer, before the telemetry question, only in a terminal and only for an
-//! rtk that can replace itself. The answer is kept in rtk's data folder and the
-//! question never comes back; `rtk auto-update on|off` changes it later.
+//! rtk that can replace itself. Yes is the preselected answer. A yes or a no is
+//! kept in rtk's data folder and the question does not come back; a question
+//! left unanswered (Esc) is asked again by the next `rtk init`.
+//! `rtk auto-update on|off` changes the answer later.
 
 use crate::core::{ask, auto_update};
 use anyhow::{Context, Result};
@@ -33,13 +35,13 @@ pub fn ask_once(dry_run: bool) -> Result<()> {
         explain(&line);
     }
     let answer = if menu {
-        Some(ask::confirm(
+        ask::confirm_yes_unless_dismissed(
             QUESTION,
             "install signed updates once a day",
             "update rtk yourself",
-        )?)
+        )?
     } else {
-        eprint!("{QUESTION} [y/N] ");
+        eprint!("{QUESTION} [Y/n] ");
         read_answer(&mut std::io::stdin().lock())?
     };
     let Some(accepted) = answer else {
@@ -79,8 +81,11 @@ fn read_answer(input: &mut impl BufRead) -> Result<Option<bool>> {
     if read == 0 {
         return Ok(None);
     }
-    let answer = line.trim().to_lowercase();
-    Ok(Some(answer == "y" || answer == "yes"))
+    Ok(match line.trim().to_lowercase().as_str() {
+        "" | "y" | "yes" => Some(true),
+        "n" | "no" => Some(false),
+        _ => None,
+    })
 }
 
 fn apply(accepted: bool) -> Vec<String> {
@@ -119,13 +124,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_an_explicit_yes_turns_updates_on() {
+    fn enter_takes_the_preselected_yes_and_only_a_clear_answer_is_kept() {
         for (typed, expected) in [
+            ("\n", Some(true)),
             ("y\n", Some(true)),
             ("YES\n", Some(true)),
-            ("\n", Some(false)),
             ("n\n", Some(false)),
-            ("maybe\n", Some(false)),
+            ("No\n", Some(false)),
+            ("maybe\n", None),
             ("", None),
         ] {
             let answer = read_answer(&mut typed.as_bytes()).expect("read");

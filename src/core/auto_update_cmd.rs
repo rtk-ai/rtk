@@ -76,9 +76,7 @@ fn status_lines(state: &State) -> Vec<String> {
     let choice = match state.enabled {
         Some(true) => "on",
         Some(false) => "off",
-        None if available.is_ok() && turned_off.is_none() => {
-            "not chosen yet (`rtk init` asks once)"
-        }
+        None if available.is_ok() && turned_off.is_none() => "not chosen yet (`rtk init` asks)",
         None => "not chosen yet",
     };
     let mut lines = vec![format!("Automatic updates: {choice}")];

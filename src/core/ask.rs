@@ -238,14 +238,15 @@ pub(crate) fn confirm_explicit(
     yes_hint: &str,
     no_hint: &str,
 ) -> Result<Option<bool>> {
-    println!("{question}");
-    let picked = finish(run_menu(
-        &[("Yes", yes_hint), ("No", no_hint)],
-        None,
-        YES_NO_KEYS,
-        YES_NO_HINT,
-    )?)?;
-    Ok(picked.map(|i| i == 0))
+    answer_from(question, yes_hint, no_hint, None)
+}
+
+pub(crate) fn confirm_yes_unless_dismissed(
+    question: &str,
+    yes_hint: &str,
+    no_hint: &str,
+) -> Result<Option<bool>> {
+    answer_from(question, yes_hint, no_hint, Some(0))
 }
 
 fn confirm_from(
@@ -254,6 +255,15 @@ fn confirm_from(
     no_hint: &str,
     default: Option<usize>,
 ) -> Result<bool> {
+    Ok(answer_from(question, yes_hint, no_hint, default)? == Some(true))
+}
+
+fn answer_from(
+    question: &str,
+    yes_hint: &str,
+    no_hint: &str,
+    default: Option<usize>,
+) -> Result<Option<bool>> {
     println!("{question}");
     let picked = finish(run_menu(
         &[("Yes", yes_hint), ("No", no_hint)],
@@ -261,7 +271,7 @@ fn confirm_from(
         YES_NO_KEYS,
         YES_NO_HINT,
     )?)?;
-    Ok(picked == Some(0))
+    Ok(picked.map(|i| i == 0))
 }
 
 fn finish(outcome: Outcome) -> Result<Option<usize>> {
