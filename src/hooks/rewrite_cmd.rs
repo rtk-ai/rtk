@@ -237,7 +237,7 @@ mod tests {
         fn expected_exit_code(verdict: &PermissionVerdict) -> i32 {
             match verdict {
                 PermissionVerdict::Allow => 0,
-                PermissionVerdict::Deny => 2,
+                PermissionVerdict::Deny | PermissionVerdict::DenyBehindRtk => 2,
                 PermissionVerdict::Ask | PermissionVerdict::AskBehindRtk => 3,
                 PermissionVerdict::Default => 3, // MUST be 3, not 0!
                 PermissionVerdict::Defer => 1,

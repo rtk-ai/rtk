@@ -2653,6 +2653,11 @@ fn rtk_runner_inner<'a>(
     if shell {
         return Some(RtkInner::Script(words.get(idx..)?.join(" ")));
     }
+    // A single remaining word that might contain a space is a script
+    // passed to `sh -c` by `direct_command` — let the hook check it.
+    if words.get(idx..)?.len() == 1 {
+        return Some(RtkInner::Script(words.get(idx).cloned()?));
+    }
     command_at(idx)
 }
 
@@ -2704,11 +2709,6 @@ impl<'a> MatchingReadings<'a> {
     pub(crate) fn split_at_rtk(&self) -> (&[&'a str], &[&'a str]) {
         self.readings
             .split_at(self.behind_rtk.unwrap_or(self.readings.len()))
-    }
-
-    /// Whether the line runs something through a leading `rtk`.
-    pub(crate) fn runs_through_rtk(&self) -> bool {
-        self.behind_rtk.is_some() || self.rtk_script.is_some()
     }
 }
 
@@ -10162,6 +10162,20 @@ mod rtk_prefix_tests {
             "rtk err --shell=bash 'rm x'",
         ] {
             assert_eq!(script(cmd).as_deref(), Some("rm x"), "{cmd}");
+        }
+    }
+
+    /// A lone quoted word after a runner is a script handed to `sh -c` by
+    /// `direct_command`, not a command name — the hook must check it.
+    #[test]
+    fn a_lone_quoted_word_is_a_script() {
+        for (cmd, expected) in [
+            ("rtk err \"rm victim.txt\"", "rm victim.txt"),
+            ("rtk test \"rm victim.txt\"", "rm victim.txt"),
+            ("rtk summary \"rm victim.txt\"", "rm victim.txt"),
+            ("rtk run \"rm victim.txt\"", "rm victim.txt"),
+        ] {
+            assert_eq!(script(cmd).as_deref(), Some(expected), "{cmd}");
         }
     }
 

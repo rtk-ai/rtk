@@ -348,6 +348,7 @@ fn copilot_ide_response_from_decision(decision: HookDecision, cmd: &str) -> Opti
             audit_log("deny", cmd, "");
             HOOK_DENY_REASON.to_string()
         }
+        HookDecision::AskRewrite(rewritten, _) if rewritten == cmd => return None,
         HookDecision::AllowRewrite(rewritten) | HookDecision::AskRewrite(rewritten, _) => {
             audit_log("rewrite", cmd, &rewritten);
             format!("RTK token optimization: re-run this command as `{rewritten}` instead.")
@@ -1691,6 +1692,31 @@ mod tests {
         );
     }
 
+    /// A deny behind `rtk` is the hook's to state: VS Code's own rules only
+    /// see the `rtk` form, so the hook must answer.
+    #[test]
+    fn test_vscode_deny_behind_rtk_outputs_deny() {
+        let r = vscode_response_from_decision(
+            HookDecision::Deny(DenyOwner::Hook),
+            "rtk rm -rf /tmp/x",
+            &vscode_input("Bash", "rtk rm -rf /tmp/x"),
+        )
+        .expect("a hook-owned deny must be answered");
+        assert_eq!(r["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
+
+    /// An ask behind `rtk` is the hook's to raise, for the same reason.
+    #[test]
+    fn test_vscode_ask_behind_rtk_outputs_ask() {
+        let r = vscode_response_from_decision(
+            HookDecision::AskRewrite("rtk git push origin main".into(), AskOwner::Hook),
+            "rtk git push origin main",
+            &vscode_input("Bash", "rtk git push origin main"),
+        )
+        .expect("a hook-owned ask must be answered");
+        assert_eq!(r["hookSpecificOutput"]["permissionDecision"], "ask");
+    }
+
     // --- Copilot CLI handler: transparent rewrite via modifiedArgs ---
 
     fn cli_args(cmd: &str) -> Value {
@@ -1752,6 +1778,31 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// A deny behind `rtk` must be the hook's to state — Copilot CLI's own
+    /// rules only match the `rtk` form, so the hook answers.
+    #[test]
+    fn test_copilot_cli_deny_behind_rtk_outputs_deny() {
+        let r = copilot_cli_response_from_decision(
+            &cli_args("rtk rm -rf /tmp/x"),
+            HookDecision::Deny(DenyOwner::Hook),
+            "rtk rm -rf /tmp/x",
+        )
+        .expect("a hook-owned deny must be answered");
+        assert_eq!(r["permissionDecision"], "deny");
+    }
+
+    /// An ask behind `rtk` must be the hook's to raise.
+    #[test]
+    fn test_copilot_cli_ask_behind_rtk_outputs_ask() {
+        let r = copilot_cli_response_from_decision(
+            &cli_args("rtk git push origin main"),
+            HookDecision::AskRewrite("rtk git push origin main".into(), AskOwner::Hook),
+            "rtk git push origin main",
+        )
+        .expect("a hook-owned ask must be answered");
+        assert_eq!(r["permissionDecision"], "ask");
     }
 
     #[test]
@@ -3112,6 +3163,19 @@ mod tests {
         );
     }
 
+    /// Cursor deny behind `rtk` — `cursor_deny(DenyOwner::Hook)` must state
+    /// deny, while Host deny leaves Cursor's own rules in control.
+    #[test]
+    fn test_cursor_deny_behind_rtk_states_deny() {
+        let hook_deny: Value =
+            serde_json::from_str(&super::cursor_deny(super::DenyOwner::Hook)).unwrap();
+        assert_eq!(hook_deny["permission"], "deny");
+        assert_eq!(hook_deny["continue"], true);
+        let host_deny: Value =
+            serde_json::from_str(&super::cursor_deny(super::DenyOwner::Host)).unwrap();
+        assert_eq!(host_deny, json!({}));
+    }
+
     #[test]
     fn test_gemini_deny_blocks_rewrite() {
         use super::permissions::check_command_with_rules;
@@ -3424,6 +3488,34 @@ mod tests {
             run_droid_inner_with_rules(&input, &deny, &ask, &allow).is_none(),
             "blocklisted command must step aside (no output)"
         );
+    }
+
+    /// Droid's settings that do not parse fall back to deny `*` to step aside
+    /// (#3970). Before the DenyBehindRtk fix, every `rtk` command was blocked by
+    /// RTK itself (DenyOwner::Hook). After the fix, RTK steps aside on a rule
+    /// that matches the typed command, not something behind `rtk`.
+    #[test]
+    fn test_droid_deny_star_steps_aside_for_rtk_command() {
+        let settings = json!({ "commandDenylist": ["*"] });
+        let (deny, ask, allow) = permissions::droid_rules_from_settings(&[settings]);
+        let input = droid_input("Execute", "rtk git status");
+        assert!(
+            run_droid_inner_with_rules(&input, &deny, &ask, &allow).is_none(),
+            "rtk command with deny * must step aside, not be blocked by RTK"
+        );
+    }
+
+    /// Droid ask behind `rtk` output — `droid_response_from_decision` with
+    /// AskRewrite(..., AskOwner::Hook) must state ask.
+    #[test]
+    fn test_droid_ask_behind_rtk_outputs_ask() {
+        let response = super::droid_response_from_decision(
+            &serde_json::json!({}),
+            "rtk git push",
+            super::HookDecision::AskRewrite("rtk git push".into(), super::AskOwner::Hook),
+        )
+        .expect("droid must answer hook-owned ask");
+        assert_eq!(response["hookSpecificOutput"]["permissionDecision"], "ask");
     }
 
     #[test]

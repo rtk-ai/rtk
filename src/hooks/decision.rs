@@ -261,13 +261,12 @@ fn decide_with_attestation(
     attest: Option<impl FnOnce() -> DenyRules>,
     wrap_fish: fn(&str) -> Option<String>,
 ) -> HookDecision {
+    if verdict == PermissionVerdict::DenyBehindRtk {
+        return HookDecision::Deny(DenyOwner::Hook);
+    }
+
     if verdict == PermissionVerdict::Deny {
-        let owner = if super::permissions::runs_through_rtk(cmd) {
-            DenyOwner::Hook
-        } else {
-            DenyOwner::Host
-        };
-        return HookDecision::Deny(owner);
+        return HookDecision::Deny(DenyOwner::Host);
     }
 
     if verdict == PermissionVerdict::Defer {

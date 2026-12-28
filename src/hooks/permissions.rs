@@ -30,6 +30,7 @@ pub enum PermissionVerdict {
     /// rule matched the command behind a leading `rtk`, or an allow rule for
     /// `rtk` covers a command RTK merely passes on. The hook asks itself.
     AskBehindRtk,
+    DenyBehindRtk,
     /// No rule matched — default to ask (matches Claude Code's least-privilege default).
     Default,
     /// A deny rule matched inside a shell wrapper's script, or an ask seen
@@ -332,7 +333,20 @@ fn verdict_with_rules(
             .is_some_and(|peeled| rules_name(segment, peeled, deny_rules))
     });
     if denied {
-        return PermissionVerdict::Deny;
+        let deny_behind_rtk = readings.iter().any(|(segment, peeled)| {
+            peeled.as_ref().is_some_and(|peeled| {
+                let (host_reads, behind_rtk) = peeled.split_at_rtk();
+                !any_rule_matches(segment, deny_rules)
+                    && !host_reads.iter().any(|r| any_rule_matches(r, deny_rules))
+                    && (behind_rtk.iter().any(|r| any_rule_matches(r, deny_rules))
+                        || script_names(peeled, deny_rules))
+            })
+        });
+        return if deny_behind_rtk {
+            PermissionVerdict::DenyBehindRtk
+        } else {
+            PermissionVerdict::Deny
+        };
     }
 
     let transparent_prefixes = registry::normalize_transparent_prefixes(transparent_prefixes);
@@ -486,15 +500,6 @@ fn allowed_only_as_rtk(segment: &str, allow_rules: &[String]) -> bool {
 
 fn allow_covers(command: &str, allow_rules: &[String]) -> bool {
     any_rule_matches(command, allow_rules) && !allowed_only_as_rtk(command, allow_rules)
-}
-
-/// Whether some part of `cmd` runs behind a leading `rtk`, where the host's own
-/// rules match the `rtk` form instead of the command.
-pub(crate) fn runs_through_rtk(cmd: &str) -> bool {
-    cmd.contains("rtk")
-        && split_for_permissions(&cmd.replace("\\\n", ""))
-            .iter()
-            .any(|segment| matching_readings(strip_grammar_residue(segment)).runs_through_rtk())
 }
 
 fn check_shell_wrapper_permissions(
@@ -3098,7 +3103,7 @@ mod tests {
         ] {
             assert_eq!(
                 check_command_with_rules(cmd, &deny, &[], &allow),
-                PermissionVerdict::Deny,
+                PermissionVerdict::DenyBehindRtk,
                 "{cmd}"
             );
         }
@@ -3205,5 +3210,26 @@ mod tests {
                 "{cmd}"
             );
         }
+    }
+
+    #[test]
+    fn test_deny_rule_reaches_a_command_after_a_heredoc_marker() {
+        let deny = vec!["blockedtool:*".to_string()];
+        // `cat <<'M' && blockedtool x`: the deny rule must catch `blockedtool x`
+        // even though the segmenter truncates at the `<<` redirect.
+        let cmd = "cat <<'M' && blockedtool x\nbody\nM";
+        assert_eq!(
+            check_command_with_rules(cmd, &deny, &[], &[]),
+            PermissionVerdict::Deny,
+            "deny on blockedtool must catch the command after the heredoc marker line"
+        );
+        // `bash <<EOF / blockedtool x / EOF`: the body is executable shell
+        // code; the deny rule must catch `blockedtool x` inside it.
+        let cmd2 = "bash <<EOF\nblockedtool x\nEOF";
+        assert_eq!(
+            check_command_with_rules(cmd2, &deny, &[], &[]),
+            PermissionVerdict::Deny,
+            "deny on blockedtool must catch the body of a bash heredoc"
+        );
     }
 }
