@@ -294,7 +294,13 @@ fn build_rspec_summary(rspec: &RspecOutput) -> String {
 }
 
 /// Append errors raised outside examples (load errors, suite/context hooks), capped.
-fn push_outside_errors(result: &mut String, errors: &[String]) {
+/// RSpec sends notices such as "Run options: ..." through the same messages; skip those.
+fn push_outside_errors(result: &mut String, messages: &[String]) {
+    let errors: Vec<String> = messages
+        .iter()
+        .map(|m| strip_ansi(m))
+        .filter(|m| RE_OUTSIDE_ERROR.is_match(m.trim_start()))
+        .collect();
     for error in errors.iter().take(MAX_RSPEC_OUTSIDE_ERRORS) {
         result.push_str(&compact_outside_error(error));
     }
@@ -307,13 +313,18 @@ fn push_outside_errors(result: &mut String, errors: &[String]) {
 }
 
 /// Reduce an error raised outside examples to the file or hook that failed, the
-/// exception, and the first backtrace line that belongs to the project.
+/// exception, the first backtrace line that belongs to the project, and the root cause.
 fn compact_outside_error(error: &str) -> String {
-    let error = strip_ansi(error);
-    let (backtrace, body): (Vec<&str>, Vec<&str>) = error
+    let (mut backtrace, body): (Vec<&str>, Vec<&str>) = error
         .lines()
         .filter(|l| !l.trim().is_empty())
         .partition(|l| l.starts_with('#'));
+    // RSpec appends the cause's class and message to the backtrace, also as "#" lines
+    let cause = backtrace
+        .iter()
+        .position(|l| l.trim_end() == "# --- Caused by: ---")
+        .map(|i| backtrace.split_off(i))
+        .unwrap_or_default();
     let Some((header, details)) = body.split_first() else {
         return String::new();
     };
@@ -327,25 +338,35 @@ fn compact_outside_error(error: &str) -> String {
         .unwrap_or(0);
     let exception = &details[exception..];
 
-    let mut kept = vec![*header];
-    kept.extend(snippet.map(|i| details[i]));
-    kept.extend(exception.iter().take(MAX_RSPEC_OUTSIDE_ERROR_LINES));
-    let hidden = exception
-        .len()
-        .saturating_sub(MAX_RSPEC_OUTSIDE_ERROR_LINES);
-    let more = format!("... +{} more lines", hidden);
-    if hidden > 0 {
-        kept.push(&more);
-    }
+    let mut kept = vec![header.to_string()];
+    kept.extend(snippet.map(|i| details[i].to_string()));
+    push_capped_lines(&mut kept, exception);
     kept.extend(
         backtrace
             .iter()
-            .find(|l| l.starts_with("# ./") && !is_gem_backtrace(l)),
+            .find(|l| l.starts_with("# ./") && !is_gem_backtrace(l))
+            .map(|l| l.to_string()),
     );
+    push_capped_lines(&mut kept, &cause);
 
     kept.iter()
         .map(|l| format!("{}\n", truncate(l.trim(), 200)))
         .collect()
+}
+
+fn push_capped_lines(kept: &mut Vec<String>, lines: &[&str]) {
+    kept.extend(
+        lines
+            .iter()
+            .take(MAX_RSPEC_OUTSIDE_ERROR_LINES)
+            .map(|l| l.to_string()),
+    );
+    if lines.len() > MAX_RSPEC_OUTSIDE_ERROR_LINES {
+        kept.push(format!(
+            "... +{} more lines",
+            lines.len() - MAX_RSPEC_OUTSIDE_ERROR_LINES
+        ));
+    }
 }
 
 /// State machine text fallback parser for when JSON is unavailable.
@@ -384,13 +405,14 @@ fn filter_rspec_text(output: &str) -> String {
                     in_backtrace = false;
                 } else if in_outside_error && let Some(error) = outside_errors.last_mut() {
                     // The block ends at the first text after its "# file:line" backtrace
+                    let line = strip_ansi(line);
                     if line.starts_with('#') {
                         in_backtrace = true;
-                    } else if in_backtrace && !trimmed.is_empty() {
+                    } else if in_backtrace && !line.trim().is_empty() {
                         in_outside_error = false;
                         continue;
                     }
-                    error.push_str(line);
+                    error.push_str(&line);
                     error.push('\n');
                 }
             }
@@ -772,13 +794,19 @@ mod tests {
         );
 
         json["summary"]["errors_outside_of_examples_count"] = 1.into();
-        json["messages"] = serde_json::json!(["RuntimeError: suite teardown failed"]);
+        json["messages"] = serde_json::json!([
+            "\nAn error occurred in an `after(:suite)` hook.\nFailure/Error: raise \"teardown\"\n\n\
+             RuntimeError:\n  suite teardown failed\n# ./spec/spec_helper.rb:4:in `block'\n",
+            "Run options: include focus"
+        ]);
         let result = filter_rspec_output(&json.to_string());
         assert!(result.contains("2 passed"));
         assert!(
-            result.contains("RuntimeError: suite teardown failed"),
+            result.contains("`after(:suite)` hook.")
+                && result.contains("RuntimeError:\nsuite teardown failed"),
             "{result}"
         );
+        assert!(!result.contains("Run options"), "{result}");
     }
 
     #[test]
@@ -852,6 +880,42 @@ Failures:
     }
 
     #[test]
+    fn test_filter_rspec_text_colored_hook_error() {
+        let text = "\nOk\n\x1b[32m  works\x1b[0m\n\n\
+            An error occurred in an `after(:context)` hook.\n\
+            \x1b[31mFailure/Error: \x1b[0mraise ArgumentError\n\x1b[31m\x1b[0m\n\
+            \x1b[31mArgumentError:\x1b[0m\n\x1b[31m  ctx\x1b[0m\n\
+            \x1b[36m# ./spec/c_spec.rb:3:in `block'\x1b[0m\n\n\
+            Second\n\x1b[32m  runs\x1b[0m\n\n\
+            \x1b[31m2 examples, 0 failures, 1 error occurred outside of examples\x1b[0m\n";
+        let result = filter_rspec_text(text);
+        assert!(
+            result.ends_with("ArgumentError:\nctx\n# ./spec/c_spec.rb:3:in `block'"),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn test_filter_rspec_outside_error_cause() {
+        let error = "\nAn error occurred in a `before(:suite)` hook.\n\
+            Failure/Error: raise \"setup failed\"\n\nRuntimeError:\n  setup failed\n\
+            # ./spec/spec_helper.rb:5:in `rescue in block'\n# ------------------\n\
+            # --- Caused by: ---\n# PG::ConnectionBad:\n#   connection refused\n\
+            #   ./spec/spec_helper.rb:3:in `block'\n";
+        let summary = "0 examples, 0 failures, 1 error occurred outside of examples";
+        let expected = "RuntimeError:\nsetup failed\n\
+            # ./spec/spec_helper.rb:5:in `rescue in block'\n\
+            # --- Caused by: ---\n# PG::ConnectionBad:\n#   connection refused\n\
+            #   ./spec/spec_helper.rb:3:in `block'";
+        let result = filter_rspec_text(&format!("{error}\n{summary}\n"));
+        assert!(result.ends_with(expected), "{result}");
+
+        let long_cause = error.replace("#   connection refused\n", &"#   detail\n".repeat(30));
+        let result = filter_rspec_text(&format!("{long_cause}\n{summary}\n"));
+        assert!(result.ends_with("... +23 more lines"), "{result}");
+    }
+
+    #[test]
     fn test_filter_rspec_outside_errors_are_capped() {
         let messages: Vec<String> = (1..=100)
             .map(|i| {
@@ -874,6 +938,13 @@ Failures:
             "{}\n0 examples, 0 failures, 100 errors occurred outside of examples\n",
             messages.concat()
         );
+
+        let mut ten = json.clone();
+        let ten_messages = ten["messages"].as_array_mut().unwrap();
+        ten_messages.truncate(10);
+        ten_messages.push("Run options: exclude {:slow=>true}".into());
+        let result = filter_rspec_output(&ten.to_string());
+        assert!(!result.contains("more errors"), "{result}");
 
         for result in [
             filter_rspec_output(&json.to_string()),
