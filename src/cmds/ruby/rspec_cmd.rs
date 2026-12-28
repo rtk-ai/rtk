@@ -331,14 +331,17 @@ fn compact_outside_error(error: &str) -> String {
 
     let snippet = details.iter().position(|l| l.starts_with("Failure/Error:"));
     // RSpec omits the class line for its own exceptions (failed expectations)
-    let exception = details
+    let exception_start = details
         .iter()
         .position(|l| RE_EXCEPTION_CLASS.is_match(l))
         .or(snippet.map(|i| i + 1))
         .unwrap_or(0);
-    let exception = &details[exception..];
+    let preamble_end = snippet.unwrap_or(exception_start).min(exception_start);
+    let preamble = &details[..preamble_end];
+    let exception = &details[exception_start..];
 
     let mut kept = vec![header.to_string()];
+    push_capped_lines(&mut kept, preamble);
     kept.extend(snippet.map(|i| details[i].to_string()));
     push_capped_lines(&mut kept, exception);
     kept.extend(
@@ -399,7 +402,7 @@ fn filter_rspec_text(output: &str) -> String {
                 } else if RE_RSPEC_SUMMARY.is_match(trimmed) {
                     summary_line = trimmed.to_string();
                     state = State::Summary;
-                } else if RE_OUTSIDE_ERROR.is_match(trimmed) {
+                } else if RE_OUTSIDE_ERROR.is_match(line) {
                     outside_errors.push(format!("{}\n", line));
                     in_outside_error = true;
                     in_backtrace = false;
@@ -835,6 +838,7 @@ Finished in 0.00012 seconds (files took 0.36436 seconds to load)
             filter_rspec_text(&strip_noise(text)),
             "RSpec: 0 examples, 0 failures, 2 errors occurred outside of examples
 An error occurred while loading ./spec/a_spec.rb. - Did you mean?
+rspec ./spec/b_spec.rb
 Failure/Error: require \"missing_gem\"
 LoadError:
 cannot load such file -- missing_gem
@@ -843,6 +847,32 @@ While loading ./spec/b_spec.rb a `raise SyntaxError` occurred, RSpec will now qu
 Failure/Error: __send__(method, file)
 SyntaxError:
 /app/spec/b_spec.rb:3: syntax error, unexpected end-of-input"
+        );
+    }
+
+    #[test]
+    fn test_filter_rspec_json_did_you_mean() {
+        let json = serde_json::json!({
+            "examples": [],
+            "messages": [
+                "\x1b[31mAn error occurred while loading ./spec/usr_spec.rb. - Did you mean?\n\
+                 \x20                   rspec ./spec/user_spec.rb\n\n\
+                 Failure/Error: __send__(method, file)\n\n\
+                 LoadError:\n  cannot load such file -- ./spec/usr_spec.rb\n\x1b[0m"
+            ],
+            "summary": {"duration": 0.01, "example_count": 0, "failure_count": 0,
+                        "pending_count": 0, "errors_outside_of_examples_count": 1}
+        });
+        let result = filter_rspec_output(&json.to_string());
+        assert!(
+            result.contains(
+                "An error occurred while loading ./spec/usr_spec.rb. - Did you mean?\n\
+                 rspec ./spec/user_spec.rb\n\
+                 Failure/Error: __send__(method, file)\n\
+                 LoadError:\n\
+                 cannot load such file -- ./spec/usr_spec.rb"
+            ),
+            "{result}"
         );
     }
 
