@@ -36,6 +36,7 @@ static RE_RSPEC_SUMMARY: LazyLock<Regex> =
 
 #[derive(Deserialize)]
 struct RspecOutput {
+    messages: Option<Vec<String>>,
     examples: Vec<RspecExample>,
     summary: RspecSummary,
 }
@@ -192,13 +193,6 @@ fn build_rspec_summary(rspec: &RspecOutput) -> String {
         return "RSpec: No examples found".to_string();
     }
 
-    if s.example_count == 0 && s.errors_outside_of_examples_count > 0 {
-        return format!(
-            "RSpec: {} errors outside of examples ({:.2}s)",
-            s.errors_outside_of_examples_count, s.duration
-        );
-    }
-
     if s.failure_count == 0 && s.errors_outside_of_examples_count == 0 {
         let passed = s.example_count.saturating_sub(s.pending_count);
         let mut result = format!("✓ RSpec: {} passed", passed);
@@ -209,14 +203,35 @@ fn build_rspec_summary(rspec: &RspecOutput) -> String {
         return result;
     }
 
-    let passed = s
-        .example_count
-        .saturating_sub(s.failure_count + s.pending_count);
-    let mut result = format!("RSpec: {} passed, {} failed", passed, s.failure_count);
-    if s.pending_count > 0 {
-        result.push_str(&format!(", {} pending", s.pending_count));
+    let mut result = if s.example_count == 0 {
+        "RSpec: ".to_string()
+    } else {
+        let passed = s
+            .example_count
+            .saturating_sub(s.failure_count + s.pending_count);
+        let mut summary = format!("RSpec: {} passed, {} failed", passed, s.failure_count);
+        if s.pending_count > 0 {
+            summary.push_str(&format!(", {} pending", s.pending_count));
+        }
+        summary
+    };
+    if s.errors_outside_of_examples_count > 0 {
+        if s.example_count > 0 {
+            result.push_str(", ");
+        }
+        result.push_str(&format!(
+            "{} errors outside of examples",
+            s.errors_outside_of_examples_count
+        ));
     }
     result.push_str(&format!(" ({:.2}s)\n", s.duration));
+
+    if s.errors_outside_of_examples_count > 0 {
+        for message in rspec.messages.iter().flatten() {
+            result.push_str(message.trim());
+            result.push('\n');
+        }
+    }
 
     let failures: Vec<&RspecExample> = rspec
         .examples
@@ -653,6 +668,38 @@ mod tests {
             !result.contains("No examples found"),
             "errors outside examples should not be treated as 'no examples': {}",
             result
+        );
+    }
+
+    #[test]
+    fn test_filter_rspec_load_error_messages() {
+        let json = serde_json::json!({
+            "examples": [],
+            "messages": ["An error occurred while loading ./spec/app_spec.rb.\nLoadError: missing gem"],
+            "summary": {"duration": 0.01, "example_count": 0, "failure_count": 0,
+                        "pending_count": 0, "errors_outside_of_examples_count": 1}
+        });
+        let result = filter_rspec_output(&json.to_string());
+        assert!(result.contains("app_spec.rb"), "{result}");
+        assert!(result.contains("LoadError: missing gem"));
+    }
+
+    #[test]
+    fn test_filter_rspec_messages_with_examples() {
+        let mut json: serde_json::Value = serde_json::from_str(all_pass_json()).unwrap();
+        json["messages"] = serde_json::json!(["Run options: include focus"]);
+        assert_eq!(
+            filter_rspec_output(&json.to_string()),
+            filter_rspec_output(all_pass_json())
+        );
+
+        json["summary"]["errors_outside_of_examples_count"] = 1.into();
+        json["messages"] = serde_json::json!(["RuntimeError: suite teardown failed"]);
+        let result = filter_rspec_output(&json.to_string());
+        assert!(result.contains("2 passed"));
+        assert!(
+            result.contains("RuntimeError: suite teardown failed"),
+            "{result}"
         );
     }
 
