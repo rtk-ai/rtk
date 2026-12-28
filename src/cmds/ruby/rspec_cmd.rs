@@ -315,25 +315,44 @@ fn push_outside_errors(result: &mut String, messages: &[String]) {
 /// Reduce an error raised outside examples to the file or hook that failed, the
 /// exception, the first backtrace line that belongs to the project, and the root cause.
 fn compact_outside_error(error: &str) -> String {
-    let (mut backtrace, body): (Vec<&str>, Vec<&str>) = error
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .partition(|l| l.starts_with('#'));
+    let (mut backtrace, raw_body): (Vec<&str>, Vec<&str>) =
+        error.lines().partition(|l| l.starts_with('#'));
     // RSpec appends the cause's class and message to the backtrace, also as "#" lines
     let cause = backtrace
         .iter()
         .position(|l| l.trim_end() == "# --- Caused by: ---")
         .map(|i| backtrace.split_off(i))
         .unwrap_or_default();
-    let Some((header, details)) = body.split_first() else {
+    let Some(header_idx) = raw_body.iter().position(|l| !l.trim().is_empty()) else {
         return String::new();
     };
+    let header = raw_body[header_idx];
 
-    let snippet = details.iter().position(|l| l.starts_with("Failure/Error:"));
-    // RSpec omits the class line for its own exceptions (failed expectations)
+    let mut details = Vec::new();
+    let mut snippet = None;
+    let mut saw_blank_after_snippet = false;
+    let mut after_snippet_blank = None;
+    for line in &raw_body[header_idx + 1..] {
+        if line.trim().is_empty() {
+            if snippet.is_some() {
+                saw_blank_after_snippet = true;
+            }
+            continue;
+        }
+        if snippet.is_none() && line.starts_with("Failure/Error:") {
+            snippet = Some(details.len());
+        } else if saw_blank_after_snippet && after_snippet_blank.is_none() {
+            after_snippet_blank = Some(details.len());
+        }
+        details.push(*line);
+    }
+
+    // RSpec omits the class line for its own exceptions (failed expectations) and
+    // separates a multiline snippet from the message with a blank line.
     let exception_start = details
         .iter()
         .position(|l| RE_EXCEPTION_CLASS.is_match(l))
+        .or(after_snippet_blank)
         .or(snippet.map(|i| i + 1))
         .unwrap_or(0);
     let preamble_end = snippet.unwrap_or(exception_start).min(exception_start);
@@ -1007,6 +1026,23 @@ Failures:
         );
         assert!(
             result.ends_with("... +21 more lines\n# ./spec/a_spec.rb:1"),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn test_filter_rspec_outside_error_long_snippet_own_exception() {
+        let snippet: String = (1..=8).map(|i| format!("      key_{i}: {i},\n")).collect();
+        let error = format!(
+            "\nAn error occurred in an `after(:context)` hook.\nFailure/Error:\n  expect(state).to eq(\n{snippet}  )\n\n  expected: {{:key_1=>1}}\n       got: {{:key_1=>2}}\n\n  (compared using ==)\n# ./spec/c_spec.rb:3:in `block'\n"
+        );
+        let result = filter_rspec_text(&strip_noise(&format!(
+            "{error}\n1 example, 0 failures, 1 error occurred outside of examples\n"
+        )));
+        assert!(result.contains("expected: {:key_1=>1}"), "{result}");
+        assert!(result.contains("got: {:key_1=>2}"), "{result}");
+        assert!(
+            result.contains("# ./spec/c_spec.rb:3:in `block'"),
             "{result}"
         );
     }
