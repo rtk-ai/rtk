@@ -58,14 +58,14 @@ if [ -z "$REWRITTEN" ] || [ "$CMD" = "$REWRITTEN" ]; then
   exit 0
 fi
 
-# RC 3 = ask (not enforced by Cursor yet, but future-proof).
+# RC 3 = ask. Cursor refuses a preToolUse "ask" it cannot raise, so send no
+# permission and leave approval to Cursor's own flow.
 PERMISSION="allow"
 if [ "$RC" -eq 3 ]; then
-  PERMISSION="ask"
+  PERMISSION=""
 fi
 
 jq -n --arg cmd "$REWRITTEN" --arg perm "$PERMISSION" '{
   "continue": true,
-  "permission": $perm,
   "updated_input": { "command": $cmd }
-}'
+} + (if $perm == "" then {} else { "permission": $perm } end)'

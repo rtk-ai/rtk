@@ -262,13 +262,13 @@ fn cursor_settings_keep_missing_and_empty_behavior_but_step_aside_on_failures() 
     let sandbox = HookSandbox::new();
 
     let missing = sandbox.cursor("git status");
-    assert_eq!(missing["permission"], "ask");
+    assert!(missing.get("permission").is_none());
     assert_eq!(missing["updated_input"]["command"], "rtk git status");
 
     let settings = sandbox.cursor_settings();
     fs::write(&settings, "  \n").expect("write empty Cursor settings");
     let empty = sandbox.cursor("git status");
-    assert_eq!(empty["permission"], "ask");
+    assert!(empty.get("permission").is_none());
     assert_eq!(empty["updated_input"]["command"], "rtk git status");
 
     fs::write(
