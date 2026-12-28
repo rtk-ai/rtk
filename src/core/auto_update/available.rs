@@ -153,9 +153,13 @@ fn take_note() -> Option<String> {
     try_update_state(|state| state.notice.take()).map(|notice| tagged(&notice))
 }
 
+fn has_note_to_show(state: &State) -> bool {
+    state.notice.is_some() && checks_turned_off().is_none()
+}
+
 pub fn terminal_notice() -> Option<String> {
     let state = load_state();
-    if state.notice.is_some() {
+    if has_note_to_show(&state) {
         return take_note();
     }
     to_tell(&state).map(|latest| text(&state, latest))
@@ -163,7 +167,7 @@ pub fn terminal_notice() -> Option<String> {
 
 pub fn agent_notice_pending() -> bool {
     let state = load_state();
-    state.notice.is_some() || not_announced(&state).is_some_and(|_| to_tell(&state).is_some())
+    has_note_to_show(&state) || not_announced(&state).is_some_and(|_| to_tell(&state).is_some())
 }
 
 fn not_announced(state: &State) -> Option<Version> {
@@ -172,7 +176,7 @@ fn not_announced(state: &State) -> Option<Version> {
 
 pub fn take_agent_notice() -> Option<String> {
     let state = load_state();
-    if state.notice.is_some() {
+    if has_note_to_show(&state) {
         return take_note();
     }
     not_announced(&state)?;
@@ -362,12 +366,38 @@ mod tests {
                 state.notice = Some("rtk updated itself from 1.3.0 to 1.4.0".to_string());
             })
             .expect("saved");
-            assert!(agent_notice_pending());
-            assert_eq!(
-                eventually(take_agent_notice).as_deref(),
-                Some("[rtk] updated itself from 1.3.0 to 1.4.0")
-            );
+            user_env::with_vars(&[(DISABLE_CHECK_ENV, None)], || {
+                assert!(agent_notice_pending());
+                assert_eq!(
+                    eventually(take_agent_notice).as_deref(),
+                    Some("[rtk] updated itself from 1.3.0 to 1.4.0")
+                );
+            });
             assert_eq!(load_state().notice, None);
+        });
+    }
+
+    #[test]
+    fn a_note_waits_while_the_check_is_turned_off() {
+        let root = crate::core::test_isolation::tempdir();
+        crate::core::test_isolation::with_root(root.path(), || {
+            update_state(|state| {
+                state.notice = Some("rtk updated itself from 1.3.0 to 1.4.0".to_string());
+            })
+            .expect("saved");
+            user_env::with_vars(&[(DISABLE_CHECK_ENV, Some("1"))], || {
+                assert!(!agent_notice_pending());
+                assert_eq!(take_agent_notice(), None);
+                assert_eq!(terminal_notice(), None);
+            });
+            assert!(load_state().notice.is_some());
+            user_env::with_vars(&[(DISABLE_CHECK_ENV, None)], || {
+                assert!(agent_notice_pending());
+                assert_eq!(
+                    eventually(terminal_notice).as_deref(),
+                    Some("[rtk] updated itself from 1.3.0 to 1.4.0")
+                );
+            });
         });
     }
 

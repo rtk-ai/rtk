@@ -2556,7 +2556,10 @@ fn starts_update_check(parsed: &Result<Cli, clap::Error>) -> bool {
     !matches!(
         parsed,
         Ok(Cli {
-            command: Commands::Hook { .. } | Commands::Init { .. } | Commands::AutoUpdate { .. },
+            command: Commands::Hook { .. }
+                | Commands::Rewrite { .. }
+                | Commands::Init { .. }
+                | Commands::AutoUpdate { .. },
             ..
         })
     )
@@ -4771,6 +4774,25 @@ mod tests {
         ] {
             assert_eq!(
                 proposes_update(&try_parse_cli_from(args.clone())),
+                expected,
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_hooks_and_setup_commands_start_no_update_check() {
+        for (args, expected) in [
+            (vec!["rtk", "git", "status"], true),
+            (vec!["rtk", "gain"], true),
+            (vec!["rtk", "--version"], true),
+            (vec!["rtk", "hook", "claude"], false),
+            (vec!["rtk", "rewrite", "git status"], false),
+            (vec!["rtk", "init", "-g"], false),
+            (vec!["rtk", "auto-update", "status"], false),
+        ] {
+            assert_eq!(
+                starts_update_check(&try_parse_cli_from(args.clone())),
                 expected,
                 "{args:?}"
             );

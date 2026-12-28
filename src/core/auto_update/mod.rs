@@ -1,7 +1,8 @@
 //! What rtk does about newer releases: `available` tells the person one is out,
 //! and the rest installs it, opt-in, for an rtk that came from the install
-//! script. `rtk init` asks once and the answer is kept in rtk's data folder on
-//! this computer, never asked again. An ordinary rtk command starts the check
+//! script. `rtk init` asks, with Yes preselected, and keeps a yes or a no in
+//! rtk's data folder on this computer; an answered question is never asked
+//! again. An ordinary rtk command starts the check
 //! about once a day as a detached process and moves on: nothing waits on it and
 //! no system service is installed. After a yes, the check also reads the signed
 //! feed and, when a release is due, replaces the binary and keeps the previous one
@@ -143,6 +144,11 @@ fn lock_file(name: &str) -> Result<std::fs::File> {
     let folder = dir().context("could not resolve rtk's data folder")?;
     if root_in_the_folder_of_another_user(&folder) {
         anyhow::bail!(ROOT_ELSEWHERE);
+    }
+    let data = folder.parent().context("rtk's data folder has no parent")?;
+    if !data.exists() {
+        crate::core::utils::create_private_dir(data)
+            .with_context(|| format!("create {}", data.display()))?;
     }
     std::fs::create_dir_all(&folder).with_context(|| format!("create {}", folder.display()))?;
     let path = folder.join(name);
@@ -292,7 +298,9 @@ pub fn source() -> Source {
 
 fn classify(path: &Path, writable: impl Fn(&Path) -> bool) -> Source {
     let text = path.to_string_lossy();
-    let homebrew_formula = if cfg!(feature = "engine") {
+    let homebrew_formula = if text.contains("/Cellar/rtk-oss/") {
+        "brew upgrade rtk-oss"
+    } else if text.contains("/Cellar/rtk/") || cfg!(feature = "engine") {
         "brew upgrade rtk"
     } else {
         "brew upgrade rtk-oss"
@@ -726,6 +734,58 @@ mod tests {
                 other => panic!("{path}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_homebrew_install_is_told_to_upgrade_the_formula_it_came_from() {
+        let writable = |_: &Path| true;
+        for (path, command) in [
+            ("/opt/homebrew/Cellar/rtk/1.3.0/bin/rtk", "brew upgrade rtk"),
+            (
+                "/opt/homebrew/Cellar/rtk-oss/1.3.0/bin/rtk",
+                "brew upgrade rtk-oss",
+            ),
+            (
+                "/home/linuxbrew/.linuxbrew/Cellar/rtk-oss/1.3.0/bin/rtk",
+                "brew upgrade rtk-oss",
+            ),
+        ] {
+            match classify(Path::new(path), writable) {
+                Source::Package { update, .. } => assert_eq!(update, command, "{path}"),
+                other => panic!("{path}: {other:?}"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_data_folder_the_updater_creates_is_private_and_an_existing_one_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| {
+            std::fs::metadata(p)
+                .expect("data folder")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        crate::core::test_isolation::with_root(
+            crate::core::test_isolation::tempdir().path(),
+            || {
+                let data = user_dirs::data().expect("data folder");
+                if data.exists() {
+                    std::fs::remove_dir_all(&data).expect("start without a data folder");
+                }
+                record_choice(false).expect("saved");
+                assert_eq!(mode(&data), 0o700);
+
+                std::fs::remove_dir_all(&data).expect("removed");
+                std::fs::create_dir_all(&data).expect("made by something else");
+                std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755))
+                    .expect("mode");
+                record_choice(true).expect("saved");
+                assert_eq!(mode(&data), 0o755);
+            },
+        );
     }
 
     #[test]
