@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! Pins `rtk init -g --agent dsh`'s `-g` routing to `$DSH_HOME`: the mutation
 //! that turns `run_dsh_mode(global, ctx)` into `run_dsh_mode(false, ctx)` (and
 //! the matching change to `uninstall_dsh`) left every existing `dsh.rs` test
@@ -35,9 +34,9 @@ fn run(home: &Path, dsh_home: &Path, cwd: &Path, args: &[&str]) {
 
 #[test]
 fn global_install_writes_dsh_home_agents_md_not_the_current_directory() {
-    let home = tempfile::tempdir().unwrap();
-    let dsh_home = tempfile::tempdir().unwrap();
-    let cwd = tempfile::tempdir().unwrap();
+    let home = common::tempdir();
+    let dsh_home = common::tempdir();
+    let cwd = common::tempdir();
 
     run(
         home.path(),
@@ -64,9 +63,9 @@ fn global_install_writes_dsh_home_agents_md_not_the_current_directory() {
 
 #[test]
 fn global_uninstall_removes_dsh_home_agents_md_not_the_current_directory() {
-    let home = tempfile::tempdir().unwrap();
-    let dsh_home = tempfile::tempdir().unwrap();
-    let cwd = tempfile::tempdir().unwrap();
+    let home = common::tempdir();
+    let dsh_home = common::tempdir();
+    let cwd = common::tempdir();
 
     run(
         home.path(),

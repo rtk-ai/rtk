@@ -1,4 +1,4 @@
-//! DeepSeek Harness (DSH) agent: hook install/uninstall helpers.
+//! DeepSeek Harness (DSH) agent: instructions-only install/uninstall helpers.
 //!
 //! DSH reads `AGENTS.md` (and `CLAUDE.md`) from the project root and, for
 //! global installs, from `$DSH_HOME` (default `~/.dsh`). It has no
@@ -51,7 +51,7 @@ pub fn uninstall_dsh(global: bool, ctx: InitContext) -> Result<()> {
     } else {
         user_dirs::current_dir()?
     };
-    let removed = uninstall_dsh_at(&base_dir, global, ctx)?;
+    let removed = uninstall_dsh_at(&base_dir, ctx)?;
 
     if removed.is_empty() {
         println!("RTK DSH support was not installed (nothing to remove)");
@@ -100,7 +100,7 @@ fn run_dsh_mode_at(base_dir: &Path, global: bool, ctx: InitContext) -> Result<()
     Ok(())
 }
 
-fn uninstall_dsh_at(base_dir: &Path, _global: bool, ctx: InitContext) -> Result<Vec<String>> {
+fn uninstall_dsh_at(base_dir: &Path, ctx: InitContext) -> Result<Vec<String>> {
     let InitContext {
         verbose, dry_run, ..
     } = ctx;
@@ -217,7 +217,7 @@ mod tests {
         run_dsh_mode_at(temp.path(), false, InitContext::default()).unwrap();
         assert!(temp.path().join("AGENTS.md").exists());
 
-        let removed = uninstall_dsh_at(temp.path(), false, InitContext::default()).unwrap();
+        let removed = uninstall_dsh_at(temp.path(), InitContext::default()).unwrap();
         assert_eq!(removed.len(), 1, "one item removed");
 
         let content = fs::read_to_string(temp.path().join("AGENTS.md")).unwrap();
@@ -234,7 +234,7 @@ mod tests {
         fs::write(&agents_md, "# Team rules\n\nDo not break prod.\n").unwrap();
 
         run_dsh_mode_at(temp.path(), false, InitContext::default()).unwrap();
-        uninstall_dsh_at(temp.path(), false, InitContext::default()).unwrap();
+        uninstall_dsh_at(temp.path(), InitContext::default()).unwrap();
 
         let content = fs::read_to_string(&agents_md).unwrap();
         assert!(
@@ -249,8 +249,8 @@ mod tests {
         let temp = TempDir::new().unwrap();
         run_dsh_mode_at(temp.path(), false, InitContext::default()).unwrap();
 
-        let first = uninstall_dsh_at(temp.path(), false, InitContext::default()).unwrap();
-        let second = uninstall_dsh_at(temp.path(), false, InitContext::default()).unwrap();
+        let first = uninstall_dsh_at(temp.path(), InitContext::default()).unwrap();
+        let second = uninstall_dsh_at(temp.path(), InitContext::default()).unwrap();
 
         assert_eq!(first.len(), 1);
         assert!(second.is_empty(), "second uninstall should be a no-op");
@@ -259,7 +259,7 @@ mod tests {
     #[test]
     fn test_uninstall_dsh_missing_file_is_ok() {
         let temp = TempDir::new().unwrap();
-        let removed = uninstall_dsh_at(temp.path(), false, InitContext::default()).unwrap();
+        let removed = uninstall_dsh_at(temp.path(), InitContext::default()).unwrap();
         assert!(removed.is_empty());
     }
 
@@ -271,7 +271,6 @@ mod tests {
 
         uninstall_dsh_at(
             temp.path(),
-            false,
             InitContext {
                 dry_run: true,
                 ..Default::default()
