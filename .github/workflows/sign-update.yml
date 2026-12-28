@@ -1,0 +1,39 @@
+name: Sign update feed
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sign:
+    name: Sign update feed
+    runs-on: ubuntu-latest
+    environment: update-signing
+    concurrency:
+      group: sign-update-feed
+      cancel-in-progress: false
+    continue-on-error: ${{ github.workflow != 'Sign update feed' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Sign and attach the feed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RTK_UPDATE_SECRET_KEY: ${{ secrets.RTK_UPDATE_SECRET_KEY }}
+          RTK_UPDATE_KEY_PASSWORD: ${{ secrets.RTK_UPDATE_KEY_PASSWORD }}
+          RTK_UPDATE_PUBLIC_KEYS: ${{ vars.RTK_UPDATE_PUBLIC_KEYS }}
+        run: |
+          if [ -z "$RTK_UPDATE_PUBLIC_KEYS" ] || [ -z "$RTK_UPDATE_SECRET_KEY" ]; then
+            echo "::warning::No update signing key is set up (variable RTK_UPDATE_PUBLIC_KEYS, secret RTK_UPDATE_SECRET_KEY): the latest release is not signed for automatic updates."
+            exit 0
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq minisign
+          KEY="$RUNNER_TEMP/rtk-update.key"
+          trap 'rm -f -- "$KEY"' EXIT
+          (umask 077 && printf '%s\n' "$RTK_UPDATE_SECRET_KEY" > "$KEY")
+          scripts/sign-update.sh -s "$KEY" -P "$RTK_UPDATE_PUBLIC_KEYS" --upload

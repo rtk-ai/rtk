@@ -295,6 +295,15 @@ jobs:
           prerelease: ${{ inputs.prerelease }}
           token: ${{ steps.app-token.outputs.token }}
 
+  sign-update-feed:
+    name: Sign update feed
+    needs: [release]
+    if: ${{ !inputs.prerelease }}
+    uses: ./.github/workflows/sign-update.yml
+    permissions:
+      contents: write
+    secrets: inherit
+
   notify-discord:
     name: Notify Discord
     needs: [release]

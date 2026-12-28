@@ -1,26 +1,31 @@
 #!/usr/bin/env bash
 # Builds and signs the update feed that `rtk auto-update` reads, then (with
-# --upload) attaches it to the latest GitHub release. Run it on the machine
-# that holds the offline minisign key, never in CI.
+# --upload) attaches it to the latest GitHub release. The "Sign update feed"
+# workflow runs it after each stable release and from its Run workflow button;
+# run it yourself only to try a key or to sign without GitHub Actions.
 #
-#   scripts/sign-update.sh -s ~/.minisign/rtk-update.key -p rtk-update.pub [--upload] [vX.Y.Z ...]
+#   scripts/sign-update.sh -s rtk-update.key (-p rtk-update.pub | -P "<public keys>") [--upload] [vX.Y.Z ...]
 #
 # Without versions it lists the three newest stable releases, so a client can
 # still pick the previous one while the newest waits out --min-age-days.
 # Every listed asset is downloaded and checked against the release's
 # checksums.txt before its hash goes into the signed feed.
+# -P takes the keys rtk is built with (RTK_UPDATE_PUBLIC_KEYS): the signature
+# must match one of them. RTK_UPDATE_KEY_PASSWORD, when set, is given to
+# minisign as the password of the secret key.
 
 set -euo pipefail
 
 REPO="rtk-ai/rtk"
 SECRET_KEY=""
 PUBLIC_KEY=""
+PUBLIC_KEYS=""
 MIN_AGE_DAYS=7
 UPLOAD=0
 VERSIONS=()
 
 usage() {
-    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
@@ -28,6 +33,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         -s) SECRET_KEY="$2"; shift 2 ;;
         -p) PUBLIC_KEY="$2"; shift 2 ;;
+        -P) PUBLIC_KEYS="$2"; shift 2 ;;
         --min-age-days) MIN_AGE_DAYS="$2"; shift 2 ;;
         --upload) UPLOAD=1; shift ;;
         -h|--help) usage 0 ;;
@@ -40,7 +46,12 @@ for tool in gh jq minisign; do
     command -v "$tool" >/dev/null 2>&1 || { echo "missing tool: $tool" >&2; exit 1; }
 done
 [ -n "$SECRET_KEY" ] && [ -f "$SECRET_KEY" ] || { echo "-s <minisign secret key> is required" >&2; exit 1; }
-[ -n "$PUBLIC_KEY" ] && [ -f "$PUBLIC_KEY" ] || { echo "-p <minisign public key> is required" >&2; exit 1; }
+if [ -n "$PUBLIC_KEY" ]; then
+    [ -f "$PUBLIC_KEY" ] || { echo "-p $PUBLIC_KEY: no such file" >&2; exit 1; }
+elif [ -z "$PUBLIC_KEYS" ]; then
+    echo "-p <minisign public key file> or -P \"<public keys>\" is required" >&2
+    exit 1
+fi
 case "$MIN_AGE_DAYS" in ''|*[!0-9]*) echo "--min-age-days takes a whole number" >&2; exit 1 ;; esac
 
 if command -v sha256sum >/dev/null 2>&1; then
@@ -88,8 +99,34 @@ FEED="$WORK/update.json"
 jq -s --argjson serial "$(date +%s)" --argjson min_age_days "$MIN_AGE_DAYS" \
     '{schema: 1, serial: $serial, min_age_days: $min_age_days, releases: .}' "$RELEASES" > "$FEED"
 
-minisign -S -s "$SECRET_KEY" -m "$FEED" -t "rtk update feed $(jq -r .serial "$FEED")"
-minisign -V -p "$PUBLIC_KEY" -m "$FEED"
+COMMENT="rtk update feed $(jq -r .serial "$FEED")"
+if [ -n "${RTK_UPDATE_KEY_PASSWORD:-}" ]; then
+    printf '%s\n' "$RTK_UPDATE_KEY_PASSWORD" | minisign -S -s "$SECRET_KEY" -m "$FEED" -t "$COMMENT"
+else
+    minisign -S -s "$SECRET_KEY" -m "$FEED" -t "$COMMENT"
+fi
+
+algorithm="$(sed -n 2p "$FEED.minisig" | base64 --decode | head -c 2)"
+[ "$algorithm" = "ED" ] || {
+    echo "minisign wrote a legacy signature, which rtk refuses: sign with minisign 0.11 or newer" >&2
+    exit 1
+}
+
+verified=0
+if [ -n "$PUBLIC_KEY" ]; then
+    minisign -V -p "$PUBLIC_KEY" -m "$FEED" && verified=1
+else
+    for key in $(printf '%s' "$PUBLIC_KEYS" | tr ',' ' '); do
+        if minisign -V -P "$key" -m "$FEED" >/dev/null 2>&1; then
+            verified=1
+            break
+        fi
+    done
+fi
+[ "$verified" -eq 1 ] || {
+    echo "the signature matches none of the public keys given: no rtk would accept this feed" >&2
+    exit 1
+}
 
 cp "$FEED" "$FEED.minisig" .
 echo "Wrote update.json and update.json.minisig"
