@@ -2044,7 +2044,6 @@ const PRO_HINT_MARKER: &str = "pro-hint-shown";
 
 fn pro_hint_due(
     enabled: bool,
-    env_off: bool,
     first_seen_days: i64,
     since_last_shown: Option<std::time::Duration>,
 ) -> bool {
@@ -2052,15 +2051,11 @@ fn pro_hint_due(
         Some(elapsed) => elapsed >= PRO_HINT_INTERVAL,
         None => true,
     };
-    enabled && !env_off && first_seen_days >= PRO_HINT_MIN_DAYS && interval_passed
+    enabled && first_seen_days >= PRO_HINT_MIN_DAYS && interval_passed
 }
 
 fn print_pro_hint_if_due(tracker: &Tracker) {
-    let enabled = crate::core::config::cached_config().display.pro_hint;
-    let env_off = matches!(
-        crate::core::user_env::var("RTK_PRO_HINT").as_deref(),
-        Some("0")
-    );
+    let enabled = crate::core::pro_hint::enabled();
     let first_seen_days = tracker.first_seen_days().unwrap_or(0);
     let marker = crate::core::tracking::get_db_path()
         .ok()
@@ -2070,13 +2065,10 @@ fn print_pro_hint_if_due(tracker: &Tracker) {
         .and_then(|m| std::fs::metadata(m).ok())
         .and_then(|md| md.modified().ok())
         .and_then(|t| t.elapsed().ok());
-    if !pro_hint_due(enabled, env_off, first_seen_days, since_last_shown) {
+    if !pro_hint_due(enabled, first_seen_days, since_last_shown) {
         return;
     }
-    println!(
-        "{}",
-        "Across a team? Spend by team and person, budgets, audit: pro.rtk-ai.app".dimmed()
-    );
+    crate::core::pro_hint::print("gain");
     println!();
     if let Some(m) = marker {
         let _ = std::fs::write(m, b"");
@@ -2109,17 +2101,16 @@ mod tests {
     #[test]
     fn pro_hint_waits_a_week_then_once_a_day() {
         let day = std::time::Duration::from_secs(24 * 60 * 60);
-        assert!(!pro_hint_due(true, false, 0, None));
-        assert!(!pro_hint_due(true, false, 6, None));
-        assert!(pro_hint_due(true, false, 7, None));
-        assert!(!pro_hint_due(true, false, 30, Some(day / 2)));
-        assert!(pro_hint_due(true, false, 30, Some(day)));
+        assert!(!pro_hint_due(true, 0, None));
+        assert!(!pro_hint_due(true, 6, None));
+        assert!(pro_hint_due(true, 7, None));
+        assert!(!pro_hint_due(true, 30, Some(day / 2)));
+        assert!(pro_hint_due(true, 30, Some(day)));
     }
 
     #[test]
-    fn pro_hint_respects_config_and_env() {
-        assert!(!pro_hint_due(false, false, 30, None));
-        assert!(!pro_hint_due(true, true, 30, None));
+    fn pro_hint_respects_the_switch() {
+        assert!(!pro_hint_due(false, 30, None));
     }
 
     #[test]

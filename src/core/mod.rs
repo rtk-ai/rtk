@@ -33,6 +33,7 @@ pub mod pipeline_log;
 pub mod pipeline_remote;
 #[cfg(feature = "engine")]
 pub mod plugins_cmd;
+pub mod pro_hint;
 #[cfg(feature = "engine")]
 pub mod process;
 #[cfg(feature = "engine")]
