@@ -54,7 +54,7 @@ Test runs, diffs, logs and builds are compressed before your agent reads them. 1
 Hand heavy reads to a cheaper model, compress more than bash, clean the API traffic without breaking the prompt cache. One agent-agnostic file: start from a built-in, install one someone shared, or write and share your own.
 The community built the bash compressor 85k developers starred. Now it is building pipelines: the best one listed today cuts total cost by 20.2% in its [author's benchmark](https://www.rtk-ai.app/pipelines/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=intro-pipelines-benchmark).
 
-**Agents across the whole company?** [RTK Pro](https://pro.rtk-ai.app?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=intro-pro) is the control layer for every AI agent: one gateway for every AI call, costs, secrets and personal data, policies, team catalog, audit. [Discover RTK Pro ↓](#agents-across-the-whole-company-know-what-they-cost-what-they-touch-and-who-ran-what)
+**RTK Pro is free forever as well**, try it in your team to get savings per person, the Shield and shared policies: [start free](https://pro.rtk-ai.app/pricing?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=intro-free). [RTK Pro](https://pro.rtk-ai.app?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=intro-pro) is the control layer for every AI agent: one gateway for every AI call, costs, secrets and personal data, policies, team catalog, audit. [Discover RTK Pro ↓](#agents-across-the-whole-company-know-what-they-cost-what-they-touch-and-who-ran-what)
 
 <p align="center">
   <img src=".github/assets/demo.gif" alt="A real terminal session, sped up. rtk init -g registers the hook. claude -p is asked to run the test suite and answers that 3 of 281 tests fail, naming each one with its assertion. rtk gain then shows 2 commands, 3.4K tokens saved, 93.3%: rtk cargo test at 94.2% and rtk ls at 82.3%.">
@@ -120,7 +120,7 @@ rtk session                     # Show RTK adoption across recent sessions
 
 **What the numbers mean.** The compressor reduces the **command output** your agent reads, which is one part of the input tokens, which are one part of the bill: a 90% cut in command output is not a 90% cut in cost. Token counts are estimated as `bytes / 4`, so the percentages are reliable and the absolute numbers are approximate.
 
-After a week of data, `rtk gain` ends with one line about RTK Pro, at most once a day and only on a terminal. `pro_hint = false` under `[display]` in `config.toml` turns it off.
+`rtk init` ends with one line about RTK Pro, and so does `rtk gain` after a week of data, at most once a day. Both only on a terminal. `pro_hint = false` under `[display]` in `config.toml`, or `RTK_PRO_HINT=0`, turns them off.
 
 > Full explanation: [How RTK Savings Work](docs/guide/resources/savings-explained.md) · attribution, the live dashboard and export formats: **[Token Savings Analytics](https://www.rtk-ai.app/docs/analytics/gain/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=savings-analytics)**
 
@@ -224,10 +224,10 @@ RTK runs on each developer's machine. **[RTK Pro](https://pro.rtk-ai.app?utm_sou
 
 Nothing changes for the developer. No secret value ever leaves the machine. The CLI stays free and open source.
 
-| **Just you?** | **Your team, or the whole company?** |
+| **Your team** | **The whole company** |
 |---|---|
-| The **Dev** plan: guardrails and analytics for one developer. Your own dashboard of spend per project and per model, the Shield and policies on your machine, nothing to administer. | **Teams**, **Business** and **Enterprise**: the full control layer for every developer, with SSO and the audit log, scaled across the organisation, up to on-premise deployment and a custom SLA. |
-| [Plans and what each includes →](https://pro.rtk-ai.app/pricing?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-plans) | [See what it is worth for your team →](https://pro.rtk-ai.app/pricing?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-pricing) · [Talk to us →](https://pro.rtk-ai.app/contact?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-contact) |
+| **RTK Pro is free forever as well** for teams up to 20 people: savings per person and project, the Shield and shared policies, hosted for you. No card needed. | **Business** and **Enterprise**: SSO, the audit log and the full control layer for every developer, up to on-premise deployment and a custom SLA. |
+| [Try it in your team →](https://pro.rtk-ai.app/pricing?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-free) | [Plans and what each includes →](https://pro.rtk-ai.app/pricing?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-plans) · [Talk to us →](https://pro.rtk-ai.app/contact?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-contact) |
 
 <br>
 

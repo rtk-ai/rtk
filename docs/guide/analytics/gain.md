@@ -112,7 +112,7 @@ Same columns as daily, aggregated by Monday-Sunday week or calendar month.
 
 ## The RTK Pro line
 
-After a week of data, `rtk gain` ends with one dim line about [RTK Pro](https://pro.rtk-ai.app), at most once a day and only on a terminal: a piped `rtk gain`, and so an agent reading it, never sees it. `pro_hint = false` under `[display]` in `config.toml`, or `RTK_PRO_HINT=0`, turns it off.
+After a week of data, `rtk gain` ends with one line about [RTK Pro](https://pro.rtk-ai.app), which is free forever as well, at most once a day and only on a terminal: a piped `rtk gain`, and so an agent reading it, never sees it. `rtk init` ends with the same line once the setup is done, also only on a terminal and never with `--dry-run`. `pro_hint = false` under `[display]` in `config.toml`, or `RTK_PRO_HINT=0`, turns both off.
 
 ## How token estimation works
 
