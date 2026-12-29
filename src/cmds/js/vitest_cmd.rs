@@ -630,7 +630,10 @@ mod tests {
     fn test_jest_invocation_preserves_explicit_json() {
         let invocation = jest_invocation(&args(&["run", "--json=true", "--outputFile=out.json"]));
         assert!(invocation.passthrough);
-        assert_eq!(invocation.args, args(&["--json=true", "--outputFile=out.json"]));
+        assert_eq!(
+            invocation.args,
+            args(&["--json=true", "--outputFile=out.json"])
+        );
 
         let filter = jest_invocation(&args(&["--", "--json"]));
         assert!(!filter.passthrough);

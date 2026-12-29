@@ -276,8 +276,17 @@ fn jest_explicit_json_keeps_report_and_diagnostics_separate() {
 
     let run = rtk_with(bin.path(), &["jest", "--json"]);
     assert_eq!(run.out.status.code(), Some(1));
-    assert_eq!(run.out.stdout, fs::read(Path::new(FIXTURES).join(report)).unwrap());
-    assert_eq!(run.out.stderr, fs::read(Path::new(FIXTURES).join(diagnostics)).unwrap());
+    assert_eq!(
+        run.out.stdout,
+        fs::read(Path::new(FIXTURES).join(report)).unwrap()
+    );
+    assert_eq!(
+        run.out.stderr,
+        fs::read(Path::new(FIXTURES).join(diagnostics)).unwrap()
+    );
     assert!(run.failures.is_empty());
-    assert_eq!(run.commands, vec![("rtk:passthrough jest --json".into(), 0, 0)]);
+    assert_eq!(
+        run.commands,
+        vec![("rtk:passthrough jest --json".into(), 0, 0)]
+    );
 }
