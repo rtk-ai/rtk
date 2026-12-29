@@ -1,6 +1,7 @@
-//! Compact `nix search` output. Every other nix command, and a search with
-//! `--json`, `-v`/`--verbose`, `--debug`, `--debugger`, `--log-format` or
-//! `--trace-function-calls`, is passed through.
+//! Compact `nix search` output. `nix shell|develop -c <cmd>` goes through
+//! [`super::exec_boundary`], which filters `<cmd>`'s stdout. Every other nix
+//! command, and a search with `--json`, `-v`/`--verbose`, `--debug`,
+//! `--debugger`, `--log-format` or `--trace-function-calls`, is passed through.
 //!
 //! A broad `nix search` lists tens of thousands of packages over three lines
 //! each. The filter reads nix's stdout only and keeps one line per package:
@@ -29,7 +30,7 @@ const CAPTURE_MARGIN: usize = 64 * 1024;
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     if nix_operation(args) != Some("search") || passes_through(args) {
         let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        return runner::run_passthrough("nix", &os_args, verbose);
+        return super::exec_boundary::run_or_passthrough("nix", &os_args, verbose);
     }
 
     let mut cmd = resolved_command("nix");

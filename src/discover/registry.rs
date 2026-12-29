@@ -251,6 +251,16 @@ pub fn classify_command(cmd: &str) -> Classification {
     if let Some(&idx) = matches.last() {
         let rule = &RULES[idx];
 
+        // An exec-boundary rule matches the outer command; rewrite it only when the runner
+        // will read the inner command and filter it, so hook and runner agree.
+        if rule.exec_boundary
+            && !crate::cmds::system::exec_boundary::filters_inner_command(&shell_split(cmd_clean))
+        {
+            return Classification::Unsupported {
+                base_command: extract_base_command(cmd_clean).to_string(),
+            };
+        }
+
         // Extract subcommand for savings override and status detection
         let (savings, status) = if let Some(caps) = COMPILED[idx].captures(cmd_clean) {
             if let Some(sub) = caps.get(1) {

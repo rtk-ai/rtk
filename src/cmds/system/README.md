@@ -10,7 +10,10 @@
 - `local_llm.rs` (`rtk smart`) uses `core/filter` for heuristic file summarization
 - `format_cmd.rs` is a cross-ecosystem dispatcher: auto-detects and routes to `prettier_cmd` or `ruff_cmd` (black is handled inline, not as a separate module)
 - `summary.rs` executes argv directly before summarizing output. Shell-specific syntax requires `--shell <name> '<script>'`; it never guesses from `$SHELL`.
+- `exec_boundary.rs` filters the command behind an exec boundary: `docker exec`, `docker compose exec`, `podman exec`, `kubectl exec … --`, `oc exec … --`, `ssh host cmd`, `nix shell|develop -c cmd` and `ansible … -a "cmd"`. It reads each outer CLI's flags through its own `arg_tokenizer` grammar, finds the inner argv, and when that is `find`/`fd` or `grep`/`rg` in their default output shape, runs the outer command unchanged and applies the `pipe_cmd` filter for it to the captured stdout. Nothing is injected on the far side, so rtk need not be installed there. It fails closed (streaming passthrough, or the TOML filter for `ssh`) on an undeclared flag, a TTY or detached session, a remote string with shell syntax, `kubectl exec` without `--`, `nix run`/`nix build`, and inner flags that change the output's shape (`find -printf`, `grep -c`). Injecting `rtk` past the boundary stays the opt-in `[hooks] transparent_prefixes`.
+- `nix_cmd.rs` compacts `nix search`; its passthrough goes through `exec_boundary` so `nix shell|develop -c` is filtered.
 
 ## Cross-command
 
 - `format_cmd` routes to `cmds/js/prettier_cmd` and `cmds/python/ruff_cmd`
+- `exec_boundary` is called from `cmds/cloud/container` (docker, compose, kubectl and oc passthrough), `nix_cmd`, and the fallback in `lib.rs` (`ssh`, `podman`, `ansible`); it reads shapes through `find_cmd::prints_paths` and `search::prints_match_lines`
