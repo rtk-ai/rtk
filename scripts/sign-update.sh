@@ -101,14 +101,14 @@ jq -s --argjson serial "$(date +%s)" --argjson min_age_days "$MIN_AGE_DAYS" \
 
 COMMENT="rtk update feed $(jq -r .serial "$FEED")"
 if [ -n "${RTK_UPDATE_KEY_PASSWORD:-}" ]; then
-    printf '%s\n' "$RTK_UPDATE_KEY_PASSWORD" | minisign -S -s "$SECRET_KEY" -m "$FEED" -t "$COMMENT"
+    printf '%s\n' "$RTK_UPDATE_KEY_PASSWORD" | minisign -S -s "$SECRET_KEY" -m "$FEED" -x "$FEED.minisig" -t "$COMMENT"
 else
-    minisign -S -s "$SECRET_KEY" -m "$FEED" -t "$COMMENT"
+    minisign -S -s "$SECRET_KEY" -m "$FEED" -x "$FEED.minisig" -t "$COMMENT"
 fi
 
 algorithm="$(sed -n 2p "$FEED.minisig" | base64 --decode | head -c 2)"
 [ "$algorithm" = "ED" ] || {
-    echo "minisign wrote a legacy signature, which rtk refuses: sign with minisign 0.11 or newer" >&2
+    echo "rtk refuses this signature: it needs an Ed25519 key (minisign 2 makes one with -G -E) and minisign 0.11 or newer" >&2
     exit 1
 }
 

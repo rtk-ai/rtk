@@ -157,7 +157,7 @@ after 7 days.
 Once, to set it up:
 
 ```
-minisign -G -W -p rtk-update.pub -s rtk-update.key
+minisign -G -E -W -p rtk-update.pub -s rtk-update.key
 ```
 
 1. Put the public key line (the second line of `rtk-update.pub`) in the
@@ -171,6 +171,9 @@ minisign -G -W -p rtk-update.pub -s rtk-update.key
    can read the key. Add required reviewers to the environment to make each
    signature wait for one approval.
 3. Keep a copy of the key file somewhere safe and delete the local one.
+
+`-E` makes an Ed25519 key, the only kind rtk reads: minisign 2 makes another kind
+by default. Before version 2 there is no `-E` and every key is Ed25519.
 
 `-W` makes a key without a password, since no one is there to type it. To keep
 a password, drop `-W` and store it in the environment secret

@@ -1,6 +1,6 @@
 //! The signed update feed and the rules that pick a release from it.
 //!
-//! The feed is a JSON file signed with minisign by an offline maintainer key.
+//! The feed is a JSON file signed with minisign by the release workflow.
 //! Its public keys are compiled into release builds through
 //! `RTK_UPDATE_PUBLIC_KEYS`; a build without them never updates itself. A
 //! release is installed only when it is newer, within the same major version,
