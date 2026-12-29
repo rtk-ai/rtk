@@ -454,7 +454,65 @@ fn spawn_detached() -> Result<()> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    #[cfg(windows)]
+    let _kept = {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(own_streams::CREATE_NO_WINDOW);
+        own_streams::keep_from_children()
+    };
     command.spawn().map(drop).context("start the update check")
+}
+
+#[cfg(windows)]
+mod own_streams {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    };
+
+    pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    pub(super) struct Kept(Vec<RawHandle>);
+
+    pub(super) fn keep_from_children() -> Kept {
+        let streams = [
+            std::io::stdin().as_raw_handle(),
+            std::io::stdout().as_raw_handle(),
+            std::io::stderr().as_raw_handle(),
+        ];
+        Kept(
+            streams
+                .into_iter()
+                .filter(|stream| is_inherited(*stream) && set_inherited(*stream, false))
+                .collect(),
+        )
+    }
+
+    pub(super) fn is_inherited(stream: RawHandle) -> bool {
+        let mut flags = 0;
+        // SAFETY: the handle is one of this process's standard streams and flags is writable.
+        #[allow(unsafe_code)]
+        // nosemgrep: unsafe-block
+        let known = unsafe { GetHandleInformation(stream, &mut flags) } != 0;
+        known && flags & HANDLE_FLAG_INHERIT != 0
+    }
+
+    fn set_inherited(stream: RawHandle, inherited: bool) -> bool {
+        let flags = if inherited { HANDLE_FLAG_INHERIT } else { 0 };
+        // SAFETY: the handle is one of this process's standard streams; only its inherit flag changes.
+        #[allow(unsafe_code)]
+        // nosemgrep: unsafe-block
+        let changed = unsafe { SetHandleInformation(stream, HANDLE_FLAG_INHERIT, flags) };
+        changed != 0
+    }
+
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            for stream in &self.0 {
+                set_inherited(*stream, true);
+            }
+        }
+    }
 }
 
 pub fn run() -> Result<String> {
@@ -755,6 +813,19 @@ mod tests {
                 other => panic!("{path}: {other:?}"),
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_background_check_is_started_without_the_streams_of_the_command() {
+        use std::os::windows::io::AsRawHandle;
+        let stream = std::io::stdout().as_raw_handle();
+        let before = own_streams::is_inherited(stream);
+        {
+            let _kept = own_streams::keep_from_children();
+            assert!(!own_streams::is_inherited(stream));
+        }
+        assert_eq!(own_streams::is_inherited(stream), before);
     }
 
     #[cfg(unix)]
