@@ -495,6 +495,7 @@ impl AgentPath {
             "copilot" => Some(Self::InProcess(Host::Claude)),
             "codex" => Some(Self::InProcess(Host::Codex)),
             "trae" => Some(Self::InProcess(Host::Trae)),
+            "wissetty" => Some(Self::InProcess(Host::Wissetty)),
             "cursor" => Some(Self::InProcess(Host::Cursor)),
             "droid" => Some(Self::InProcess(Host::Droid)),
             "gemini" => Some(Self::InProcess(Host::Gemini)),
@@ -531,6 +532,7 @@ impl AgentPath {
         "trae",
         "vibe",
         "windsurf",
+        "wissetty",
     ];
 
     /// The verdict this agent's hook judges `cmd` against.

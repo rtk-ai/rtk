@@ -318,6 +318,7 @@ mod unix {
             ),
             ("codex", None, None),
             ("trae", None, None),
+            ("wissetty", None, None),
             ("vibe", None, None),
             ("antigravity", None, None),
             ("opencode", None, None),
@@ -344,7 +345,7 @@ mod unix {
         // row carries its own control: the same payload with a plain command
         // must come back rewritten, so a row cannot pass because the payload
         // never reached the decision.
-        let payloads: [(&str, PayloadFor); 10] = [
+        let payloads: [(&str, PayloadFor); 11] = [
             ("cursor", |cmd| {
                 format!(
                     r#"{{"tool_name":"Bash","tool_input":{{"command":{}}}}}"#,
@@ -381,6 +382,12 @@ mod unix {
             ("trae", |cmd| {
                 format!(
                     r#"{{"tool_name":"RunCommand","tool_input":{{"command":{}}}}}"#,
+                    json_string(cmd)
+                )
+            }),
+            ("wissetty", |cmd| {
+                format!(
+                    r#"{{"tool_name":"shell","tool_input":{{"command":{}}}}}"#,
                     json_string(cmd)
                 )
             }),

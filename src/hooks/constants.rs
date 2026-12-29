@@ -86,6 +86,8 @@ pub fn claude_matcher(subjects: &[rtk_engine::block::Subject]) -> Option<String>
 }
 /// Native Rust hook command for Trae.
 pub const TRAE_HOOK_COMMAND: &str = "rtk hook trae";
+/// Native Rust hook command for Wissetty.
+pub const WISSETTY_HOOK_COMMAND: &str = "rtk hook wissetty";
 /// Native Rust hook command for Codex CLI.
 pub const CODEX_HOOK_COMMAND: &str = "rtk hook codex";
 /// Native Rust hook command for Cursor (replaces rtk-rewrite.sh).
@@ -105,6 +107,11 @@ pub const CURSOR_DIR: &str = ".cursor";
 pub const TRAE_RUN_COMMAND_MATCHER: &str = "RunCommand";
 pub const TRAE_DIR: &str = ".trae";
 pub const TRAE_CN_DIR: &str = ".trae-cn";
+/// The Wissetty tool name RTK's hook registers against.
+pub const WISSETTY_SHELL_MATCHER: &str = "shell";
+pub const WISSETTY_DIR: &str = ".wissetty";
+/// Replaces `~/.wissetty` as Wissetty's user directory.
+pub const WISSETTY_CONFIG_ENV: &str = "WISSETTY_CONFIG";
 pub const CODEX_DIR: &str = ".codex";
 pub const GEMINI_DIR: &str = ".gemini";
 

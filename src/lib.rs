@@ -46,6 +46,8 @@ pub enum AgentTarget {
     Cursor,
     /// Trae IDE
     Trae,
+    /// Wissetty CLI
+    Wissetty,
     /// Windsurf IDE (Cascade)
     Windsurf,
     /// Cline / Roo Code (VS Code)
@@ -1290,6 +1292,8 @@ enum HookCommands {
     Claude,
     /// Process Trae PreToolUse hook (reads JSON from stdin)
     Trae,
+    /// Process Wissetty PreToolUse hook (reads JSON from stdin)
+    Wissetty,
     /// Process Codex CLI PreToolUse hook (reads JSON from stdin)
     Codex,
     /// Process Cursor Agent hook (reads JSON from stdin)
@@ -2384,6 +2388,9 @@ where
     } else if agent == Some(AgentTarget::Trae) {
         hooks::init::uninstall_trae_mode(global, ctx)?;
         Ok(0)
+    } else if agent == Some(AgentTarget::Wissetty) {
+        hooks::init::uninstall_wissetty_mode(global, ctx)?;
+        Ok(0)
     } else if agent == Some(AgentTarget::Antigravity) {
         hooks::init::uninstall_antigravity_mode(global, ctx)?;
         Ok(0)
@@ -3161,6 +3168,8 @@ fn run_cli() -> Result<i32> {
                     hooks::init::run_pi_mode_with_patch_mode(global, patch_mode, ctx)?
                 } else if agent == Some(AgentTarget::Trae) {
                     hooks::init::run_trae_mode(global, ctx)?
+                } else if agent == Some(AgentTarget::Wissetty) {
+                    hooks::init::run_wissetty_mode(global, ctx)?
                 } else if agent == Some(AgentTarget::Omp) {
                     hooks::init::run_omp_mode_with_patch_mode(global, patch_mode, ctx)?
                 } else if agent == Some(AgentTarget::Kilocode) {
@@ -3740,6 +3749,10 @@ fn run_cli() -> Result<i32> {
             }
             HookCommands::Trae => {
                 hooks::hook_cmd::run_trae()?;
+                0
+            }
+            HookCommands::Wissetty => {
+                hooks::hook_cmd::run_wissetty()?;
                 0
             }
             HookCommands::Codex => {
@@ -5438,6 +5451,27 @@ mod tests {
     fn test_hook_trae_parses() {
         let cli = try_parse_cli_from(["rtk", "hook", "trae"]);
         assert!(cli.is_ok());
+    }
+
+    #[test]
+    fn test_wissetty_parses() {
+        let cli = try_parse_cli_from(["rtk", "hook", "wissetty"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Hook {
+                command: HookCommands::Wissetty
+            }
+        ));
+        let cli =
+            try_parse_cli_from(["rtk", "init", "--agent", "wissetty", "--uninstall"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Init {
+                agent: Some(AgentTarget::Wissetty),
+                uninstall: true,
+                ..
+            }
+        ));
     }
 
     #[test]

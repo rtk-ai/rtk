@@ -49,6 +49,7 @@ pub enum Host {
     Claude,
     Codex,
     Trae,
+    Wissetty,
     Cursor,
     Gemini,
     Droid,
@@ -156,7 +157,7 @@ impl DenyRules {
 /// - Copilot resolves to [`Host::Claude`] for its verdict, but judges the
 ///   returned command with its own allowlist flow;
 /// - OpenCode re-evaluates its own patterns against the string RTK hands back;
-/// - Codex, Trae, Vibe and Antigravity have no RTK-side rule source at all;
+/// - Codex, Trae, Wissetty, Vibe and Antigravity have no RTK-side rule source at all;
 /// - `rtk rewrite` reads Claude's rules for delegates that do not prompt on
 ///   exit 3 at all (`hooks/pi/rtk.ts`, `hooks/hermes/rtk-rewrite`), and
 ///   OpenClaw matches its exec checks against the returned string.
@@ -229,7 +230,7 @@ pub(crate) fn load_rules_for(host: Host) -> (Vec<String>, Vec<String>, Vec<Strin
         // execution rules after updatedInput. Do not interpret these hosts'
         // rules as Claude Bash patterns or borrow another host's settings.
         // No RTK-side match means Default, not an explicit Allow.
-        Host::Codex | Host::Trae | Host::Vibe | Host::Antigravity => {
+        Host::Codex | Host::Trae | Host::Wissetty | Host::Vibe | Host::Antigravity => {
             (Vec::new(), Vec::new(), Vec::new())
         }
         Host::OpenCode => (Vec::new(), Vec::new(), Vec::new()),
