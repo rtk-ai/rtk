@@ -1834,7 +1834,7 @@ pub fn print_pro_line(dry_run: bool) {
         crate::core::pro_hint::enabled(),
     ) {
         println!();
-        crate::core::pro_hint::print("init");
+        crate::core::pro_hint::print(crate::core::pro_hint::Place::Init);
     }
 }
 

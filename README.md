@@ -54,7 +54,9 @@ Test runs, diffs, logs and builds are compressed before your agent reads them. 1
 Hand heavy reads to a cheaper model, compress more than bash, clean the API traffic without breaking the prompt cache. One agent-agnostic file: start from a built-in, install one someone shared, or write and share your own.
 The community built the bash compressor 85k developers starred. Now it is building pipelines: the best one listed today cuts total cost by 20.2% in its [author's benchmark](https://www.rtk-ai.app/pipelines/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=intro-pipelines-benchmark).
 
-**RTK Pro is free forever as well**, try it in your team to get savings per person, the Shield and shared policies: [start free](https://pro.rtk-ai.app/pricing?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=intro-free). [RTK Pro](https://pro.rtk-ai.app?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=intro-pro) is the control layer for every AI agent: one gateway for every AI call, costs, secrets and personal data, policies, team catalog, audit. [Discover RTK Pro ↓](#agents-across-the-whole-company-know-what-they-cost-what-they-touch-and-who-ran-what)
+**③ Scale AI agents. Stay in control.**
+[RTK Pro](https://pro.rtk-ai.app?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=intro-pro) is the control layer for every AI agent in your company: it stops risky commands before they run, masks secrets before the model sees them, and cuts wasted spend across every team. Free for teams up to 20 people.
+**[Start free with your team →](https://pro.rtk-ai.app/pricing?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=intro-free)** · [Learn more](https://pro.rtk-ai.app?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=intro-learn) · [RTK and RTK Pro side by side ↓](#agents-across-the-whole-company-scale-them-stay-in-control)
 
 <p align="center">
   <img src=".github/assets/demo.gif" alt="A real terminal session, sped up. rtk init -g registers the hook. claude -p is asked to run the test suite and answers that 3 of 281 tests fail, naming each one with its assertion. rtk gain then shows 2 commands, 3.4K tokens saved, 93.3%: rtk cargo test at 94.2% and rtk ls at 82.3%.">
@@ -120,7 +122,7 @@ rtk session                     # Show RTK adoption across recent sessions
 
 **What the numbers mean.** The compressor reduces the **command output** your agent reads, which is one part of the input tokens, which are one part of the bill: a 90% cut in command output is not a 90% cut in cost. Token counts are estimated as `bytes / 4`, so the percentages are reliable and the absolute numbers are approximate.
 
-`rtk init` ends with one line about RTK Pro, and so does `rtk gain` after a week of data, at most once a day. Both only on a terminal. `pro_hint = false` under `[display]` in `config.toml`, or `RTK_PRO_HINT=0`, turns them off.
+`rtk init` ends with a short message about RTK Pro. So do `rtk gain` after a week of data, `rtk pipeline add`, `rtk pipeline share` and `rtk llm-proxy setup`, at most one a day between them. Only on a terminal, so your agent never reads it. `pro_hint = false` under `[display]` in `config.toml`, or `RTK_PRO_HINT=0`, turns it off.
 
 > Full explanation: [How RTK Savings Work](docs/guide/resources/savings-explained.md) · attribution, the live dashboard and export formats: **[Token Savings Analytics](https://www.rtk-ai.app/docs/analytics/gain/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=savings-analytics)**
 
@@ -185,6 +187,8 @@ rtk pipeline add github:user/repo        # check and install a shared pipeline
 
 A pipeline can rewrite commands and send content to the models it declares, so read its file before you install it. Written once, a pipeline works in every agent RTK supports, as far as that agent's hooks allow: **[Agent Coverage](https://www.rtk-ai.app/docs/resources/agent-coverage/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pipelines-agent-coverage)** shows what runs where.
 
+**Give your pipelines to your whole team.** With [RTK Pro](https://pro.rtk-ai.app?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pipelines-team) you set a pipeline up once, and everyone who joins inherits it.
+
 > Start here: **[Pipelines](https://www.rtk-ai.app/docs/pipelines/overview/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pipelines-overview)** · the built-ins, explained: **[Reference Pipelines](https://www.rtk-ai.app/docs/pipelines/reference-pipelines/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pipelines-reference)** · write and share your own: **[Writing a Pipeline](https://www.rtk-ai.app/docs/pipelines/writing-pipelines/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pipelines-writing)**, **[Pipeline Commands](https://www.rtk-ai.app/docs/pipelines/commands/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pipelines-commands)**
 
 ### RTK Proxy (optional)
@@ -199,6 +203,8 @@ rtk gain                # savings, command filtering and proxy side by side
 
 Separate binary, separate licence (BUSL-1.1), its own `rtk-proxy-<target>` archive: `rtk` never links it, and `rtk init -g` downloads the one of your rtk's version, checksum-verified, when you answer Yes to the daemon. Not the same thing as `rtk bypass`, which runs one local command unfiltered.
 
+**One proxy for the whole company.** [RTK Pro](https://pro.rtk-ai.app?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=proxy-team) hosts it for your team, with costs per person, project and model.
+
 > Setup and subcommands: **[RTK Proxy](https://www.rtk-ai.app/docs/proxy/overview/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=proxy-overview)** · what it compresses: **[What the Proxy Compresses](https://www.rtk-ai.app/docs/proxy/compression/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=proxy-compression)** · settings and endpoints: **[Proxy Configuration](https://www.rtk-ai.app/docs/proxy/configuration/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=proxy-configuration)**
 
 <br>
@@ -207,7 +213,7 @@ Separate binary, separate licence (BUSL-1.1), its own `rtk-proxy-<target>` archi
 
 <br>
 
-## Agents across the whole company? Know what they cost, what they touch, and who ran what.
+## Agents across the whole company? Scale them, stay in control.
 
 <a href="https://pro.rtk-ai.app?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-banner">
   <img src=".github/assets/rtk-pro.png" alt="RTK Pro: scale AI agents, stay in control. The control layer for every AI agent in your company. Gateway: every AI call in one place, whichever provider; spend by team, person and model; budgets that warn, then stop. Shield: secrets and personal data masked before any model sees them. Policies: risky commands stopped before they run. Team catalog: skills, MCP servers and pipelines, assigned per team and project. Audit: who did what, and whether it was allowed, every action on record. Runs on each developer's machine, never a secret value leaves it, the CLI stays free and open source.">
@@ -224,10 +230,19 @@ RTK runs on each developer's machine. **[RTK Pro](https://pro.rtk-ai.app?utm_sou
 
 Nothing changes for the developer. No secret value ever leaves the machine. The CLI stays free and open source.
 
-| **Your team** | **The whole company** |
-|---|---|
-| **RTK Pro is free forever as well** for teams up to 20 people: savings per person and project, the Shield and shared policies, hosted for you. No card needed. | **Business** and **Enterprise**: SSO, the audit log and the full control layer for every developer, up to on-premise deployment and a custom SLA. |
-| [Try it in your team →](https://pro.rtk-ai.app/pricing?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-free) | [Plans and what each includes →](https://pro.rtk-ai.app/pricing?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-plans) · [Talk to us →](https://pro.rtk-ai.app/contact?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-contact) |
+| | **RTK** | **RTK Pro** |
+|---|---|---|
+| Made for | one developer | the whole team |
+| Risky commands | | stopped before they run |
+| Secrets | | masked before the model sees them |
+| Costs | your own savings, with `rtk gain` | spend by person, project and model |
+| Pipelines | on your machine | set up once, assigned per team and project |
+| Skills, MCP servers and policies | | one catalog for every agent |
+| Price | free | **free for teams up to 20 people**, no card needed |
+
+**[Start free with your team →](https://pro.rtk-ai.app/pricing?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-free)** · [Move from RTK to RTK Pro](https://www.rtk-ai.app/docs/resources/move-to-rtk-pro/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-move)
+
+**Business** and **Enterprise** add SSO, the audit log and the company gateway, up to on-premise deployment and a custom SLA: [plans and what each includes](https://pro.rtk-ai.app/pricing?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-plans) · [talk to us](https://pro.rtk-ai.app/contact?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=pro-contact)
 
 <br>
 
@@ -282,6 +297,7 @@ Per-agent setup, what each hook API allows, override controls: **[Supported Agen
 | [RTK Proxy](https://www.rtk-ai.app/docs/proxy/overview/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-proxy) | the daemon: setup, what it compresses, settings |
 | [Editions and Licensing](https://www.rtk-ai.app/docs/resources/editions/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-editions) | what each download contains |
 | [Telemetry & Privacy](https://www.rtk-ai.app/docs/resources/telemetry/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-telemetry) | what is collected, how to opt in, your GDPR rights |
+| [Move to RTK Pro](https://www.rtk-ai.app/docs/resources/move-to-rtk-pro/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-move-to-pro) | switch a machine to RTK Pro, what is kept, how to go back |
 | [Troubleshooting](https://www.rtk-ai.app/docs/resources/troubleshooting/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-troubleshooting) | common issues, prompt-cache questions |
 
 Repository references: [engine/README.md](engine/README.md) · [proxy/README.md](proxy/README.md) · [ARCHITECTURE.md](docs/contributing/ARCHITECTURE.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)

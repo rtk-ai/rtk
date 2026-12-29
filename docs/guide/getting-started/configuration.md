@@ -31,7 +31,7 @@ database_path = "/custom/path/history.db"   # optional override
 colors = true               # colored output
 emoji = true                # use emojis in output
 max_width = 120             # maximum output width
-pro_hint = true             # rtk init and rtk gain mention RTK Pro (terminal only; gain once a day after your first week)
+pro_hint = true             # short RTK Pro message after init, gain, pipeline add/share and llm-proxy setup (terminal only)
 
 [filters]
 # These apply to file-reading commands (ls, find, grep, cat/rtk read).

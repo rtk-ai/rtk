@@ -1007,6 +1007,7 @@ fn run_setup() -> Result<()> {
             .join(", ")
     );
     println!("next: rtk llm-proxy start");
+    crate::core::pro_hint::print_after_command(crate::core::pro_hint::Place::ProxySetup);
     Ok(())
 }
 
