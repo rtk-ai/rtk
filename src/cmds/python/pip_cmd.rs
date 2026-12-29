@@ -2,7 +2,7 @@
 
 use crate::core::guard::never_worse;
 use crate::core::shell::{display_args, with_args};
-use crate::core::stream::exec_capture;
+use crate::core::stream::{CaptureResult, exec_capture};
 use crate::core::tracking;
 use crate::core::truncate::{CAP_INVENTORY, CAP_LIST};
 use crate::core::utils::{resolved_command, tool_exists};
@@ -87,6 +87,10 @@ fn run_list(base_cmd: &str, args: &[String], verbose: u8) -> Result<(String, Str
 
     let raw = format!("{}\n{}", result.stdout, result.stderr);
 
+    if result.exit_code != 0 {
+        return Ok(emit_failed(&result, raw));
+    }
+
     let filtered = never_worse(&raw, &filter_pip_list(&result.stdout)).to_string();
     println!("{}", filtered);
 
@@ -118,10 +122,23 @@ fn run_outdated(base_cmd: &str, args: &[String], verbose: u8) -> Result<(String,
 
     let raw = format!("{}\n{}", result.stdout, result.stderr);
 
+    if result.exit_code != 0 {
+        return Ok(emit_failed(&result, raw));
+    }
+
     let filtered = never_worse(&raw, &filter_pip_outdated(&result.stdout)).to_string();
     println!("{}", filtered);
 
     Ok((raw, filtered, result.exit_code))
+}
+
+/// pip itself failed (bad option, broken environment): its stdout/stderr are
+/// the answer, so pass them through untouched instead of filtering an empty
+/// or partial stdout into a JSON parse error that hides pip's own message.
+fn emit_failed(result: &CaptureResult, raw: String) -> (String, String, i32) {
+    print!("{}", result.stdout);
+    eprint!("{}", result.stderr);
+    (raw.clone(), raw, result.exit_code)
 }
 
 fn run_passthrough(base_cmd: &str, args: &[String], verbose: u8) -> Result<(String, String, i32)> {
@@ -154,9 +171,10 @@ fn run_passthrough(base_cmd: &str, args: &[String], verbose: u8) -> Result<(Stri
 fn filter_pip_list(output: &str) -> String {
     let packages: Vec<Package> = match serde_json::from_str(output) {
         Ok(p) => p,
-        Err(e) => {
-            return format!("pip list (JSON parse failed: {})", e);
-        }
+        // Not JSON: the user asked pip for another format (`--format=freeze`
+        // after the injected `--format=json` wins), so the raw output is the
+        // answer. Never replace it with a parse error.
+        Err(_) => return output.trim_end().to_string(),
     };
 
     if packages.is_empty() {
@@ -203,9 +221,9 @@ fn filter_pip_list(output: &str) -> String {
 fn filter_pip_outdated(output: &str) -> String {
     let packages: Vec<Package> = match serde_json::from_str(output) {
         Ok(p) => p,
-        Err(e) => {
-            return format!("pip outdated (JSON parse failed: {})", e);
-        }
+        // Same raw fallback as `filter_pip_list`: non-JSON output is what
+        // the user asked pip for, not an error to report instead of it.
+        Err(_) => return output.trim_end().to_string(),
     };
 
     if packages.is_empty() {
@@ -269,6 +287,20 @@ mod tests {
         let output = "[]";
         let result = filter_pip_list(output);
         assert!(result.contains("No packages installed"));
+    }
+
+    #[test]
+    fn test_filter_pip_list_non_json_falls_back_to_raw() {
+        // `pip list --format=freeze`: the user's format wins over the
+        // injected `--format=json`, so the freeze lines are the answer.
+        let output = "requests==2.31.0\npytest==7.4.0\n";
+        assert_eq!(filter_pip_list(output), "requests==2.31.0\npytest==7.4.0");
+    }
+
+    #[test]
+    fn test_filter_pip_outdated_non_json_falls_back_to_raw() {
+        let output = "Package Version Latest Type\nrequests 2.31.0 2.32.0 wheel\n";
+        assert_eq!(filter_pip_outdated(output), output.trim_end());
     }
 
     #[test]
