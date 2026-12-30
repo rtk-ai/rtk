@@ -2,6 +2,15 @@ name: Sign update feed
 
 on:
   workflow_call:
+    inputs:
+      built_tag:
+        description: 'Release the calling run just built'
+        type: string
+        default: ''
+      built_checksums:
+        description: 'checksums.txt as that build produced it'
+        type: string
+        default: ''
   workflow_dispatch:
 
 permissions:
@@ -26,6 +35,8 @@ jobs:
           RTK_UPDATE_SECRET_KEY: ${{ secrets.RTK_UPDATE_SECRET_KEY }}
           RTK_UPDATE_KEY_PASSWORD: ${{ secrets.RTK_UPDATE_KEY_PASSWORD }}
           RTK_UPDATE_PUBLIC_KEYS: ${{ vars.RTK_UPDATE_PUBLIC_KEYS }}
+          BUILT_TAG: ${{ inputs.built_tag }}
+          BUILT_CHECKSUMS: ${{ inputs.built_checksums }}
         run: |
           if [ -z "$RTK_UPDATE_PUBLIC_KEYS" ] || [ -z "$RTK_UPDATE_SECRET_KEY" ]; then
             echo "::warning::No update signing key is set up (variable RTK_UPDATE_PUBLIC_KEYS, secret RTK_UPDATE_SECRET_KEY): the latest release is not signed for automatic updates."
@@ -36,4 +47,9 @@ jobs:
           KEY="$RUNNER_TEMP/rtk-update.key"
           trap 'rm -f -- "$KEY"' EXIT
           (umask 077 && printf '%s\n' "$RTK_UPDATE_SECRET_KEY" > "$KEY")
-          scripts/sign-update.sh -s "$KEY" -P "$RTK_UPDATE_PUBLIC_KEYS" --upload
+          set --
+          if [ -n "${BUILT_TAG:-}" ] && [ -n "${BUILT_CHECKSUMS:-}" ]; then
+            printf '%s\n' "$BUILT_CHECKSUMS" > "$RUNNER_TEMP/built-checksums.txt"
+            set -- --built "$BUILT_TAG=$RUNNER_TEMP/built-checksums.txt"
+          fi
+          scripts/sign-update.sh -s "$KEY" -P "$RTK_UPDATE_PUBLIC_KEYS" --upload "$@"

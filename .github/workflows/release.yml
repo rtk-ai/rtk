@@ -235,6 +235,9 @@ jobs:
     name: Create Release
     needs: [build]
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.version }}
+      checksums: ${{ steps.checksums.outputs.checksums }}
     steps:
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app-token
@@ -283,9 +286,15 @@ jobs:
           done
 
       - name: Create checksums
+        id: checksums
         run: |
           cd release
           sha256sum * > checksums.txt
+          {
+            echo 'checksums<<RTK_CHECKSUMS_END'
+            cat checksums.txt
+            echo 'RTK_CHECKSUMS_END'
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload Release Assets
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
@@ -300,6 +309,9 @@ jobs:
     needs: [release]
     if: ${{ !inputs.prerelease }}
     uses: ./.github/workflows/sign-update.yml
+    with:
+      built_tag: ${{ needs.release.outputs.tag }}
+      built_checksums: ${{ needs.release.outputs.checksums }}
     permissions:
       contents: write
     secrets: inherit

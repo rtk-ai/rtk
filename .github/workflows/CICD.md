@@ -147,12 +147,24 @@ Trigger: called by release.yml after every stable release, or the Run workflow
 button of "Sign update feed"
 
 `rtk auto-update` installs a release only through `update.json`, a feed signed
-with a minisign key. The workflow lists the three newest stable releases,
-downloads each macOS and Linux archive, checks it against `checksums.txt`,
-signs the feed and attaches `update.json` and `update.json.minisig` to the
-latest release. Nobody runs anything by hand. Until a release carries a signed
-feed, installs that opted in stay on the version they have and are told why
-after 7 days.
+with a minisign key. The workflow lists the three newest stable releases, signs
+the feed and attaches `update.json` and `update.json.minisig` to the latest
+release. Nobody runs anything by hand. Until a release carries a signed feed,
+installs that opted in stay on the version they have and are told why after 7
+days.
+
+The hashes it signs never come from the release page, which anyone who can edit
+a release can change:
+
+- the release just built is listed with the `checksums.txt` its own build
+  produced, which `release.yml` hands to the signing job;
+- an older release is listed with the hashes the last signed feed holds for it,
+  once that feed's signature is checked.
+
+A release with neither is left out. Each listed archive is then downloaded: if
+the release page holds another file, the job fails and signs nothing, until the
+file is put back or the release is deleted. So a signed release never changes;
+publish a new version instead.
 
 Once, to set it up:
 
@@ -181,8 +193,10 @@ a password, drop `-W` and store it in the environment secret
 
 Without the variable or the secret the job prints a warning and signs nothing.
 A signature that fails turns the job red without failing the release
-(`update-latest-tag` in cd.yml depends on it); press Run workflow on "Sign
-update feed" to sign again. The script refuses to publish a feed that no
+(`update-latest-tag` in cd.yml depends on it). To sign that release, re-run the
+failed job from its release run: it still has the build's checksums. The Run
+workflow button of "Sign update feed" only signs again what was signed before.
+The script refuses to publish a feed that no
 installed rtk would accept: a legacy signature from a minisign older than 0.11,
 or one that matches none of the keys in `RTK_UPDATE_PUBLIC_KEYS`.
 
