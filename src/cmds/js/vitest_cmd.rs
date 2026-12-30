@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use crate::core::arg_tokenizer;
-use crate::core::stream::exec_capture;
+use crate::core::stream::{CaptureResult, exec_capture};
 use crate::core::tracking;
 use crate::core::utils::{package_manager_exec, strip_ansi};
 use crate::parser::{
@@ -273,7 +273,10 @@ fn vitest_invocation(args: &[String]) -> TestInvocation {
     let mut effective = vec!["run".to_string()];
 
     if !passthrough {
+        // The JSON report feeds the parser. The default reporter prints what the
+        // user would have seen without rtk, so keep both for the savings baseline.
         effective.push("--reporter=json".to_string());
+        effective.push("--reporter=default".to_string());
     }
 
     for arg in args {
@@ -327,12 +330,29 @@ fn run_framework_test(invocation: TestInvocation, verbose: u8) -> Result<i32> {
     cmd.args(&invocation.args);
 
     let result = exec_capture(&mut cmd).context(format!("Failed to run {}", framework))?;
+    Ok(finish_framework_test(&invocation, verbose, result, &timer))
+}
+
+fn finish_framework_test(
+    invocation: &TestInvocation,
+    verbose: u8,
+    result: CaptureResult,
+    timer: &tracking::TimedExecution,
+) -> i32 {
+    let framework = invocation.framework;
     let (stdout, report) = if invocation.passthrough {
         (Cow::Borrowed(result.stdout.as_str()), None)
     } else {
         report_named_in(&result.stdout)
     };
     let raw = raw_output(&stdout, &result.stderr, report.as_deref());
+    let baseline = tracking_baseline(
+        framework,
+        invocation.passthrough,
+        &stdout,
+        &result.stderr,
+        report.as_deref(),
+    );
 
     let mut filtered = format_test_output(
         framework,
@@ -367,15 +387,16 @@ fn run_framework_test(invocation: TestInvocation, verbose: u8) -> Result<i32> {
         timer.track(
             cmd_label.as_str(),
             format!("rtk {} run", framework).as_str(),
-            &raw,
+            &baseline,
             &shown,
         );
     }
 
-    if !result.success() {
-        return Ok(result.exit_code);
+    if result.success() {
+        0
+    } else {
+        result.exit_code
     }
-    Ok(0)
 }
 
 struct FormattedTestOutput {
@@ -471,6 +492,40 @@ fn raw_output(stdout: &str, stderr: &str, report: Option<&str>) -> String {
         Some(report) => format!("{}\n{}", combined.trim_end(), report),
         None => combined,
     }
+}
+
+/// Remove the JSON report older Vitest versions print inline in their stdout,
+/// keeping the default reporter's visible output. If the JSON is all there is,
+/// there is no reporter output to recover, so leave it as the fallback baseline.
+fn without_inline_vitest_report(stdout: &str) -> Cow<'_, str> {
+    let Some(report) = extract_json_object(stdout) else {
+        return Cow::Borrowed(stdout);
+    };
+    let visible = stdout.replacen(report, "", 1);
+    if visible.trim().is_empty() {
+        Cow::Borrowed(stdout)
+    } else {
+        Cow::Owned(visible)
+    }
+}
+
+/// What the user would have read without rtk: the tool's visible output,
+/// without the machine report rtk injected for parsing. Vitest 5 writes that
+/// report to a file and names it on stdout; older Vitest versions print it
+/// inline, between the default reporter's lines.
+fn tracking_baseline(
+    framework: &str,
+    passthrough: bool,
+    stdout: &str,
+    stderr: &str,
+    report: Option<&str>,
+) -> String {
+    let visible_stdout = if framework == "vitest" && !passthrough && report.is_none() {
+        without_inline_vitest_report(stdout)
+    } else {
+        Cow::Borrowed(stdout)
+    };
+    raw_output(visible_stdout.as_ref(), stderr, None)
 }
 
 fn has_explicit_vitest_reporter(args: &[String]) -> bool {
@@ -579,6 +634,42 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    fn finish_and_read_tracked(
+        invocation: &TestInvocation,
+        stdout: &str,
+        stderr: &str,
+        exit_code: i32,
+    ) -> (i64, i64) {
+        use crate::core::stream::CaptureResult;
+        use crate::core::user_env;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("history.db");
+        user_env::with_vars(&[("RTK_RECALL", Some("0"))], || {
+            user_env::with_path("RTK_DB_PATH", Some(&db_path), || {
+                let timer = tracking::TimedExecution::start();
+                let result = CaptureResult {
+                    stdout: stdout.to_string(),
+                    stderr: stderr.to_string(),
+                    exit_code,
+                };
+                assert_eq!(
+                    finish_framework_test(invocation, 0, result, &timer),
+                    exit_code,
+                    "finish must forward the tool's exit code"
+                );
+
+                let conn = rusqlite::Connection::open(&db_path).expect("open history");
+                conn.query_row(
+                    "SELECT input_tokens, output_tokens FROM commands",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .expect("read the tracked row")
+            })
+        })
     }
 
     #[test]
@@ -751,13 +842,18 @@ Scope: all 6 workspace projects
     }
 
     #[test]
-    fn test_vitest_effective_args_inject_json_reporter_by_default() {
+    fn test_vitest_effective_args_inject_json_and_default_reporters_by_default() {
         let effective = vitest_invocation(&args(&["run", "constants.test.ts", "--watch"]));
 
         assert!(!effective.passthrough);
         assert_eq!(
             effective.args,
-            args(&["run", "--reporter=json", "constants.test.ts"])
+            args(&[
+                "run",
+                "--reporter=json",
+                "--reporter=default",
+                "constants.test.ts"
+            ])
         );
     }
 
@@ -766,6 +862,109 @@ Scope: all 6 workspace projects
         assert_eq!(raw_output("", "", Some("{}")), "{}");
         assert_eq!(raw_output("out\n", "warn\n", Some("{}")), "out\nwarn\n{}");
         assert_eq!(raw_output("out\n", "warn\n", None), "out\nwarn\n");
+    }
+
+    #[test]
+    fn test_vitest_savings_baseline_is_default_reporter_output_without_the_report() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let report_path = dir.path().join("output.json");
+        std::fs::write(&report_path, MINIMAL_REPORT).expect("write report");
+        let default_output = " ✓ pass.test.mjs (1 test) 2ms\n\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n";
+        let stderr = "stderr warning\n";
+        let stdout = format!(
+            "{default_output}JSON report written to {}\n",
+            report_path.display()
+        );
+
+        let (visible_stdout, report) = report_named_in(&stdout);
+        assert_eq!(report.as_deref(), Some(MINIMAL_REPORT));
+
+        let baseline = tracking_baseline(
+            "vitest",
+            false,
+            visible_stdout.as_ref(),
+            stderr,
+            report.as_deref(),
+        );
+        assert_eq!(baseline, format!("{default_output}{stderr}"));
+        assert!(!baseline.contains("numTotalTests"));
+    }
+
+    #[test]
+    fn test_vitest_stdout_json_baseline_strips_report_and_keeps_default_text_and_stderr() {
+        let before = "\n RUN  v4.1.12 /repo\n\n ✓ pass.test.mjs (1 test) 6ms\n";
+        let after = "\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n";
+        let stdout = format!("{before}{MINIMAL_REPORT}{after}");
+        let stderr = "stderr warning\n";
+
+        let baseline = tracking_baseline("vitest", false, &stdout, stderr, None);
+
+        assert_eq!(baseline, format!("{before}{after}{stderr}"));
+        assert!(!baseline.contains("numTotalTests"));
+    }
+
+    #[test]
+    fn test_vitest_json_report_only_stdout_keeps_the_fallback_baseline() {
+        assert_eq!(
+            tracking_baseline("vitest", false, MINIMAL_REPORT, "", None),
+            MINIMAL_REPORT
+        );
+    }
+
+    #[test]
+    fn test_baseline_keeps_json_for_explicit_reporter_and_jest() {
+        let stdout = format!("default output\n{MINIMAL_REPORT}\n");
+        assert_eq!(tracking_baseline("vitest", true, &stdout, "", None), stdout);
+        assert_eq!(
+            tracking_baseline("jest", false, MINIMAL_REPORT, "", None),
+            MINIMAL_REPORT
+        );
+    }
+
+    #[test]
+    fn test_vitest_stdout_json_run_tracks_baseline_not_raw_report() {
+        let invocation = TestInvocation {
+            framework: "vitest",
+            args: Vec::new(),
+            passthrough: false,
+        };
+        let before = "\n RUN  v4.1.12 /repo\n\n ✓ pass.test.mjs (1 test) 6ms\n";
+        let after = "\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n   Duration  443ms\n";
+        let stdout = format!("{before}{MINIMAL_REPORT}{after}");
+        let stderr = "stderr warning\n";
+        let expected_baseline = format!("{before}{after}{stderr}");
+
+        let (input, output) = finish_and_read_tracked(&invocation, &stdout, stderr, 0);
+
+        assert_eq!(input, tracking::estimate_tokens(&expected_baseline) as i64);
+        assert!(input < tracking::estimate_tokens(&format!("{stdout}{stderr}")) as i64);
+        assert!(output > 0);
+    }
+
+    #[test]
+    fn test_vitest_file_report_run_tracks_baseline_not_raw_report() {
+        let reports = tempfile::tempdir().expect("report dir");
+        let report_path = reports.path().join("output.json");
+        std::fs::write(&report_path, MINIMAL_REPORT).expect("write report");
+        let invocation = TestInvocation {
+            framework: "vitest",
+            args: Vec::new(),
+            passthrough: false,
+        };
+        let default_output = "\n RUN  v5.1.2 /repo\n\n ✓ pass.test.mjs (1 test) 7ms\n\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n";
+        let stderr = "stderr warning\n";
+        let stdout = format!(
+            "{default_output}JSON report written to {}\n",
+            report_path.display()
+        );
+
+        let (input, output) = finish_and_read_tracked(&invocation, &stdout, stderr, 0);
+
+        let expected_baseline = format!("{default_output}{stderr}");
+        let raw = raw_output(default_output, stderr, Some(MINIMAL_REPORT));
+        assert_eq!(input, tracking::estimate_tokens(&expected_baseline) as i64);
+        assert!(input < tracking::estimate_tokens(&raw) as i64);
+        assert!(output > 0);
     }
 
     #[test]
@@ -978,6 +1177,7 @@ Scope: all 6 workspace projects
             args(&[
                 "run",
                 "--reporter=json",
+                "--reporter=default",
                 "tests",
                 "--",
                 "--reporter=verbose"
