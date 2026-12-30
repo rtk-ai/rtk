@@ -772,6 +772,7 @@ fn fallback_capture<T: AsRef<str>>(
     };
 
     let mut stdout = String::new();
+    let mut skipped_non_utf8 = 0usize;
     for root in &search_paths {
         let root_path = std::path::Path::new(root);
         anyhow::ensure!(root != "-", "native search does not support stdin operands");
@@ -799,7 +800,11 @@ fn fallback_capture<T: AsRef<str>>(
             let contents = match std::str::from_utf8(&bytes) {
                 Ok(text) if !text.contains('\0') => text,
                 // Skip non-text files during traversal, but diagnose explicit operands.
-                _ if entry.depth() > 0 => continue,
+                Err(_) if entry.depth() > 0 => {
+                    skipped_non_utf8 += 1;
+                    continue;
+                }
+                Ok(_) if entry.depth() > 0 => continue,
                 Ok(_) => anyhow::bail!("{}: binary input is unsupported", path.display()),
                 Err(e) => return Err(e).with_context(|| path.display().to_string()),
             };
@@ -823,9 +828,14 @@ fn fallback_capture<T: AsRef<str>>(
     }
 
     let exit_code = if stdout.is_empty() { 1 } else { 0 };
+    let stderr = match skipped_non_utf8 {
+        0 => String::new(),
+        1 => format!("{}: 1 file skipped (not UTF-8)\n", engine.bin()),
+        n => format!("{}: {n} files skipped (not UTF-8)\n", engine.bin()),
+    };
     Ok(CaptureResult {
         stdout,
-        stderr: String::new(),
+        stderr,
         exit_code,
     })
 }

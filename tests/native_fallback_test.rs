@@ -116,13 +116,24 @@ fn recursive_search_skips_binary_and_non_utf8_files() {
     let dir = temp.path();
     fs::create_dir_all(dir.join(".git/objects")).unwrap();
     fs::write(dir.join(".git/objects/blob"), b"x\xff").unwrap();
-    fs::write(dir.join("encoded"), b"x\xfe").unwrap();
+    fs::write(dir.join("encoded"), b"caf\xe9 needle").unwrap();
     fs::write(dir.join("binary"), b"x\0binary-only").unwrap();
-    fs::write(dir.join("source"), "first\nx in text\n").unwrap();
+    fs::create_dir(dir.join("text")).unwrap();
+    fs::write(dir.join("text/source"), "first\nx in text\n").unwrap();
 
-    for (cmd, flags) in [("grep", "-rn"), ("rg", "-n")] {
+    // Only grep walks the hidden .git directory.
+    for (cmd, flags, warning) in [
+        ("grep", "-rn", "grep: 2 files skipped (not UTF-8)"),
+        ("rg", "-n", "rg: 1 file skipped (not UTF-8)"),
+    ] {
+        let valid = run(dir, &[cmd, flags, "x", "text"], true);
+        assert!(
+            valid.status.success() && valid.stderr.is_empty(),
+            "{valid:?}"
+        );
+
         let out = run(dir, &[cmd, flags, "x", "."], true);
-        assert!(out.stderr.is_empty(), "{cmd}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim_end(), warning);
         let matches = stdout(out);
         assert_eq!(matches.lines().count(), 1, "{cmd}: {matches}");
         assert!(
@@ -130,9 +141,12 @@ fn recursive_search_skips_binary_and_non_utf8_files() {
             "{cmd}: {matches}"
         );
 
-        let out = run(dir, &[cmd, flags, "binary-only", "."], true);
-        assert_eq!(out.status.code(), Some(1), "{cmd}: {out:?}");
-        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+        for pattern in ["needle", "binary-only"] {
+            let out = run(dir, &[cmd, flags, pattern, "."], true);
+            assert_eq!(out.status.code(), Some(1), "{cmd}: {out:?}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stderr).trim_end(), warning);
+        }
 
         rejected(dir, &[cmd, flags, "x", "binary"], 2);
     }

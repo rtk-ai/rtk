@@ -28,6 +28,7 @@ the native tree walker. An unsupported native option produces a diagnostic.
 - Grouped `grep` accepts literal patterns and `-r` for directories. Grouped
   `rg` supports Rust regular expressions and respects ignore files. Both support
   line numbers, case-insensitive matches, inversion and per-file match limits.
-  Directory searches skip files containing NUL bytes or invalid UTF-8. Naming
-  such a file explicitly produces an error.
+  Directory searches skip files containing NUL bytes or invalid UTF-8. Both
+  commands report the number of files skipped for invalid UTF-8 on stderr
+  when the count is nonzero. Naming either kind of file explicitly produces an error.
   Piped search, help and passthrough modes such as `--files` require the executable.
