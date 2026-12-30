@@ -139,7 +139,7 @@ const PUBLIC_TOOL_NAMES: &str = "
     telemetry telnet terraform terragrunt test tflint tfsec tig tilt time timeout tmux tofu top
     touch tox tr traceroute tree tree-sitter trivy trunk trust ts-node tsc tsx turbo ty type
     uname uniq untrust unzip uptime uv vagrant valgrind vault vercel verify vite vitest vmstat
-    volta watch wc webpack wget which whoami winget wp wrangler wrk xargs xcodebuild xcrun
+    volta vp watch wc webpack wget which whoami winget wp wrangler wrk xargs xcodebuild xcrun
     xdg-open xmllint xz yadm yamllint yarn yq yum zig zip zsh zstd zypper
 ";
 
