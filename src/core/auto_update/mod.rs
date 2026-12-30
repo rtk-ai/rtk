@@ -318,6 +318,15 @@ fn classify(path: &Path, writable: impl Fn(&Path) -> bool) -> Source {
     if text.starts_with("/nix/") {
         return package("Nix", "update it through Nix");
     }
+    if text.contains("/mise/installs/") {
+        return package("mise", "update it through mise");
+    }
+    if text.contains("/asdf/installs/") || text.contains("/.asdf/installs/") {
+        return package("asdf", "update it through asdf");
+    }
+    if in_a_cargo_install_root(path) {
+        return package("cargo", "run your `cargo install` command again");
+    }
     if ["/usr/", "/bin/", "/sbin/", "/opt/", "/snap/"]
         .iter()
         .any(|p| text.starts_with(p))
@@ -332,6 +341,24 @@ fn classify(path: &Path, writable: impl Fn(&Path) -> bool) -> Source {
     } else {
         Source::ReadOnly(path.to_path_buf())
     }
+}
+
+fn in_a_cargo_install_root(path: &Path) -> bool {
+    let Some(bin) = path.parent().filter(|dir| dir.ends_with("bin")) else {
+        return false;
+    };
+    let Some(root) = bin.parent() else {
+        return false;
+    };
+    let name = path.file_name().map(|name| name.to_string_lossy());
+    std::fs::read_to_string(root.join(".crates.toml")).is_ok_and(|installed| {
+        installed.lines().any(|line| {
+            line.split_once("\" = [").is_some_and(|(_, binaries)| {
+                name.as_ref()
+                    .is_some_and(|name| binaries.contains(&format!("\"{name}\"")))
+            })
+        })
+    })
 }
 
 #[cfg(unix)]
@@ -642,6 +669,7 @@ fn check_at(
                 &install::Release {
                     base: remote.releases,
                     version: candidate.version,
+                    replaces: current,
                     asset,
                     sha256: &candidate.sha256,
                 },
@@ -651,10 +679,19 @@ fn check_at(
                     Ok(installs(&load_state()).then_some(lock))
                 },
             )?;
-            if !installed {
-                return Ok(format!(
-                    "automatic updates were turned off during the check; rtk {current} stays"
-                ));
+            match installed {
+                install::Outcome::Installed => {}
+                install::Outcome::NoLongerWanted => {
+                    return Ok(format!(
+                        "automatic updates were turned off during the check; rtk {current} stays"
+                    ));
+                }
+                install::Outcome::AnotherVersionInPlace => {
+                    return Ok(format!(
+                        "{} is no longer rtk {current}: another version was put there during the check, and it stays",
+                        binary.display()
+                    ));
+                }
             }
             let proxy = update_proxy(&candidate);
             state.notice = Some(format!(
@@ -784,6 +821,15 @@ mod tests {
             ("/home/linuxbrew/.linuxbrew/bin/rtk", "Homebrew"),
             ("/Users/a/.cargo/bin/rtk", "cargo"),
             ("/nix/store/abc-rtk/bin/rtk", "Nix"),
+            (
+                "/home/a/.local/share/mise/installs/rtk/1.3.0/bin/rtk",
+                "mise",
+            ),
+            ("/home/a/.asdf/installs/rtk/1.3.0/bin/rtk", "asdf"),
+            (
+                "/home/a/.local/share/asdf/installs/rtk/1.3.0/bin/rtk",
+                "asdf",
+            ),
             ("/usr/bin/rtk", "a system package or an administrator"),
             ("/opt/rtk/rtk", "a system package or an administrator"),
         ] {
@@ -791,6 +837,30 @@ mod tests {
                 Source::Package { manager: found, .. } => assert_eq!(found, manager, "{path}"),
                 other => panic!("{path}: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_folder_cargo_installed_rtk_into_is_left_to_cargo() {
+        let writable = |_: &Path| true;
+        let root = crate::core::test_isolation::tempdir();
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin).expect("bin dir");
+        let rtk = bin.join("rtk");
+        std::fs::write(
+            root.path().join(".crates.toml"),
+            "[v1]\n\"ripgrep 14.1.0 (registry+https://github.com/rust-lang/crates.io-index)\" = [\"rg\"]\n",
+        )
+        .expect("crates file");
+        assert_eq!(classify(&rtk, writable), Source::Managed(rtk.clone()));
+        std::fs::write(
+            root.path().join(".crates.toml"),
+            "[v1]\n\"rtk 1.3.0 (git+https://github.com/rtk-ai/rtk#0123abc)\" = [\"rtk\"]\n",
+        )
+        .expect("crates file");
+        match classify(&rtk, writable) {
+            Source::Package { manager, .. } => assert_eq!(manager, "cargo"),
+            other => panic!("expected cargo, got {other:?}"),
         }
     }
 

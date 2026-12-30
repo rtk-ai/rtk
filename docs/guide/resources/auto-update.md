@@ -42,18 +42,19 @@ Automatic updates are **highly recommended**, and never start without your answe
 
 ## Who can use them
 
-Automatic updates apply to an rtk installed with the install script (`curl … install.sh | sh`) on macOS or Linux, in a folder you own. RTK never replaces a binary that another tool manages:
+Automatic updates apply to an rtk installed with the install script (`curl … install.sh | sh`) on macOS or Linux, in a folder you own. RTK leaves alone a binary it sees another tool manages:
 
 | Installed with | How to update |
 |----------------|---------------|
 | Install script (`~/.local/bin/rtk`) | automatic, if you said yes |
 | Homebrew | `brew upgrade rtk` (or `rtk-oss`) |
-| `cargo install` | run your `cargo install` command again |
+| `cargo install`, also with `--root` | run your `cargo install` command again |
 | Nix | through Nix |
+| mise or asdf | through mise or asdf |
 | `.deb` / `.rpm` or a system folder | your package manager |
 | Windows | download the new release (automatic updates are not available yet) |
 
-`rtk auto-update status` says which case applies to you.
+`rtk auto-update status` says which case applies to you. RTK tells these installs apart by the folder the binary is in. If another tool keeps your rtk in a folder you own and `status` does not name it, leave automatic updates off.
 
 ## What happens once a day
 
@@ -70,7 +71,7 @@ The check:
    - published **at least 7 days ago**, so a bad release has time to be pulled first (the signed feed can shorten this for an urgent security fix);
    - not one you rolled back from.
 4. It downloads the archive for your computer and your edition, and checks its SHA-256 against the signed feed.
-5. It unpacks the archive next to your rtk, checks that the new binary runs and reports the expected version, keeps your current binary, then swaps the two in one step. If anything fails, your rtk is left as it was.
+5. It unpacks the archive next to your rtk, checks that the new binary runs and reports the expected version, keeps your current binary, then swaps the two in one step. If anything fails, your rtk is left as it was. So is an rtk you put there yourself while the check was running: the swap happens only if your rtk is still the version the check started from.
 6. If you use the RTK proxy that `rtk init` downloaded, it is updated in the same step. The running daemon keeps serving and switches to the new binary the next time it starts.
 
 A check that cannot reach GitHub is tried again after an hour; one that was refused (bad signature, bad checksum) after six hours.

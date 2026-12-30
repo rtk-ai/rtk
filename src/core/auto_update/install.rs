@@ -3,8 +3,9 @@
 //! The archive is unpacked next to the binary so the final step is one rename
 //! on the same filesystem: a running rtk keeps the file it started from and the
 //! next one starts the new release. Nothing is replaced unless the archive
-//! matches the signed checksum and the unpacked binary reports the expected
-//! version; a binary that does not answer after the swap is put back.
+//! matches the signed checksum, the unpacked binary reports the expected
+//! version and the binary in place is still the one the check started from; a
+//! binary that does not answer after the swap is put back.
 
 use super::feed::Version;
 use crate::core::{http, process};
@@ -20,8 +21,16 @@ const BIN: &str = "rtk";
 pub struct Release<'a> {
     pub base: &'a str,
     pub version: Version,
+    pub replaces: Version,
     pub asset: &'a str,
     pub sha256: &'a str,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Installed,
+    NoLongerWanted,
+    AnotherVersionInPlace,
 }
 
 pub fn install(
@@ -29,7 +38,7 @@ pub fn install(
     release: &Release,
     keep: &Path,
     still_wanted: impl FnOnce() -> Result<Option<std::fs::File>>,
-) -> Result<bool> {
+) -> Result<Outcome> {
     let dir = binary.parent().context("the rtk binary has no folder")?;
     let work = fresh_work_dir(dir)?;
     let outcome = stage_and_swap(binary, release, keep, &work, still_wanted);
@@ -91,11 +100,14 @@ fn stage_and_swap(
     keep: &Path,
     work: &Path,
     still_wanted: impl FnOnce() -> Result<Option<std::fs::File>>,
-) -> Result<bool> {
+) -> Result<Outcome> {
     let staged = stage(release, work)?;
     let Some(choice_lock) = still_wanted()? else {
-        return Ok(false);
+        return Ok(Outcome::NoLongerWanted);
     };
+    if version_of(binary) != Some(release.replaces) {
+        return Ok(Outcome::AnotherVersionInPlace);
+    }
     if let Some(parent) = keep.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
@@ -103,7 +115,7 @@ fn stage_and_swap(
     std::fs::rename(&staged, binary).with_context(|| format!("replace {}", binary.display()))?;
     drop(choice_lock);
     if version_of(binary) == Some(release.version) {
-        return Ok(true);
+        return Ok(Outcome::Installed);
     }
     put_back(keep, binary, work)?;
     anyhow::bail!(
@@ -250,6 +262,7 @@ mod tests {
         Release {
             base: &lab.base,
             version: Version::parse("1.4.0").expect("version"),
+            replaces: Version::parse("1.3.0").expect("version"),
             asset: ASSET,
             sha256,
         }
@@ -341,6 +354,7 @@ mod tests {
         let release = Release {
             base: &base,
             version: Version::parse("1.4.0").expect("version"),
+            replaces: Version::parse("1.3.0").expect("version"),
             asset: ASSET,
             sha256: &sha,
         };
@@ -356,10 +370,29 @@ mod tests {
         let installed = install(&lab.binary, &release(&lab, &lab.sha), &lab.keep, || {
             Ok(None)
         });
-        assert!(!installed.expect("not a failure"));
+        assert_eq!(installed.expect("not a failure"), Outcome::NoLongerWanted);
         assert_eq!(
             version_of(&lab.binary).map(|v| v.to_string()).as_deref(),
             Some("1.3.0")
+        );
+        assert!(!lab.keep.exists());
+        assert!(leftovers(&lab.binary).is_empty());
+    }
+
+    #[test]
+    fn a_newer_rtk_put_in_place_during_the_download_is_left_alone() {
+        let lab = lab("1.4.0");
+        let installed = install(&lab.binary, &release(&lab, &lab.sha), &lab.keep, || {
+            fake_rtk(&lab.binary, "1.5.0");
+            wanted()
+        });
+        assert_eq!(
+            installed.expect("not a failure"),
+            Outcome::AnotherVersionInPlace
+        );
+        assert_eq!(
+            version_of(&lab.binary).map(|v| v.to_string()).as_deref(),
+            Some("1.5.0")
         );
         assert!(!lab.keep.exists());
         assert!(leftovers(&lab.binary).is_empty());
@@ -426,6 +459,7 @@ mod tests {
         let release = Release {
             base: super::super::RELEASES,
             version: Version::parse("1.3.0").expect("version"),
+            replaces: Version::parse("1.2.1").expect("version"),
             asset,
             sha256: &sha256,
         };
