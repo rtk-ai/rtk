@@ -111,6 +111,34 @@ fn native_tree_counts_depth_and_shows_noise_only_on_request() {
 }
 
 #[test]
+fn recursive_search_skips_binary_and_non_utf8_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir_all(dir.join(".git/objects")).unwrap();
+    fs::write(dir.join(".git/objects/blob"), b"x\xff").unwrap();
+    fs::write(dir.join("encoded"), b"x\xfe").unwrap();
+    fs::write(dir.join("binary"), b"x\0binary-only").unwrap();
+    fs::write(dir.join("source"), "first\nx in text\n").unwrap();
+
+    for (cmd, flags) in [("grep", "-rn"), ("rg", "-n")] {
+        let out = run(dir, &[cmd, flags, "x", "."], true);
+        assert!(out.stderr.is_empty(), "{cmd}: {out:?}");
+        let matches = stdout(out);
+        assert_eq!(matches.lines().count(), 1, "{cmd}: {matches}");
+        assert!(
+            matches.ends_with("source:2:x in text\n"),
+            "{cmd}: {matches}"
+        );
+
+        let out = run(dir, &[cmd, flags, "binary-only", "."], true);
+        assert_eq!(out.status.code(), Some(1), "{cmd}: {out:?}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+
+        rejected(dir, &[cmd, flags, "x", "binary"], 2);
+    }
+}
+
+#[test]
 fn grep_and_rg_apply_their_own_ignore_rules() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -152,7 +180,8 @@ fn supported_forms_match_installed_tools() {
         &["ls", "--", "-dash"],
         &["wc", "-l", "--", "-dash"],
         &["wc", "src/a"],
-        &["wc", "-lw", "src/a", "--", "-dash"],
+        // BSD wc stops parsing options at the first file operand.
+        &["wc", "-lw", "--", "src/a", "-dash"],
         &["tree", "-L", "1", "src"],
         &["grep", "-in", "ALPHA", "src/a"],
         &["rg", "-vn", "beta", "src/a"],

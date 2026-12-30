@@ -795,13 +795,14 @@ fn fallback_capture<T: AsRef<str>>(
                 continue;
             }
             anyhow::ensure!(path.is_file(), "{}: unsupported file type", path.display());
-            let contents =
-                std::fs::read_to_string(path).with_context(|| path.display().to_string())?;
-            anyhow::ensure!(
-                !contents.contains('\0'),
-                "{}: binary input is unsupported",
-                path.display()
-            );
+            let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
+            let contents = match std::str::from_utf8(&bytes) {
+                Ok(text) if !text.contains('\0') => text,
+                // Skip non-text files during traversal, but diagnose explicit operands.
+                _ if entry.depth() > 0 => continue,
+                Ok(_) => anyhow::bail!("{}: binary input is unsupported", path.display()),
+                Err(e) => return Err(e).with_context(|| path.display().to_string()),
+            };
             let display = path.to_str().context("non-UTF-8 path")?;
             let mut matched = 0;
             for (idx, line) in contents.lines().enumerate() {
