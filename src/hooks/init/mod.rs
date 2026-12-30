@@ -35,6 +35,7 @@ pub(crate) mod gemini;
 mod guided;
 pub(crate) mod hermes;
 pub(crate) mod instructions_agents;
+mod kiro;
 pub(crate) mod opencode;
 mod personal;
 pub(crate) mod pi;
@@ -76,6 +77,7 @@ pub use instructions_agents::{
     run_kilocode_mode, run_kimi_mode, uninstall_cline, uninstall_kilocode, uninstall_kimi,
     uninstall_windsurf,
 };
+pub use kiro::{run_kiro_mode, show_kiro_config, uninstall_kiro};
 pub use pi::{run_omp_mode_with_patch_mode, run_pi_mode_with_patch_mode};
 pub use trae::{run_trae_mode, uninstall_trae_mode};
 pub use vibe::{run_vibe_mode, uninstall_vibe};
