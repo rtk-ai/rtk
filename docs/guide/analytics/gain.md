@@ -110,6 +110,8 @@ Same columns as daily, aggregated by Monday-Sunday week or calendar month.
 }
 ```
 
+On macOS, the community-maintained [RTK extension for Raycast](https://www.raycast.com/Exist/rtk) reads the local JSON reports from `rtk gain --daily --format json` and `rtk gain --history --format json`. Add the **RTK Savings** widget to see estimated tokens saved and the percentage reduction in command output.
+
 ## The RTK Pro line
 
 After a week of data, `rtk gain` ends with one dim line about [RTK Pro](https://pro.rtk-ai.app), at most once a day and only on a terminal: a piped `rtk gain`, and so an agent reading it, never sees it. `pro_hint = false` under `[display]` in `config.toml`, or `RTK_PRO_HINT=0`, turns it off.
