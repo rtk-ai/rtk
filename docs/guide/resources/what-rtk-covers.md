@@ -171,7 +171,7 @@ rtk bypass cargo run      # runs cargo run, tracks usage, no filtering
 To check whether any command will be rewritten before running it:
 
 ```bash
-rtk rewrite "<command>"   # prints the rewritten command, or exits 1 if left alone
+rtk rewrite -- "<command>"   # prints the rewritten command, or exits 1 if left alone
 ```
 
 To check which commands were missed opportunities: `rtk discover`.
