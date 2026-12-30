@@ -218,6 +218,19 @@ fn extract_stats_regex(output: &str) -> Option<TestResult> {
     }
 }
 
+/// Whether `line` starts a failure block in a text reporter.
+///
+/// Anchoring `FAIL` at the line start keeps the word in test titles, diffs
+/// and source excerpts from creating extra failure entries.
+fn is_failure_header(line: &str) -> bool {
+    if line.contains("[x]") {
+        return true;
+    }
+    line.trim_start()
+        .strip_prefix("FAIL")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
 /// Extract failures using regex
 fn extract_failures_regex(output: &str) -> Vec<TestFailure> {
     let mut failures = Vec::new();
@@ -225,31 +238,69 @@ fn extract_failures_regex(output: &str) -> Vec<TestFailure> {
     let mut i = 0;
 
     while i < lines.len() {
-        let line = lines[i];
-        if line.contains("[x]") || line.contains("FAIL") {
-            let mut error_lines = vec![line.to_string()];
+        if !is_failure_header(lines[i]) {
             i += 1;
+            continue;
+        }
 
-            // Collect subsequent indented lines
-            while i < lines.len() && lines[i].starts_with("  ") {
-                error_lines.push(lines[i].trim().to_string());
-                i += 1;
-            }
+        let test_name = lines[i].to_string();
+        i += 1;
 
-            if !error_lines.is_empty() {
-                failures.push(TestFailure {
-                    test_name: error_lines[0].clone(),
-                    file_path: String::new(),
-                    error_message: error_lines[1..].join("\n"),
-                    stack_trace: None,
-                });
-            }
-        } else {
+        // The block ends at the next failure header: the diff, source excerpt
+        // and `⎯⎯` separators in between all belong to this failure.
+        let start = i;
+        while i < lines.len() && !is_failure_header(lines[i]) {
             i += 1;
         }
+
+        failures.push(TestFailure {
+            test_name,
+            file_path: String::new(),
+            error_message: failure_details(&lines[start..i]),
+            stack_trace: None,
+        });
     }
 
     failures
+}
+
+/// Collect the compact detail lines for one failure block.
+///
+/// The default reporter prints the failure message with no indentation and
+/// the source frame with a single leading space, neither of which the old
+/// "at least two spaces" scan picked up. Keep the message and the first
+/// `❯ file:line:col` frame; drop the diff and the source excerpt so the
+/// output stays compact. Older reporters that indent the error lines under
+/// the header still work through the fallback.
+fn failure_details(block: &[&str]) -> String {
+    let mut details: Vec<String> = Vec::new();
+
+    for line in block.iter().skip_while(|line| line.trim().is_empty()) {
+        if line.trim().is_empty()
+            || line.starts_with(char::is_whitespace)
+            || line.starts_with("- ")
+            || line.starts_with("+ ")
+            || line.starts_with('⎯')
+        {
+            break;
+        }
+        details.push(line.trim_end().to_string());
+    }
+
+    if let Some(frame) = block.iter().find(|line| line.trim_start().starts_with('❯')) {
+        details.push(frame.trim().to_string());
+    }
+
+    if details.is_empty() {
+        for line in block {
+            if !line.starts_with("  ") {
+                break;
+            }
+            details.push(line.trim().to_string());
+        }
+    }
+
+    details.join("\n")
 }
 
 pub fn run_vitest(args: &[String], verbose: u8) -> Result<i32> {
@@ -1129,5 +1180,189 @@ Scope: all 6 workspace projects
             "Tests: 1 failed\n[full output: vitest_run.log]"
         );
         assert_eq!(render(""), "[full output: vitest_run.log]");
+    }
+
+    // Captured from Vitest 5.1.2 (Node 26, `CI=true NO_COLOR=1`), stdout
+    // followed by stderr, path and timing shortened for portability.
+    const VITEST_SINGLE_FAILURE_TEXT: &str = r#"
+ RUN  v5.1.2 /project
+
+ ❯ sum.test.js (2 tests | 1 failed) 9ms
+   ✓ ok 1ms
+   × addition 6ms
+
+ Test Files  1 failed (1)
+      Tests  1 failed | 1 passed (2)
+   Start at  21:26:26
+   Duration  215ms (transform 54%, import 24%, tests 15%, worker 7%)
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  sum.test.js > addition
+AssertionError: expected 4 to be 5 // Object.is equality
+
+- Expected
++ Received
+
+- 5
++ 4
+
+ ❯ sum.test.js:3:33
+      1| import {test, expect} from 'vitest'
+      2| test('ok',()=>expect(1).toBe(1))
+      3| test('addition',()=>expect(2+2).toBe(5))
+       |                                 ^
+      4|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+"#;
+
+    #[test]
+    fn test_vitest_text_fallback_keeps_assertion_and_source_location() {
+        let result = VitestParser::parse(VITEST_SINGLE_FAILURE_TEXT);
+        assert_eq!(result.tier(), 2);
+        let data = result.unwrap();
+
+        assert_eq!((data.passed, data.failed, data.total), (1, 1, 2));
+        assert_eq!(data.failures.len(), 1);
+        let failure = &data.failures[0];
+        assert_eq!(failure.test_name, " FAIL  sum.test.js > addition");
+        assert_eq!(
+            failure.error_message,
+            "AssertionError: expected 4 to be 5 // Object.is equality\n❯ sum.test.js:3:33"
+        );
+
+        let compact = data.format(FormatMode::Compact);
+        assert!(compact.contains("PASS (1) FAIL (1)"), "{compact}");
+        assert!(
+            compact.contains("1.  FAIL  sum.test.js > addition"),
+            "{compact}"
+        );
+        assert!(
+            compact.contains("   AssertionError: expected 4 to be 5 // Object.is equality"),
+            "{compact}"
+        );
+        assert!(compact.contains("   ❯ sum.test.js:3:33"), "{compact}");
+        // The diff and source excerpt stay out of the compact output.
+        assert!(!compact.contains("Received"), "{compact}");
+        assert!(!compact.contains("expect(2+2)"), "{compact}");
+    }
+
+    const VITEST_MULTI_FAILURE_TEXT: &str = r#"
+ RUN  v5.1.2 /project
+
+ ❯ multi.test.js (3 tests | 2 failed) 11ms
+   ✓ ok 1ms
+   × addition 6ms
+   × subtraction 2ms
+
+ Test Files  1 failed (1)
+      Tests  2 failed | 1 passed (3)
+   Start at  21:27:08
+   Duration  203ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  multi.test.js > addition
+AssertionError: expected 4 to be 5 // Object.is equality
+
+- Expected
++ Received
+
+- 5
++ 4
+
+ ❯ multi.test.js:3:33
+      1| import {test, expect} from 'vitest'
+      2| test('ok',()=>expect(1).toBe(1))
+      3| test('addition',()=>expect(2+2).toBe(5))
+       |                                 ^
+      4| test('subtraction',()=>expect(2-2).toBe(1))
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+
+ FAIL  multi.test.js > subtraction
+AssertionError: expected +0 to be 1 // Object.is equality
+
+- Expected
++ Received
+
+- 1
++ 0
+
+ ❯ multi.test.js:4:36
+      2| test('ok',()=>expect(1).toBe(1))
+      3| test('addition',()=>expect(2+2).toBe(5))
+      4| test('subtraction',()=>expect(2-2).toBe(1))
+       |                                    ^
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯
+"#;
+
+    #[test]
+    fn test_vitest_text_fallback_keeps_details_for_every_failure() {
+        let result = VitestParser::parse(VITEST_MULTI_FAILURE_TEXT);
+        assert_eq!(result.tier(), 2);
+        let data = result.unwrap();
+
+        assert_eq!((data.passed, data.failed, data.total), (1, 2, 3));
+        assert_eq!(data.failures.len(), 2);
+        assert_eq!(
+            data.failures[0].error_message,
+            "AssertionError: expected 4 to be 5 // Object.is equality\n❯ multi.test.js:3:33"
+        );
+        assert_eq!(
+            data.failures[1].error_message,
+            "AssertionError: expected +0 to be 1 // Object.is equality\n❯ multi.test.js:4:36"
+        );
+
+        let compact = data.format(FormatMode::Compact);
+        assert!(compact.contains("PASS (1) FAIL (2)"), "{compact}");
+        assert!(
+            compact.contains("1.  FAIL  multi.test.js > addition"),
+            "{compact}"
+        );
+        assert!(compact.contains("   ❯ multi.test.js:3:33"), "{compact}");
+        assert!(
+            compact.contains("2.  FAIL  multi.test.js > subtraction"),
+            "{compact}"
+        );
+        assert!(compact.contains("   ❯ multi.test.js:4:36"), "{compact}");
+        assert!(!compact.contains("Received"), "{compact}");
+    }
+
+    #[test]
+    fn test_vitest_text_fallback_does_not_treat_fail_in_details_as_a_failure() {
+        // With the verbose reporter the word FAIL can appear in a test title,
+        // the compared string, the diff and the source excerpt. Only the line
+        // that actually starts the failure block counts.
+        let text = r#"
+ Test Files  1 failed (1)
+      Tests  1 failed | 1 passed (2)
+   Duration  12ms
+
+ × says FAIL loudly 1ms
+ FAIL  sample.test.js > says FAIL loudly
+AssertionError: expected 'ok' to be 'FAIL'
+- "ok"
++ "FAIL"
+ ❯ sample.test.js:3:10
+      2| test('says FAIL loudly', () => {
+      3|   expect('ok').toBe('FAIL')
+"#;
+
+        let result = VitestParser::parse(text);
+        assert_eq!(result.tier(), 2);
+        let data = result.unwrap();
+
+        assert_eq!(data.failures.len(), 1, "{:?}", data.failures);
+        assert_eq!(
+            data.failures[0].test_name,
+            " FAIL  sample.test.js > says FAIL loudly"
+        );
+        assert_eq!(
+            data.failures[0].error_message,
+            "AssertionError: expected 'ok' to be 'FAIL'\n❯ sample.test.js:3:10"
+        );
     }
 }
