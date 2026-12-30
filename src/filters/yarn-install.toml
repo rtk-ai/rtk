@@ -1,0 +1,70 @@
+[filters.yarn-install]
+description = "Compact yarn install/add/remove/upgrade (v1 and Berry) — strip progress and info lines, keep warnings and errors"
+match_command = "^yarn(?:\\s+(?:install|add|remove|upgrade|up|dedupe)\\b|\\s*$)"
+strip_ansi = true
+strip_lines_matching = [
+  "^\\s*$",
+  "^yarn (?:install|add|remove|upgrade) v\\d",
+  "^\\[\\d+/\\d+\\] ",
+  "^info ",
+  "^success (?:Saved lockfile|Already up-to-date|Saved \\d+ new dependenc)",
+  "^Done in ",
+  "^➤ YN0000:",
+]
+truncate_lines_at = 200
+max_lines = 80
+on_empty = "ok yarn: dependencies up to date"
+
+[[tests.yarn-install]]
+name = "yarn v1 install keeps only warnings"
+input = """
+yarn install v1.22.22
+[1/4] Resolving packages...
+[2/4] Fetching packages...
+info fsevents@2.3.3: The platform "linux" is incompatible with this module.
+info "fsevents@2.3.3" is an optional dependency and failed compatibility check. Excluding it from installation.
+warning " > react-dom@18.2.0" has unmet peer dependency "react@^18.2.0".
+[3/4] Linking dependencies...
+[4/4] Building fresh packages...
+success Saved lockfile.
+Done in 12.34s.
+"""
+expected = "warning \" > react-dom@18.2.0\" has unmet peer dependency \"react@^18.2.0\"."
+
+[[tests.yarn-install]]
+name = "yarn v1 clean install collapses to ok"
+input = """
+yarn install v1.22.22
+[1/4] Resolving packages...
+success Already up-to-date.
+Done in 0.31s.
+"""
+expected = "ok yarn: dependencies up to date"
+
+[[tests.yarn-install]]
+name = "yarn v1 errors are kept"
+input = """
+yarn add v1.22.22
+[1/4] Resolving packages...
+error Couldn't find package "left-padd" on the "npm" registry.
+info Visit https://yarnpkg.com/en/docs/cli/add for documentation about this command.
+"""
+expected = "error Couldn't find package \"left-padd\" on the \"npm\" registry."
+
+[[tests.yarn-install]]
+name = "yarn berry keeps non-YN0000 messages"
+input = """
+➤ YN0000: · Yarn 4.5.0
+➤ YN0000: ┌ Resolution step
+➤ YN0060: │ react is listed by your project with version 17.0.2 (p1a2b3), which doesn't satisfy what react-dom requests (^18).
+➤ YN0000: └ Completed in 0s 245ms
+➤ YN0000: ┌ Fetch step
+➤ YN0000: └ Completed in 1s 120ms
+➤ YN0000: · Done with warnings in 1s 410ms
+"""
+expected = "➤ YN0060: │ react is listed by your project with version 17.0.2 (p1a2b3), which doesn't satisfy what react-dom requests (^18)."
+
+[[tests.yarn-install]]
+name = "empty input collapses to ok"
+input = ""
+expected = "ok yarn: dependencies up to date"
