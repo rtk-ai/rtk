@@ -17,7 +17,7 @@
 <p align="center">
   <a href="https://www.rtk-ai.app">ウェブサイト</a> &bull;
   <a href="#インストール">インストール</a> &bull;
-  <a href="docs/TROUBLESHOOTING.md">トラブルシューティング</a> &bull;
+  <a href="docs/guide/resources/troubleshooting.md">トラブルシューティング</a> &bull;
   <a href="docs/contributing/ARCHITECTURE.md">アーキテクチャ</a> &bull;
   <a href="https://discord.gg/RySmvNF5kF">Discord</a>
 </p>
@@ -80,7 +80,7 @@ Windowsで最も簡単なインストール方法 — コマンド1つ、PATHの
 winget install rtk-ai.rtk
 ```
 
-### クイックインストール（Linux/macOS）
+### クイックインストール（Linux/macOS/Git for Windows）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | sh
@@ -105,7 +105,7 @@ cargo install --git https://github.com/rtk-ai/rtk rtk --no-default-features
 ### 確認
 
 ```bash
-rtk --version   # "rtk 0.27.x" と表示されるはず
+rtk --version   # "rtk x.y.z" と表示されるはず
 rtk gain        # トークン節約統計が表示されるはず
 ```
 
@@ -113,9 +113,9 @@ rtk gain        # トークン節約統計が表示されるはず
 
 ```bash
 # 1. 対応する AI ツール用のフックをインストール
-rtk init --global               # Claude Code（デフォルト）
-rtk init --agent trae           # Trae（プロジェクト）
-rtk init --global --agent trae  # Trae（グローバル）
+rtk init --global               # メニュー：エージェントとパイプラインを選択
+rtk init --global --agent claude  # Claude Code を直接設定（メニューなし）
+# その他のエージェント（Cursor、Gemini、Codex、Copilot など）：https://www.rtk-ai.app/docs/getting-started/supported-agents/ を参照
 
 # 2. 対応する AI ツールを再起動してテスト
 git status  # 自動的に rtk git status に書き換え

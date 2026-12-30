@@ -17,24 +17,57 @@ pub enum HookStatus {
     Missing,
 }
 
-/// All non-Claude agent probes for active RTK hook/plugin installation.
-/// Every agent owns its own probe inside `src/hooks/init/<agent>.rs`.
-const AGENT_PROBES: &[fn() -> bool] = &[
-    super::init::antigravity::is_configured,
-    super::init::cursor::is_configured,
-    super::init::gemini::is_configured,
-    super::init::opencode::is_configured,
-    super::init::codex::is_configured,
-    super::init::droid::is_configured,
-    super::init::trae::is_configured,
-    super::init::hermes::is_configured,
-    super::init::pi::is_configured,
-    super::init::vibe::is_configured,
+type AgentProbe = (&'static str, fn() -> bool);
+
+/// All non-Claude agent probes for an active RTK installation: hook, plugin or,
+/// for the agents without a command hook, instructions file.
+/// Every agent owns its own probe inside `src/hooks/init/`.
+const AGENT_PROBES: &[AgentProbe] = &[
+    ("gemini", super::init::gemini::is_configured),
+    ("codex", super::init::codex::is_configured),
+    ("cursor", super::init::cursor::is_configured),
+    ("vibe", super::init::vibe::is_configured),
+    ("opencode", super::init::opencode::is_configured),
+    ("antigravity", super::init::antigravity::is_configured),
+    ("droid", super::init::droid::is_configured),
+    ("trae", super::init::trae::is_configured),
+    ("hermes", super::init::hermes::is_configured),
+    ("pi", super::init::pi::is_configured),
+    ("copilot", super::init::copilot::is_configured),
+    ("omp", super::init::pi::is_omp_configured),
+    (
+        "windsurf",
+        super::init::instructions_agents::is_windsurf_configured,
+    ),
+    (
+        "cline",
+        super::init::instructions_agents::is_cline_configured,
+    ),
+    (
+        "kilocode",
+        super::init::instructions_agents::is_kilocode_configured,
+    ),
+    ("kimi", super::init::instructions_agents::is_kimi_configured),
 ];
+
+const CLAUDE_AGENT: &str = "claude";
 
 /// Returns true if at least one supported non-Claude agent has an active hook/plugin configured.
 pub fn is_any_agent_configured() -> bool {
-    AGENT_PROBES.iter().any(|probe| probe())
+    AGENT_PROBES.iter().any(|(_, probe)| probe())
+}
+
+pub fn configured_agents() -> Vec<&'static str> {
+    super::init::claude::is_configured()
+        .then_some(CLAUDE_AGENT)
+        .into_iter()
+        .chain(
+            AGENT_PROBES
+                .iter()
+                .filter(|(_, probe)| probe())
+                .map(|(agent, _)| *agent),
+        )
+        .collect()
 }
 
 /// Returns the hook status for Claude Code without printing anything.
@@ -91,7 +124,7 @@ fn check_and_warn() -> Option<()> {
 
     // Touch marker after warning is printed
     let _ = crate::core::utils::create_private_dir(marker.parent()?);
-    let _ = std::fs::write(&marker, b"");
+    let _ = crate::core::utils::touch_file(&marker);
 
     Some(())
 }
@@ -145,6 +178,108 @@ mod tests {
             parse_hook_version(&content),
             CURRENT_HOOK_VERSION,
             "hooks/claude/rtk-rewrite.sh and CURRENT_HOOK_VERSION disagree"
+        );
+    }
+
+    /// The Claude and Cursor shell hooks and the Pi extension refuse an rtk
+    /// older than the release whose CHANGELOG section lists f447a3d, the commit
+    /// that added `rtk rewrite` (0.25.0). Each carries its whole guard exactly
+    /// once, every line of it at the start of a line: the major and minor
+    /// comparison, the "too old" message naming that release, and the early
+    /// exit. Each has a `Requires:` header, and every three-part number in it
+    /// (`X.Y.Z`, in a message or a comment) is that release. In the Pi
+    /// extension the floor is declared once and the guard comes before the
+    /// `tool_call` handler is registered. The shell hooks are also run against a
+    /// stub rtk in `tests/hook_decision_protocol_test.rs`; the Pi extension is
+    /// only checked here, as text.
+    #[test]
+    fn test_shipped_hooks_gate_on_the_release_that_added_rewrite() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |path: &str| {
+            std::fs::read_to_string(root.join(path))
+                .unwrap_or_else(|e| panic!("read {path}: {e}"))
+                .replace("\r\n", "\n")
+        };
+        let changelog = read("CHANGELOG.md");
+        let added_at = changelog
+            .find("[f447a3d]")
+            .expect("CHANGELOG lists the commit that added rtk rewrite");
+        let heading = changelog[..added_at]
+            .rfind("\n## [")
+            .map(|i| &changelog[i + "\n## [".len()..])
+            .expect("the commit sits under a release heading");
+        let release = &heading[..heading.find(']').expect("heading closes")];
+        assert_eq!(release, "0.25.0");
+        let minor = release
+            .split('.')
+            .nth(1)
+            .expect("a major.minor.patch release");
+
+        // The hooks indent their guards differently, so blocks are compared
+        // line by line with leading whitespace removed. Each line, the first
+        // included, is matched from a line start, so a copy behind a line
+        // comment (`#`, `//`) does not count.
+        let unindent = |text: &str| {
+            let lines: Vec<&str> = text.lines().map(str::trim_start).collect();
+            format!("\n{}\n", lines.join("\n"))
+        };
+        let shell_guard = format!(
+            "\nif [ \"$MAJOR\" -eq 0 ] && [ \"$MINOR\" -lt {minor} ]; then\n\
+             echo \"[rtk] WARNING: rtk $RTK_VERSION is too old (need >= {release}). \
+             Upgrade: cargo install rtk\" >&2\n\
+             exit 0\n\
+             fi\n"
+        );
+        let pi_guard = format!(
+            "\nconst parsed = parseSemver(ver.stdout.replace(/^rtk\\s+/, \"\"))\n\
+             if (parsed) {{\n\
+             const [major, minor] = parsed\n\
+             if (major === 0 && minor < MIN_SUPPORTED_RTK_MINOR) {{\n\
+             reportRtkUnavailable(`rtk ${{parsed.join(\".\")}} is too old (need >= {release})`)\n\
+             console.warn(`[rtk] rtk ${{ver.stdout.trim()}} is too old (need >= {release}) \
+             — extension disabled`)\n\
+             return\n\
+             }}\n\
+             }}\n"
+        );
+        let pi_floor = format!("\nconst MIN_SUPPORTED_RTK_MINOR = {minor}\n");
+        let header = format!("Requires: rtk >= {release}");
+        let version = regex::Regex::new(r"\d+\.\d+\.\d+").expect("valid version pattern");
+        for (path, guards) in [
+            ("hooks/claude/rtk-rewrite.sh", vec![&shell_guard]),
+            ("hooks/cursor/rtk-rewrite.sh", vec![&shell_guard]),
+            ("hooks/pi/rtk.ts", vec![&pi_floor, &pi_guard]),
+        ] {
+            let hook = unindent(&read(path));
+            for guard in guards {
+                assert_eq!(
+                    hook.matches(guard.as_str()).count(),
+                    1,
+                    "{path} should carry this guard exactly once:\n{guard}"
+                );
+            }
+            assert!(hook.contains(&header), "{path} lacks `{header}`");
+            let stale: Vec<&str> = version
+                .find_iter(&hook)
+                .map(|m| m.as_str())
+                .filter(|named| *named != release)
+                .collect();
+            assert!(stale.is_empty(), "{path} names {stale:?}, not {release}");
+        }
+
+        let pi = unindent(&read("hooks/pi/rtk.ts"));
+        assert_eq!(
+            pi.matches("\nconst MIN_SUPPORTED_RTK_MINOR =").count(),
+            1,
+            "hooks/pi/rtk.ts declares its floor more than once"
+        );
+        let guard_at = pi.find(pi_guard.as_str()).expect("Pi guard present");
+        let handler_at = pi
+            .find("\npi.on(\"tool_call\"")
+            .expect("Pi registers a tool_call handler");
+        assert!(
+            guard_at < handler_at,
+            "hooks/pi/rtk.ts registers its tool_call handler before the version guard"
         );
     }
 
@@ -245,6 +380,98 @@ mod tests {
                 "a Vibe hook not named rtk-rewrite is not an rtk install"
             );
             assert!(!is_any_agent_configured(), "no agent is configured");
+        });
+    }
+
+    const CLAUDE_SETTINGS_WITH_RTK: &str = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook claude"}]}]}}"#;
+    const GEMINI_SETTINGS_WITH_RTK: &str = r#"{"hooks":{"BeforeTool":[{"matcher":"run_shell_command","hooks":[{"type":"command","command":"rtk hook gemini"}]}]}}"#;
+
+    fn in_isolated_home(f: impl FnOnce(&std::path::Path)) {
+        let tmp = test_isolation::tempdir();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&home).expect("create home");
+        std::fs::create_dir_all(&ws).expect("create ws");
+        test_isolation::with_root(&home, || {
+            let _entered = test_isolation::enter(&ws);
+            f(&home);
+        });
+    }
+
+    fn write_agent_file(home: &std::path::Path, relative: &str, content: &str) {
+        let path = home.join(relative);
+        std::fs::create_dir_all(path.parent().expect("a parent directory"))
+            .expect("create agent dir");
+        std::fs::write(path, content).expect("write agent file");
+    }
+
+    #[test]
+    fn test_configured_agents_is_empty_without_an_install() {
+        in_isolated_home(|home| {
+            write_agent_file(home, ".claude/settings.json", "{}");
+            write_agent_file(home, ".codex/AGENTS.md", "# my own notes\n");
+            assert!(configured_agents().is_empty());
+        });
+    }
+
+    #[test]
+    fn test_configured_agents_names_a_current_claude_install() {
+        in_isolated_home(|home| {
+            write_agent_file(home, ".claude/settings.json", CLAUDE_SETTINGS_WITH_RTK);
+            assert_eq!(configured_agents(), ["claude"]);
+        });
+    }
+
+    #[test]
+    fn test_configured_agents_names_a_legacy_claude_install() {
+        in_isolated_home(|home| {
+            write_agent_file(home, ".claude/hooks/rtk-rewrite.sh", "#!/bin/sh\n");
+            assert_eq!(configured_agents(), ["claude"]);
+        });
+    }
+
+    #[test]
+    fn test_configured_agents_lists_every_install() {
+        in_isolated_home(|home| {
+            write_agent_file(home, ".claude/settings.json", CLAUDE_SETTINGS_WITH_RTK);
+            write_agent_file(home, ".gemini/settings.json", GEMINI_SETTINGS_WITH_RTK);
+            assert_eq!(configured_agents(), ["claude", "gemini"]);
+        });
+    }
+
+    #[test]
+    fn test_configured_agents_names_the_project_scoped_agents() {
+        for (file, content, agent) in [
+            (".github/hooks/rtk-rewrite.json", "{}", "copilot"),
+            (".windsurfrules", "Use rtk git status\n", "windsurf"),
+            (".clinerules", "Use rtk git status\n", "cline"),
+            (".kilocode/rules/rtk-rules.md", "# RTK\n", "kilocode"),
+            ("AGENTS.md", "<!-- rtk-instructions v2 -->\n", "kimi"),
+        ] {
+            in_isolated_home(|home| {
+                let ws = home.parent().expect("the test dir").join("ws");
+                write_agent_file(&ws, file, content);
+                assert_eq!(configured_agents(), [agent], "{file}");
+            });
+        }
+    }
+
+    #[test]
+    fn test_project_files_without_rtk_are_not_an_install() {
+        in_isolated_home(|home| {
+            let ws = home.parent().expect("the test dir").join("ws");
+            write_agent_file(&ws, ".windsurfrules", "Prefer small commits\n");
+            write_agent_file(&ws, ".clinerules", "Prefer small commits\n");
+            write_agent_file(&ws, "AGENTS.md", "# my own notes\n@RTK.md\n");
+            assert!(configured_agents().is_empty());
+        });
+    }
+
+    #[test]
+    fn test_configured_agents_names_a_global_copilot_install() {
+        in_isolated_home(|home| {
+            write_agent_file(home, ".copilot/hooks/rtk-rewrite.json", "{}");
+            assert_eq!(configured_agents(), ["copilot"]);
         });
     }
 
@@ -479,6 +706,7 @@ mod tests {
             )
             .unwrap();
             assert!(is_any_agent_configured(), "omp local");
+            assert_eq!(configured_agents(), ["omp"], "omp is not reported as pi");
             std::fs::remove_file(user_dirs::in_working_dir(".omp/extensions/rtk.ts")).unwrap();
             assert!(!is_any_agent_configured(), "omp local removed");
 
