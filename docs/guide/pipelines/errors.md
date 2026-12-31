@@ -44,6 +44,7 @@ Errors stop that file from loading; the other files stay active (W025 names the 
 | E018 | unknown subject or tool category |
 | E019 | classifier problem: unknown classifier or label in a condition, question/key mismatch, missing or unknown upstream, bad `question` or `min_confidence` |
 | E020 | `deny` gated on a classifier — the protection would vanish whenever the judge is unavailable |
+| E021 | a `[dependency.<name>]` recipe problem: no exact `npm` version, a missing or mismatched `integrity` or `npm_lock`, a non-local `listen`, a bad `run`, `files` or `env` entry |
 
 | Code | Warning |
 |---|---|
@@ -71,6 +72,8 @@ Errors stop that file from loading; the other files stay active (W025 names the 
 | W023 | the routed task's kind cannot take this call (see [Routing before a tool](./writing-pipelines.md#routing-before-a-tool)) |
 | W024 | a rule field has the wrong type (`enabled = "false"`, `action = 5`) — the rule is disabled; the rest of the file still loads |
 | W025 | a pipeline file has errors and is not loaded; the other files stay active (the file's own errors are listed with it) |
+| W026 | a `[dependency.<name>]` key this rtk does not know — the file still loads, and rtk does not install that dependency |
+| W027 | `[pipeline] rtk_min` asks for a newer rtk than this one, or is not a version — the file still loads. When it asks for a newer rtk, a key or section this rtk does not know is reported here too, and ignored, instead of as E001/E002 |
 
 ## Limits
 

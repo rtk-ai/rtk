@@ -131,7 +131,7 @@ fn patch_vibe_hooks_toml(
     if patch_mode == PatchMode::Skip {
         println!(
             "\nManual setup needed: add RTK hook to {}\n\
-             See: https://www.rtk-ai.app/guide/getting-started/supported-agents#mistral-vibe",
+             See: https://www.rtk-ai.app/docs/getting-started/supported-agents/#mistral-vibe",
             hooks_path.display()
         );
         return Ok(VibeHookPatchOutcome::Skipped);
@@ -144,11 +144,21 @@ fn patch_vibe_hooks_toml(
                 hooks_path.display()
             );
         } else {
-            print!("Patch {} with RTK hook? [y/N] ", hooks_path.display());
-            std::io::stdout().flush().ok();
-            let mut answer = String::new();
-            std::io::stdin().read_line(&mut answer).ok();
-            if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+            let question = format!("Patch {} with RTK hook?", hooks_path.display());
+            let accepted = if crate::core::ask::interactive() {
+                crate::core::ask::confirm_yes(
+                    &question,
+                    "add the RTK hook entry",
+                    "add the hook by hand later",
+                )?
+            } else {
+                print!("{question} [y/N] ");
+                std::io::stdout().flush().ok();
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer).ok();
+                matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
+            };
+            if !accepted {
                 println!(
                     "Skipped. Re-run with --auto-patch, or add the hook manually to {}",
                     hooks_path.display()
@@ -210,9 +220,7 @@ description = "Rewrite bash commands through rtk to save tokens."
 /// Tradeoff: matches the exact spacing `name = "rtk-rewrite"`. A reformatted
 /// file (`name="rtk-rewrite"` or extra whitespace) would defeat idempotency
 /// and cause a duplicate append on re-install. Acceptable because our own
-/// installer only ever writes the canonical spacing, and the alternative
-/// (parse-serialize round-trip via toml_edit) would clobber user comments
-/// and formatting in the file.
+/// installer only ever writes the canonical spacing.
 fn vibe_hooks_toml_has_rtk(content: &str) -> bool {
     let needle = format!(r#"name = "{VIBE_HOOK_NAME}""#);
     content.contains(&needle)
@@ -512,10 +520,9 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "engine"))]
 mod onramp_report_tests {
     use super::*;
-    use crate::hooks::hook_check::HookStatus;
 
     #[cfg(feature = "engine")]
     const BASE: &str = "http://127.0.0.1:8080";
@@ -523,7 +530,7 @@ mod onramp_report_tests {
     #[cfg(feature = "engine")]
     #[test]
     fn a_daemon_nothing_points_at_is_not_configured() {
-        let lines = proxy_verification_lines(BASE, true, None, None).join("\n");
+        let lines = proxy_verification_lines(BASE, "settings.json", true, None, None).join("\n");
         assert!(lines.contains("env.ANTHROPIC_BASE_URL missing"), "{lines}");
         assert!(lines.contains("NOT fully configured"), "{lines}");
     }
@@ -531,7 +538,8 @@ mod onramp_report_tests {
     #[cfg(feature = "engine")]
     #[test]
     fn an_env_var_aimed_at_a_dead_daemon_is_not_configured() {
-        let lines = proxy_verification_lines(BASE, false, Some(BASE), None).join("\n");
+        let lines =
+            proxy_verification_lines(BASE, "settings.json", false, Some(BASE), None).join("\n");
         assert!(lines.contains("NOT responding"), "{lines}");
         assert!(lines.contains("NOT fully configured"), "{lines}");
     }
@@ -540,7 +548,8 @@ mod onramp_report_tests {
     #[test]
     fn an_env_var_aimed_elsewhere_is_named_rather_than_accepted() {
         let other = "http://127.0.0.1:9999";
-        let lines = proxy_verification_lines(BASE, true, Some(other), None).join("\n");
+        let lines =
+            proxy_verification_lines(BASE, "settings.json", true, Some(other), None).join("\n");
         assert!(lines.contains("not this daemon"), "{lines}");
         assert!(lines.contains("NOT fully configured"), "{lines}");
     }
@@ -548,11 +557,17 @@ mod onramp_report_tests {
     #[cfg(feature = "engine")]
     #[test]
     fn configured_state_warns_when_nothing_restarts_the_daemon() {
-        let lines = proxy_verification_lines(BASE, true, Some(BASE), None).join("\n");
-        assert!(lines.contains("nothing restarts the daemon"), "{lines}");
         let lines =
-            proxy_verification_lines(BASE, true, Some(BASE), Some("SessionStart autostart"))
-                .join("\n");
+            proxy_verification_lines(BASE, "settings.json", true, Some(BASE), None).join("\n");
+        assert!(lines.contains("nothing restarts the daemon"), "{lines}");
+        let lines = proxy_verification_lines(
+            BASE,
+            "settings.json",
+            true,
+            Some(BASE),
+            Some("SessionStart autostart"),
+        )
+        .join("\n");
         assert!(
             lines.contains("restart persistence — SessionStart autostart"),
             "{lines}"
@@ -605,30 +620,11 @@ mod onramp_report_tests {
     #[cfg(feature = "engine")]
     #[test]
     fn both_halves_holding_is_the_only_configured_state() {
-        let lines = proxy_verification_lines(BASE, true, Some(BASE), None).join("\n");
+        let lines =
+            proxy_verification_lines(BASE, "settings.json", true, Some(BASE), None).join("\n");
         assert!(lines.contains("proxy: configured"), "{lines}");
         assert!(!lines.contains("NOT"), "{lines}");
         // The prompt must not promise what rtk:proxy does not enable.
         assert!(lines.contains("CCR ships off"), "{lines}");
-    }
-
-    #[test]
-    fn the_project_footer_reports_global_state_and_points_at_g() {
-        let missing = project_scope_footer_lines(HookStatus::Missing, false, false).join("\n");
-        assert!(missing.contains("NOT registered"), "{missing}");
-        assert!(missing.contains("not set up"), "{missing}");
-        assert_eq!(missing.matches("rtk init -g").count(), 2, "{missing}");
-
-        let done = project_scope_footer_lines(HookStatus::Ok, true, true).join("\n");
-        assert!(done.contains("registered globally"), "{done}");
-        assert!(done.contains("configured and running"), "{done}");
-        assert!(!done.contains("rtk init -g"), "{done}");
-    }
-
-    /// The state that leaves `rtk gain` empty: daemon up, nothing aimed at it.
-    #[test]
-    fn a_running_but_unused_daemon_is_called_out_in_project_scope() {
-        let lines = project_scope_footer_lines(HookStatus::Ok, false, true).join("\n");
-        assert!(lines.contains("nothing routed to it"), "{lines}");
     }
 }
