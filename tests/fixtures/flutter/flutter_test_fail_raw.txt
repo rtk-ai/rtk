@@ -1,0 +1,73 @@
+00:00 +0: loading /workspace/app/test/financial_rounding_test.dart
+00:00 +0: /workspace/app/test/financial_rounding_test.dart: FinancialRounding equal split 100,000 VND among 3 assigns remainder to payer
+00:00 +1: /workspace/app/test/financial_rounding_test.dart: FinancialRounding weighted split USD cents 10000 with 3333/3333/3334 weights
+00:00 +2: /workspace/app/test/financial_rounding_test.dart: FinancialRounding weighted split breaks ties deterministically by memberId
+00:00 +3: /workspace/app/test/financial_rounding_test.dart: FinancialRounding simplifyDebts reduces transitive debt graph with zero loss
+00:00 +4: /workspace/app/test/rtk_fixture_fail_test.dart: sample assertion failure
+00:00 +5: /workspace/app/test/rtk_fixture_fail_test.dart: sample assertion failure
+00:00 +6: /workspace/app/test/rtk_fixture_fail_test.dart: sample assertion failure
+00:00 +7: /workspace/app/test/rtk_fixture_fail_test.dart: sample assertion failure
+00:00 +8: /workspace/app/test/rtk_fixture_fail_test.dart: sample assertion failure
+00:00 +9: /workspace/app/test/rtk_fixture_fail_test.dart: sample assertion failure
+00:00 +10: /workspace/app/test/rtk_fixture_fail_test.dart: sample assertion failure
+00:00 +11: /workspace/app/test/rtk_fixture_fail_test.dart: sample assertion failure
+00:00 +11 -1: /workspace/app/test/rtk_fixture_fail_test.dart: sample assertion failure [E]
+  Expected: '970421'
+    Actual: '970422'
+     Which: is different.
+            Expected: 970421
+              Actual: 970422
+                           ^
+             Differ at offset 5
+  
+  package:matcher                                     expect
+  package:flutter_test/src/widget_tester.dart 473:18  expect
+  test\rtk_fixture_fail_test.dart 8:5                 main.<fn>
+  
+00:00 +11 -1: /workspace/app/test/rtk_fixture_fail_test.dart: sample thrown exception
+00:00 +11 -2: /workspace/app/test/rtk_fixture_fail_test.dart: sample thrown exception [E]
+  Bad state: Database connection failed
+  test\rtk_fixture_fail_test.dart 13:5  main.<fn>
+  
+00:00 +11 -2: /workspace/app/test/rtk_fixture_fail_test.dart: sample async failure
+00:00 +11 -3: /workspace/app/test/rtk_fixture_fail_test.dart: sample async failure [E]
+  Expected: <3>
+    Actual: <2>
+  
+  package:matcher                                     expect
+  package:flutter_test/src/widget_tester.dart 473:18  expect
+  test\rtk_fixture_fail_test.dart 19:5                main.<fn>
+  
+00:00 +11 -3: /workspace/app/test/rtk_fixture_fail_test.dart: sample widget failure
+══╡ EXCEPTION CAUGHT BY FLUTTER TEST FRAMEWORK ╞════════════════════════════════════════════════════
+The following TestFailure was thrown running a test:
+Expected: exactly one matching candidate
+  Actual: _TextWidgetFinder:<Found 0 widgets with text "World": []>
+   Which: means none were found but one was expected
+
+When the exception was thrown, this was the stack:
+#4      main.<anonymous closure> (file:///workspace/app/test/rtk_fixture_fail_test.dart:25:5)
+<asynchronous suspension>
+#5      testWidgets.<anonymous closure>.<anonymous closure> (package:flutter_test/src/widget_tester.dart:192:15)
+<asynchronous suspension>
+#6      TestWidgetsFlutterBinding._runTestBody (package:flutter_test/src/binding.dart:1953:5)
+<asynchronous suspension>
+<asynchronous suspension>
+(elided one frame from package:stack_trace)
+
+This was caught by the test expectation on the following line:
+  file:///workspace/app/test/rtk_fixture_fail_test.dart line 25
+The test description was:
+  sample widget failure
+════════════════════════════════════════════════════════════════════════════════════════════════════
+00:00 +11 -4: /workspace/app/test/rtk_fixture_fail_test.dart: sample widget failure [E]
+  Test failed. See exception logs above.
+  The test description was: sample widget failure
+  
+00:00 +11 -4: Some tests failed.
+
+Failing tests:
+  /workspace/app/test/rtk_fixture_fail_test.dart: sample assertion failure
+  /workspace/app/test/rtk_fixture_fail_test.dart: sample async failure
+  /workspace/app/test/rtk_fixture_fail_test.dart: sample thrown exception
+  /workspace/app/test/rtk_fixture_fail_test.dart: sample widget failure

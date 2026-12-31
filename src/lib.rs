@@ -12,6 +12,7 @@ mod parser;
 // Re-export command modules for routing
 use cmds::cloud::{aws_cmd, container, curl_cmd, psql_cmd, wget_cmd};
 use cmds::dotnet::{binlog, dotnet_cmd, dotnet_format_report, dotnet_trx};
+use cmds::flutter::{dart_cmd, flutter_cmd};
 use cmds::git::{diff_cmd, gh_cmd, git_cmd, glab_cmd, gt_cmd};
 use cmds::go::{go_cmd, golangci_cmd};
 use cmds::js::{
@@ -711,6 +712,20 @@ enum Commands {
     /// Cargo commands with compact output
     Cargo {
         /// Cargo arguments, including toolchain selectors and global options
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+
+    /// Flutter SDK commands with compact output (test, analyze, pub, build)
+    Flutter {
+        /// Flutter arguments, including global options (-d, --suppress-analytics, etc.)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+
+    /// Dart SDK commands with compact output (test, analyze, pub, run build_runner build)
+    Dart {
+        /// Dart arguments, including global options (--suppress-analytics, etc.)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
@@ -1885,7 +1900,9 @@ where
     let raw_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
     let matches = rtk_command().try_get_matches_from(&raw_args)?;
     let mut cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)?;
-    if let Commands::Cargo { args } = &mut cli.command {
+    if let Commands::Cargo { args } | Commands::Flutter { args } | Commands::Dart { args } =
+        &mut cli.command
+    {
         // A flat trailing-args field preserves -- after its first argument, but clap
         // consumes a leading --. Restore that separator from the raw OS argv suffix.
         let start = raw_args.len() - args.len();
@@ -3496,6 +3513,10 @@ fn run_cli() -> Result<i32> {
 
         Commands::Cargo { args } => cargo_cmd::run(&args, cli.verbose)?,
 
+        Commands::Flutter { args } => flutter_cmd::run(&args, cli.verbose)?,
+
+        Commands::Dart { args } => dart_cmd::run(&args, cli.verbose)?,
+
         Commands::Bun { command } => match command {
             BunCommands::Install { args } => bun_cmd::run_pkg("install", &args, cli.verbose)?,
             BunCommands::Add { args } => bun_cmd::run_pkg("add", &args, cli.verbose)?,
@@ -4160,6 +4181,8 @@ fn is_operational_command(cmd: &Commands) -> bool {
             | Commands::Prettier { .. }
             | Commands::Playwright { .. }
             | Commands::Cargo { .. }
+            | Commands::Flutter { .. }
+            | Commands::Dart { .. }
             | Commands::Npm { .. }
             | Commands::Npx { .. }
             | Commands::Curl { .. }
@@ -4245,6 +4268,8 @@ mod tests {
             &["gradlew", "build"],
             &["mvn", "test"],
             &["mvnd", "test"],
+            &["flutter", "test"],
+            &["dart", "test"],
         ];
 
         for args in commands {
@@ -4845,6 +4870,8 @@ mod tests {
             "prettier",
             "playwright",
             "cargo",
+            "flutter",
+            "dart",
             "npm",
             "npx",
             "curl",
