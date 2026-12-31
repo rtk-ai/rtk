@@ -1192,6 +1192,7 @@ mod tests {
     fn command_line_len_counts_an_msys_childs_own_encoding() {
         let root = layout(&["msys-2.0.dll"]);
         let added = |program: &str| {
+            // nosemgrep: dynamic-command-execution -- a path in a temp dir, never spawned
             let mut cmd = ChildCommand::new(root.path().join(program));
             let before = cmd.command_line_len();
             cmd.arg(r"a\b c");
