@@ -384,7 +384,7 @@ fn spaced_file() -> (
 }
 
 /// Every recorded row, oldest first: the command it stands in for, and its token counts.
-fn tracked_rows(db: &std::path::Path) -> Vec<(String, u64, u64)> {
+fn tracked_rows(db: &std::path::Path) -> Vec<(String, i64, i64)> {
     rusqlite::Connection::open(db)
         .expect("open tracking database")
         .prepare("SELECT original_cmd, input_tokens, output_tokens FROM commands ORDER BY id")
@@ -420,7 +420,7 @@ fn read_windows_are_measured_against_the_command_they_stand_in_for() {
             .iter()
             .map(|line| line.len())
             .sum::<usize>()
-            .div_ceil(4) as u64
+            .div_ceil(4) as i64
     };
 
     let mut expected = Vec::new();
@@ -597,9 +597,9 @@ fn a_non_utf8_read_books_the_bytes_it_printed() {
     fs::write(&file, &body).expect("write file");
     let db = dir.path().join("rtk.db");
     let lines: Vec<&[u8]> = body.split_inclusive(|&byte| byte == b'\n').collect();
-    let tokens = |window: &[&[u8]]| window.concat().len().div_ceil(4) as u64;
+    let tokens = |window: &[&[u8]]| window.concat().len().div_ceil(4) as i64;
 
-    let cases: [(&[&str], u64); 6] = [
+    let cases: [(&[&str], i64); 6] = [
         (&["latin1.txt"], tokens(&lines)),
         (&["latin1.txt", "--head-lines", "5"], tokens(&lines[..5])),
         (&["latin1.txt", "--tail-lines", "5"], tokens(&lines[35..])),
