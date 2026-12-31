@@ -41,12 +41,16 @@ cargo test module::tests::     # Module tests
 cargo test -- --nocapture      # With stdout
 
 # Pre-commit gate (must all pass before any PR)
-cargo fmt --all --check && cargo clippy --all-targets && cargo test
+cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all
+
+# Compiled binary verification (mandatory for PRs — use ./target/debug/rtk, not ambient PATH rtk)
+cargo build --bin rtk
+./target/debug/rtk <command>
 
 bash scripts/test-all.sh       # Smoke tests (requires installed binary)
 ```
 
-PRs target the **`develop`** branch, not `main`. All commits require a DCO sign-off (`git commit -s`).
+PRs target the **`develop`** branch, not `master`. Contributors must sign the **CLA** via the CLA Assistant comment on their first PR (a human must sign; agents cannot sign on a contributor's behalf). Follow [docs/contributing/ISSUE_TO_PR.md](../docs/contributing/ISSUE_TO_PR.md) for the full issue-to-PR workflow, including before/after compiled-binary verification and live host/tool testing (or opening as Draft when unavailable).
 
 ## Architecture
 
@@ -61,6 +65,6 @@ For full details see [ARCHITECTURE.md](../docs/contributing/ARCHITECTURE.md) and
 - **Testing**: Unit tests inside modules (`#[cfg(test)] mod tests`). Fixtures in `tests/fixtures/`. Token savings assertions with `count_tokens()`.
 - **Exit codes**: Preserve the underlying command's exit code via `std::process::exit(code)`.
 - **Performance**: Startup <10ms (no async runtime), binary <5MB stripped.
-- **Branch naming**: `fix(scope):`, `feat(scope):`, `chore(scope):` where scope is the affected component.
+- **Branch naming**: `fix/<scope>-<description>`, `feat/<description>`, `chore/<description>` (Conventional Commits for commit messages: `fix(scope):`, `feat(scope):`, `chore(scope):`).
 
-For the full contribution workflow, design philosophy, and new-filter checklist, see [CONTRIBUTING.md](../CONTRIBUTING.md).
+For the full contribution workflow, design philosophy, AI-assisted contribution rules, and new-filter checklist, see [CONTRIBUTING.md](../CONTRIBUTING.md) and [docs/contributing/ISSUE_TO_PR.md](../docs/contributing/ISSUE_TO_PR.md).

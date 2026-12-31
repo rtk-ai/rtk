@@ -156,6 +156,13 @@ cargo fmt --manifest-path proxy/Cargo.toml --all   # proxy/ is its own workspace
 - Fix ALL clippy warnings before moving on (zero tolerance)
 - If build fails, fix it immediately before continuing to next task
 
+**Compiled binary verification (mandatory for PRs)**:
+- Follow [docs/contributing/ISSUE_TO_PR.md](docs/contributing/ISSUE_TO_PR.md) when turning an issue into a PR.
+- Check for duplicate open PRs first (`gh pr list --state open --search "<issue>"`).
+- Build and test the freshly compiled binary (`./target/debug/rtk` or `./target/release/rtk`, never an older `rtk` in `$PATH`) **before** (`develop`) and **after** your change, and paste real outputs in the PR description.
+- For hook/agent or CLI-filter PRs, test live against the real host/tool; if unavailable locally, open as `--draft` and declare `Not tested live on <tool>`.
+- Never attempt to sign a CLA — remind the human contributor to sign the CLA Assistant link after opening the PR.
+
 **Performance verification** (for filter changes):
 ```bash
 hyperfine 'rtk git log -10' --warmup 3          # before

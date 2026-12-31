@@ -7,6 +7,7 @@
 - [Report an Issue](../../issues/new)
 - [Open Pull Requests](../../pulls)
 - [Start a Discussion](../../discussions)
+- [Issue-to-PR Playbook](docs/contributing/ISSUE_TO_PR.md) — Step-by-step workflow (and coding-agent prompt) from issue to verified PR
 - [Technical Documentation](docs/contributing/TECHNICAL.md) — Architecture, end-to-end flow, folder map, how to write tests
 
 ---
@@ -233,7 +234,19 @@ By signing, you certify that:
 - You grant **RTK AI Labs** a perpetual, worldwide, royalty-free license to use your contribution — including in commercial products such as **rtk Pro**. A contribution to the `rtk` CLI is licensed under the [Apache License 2.0](LICENSE); a contribution to `engine/` or `proxy/` is licensed under [BUSL-1.1](engine/LICENSE), as those crates are (see [`engine/CONTRIBUTING.md`](engine/CONTRIBUTING.md)).
 - If your employer has rights over your work, you have obtained their permission.
 
-**This is automatic.** When you open a Pull Request, [CLA Assistant](https://cla-assistant.io) will post a comment asking you to sign. Click the link in that comment to sign with your GitHub account. You only need to sign once.
+**This is automatic.** When you open a Pull Request, [CLA Assistant](https://cla-assistant.io) will post a comment asking you to sign. Click the link in that comment to sign with your GitHub account. You only need to sign once. PRs with `license/cla` pending cannot be merged, and **a human contributor must sign the CLA** — AI agents cannot sign on your behalf.
+
+### AI-Assisted Contributions (LLMs)
+
+AI coding tools (Claude Code, Codex, Cursor, OpenCode, Copilot, Gemini CLI, etc.) are welcome, **provided the human author takes full responsibility for quality and verification**. If you use an LLM, hand it [docs/contributing/ISSUE_TO_PR.md](docs/contributing/ISSUE_TO_PR.md) (see also [AGENTS.md](AGENTS.md)) and enforce these rules:
+
+- **Check for duplicate PRs first** (`gh pr list --state open --search "#<issue>"`) before starting work so we avoid competing AI PRs on the same issue.
+- **Understand and review every line** of the diff — fix the root cause with a minimal, in-scope diff (no drive-by refactors, no stray files like `*.patch` or stale `dist/` builds).
+- **Test the compiled binary yourself** (see [Compiled Binary Verification](#compiled-binary-verification-mandatory) below). Never check boxes or report outputs you did not actually run after your final commit.
+- **Use real CLI outputs for fixtures**, not synthetic strings guessed by an LLM.
+- **Be transparent** about AI assistance and anything that could not be tested live (open as a **Draft** PR when live host/tool verification is missing).
+- **Respect security invariants**: never upgrade hook `Default`/`Ask` verdicts to `Allow`, keep `Deny` and fail-closed config handling, pass `--` and scrub `RTK_REWRITE_HOST` in shell hooks, never add silent outbound network calls, and enforce HTTPS + integrity verification on any download.
+- **Sign the CLA** via the CLA Assistant comment after opening the PR.
 
 ### 5. Merge into `develop`
 
@@ -272,21 +285,36 @@ For how to write tests (fixtures, snapshots, token savings verification), see [d
 
 ### Pre-Commit Gate (mandatory)
 
-All three must pass before any PR:
+All three must pass before any PR (plus the matching `--manifest-path proxy/Cargo.toml` checks when touching `proxy/`):
 
 ```bash
-cargo fmt --all --check && cargo clippy --all-targets && cargo test
+cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all
 ```
+
+### Compiled Binary Verification (mandatory)
+
+Passing unit tests alone is **not** enough to merge a PR. Before opening a PR ready for review, you **must** compile `rtk` and verify the fix end-to-end on the **freshly compiled binary** (`./target/debug/rtk` or `./target/release/rtk` — **not** a previously installed `rtk` in `$PATH`):
+
+1. **Before (`develop`)**: run `./target/debug/rtk <repro>` (with an isolated `HOME` / temp directory) and confirm the issue reproduces.
+2. **After (your branch)**: rebuild (`cargo build --bin rtk`) and re-run the **exact same command** against `./target/debug/rtk` to confirm the fix and exit code.
+3. **Paste both outputs** (command, before, after) into the PR description.
+4. **TOML filters**: run `./target/debug/rtk verify --filter <name>` and `./target/debug/rtk verify --require-all`.
+5. **Hooks, agent integrations, and CLI filters**: test live against the real target tool or host agent (e.g., Cursor, Claude Code, Codex, OpenCode, npm, git) and state the version tested. If you cannot test against the live host/tool locally, open the PR as a **Draft** and declare it explicitly.
+
+See [docs/contributing/ISSUE_TO_PR.md](docs/contributing/ISSUE_TO_PR.md) for the full step-by-step workflow.
 
 ### PR Testing Checklist
 
-- [ ] Unit tests added/updated for changed code
-- [ ] Snapshot tests for filters
+- [ ] No duplicate open PR already addresses this issue
+- [ ] Unit tests added/updated for changed code (Red → Green)
+- [ ] Snapshot / real-fixture tests for filters
 - [ ] >=20% reduction in bash output verified (measured with RTK's token estimator, not a real tokenizer)
 - [ ] Any truncated list has a recovery hint (`force_tee_tail_hint` or `force_tee_hint`) and uses a `CAP_*` from `src/core/truncate.rs`
 - [ ] Edge cases covered
-- [ ] `cargo fmt --all --check && cargo clippy --all-targets && cargo test` passes
-- [ ] Manual test: run `rtk <cmd>` and inspect output
+- [ ] `cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all` passes (plus `proxy/` checks if modified)
+- [ ] Compiled binary (`./target/debug/rtk` or `./target/release/rtk`) tested before and after, with outputs pasted in the PR description
+- [ ] Live host/tool tested (for hooks, agent integrations, and CLI filters) — or PR opened as **Draft** with the gap stated explicitly
+- [ ] CLA signed (`license/cla` check passes)
 
 ---
 
