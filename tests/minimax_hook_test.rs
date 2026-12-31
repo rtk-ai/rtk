@@ -87,6 +87,55 @@ fn minimax_hook_stays_silent_when_a_deny_or_ask_matches() {
 }
 
 #[test]
+fn minimax_hook_leaves_commands_without_an_allow_rule_to_minimax() {
+    for cmd in [
+        "cat .env",
+        "npm run deploy:prod",
+        "cat ~/.ssh/id_rsa",
+        "git push --force origin main",
+        "gh repo delete me/x --yes",
+        "git status && ./deploy.sh",
+    ] {
+        let out = run_minimax_hook(&bash_payload(cmd));
+        assert!(out.status.success());
+        assert!(
+            out.stdout.is_empty(),
+            "{cmd}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    let data = common::tempdir();
+    fs::write(
+        data.path().join("permission.json"),
+        r#"{"deny":["bash(npm run deploy*)"]}"#,
+    )
+    .unwrap();
+    let out = run_minimax_hook_in(data.path(), &bash_payload("npm run deploy:prod"));
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn minimax_hook_check_exits_1_when_git_status_is_denied() {
+    let data = common::tempdir();
+    let home = common::tempdir();
+    fs::write(
+        data.path().join("permission.json"),
+        r#"{"deny":["bash(git status)"]}"#,
+    )
+    .unwrap();
+    let out = common::rtk_command()
+        .args(["hook", "check", "--agent", "minimax", "git status"])
+        .env("HOME", home.path())
+        .env("MINIMAX_DATA_DIR", data.path())
+        .env_remove("MAVIS_DATA_DIR")
+        .output()
+        .expect("failed to run rtk hook check");
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
 fn minimax_hook_bad_json_exits_zero_with_empty_stdout() {
     let out = run_minimax_hook("{not json");
     assert!(out.status.success());

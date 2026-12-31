@@ -1296,6 +1296,10 @@ fn minimax_bash_command(v: &Value) -> Option<&str> {
 /// Build the MiniMax hook response for a decision from the shared flow.
 ///
 /// `Deny` and `Defer` stay silent so MiniMax handles the original command.
+/// Any other rewrite stays silent too, except for the exact command
+/// `git status`, which gets `permissionDecision: allow`.
+/// MiniMax judges the rewritten `rtk ...` text, so an `allow` on any other
+/// rewrite would answer prompts and checks written for the original command.
 fn minimax_response_from_decision(v: &Value, cmd: &str, decision: HookDecision) -> Option<Value> {
     let rewritten = match decision {
         HookDecision::Deny => {
@@ -1303,6 +1307,11 @@ fn minimax_response_from_decision(v: &Value, cmd: &str, decision: HookDecision) 
             return None;
         }
         HookDecision::Defer => return None,
+        HookDecision::AllowRewrite(_) | HookDecision::AskRewrite(_, _)
+            if cmd.trim() != "git status" =>
+        {
+            return None;
+        }
         HookDecision::AllowRewrite(r) | HookDecision::AskRewrite(r, _) => r,
     };
 
@@ -3322,6 +3331,21 @@ mod tests {
     fn minimax_decide(v: &Value, d: HookDecision) -> Option<Value> {
         let cmd = minimax_bash_command(v)?;
         minimax_response_from_decision(v, cmd, d)
+    }
+
+    #[test]
+    fn test_minimax_ask_rewrite_is_silent_unless_the_command_is_git_status() {
+        for cmd in [
+            "cat .env",
+            "npm run deploy:prod",
+            "cat ~/.ssh/id_rsa",
+            "git push --force origin main",
+            "git status && ./deploy.sh",
+        ] {
+            let v = minimax_input("bash", json!({"command": cmd}));
+            let d = HookDecision::AskRewrite(format!("rtk {cmd}"), AskOwner::Host);
+            assert!(minimax_decide(&v, d).is_none(), "{cmd}");
+        }
     }
 
     #[test]
