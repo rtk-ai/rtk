@@ -441,69 +441,57 @@ fn run_cargo_streamed(
     )
 }
 
-/// Value-taking flags shared by the cargo subcommands that branch on `--message-format`
-/// (`build`, `check`, `clippy`), transcribed from their `--help`, plus the flags only one of them
-/// has: `--artifact-dir` is `cargo build` only, and `--explain` is `cargo clippy` only (`cargo
-/// check` rejects both).
-fn cargo_takes_value(subcommand: &str, kind: TokenKind, name: &str) -> Option<ValueSpec> {
-    // `-j`/`--jobs` is the one cargo flag that swallows a literal `--`, because it accepts
-    // negative job counts and so allows hyphen-leading values. Not under clippy: the separate
-    // `cargo-clippy` wrapper splits argv on the first `--` before cargo's parser sees it.
-    if matches!(
-        (kind, name),
-        (TokenKind::Long, "jobs") | (TokenKind::Short, "j")
-    ) {
-        let spec = ValueSpec::value();
-        return Some(match subcommand {
-            "clippy" => spec,
-            _ => spec.claiming_dash_dash(),
-        });
-    }
-
-    let shared = match kind {
-        TokenKind::Long => matches!(
-            name,
-            "bench"
-                | "bin"
-                | "color"
-                | "config"
-                | "example"
-                | "exclude"
-                | "features"
-                | "manifest-path"
-                | "message-format"
-                | "package"
-                | "profile"
-                | "target"
-                | "target-dir"
-                | "test"
-        ),
-        TokenKind::Short => matches!(name, "F" | "m" | "p" | "Z"),
-        TokenKind::Positional | TokenKind::DashDash => false,
-    };
-
-    let subcommand_only = matches!(
-        (subcommand, kind, name),
-        ("build", TokenKind::Long, "artifact-dir") | ("clippy", TokenKind::Long, "explain")
-    );
-
-    (shared || subcommand_only).then(ValueSpec::value)
-}
+const CARGO_FORMAT_FLAGS: &[Flag] = &[
+    Flag::long("bench").takes(ValueSpec::value()),
+    Flag::long("bin").takes(ValueSpec::value()),
+    COLOR,
+    CONFIG,
+    Flag::long("example").takes(ValueSpec::value()),
+    Flag::long("exclude").takes(ValueSpec::value()),
+    Flag::pair("F", "features").takes(ValueSpec::value()),
+    Flag::pair("m", "manifest-path").takes(ValueSpec::value()),
+    Flag::long("message-format").takes(ValueSpec::value()),
+    Flag::pair("p", "package").takes(ValueSpec::value()),
+    Flag::long("profile").takes(ValueSpec::value()),
+    Flag::long("target").takes(ValueSpec::value()),
+    Flag::long("target-dir").takes(ValueSpec::value()),
+    Flag::long("test").takes(ValueSpec::value()),
+    UNSTABLE,
+];
+// Clippy splits at `--` before Cargo can treat it as a jobs value.
+const JOBS: Flag = Flag::pair("j", "jobs").takes(ValueSpec::value().claiming_dash_dash());
+const CLIPPY_JOBS: Flag = Flag::pair("j", "jobs").takes(ValueSpec::value());
+const BUILD_FORMAT_GRAMMAR: Grammar = Grammar::new(
+    Dialect::Posix,
+    &[
+        CARGO_FORMAT_FLAGS,
+        &[JOBS, Flag::long("artifact-dir").takes(ValueSpec::value())],
+    ],
+);
+const CHECK_FORMAT_GRAMMAR: Grammar = Grammar::new(Dialect::Posix, &[CARGO_FORMAT_FLAGS, &[JOBS]]);
+const CLIPPY_FORMAT_GRAMMAR: Grammar = Grammar::new(
+    Dialect::Posix,
+    &[
+        CARGO_FORMAT_FLAGS,
+        &[CLIPPY_JOBS, Flag::long("explain").takes(ValueSpec::value())],
+    ],
+);
 
 /// True when cargo will emit JSON diagnostics, so the caller picks the JSON filter over the
 /// human one. `args` are the arguments after the subcommand: `cargo clippy --
 /// --message-format=json` hands that flag to rustc, not to cargo, and reading it as cargo's own
 /// swaps the filter.
 fn has_json_message_format(subcommand: &str, args: &[String]) -> bool {
-    let tokens = arg_tokenizer::tokenize_grammar(
-        args,
-        &|kind, name| cargo_takes_value(subcommand, kind, name),
-        Dialect::Posix,
-    );
+    let grammar = match subcommand {
+        "build" => &BUILD_FORMAT_GRAMMAR,
+        "clippy" => &CLIPPY_FORMAT_GRAMMAR,
+        _ => &CHECK_FORMAT_GRAMMAR,
+    };
+    let tokens = arg_tokenizer::tokenize_grammar(args, grammar);
     // Cargo rejects two conflicting kinds outright and merges modifiers, so last-wins only has
     // to agree with it on whether json was asked for at all — every json spelling contains
     // "json". No `before_dashdash` slice: `Dialect::Posix` ends option parsing at the boundary.
-    let values = arg_tokenizer::double_dash_flag_values(&tokens, Dialect::Posix, "message-format");
+    let values = arg_tokenizer::double_dash_flag_values(&tokens, grammar, "message-format");
     values.last().is_some_and(|value| value.contains("json"))
 }
 
