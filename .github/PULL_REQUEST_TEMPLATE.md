@@ -29,6 +29,7 @@ After (this PR):
 <!-- Check only what you actually ran after your final commit. -->
 
 - [ ] Checked for duplicate open PRs on this issue
+- [ ] Diff is minimal and strictly scoped to the issue (no unrelated refactors or stray files)
 - [ ] `cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all` (plus `proxy/` checks if `proxy/` was modified)
 - [ ] Compiled binary (`./target/debug/rtk` or `./target/release/rtk`) verified before and after above
 - [ ] Tested live against the target tool / host agent (`<tool & version>`) — *or PR opened as **Draft** with untested areas noted below*

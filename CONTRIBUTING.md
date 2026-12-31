@@ -238,12 +238,14 @@ By signing, you certify that:
 
 ### AI-Assisted Contributions (LLMs)
 
-AI coding tools (Claude Code, Codex, Cursor, OpenCode, Copilot, Gemini CLI, etc.) are welcome, **provided the human author takes full responsibility for quality and verification**. If you use an LLM, hand it [docs/contributing/ISSUE_TO_PR.md](docs/contributing/ISSUE_TO_PR.md) (see also [AGENTS.md](AGENTS.md)) and enforce these rules:
+AI coding tools (Claude Code, Codex, Cursor, OpenCode, Copilot, Gemini CLI, etc.) are welcome, **provided a human contributor owns, understands, and verifies every line**. If you use an LLM, hand it [docs/contributing/ISSUE_TO_PR.md](docs/contributing/ISSUE_TO_PR.md) (see also [AGENTS.md](AGENTS.md)) and enforce these rules:
 
+- **Strict objective — shortest possible PR**: solve **only** the stated issue with the smallest diff and fewest files touched. Every modified line must trace directly to the issue's root cause — no opportunistic refactors, no touching unrelated files, and no sprawling multi-feature patches. If a change grows beyond a small, reviewable diff (~300 non-test lines), split it.
+- **Human accountability & communication**: you must be able to explain every design choice and line in your PR (*"the AI wrote it"* is grounds for closure). Keep PR descriptions and review comments concise and human-written — do not paste unedited AI walls of text or run unattended autonomous PR/reply bots.
 - **Check for duplicate PRs first** (`gh pr list --state open --search "#<issue>"`) before starting work so we avoid competing AI PRs on the same issue.
-- **Understand and review every line** of the diff — fix the root cause with a minimal, in-scope diff (no drive-by refactors, no stray files like `*.patch` or stale `dist/` builds).
 - **Test the compiled binary yourself** (see [Compiled Binary Verification](#compiled-binary-verification-mandatory) below). Never check boxes or report outputs you did not actually run after your final commit.
 - **Use real CLI outputs for fixtures**, not synthetic strings guessed by an LLM.
+- **Keep the diff clean**: remove stray agent files (`*.patch`, logs, scratch files) and keep compiled assets (such as `dist/`) in sync with source.
 - **Be transparent** about AI assistance and anything that could not be tested live (open as a **Draft** PR when live host/tool verification is missing).
 - **Respect security invariants**: never upgrade hook `Default`/`Ask` verdicts to `Allow`, keep `Deny` and fail-closed config handling, pass `--` and scrub `RTK_REWRITE_HOST` in shell hooks, never add silent outbound network calls, and enforce HTTPS + integrity verification on any download.
 - **Sign the CLA** via the CLA Assistant comment after opening the PR.

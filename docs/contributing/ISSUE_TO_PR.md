@@ -56,8 +56,9 @@ Unit tests alone are not enough. Confirm the bug exists on the freshly built bin
    - For CLI output filters, prefer **real captured command output** over LLM-invented synthetic strings whenever formatting matters.
    - Follow machine-independence rules: use `test_isolation` / `common::rtk_command()`, never mutate the ambient repo, never assert on localized third-party error messages.
 2. **Verify RED**: run the new test before editing production code and confirm it fails for the right reason.
-3. Implement the **smallest, cleanest fix** that addresses the root cause:
-   - Stay strictly in scope — no drive-by refactors, no formatting untouched files, no obvious comments.
+3. Implement the **smallest, shortest possible fix** that strictly solves the issue's root cause:
+   - **Strict objective**: every changed line must be necessary to resolve the issue — nothing else.
+   - **Keep PRs short**: touch the fewest files and lines possible. Do **not** refactor adjacent code, rename untouched symbols, clean up surrounding style, or bump unrelated dependencies. If a fix requires >5 files or >~300 non-test lines, stop and ask the human whether to split it into smaller PRs.
    - Reuse existing helpers (`core::toml_filter`, `core::runner::emit_guarded`, `discover::registry`, etc.).
 4. **Verify GREEN**: confirm the new test and related suite pass.
 
@@ -135,10 +136,12 @@ git diff --stat origin/develop...HEAD
 ## Gate 7 — Open the PR & Sign the CLA
 
 1. Use a Conventional Commit title (`fix(scope): ...`, `feat(scope): ...`, `perf(scope): ...`, `docs(scope): ...`) and target **`develop`**.
-2. Fill out [`.github/PULL_REQUEST_TEMPLATE.md`](../../.github/PULL_REQUEST_TEMPLATE.md) completely:
+2. Fill out [`.github/PULL_REQUEST_TEMPLATE.md`](../../.github/PULL_REQUEST_TEMPLATE.md) concisely (human-reviewed, **no verbose AI wall-of-text summaries**):
+   - Keep the summary to 1–3 factual bullets directly tied to the issue.
    - Link the issue (`Fixes #<N>` if fully resolved, `Refs #<N>` if partial).
    - Paste the **exact command** and **Before / After** output from `./target/debug/rtk` (never fabricate or extrapolate output).
    - State honestly whether the PR is AI-assisted and call out anything that could not be tested live.
+   - **Stop for human review before opening the PR** — fully autonomous, unreviewed PR submissions and AI-generated review replies are not accepted.
 3. **CLA — mandatory before merge**:
    - After opening the PR, check for the **CLA Assistant** comment (`license/cla` status check).
    - **PRs with `license/cla` pending cannot be merged.**
