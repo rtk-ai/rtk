@@ -16,7 +16,7 @@ This page is for people who build an agent harness and want the rewrite step ins
 | Exit | Stdout | Meaning | What your host should do |
 |------|--------|---------|--------------------------|
 | 0 | rewritten command | Rewrite, and Claude Code allow rules cover every command in it | Run the rewritten command |
-| 1 | empty | No RTK equivalent, or a Claude Code deny rule matched inside a shell wrapper's script (`bash -c '…'`) | Run the original command |
+| 1 | empty | No RTK equivalent, a Claude Code deny rule matched inside a shell wrapper's script (`bash -c '…'`), or an ask seen only once a line continuation is joined | Run the original command |
 | 2 | empty | A Claude Code deny rule matched | Your call. The rule comes from Claude Code's settings, so the usual choice is to run the original command and let your own policy decide |
 | 3 | rewritten command | Rewrite, with an "ask" rule matched, allow rules covering only part of the command, a shell wrapper (`bash -c '…'`), a settings file that cannot be parsed, or no rule matched at all | Run the rewritten command |
 
@@ -79,7 +79,7 @@ The cost is that commands like the ones above run unfiltered. [ismoss/dsh-rtk](h
 The command must always run, with or without rtk. Run the original command unchanged when:
 
 - `rtk` is not on `PATH`
-- `rtk --version` reports a version older than 0.25.0, the release that added `rtk rewrite` (the Pi extension and the legacy shell hooks check for 0.23.0; on 0.23.0 and 0.24.0 the call exits 2 with nothing on stdout, one more reason to run the original on exit 2 rather than block)
+- `rtk --version` reports a version older than 0.25.0, the release that added `rtk rewrite` (the Pi extension and the legacy shell hooks check for 0.25.0; on 0.23.0 and 0.24.0 the call exits 2 with nothing on stdout, one more reason to run the original on exit 2 rather than block)
 - `rtk rewrite` has not answered within about 2 seconds (the Pi extension uses a 2 s timeout, the Hermes plugin 5 s by default; a rewrite normally answers in under 20 ms)
 - it prints nothing to stdout
 - it exits with any code other than 0 or 3, or crashes

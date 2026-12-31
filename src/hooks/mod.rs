@@ -26,10 +26,41 @@ pub mod verify_cmd;
 
 fn is_rtk_binary(binary: &str) -> bool {
     let binary_name = binary.rsplit(['/', '\\']).next().unwrap_or(binary);
-    matches!(binary_name, "rtk" | "rtk.exe")
+    binary_name == "rtk"
+        || binary_name.eq_ignore_ascii_case("rtk.exe")
+        || (cfg!(windows) && binary_name.eq_ignore_ascii_case("rtk"))
 }
 
 fn is_rtk_hook_command(command: &str, agent: &str) -> bool {
+    let mut tokens = crate::discover::lexer::tokenize_with_newlines(command);
+    // Ignore only literal LF operator tokens at the command's boundaries.
+    // The lexer also reports the CR of a CRLF pair as an LF operator; checking
+    // the source byte leaves that token for the guard below, and the word check
+    // after shell_split would reject the CR anyway.
+    while tokens.first().is_some_and(|token| {
+        matches!(token.kind, crate::discover::lexer::TokenKind::Operator)
+            && token.value == "\n"
+            && command.as_bytes().get(token.offset) == Some(&b'\n')
+    }) {
+        tokens.remove(0);
+    }
+    while tokens.last().is_some_and(|token| {
+        matches!(token.kind, crate::discover::lexer::TokenKind::Operator)
+            && token.value == "\n"
+            && command.as_bytes().get(token.offset) == Some(&b'\n')
+    }) {
+        tokens.pop();
+    }
+    if tokens.iter().any(|token| match token.kind {
+        crate::discover::lexer::TokenKind::Operator
+        | crate::discover::lexer::TokenKind::Pipe(_)
+        | crate::discover::lexer::TokenKind::Redirect => true,
+        crate::discover::lexer::TokenKind::Shellism => token.value == "&",
+        _ => false,
+    }) {
+        return false;
+    }
+
     let parts = crate::discover::lexer::shell_split(command);
     let [parsed_binary, hook, target] = parts.as_slice() else {
         return false;
@@ -79,6 +110,35 @@ mod tests {
         assert!(is_claude_hook_command(
             "/Users/jane/My\\ Apps/rtk hook claude"
         ));
+    }
+
+    #[test]
+    fn claude_hook_command_matches_case_insensitive_windows_binary() {
+        for command in [
+            r#""C:\tools\RTK.EXE" hook claude"#,
+            "C:/tools/RTK.EXE hook claude",
+            "C:/tools/RTK.exe hook claude",
+            "C:/tools/Rtk.exe hook claude",
+            "C:/tools/rtk.EXE hook claude",
+            "C:/tools/rtk.exe hook claude",
+            "RTK.EXE hook claude",
+        ] {
+            assert!(is_claude_hook_command(command), "{command}");
+        }
+        // Invariant: hook verb and agent name stay strictly case-sensitive
+        assert!(!is_claude_hook_command("C:/tools/RTK.EXE HOOK claude"));
+        assert!(!is_claude_hook_command("C:/tools/RTK.EXE hook CLAUDE"));
+        assert!(!is_claude_hook_command("C:/tools/RTK.EXE hook cursor"));
+        assert!(!is_claude_hook_command("C:/tools/not-rtk.exe hook claude"));
+    }
+
+    /// `RTK` and `Rtk` without `.exe` match only on Windows builds; elsewhere
+    /// they may name another binary and stay rejected.
+    #[test]
+    fn claude_hook_command_folds_bare_rtk_stem_only_on_windows() {
+        for command in ["C:/tools/Rtk hook claude", "RTK hook claude"] {
+            assert_eq!(is_claude_hook_command(command), cfg!(windows), "{command}");
+        }
     }
 
     #[test]
