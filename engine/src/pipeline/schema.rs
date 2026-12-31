@@ -1,3 +1,4 @@
+use super::dependency::{DependencyDef, parse_dependency};
 use super::diag::{Code, Diagnostic, did_you_mean};
 use super::position::{Position, PositionError, SiteKind};
 use std::collections::BTreeMap;
@@ -42,7 +43,8 @@ const UPSTREAM_KEYS: &[&str] = &[
 ];
 const GUARD_KEYS: &[&str] = &["never_worse", "min_size"];
 const REMOVED_GUARD_KEYS: &[&str] = &["max_recovery_rate"];
-const PIPELINE_KEYS: &[&str] = &["name", "extends", "enabled"];
+const PIPELINE_KEYS: &[&str] = &["name", "extends", "enabled", "rtk_min"];
+const RTK_VERSION: &str = env!("CARGO_PKG_VERSION");
 const TOP_KEYS: &[&str] = &[
     "schema_version",
     "pipeline",
@@ -55,6 +57,7 @@ const TOP_KEYS: &[&str] = &[
     "override",
     "classifier",
     "guards",
+    "dependency",
 ];
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -162,6 +165,7 @@ pub struct GuardsDef {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PipelineFile {
     pub name: Option<String>,
+    pub rtk_min: Option<String>,
     pub extends: Vec<String>,
     pub enabled: bool,
     pub rules: BTreeMap<Position, Vec<RuleDef>>,
@@ -172,6 +176,7 @@ pub struct PipelineFile {
     pub overrides: BTreeMap<String, OverrideDef>,
     pub classifiers: BTreeMap<String, ClassifierDef>,
     pub guards: GuardsDef,
+    pub dependencies: BTreeMap<String, DependencyDef>,
 }
 
 pub struct ParseResult {
@@ -183,6 +188,8 @@ struct Parser<'a> {
     label: &'a str,
     raw: &'a str,
     diagnostics: Vec<Diagnostic>,
+    unknown: Vec<usize>,
+    current: &'a str,
 }
 
 impl<'a> Parser<'a> {
@@ -203,6 +210,10 @@ impl<'a> Parser<'a> {
 }
 
 pub fn parse(text: &str, label: &str) -> ParseResult {
+    parse_as(text, label, RTK_VERSION)
+}
+
+fn parse_as(text: &str, label: &str, current: &str) -> ParseResult {
     let table: toml::Table = match toml::from_str(text) {
         Ok(table) => table,
         Err(e) => {
@@ -219,6 +230,8 @@ pub fn parse(text: &str, label: &str) -> ParseResult {
         label,
         raw: text,
         diagnostics: Vec::new(),
+        unknown: Vec::new(),
+        current,
     };
     let mut file = PipelineFile {
         enabled: true,
@@ -280,14 +293,49 @@ pub fn parse(text: &str, label: &str) -> ParseResult {
                 })
             }
             "guards" => parse_guards(&mut parser, value, &mut file),
+            "dependency" => {
+                parse_named_tables(&mut parser, value, "dependency", |parser, name, t, line| {
+                    let (mut dep, problems) = parse_dependency(name, t);
+                    dep.line = line;
+                    let context = format!("[dependency.{name}]");
+                    for problem in problems {
+                        let diag = parser.diag(Code::E021, problem);
+                        diag.line = line;
+                        diag.context = Some(context.clone());
+                    }
+                    if !dep.unknown.is_empty() {
+                        let keys: Vec<String> =
+                            dep.unknown.iter().map(|k| format!("`{k}`")).collect();
+                        let diag = parser.diag(
+                            Code::W026,
+                            format!(
+                                "unknown {} {}: this rtk will not install this dependency; the file still loads",
+                                if keys.len() == 1 { "key" } else { "keys" },
+                                keys.join(", ")
+                            ),
+                        );
+                        diag.line = line;
+                        diag.context = Some(context);
+                        diag.hint = Some("a newer rtk may know this recipe format".to_string());
+                    }
+                    file.dependencies.insert(name.to_string(), dep);
+                })
+            }
             other => {
                 let hint = did_you_mean(other, TOP_KEYS.iter().copied())
                     .map(|n| format!("did you mean `{n}`?"));
                 let diag = parser.diag(Code::E001, format!("unknown section `[{other}]`"));
                 diag.hint = hint;
+                parser.unknown.push(parser.diagnostics.len() - 1);
             }
         }
     }
+    relax_unknown(
+        &mut parser.diagnostics,
+        &parser.unknown,
+        current,
+        file.rtk_min.as_deref(),
+    );
 
     ParseResult {
         file: Some(file),
@@ -304,6 +352,29 @@ fn parse_pipeline_meta(parser: &mut Parser, value: &toml::Value, file: &mut Pipe
         match key.as_str() {
             "name" => file.name = value.as_str().map(str::to_string),
             "enabled" => file.enabled = value.as_bool().unwrap_or(true),
+            "rtk_min" => match value.as_str().filter(|v| version_triple(v).is_some()) {
+                Some(min) => {
+                    file.rtk_min = Some(min.to_string());
+                    let current = parser.current;
+                    if minimum_unmet(current, min) {
+                        let diag = parser.diag(
+                            Code::W027,
+                            format!(
+                                "this pipeline needs rtk {min} or newer and this rtk is {current}: parts of it may not load or work"
+                            ),
+                        );
+                        diag.context = Some("[pipeline]".to_string());
+                        diag.hint = Some("update rtk; the file still loads".to_string());
+                    }
+                }
+                None => {
+                    let diag = parser.diag(
+                        Code::W027,
+                        "`rtk_min` must be a version like \"1.3.0\"; it is ignored".to_string(),
+                    );
+                    diag.context = Some("[pipeline]".to_string());
+                }
+            },
             "extends" => match value {
                 toml::Value::String(one) => file.extends = vec![one.clone()],
                 toml::Value::Array(items) => {
@@ -326,10 +397,58 @@ fn parse_pipeline_meta(parser: &mut Parser, value: &toml::Value, file: &mut Pipe
     }
 }
 
+pub fn version_triple(version: &str) -> Option<[u64; 3]> {
+    let core = version
+        .trim()
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()?;
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() > 3 {
+        return None;
+    }
+    let mut out = [0u64; 3];
+    for (slot, part) in out.iter_mut().zip(&parts) {
+        *slot = part.parse().ok()?;
+    }
+    Some(out)
+}
+
+fn minimum_unmet(current: &str, min: &str) -> bool {
+    match (version_triple(current), version_triple(min)) {
+        (Some(have), Some(need)) => have[0] > 0 && have < need,
+        _ => false,
+    }
+}
+
 fn unknown_key(parser: &mut Parser, key: &str, known: &[&str], context: &str) {
     let hint = did_you_mean(key, known.iter().copied()).map(|n| format!("did you mean `{n}`?"));
     let diag = parser.diag(Code::E002, format!("unknown key `{key}` on {context}"));
     diag.hint = hint;
+    parser.unknown.push(parser.diagnostics.len() - 1);
+}
+
+fn relax_unknown(
+    diagnostics: &mut [Diagnostic],
+    unknown: &[usize],
+    current: &str,
+    min: Option<&str>,
+) {
+    let Some(min) = min.filter(|min| minimum_unmet(current, min)) else {
+        return;
+    };
+    for (_, diag) in diagnostics
+        .iter_mut()
+        .enumerate()
+        .filter(|(i, _)| unknown.contains(i))
+    {
+        diag.code = Code::W027;
+        diag.message = format!(
+            "{}: the file is written for rtk {min}, so this rtk {current} ignores it",
+            diag.message
+        );
+        diag.hint = Some("update rtk; the file still loads".to_string());
+    }
 }
 
 fn parse_site(parser: &mut Parser, site: SiteKind, value: &toml::Value, file: &mut PipelineFile) {
@@ -509,6 +628,7 @@ fn parse_rule(
                 diag.line = line;
                 diag.context = Some(diag_context);
                 diag.hint = hint;
+                parser.unknown.push(parser.diagnostics.len() - 1);
             }
         }
     }
@@ -1083,5 +1203,76 @@ action = "deny"
     fn disabled_file_parses_with_enabled_false() {
         let file = ok("[pipeline]\nenabled = false\n");
         assert!(!file.enabled);
+    }
+}
+
+#[cfg(test)]
+mod rtk_min_tests {
+    use super::*;
+
+    #[test]
+    fn the_minimum_compares_release_numbers_only() {
+        assert!(minimum_unmet("1.2.1", "1.3.0"));
+        assert!(minimum_unmet("1.2.1", "1.3"));
+        assert!(minimum_unmet("v1.2.1", "v1.2.2"));
+        assert!(!minimum_unmet("1.3.0", "1.3.0"));
+        assert!(!minimum_unmet("1.3.0-rc.2", "1.3.0"));
+        assert!(!minimum_unmet("1.4.0", "1.3.9"));
+        assert!(!minimum_unmet("2.0.0", "1.9"));
+    }
+
+    #[test]
+    fn a_development_build_or_an_unreadable_version_never_warns() {
+        assert!(!minimum_unmet("0.49.0", "1.3.0"));
+        assert!(!minimum_unmet("1.2.1", "soon"));
+        assert!(!minimum_unmet("1.2.1", "1.2.3.4"));
+        assert_eq!(version_triple("1.3"), Some([1, 3, 0]));
+        assert_eq!(version_triple("v1.3.0+build.7"), Some([1, 3, 0]));
+        assert_eq!(version_triple(""), None);
+    }
+
+    #[test]
+    fn rtk_min_is_read_and_a_bad_value_only_warns() {
+        let parsed = parse("[pipeline]\nname = \"p\"\nrtk_min = \"0.1.0\"\n", "p.toml");
+        assert!(parsed.diagnostics.is_empty(), "{:#?}", parsed.diagnostics);
+        assert_eq!(
+            parsed.file.expect("parses").rtk_min.as_deref(),
+            Some("0.1.0")
+        );
+
+        let parsed = parse("[pipeline]\nname = \"p\"\nrtk_min = 3\n", "p.toml");
+        let codes: Vec<Code> = parsed.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, [Code::W027]);
+        assert!(parsed.file.expect("still loads").rtk_min.is_none());
+    }
+
+    #[test]
+    fn keys_from_a_newer_rtk_only_warn_when_the_file_says_so() {
+        let text = "[pipeline]\nname = \"p\"\nrtk_min = \"9.0.0\"\n[future]\nx = 1\n[task.t]\nkind = \"digest\"\nsoon = true\n";
+        let unknown = |result: &ParseResult| {
+            result
+                .diagnostics
+                .iter()
+                .filter(|d| matches!(d.code, Code::E001 | Code::E002))
+                .count()
+        };
+        let relaxed = |result: &ParseResult| {
+            result
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == Code::W027 && d.message.contains("written for rtk 9.0.0"))
+                .count()
+        };
+
+        let older_rtk = parse_as(text, "p.toml", "1.3.0");
+        assert_eq!(unknown(&older_rtk), 0, "{:#?}", older_rtk.diagnostics);
+        assert_eq!(relaxed(&older_rtk), 2, "{:#?}", older_rtk.diagnostics);
+
+        let dev_build = parse_as(text, "p.toml", "0.49.0");
+        assert_eq!(unknown(&dev_build), 2, "{:#?}", dev_build.diagnostics);
+        assert_eq!(relaxed(&dev_build), 0);
+
+        let not_newer = parse_as(&text.replace("9.0.0", "1.2.0"), "p.toml", "1.3.0");
+        assert_eq!(unknown(&not_newer), 2, "{:#?}", not_newer.diagnostics);
     }
 }

@@ -126,12 +126,14 @@ rtk pipeline log show --limit 200
 rtk pipeline log off
 ```
 
-Each entry records timestamp, session, position, tool category, the command as the agent issued it, the rule that fired, action or methods, tokens before and after, shadow flag and recovery hint — never a tool's output, a file's contents or a directive's text. It lives at `~/.local/share/rtk/pipeline.log` (JSON lines).
+Each entry records timestamp, session, position, tool category, the command as the agent issued it, the rule that fired, action or methods, tokens before and after, shadow flag, recovery hint, and the reason a matching rule left the output as it was (`kept as is (no change)`, `(no smaller result)`, `(partial read, N of M lines)`) — never a tool's output, a file's contents or a directive's text. It lives at `~/.local/share/rtk/pipeline.log` (JSON lines).
 
 ```text
 12:04:11  hook.after_tool.shell   cargo test        term-default    term        3,812 → 640   recall 1f3a9c
 12:04:15  hook.before_tool.read   src/Service.java  shunt-large-read route → bulk-read
 12:04:31  hook.after_tool.shell   rtk bulk-read …   —               skipped: is_rtk_command
+12:04:35  hook.after_tool.search  src               grep-group      grep-group  kept as is (no smaller result)
+12:04:40  hook.after_tool.read    package-lock.json lockfiles       lockfile    kept as is (partial read, 757 of 966 lines)
 ```
 
 Enable it while debugging a pipeline, then turn it off — it is the input `rtk pipeline explain --last` reads.
@@ -183,6 +185,21 @@ A repo or gist is public, permanent, and indexable. **You** are responsible for 
 
 `add` is the other half of `share`: one command validates a shared pipeline, installs it, and tells you what it needs.
 
+The pipelines reviewed at [rtk-ai.app/pipelines](https://www.rtk-ai.app/pipelines/) can also be picked by name during setup. `rtk init -g` in a terminal lists them (as does `rtk init` for one project, see below), with the one you run now marked `current`, and installs your choice pinned to its reviewed commit. Choosing another reviewed pipeline later turns off the reviewed one you had, only after the new one is installed, by renaming its file to `<name>.toml.bak`, which RTK does not load, so your edits to it are kept; your own pipeline files are never touched. Choosing `default-bash-compress` goes back to RTK's default with nothing installed. A run that names an agent, or that has no terminal, shows no menu and keeps the current pipeline; pass the name to change it:
+
+```bash
+rtk init -g --agent claude --pipeline <name>    # a name from rtk-ai.app/pipelines
+```
+
+With `-g` the pipeline goes into your user pipelines folder and applies to every project. `rtk init` without `-g` shows the same menu for the project you run it in, with **Use my global setup** first, marked `current` until the project has a pipeline of its own: picking a reviewed pipeline installs it into the project's `.rtk/pipelines/`, trusted for you, where its rules run first and your global pipeline handles the rest. That file is yours, not the team's: when the repository does not already ignore the folder, RTK adds `**/.rtk/pipelines/` to your global git excludes file, the way Claude Code keeps `.claude/settings.local.json` out of commits. Picking **Use my global setup** turns off the reviewed pipelines RTK installed in the project; pipeline files you wrote yourself stay on, and RTK names them. `--pipeline <name>` follows the same scope: with `-g` for your user account, without it for the project.
+
+At the end of a pipeline's line, the menu shows the note the catalog gives it, such as the hardware a local model needs; `--pipeline <name>` prints it before installing. A line wider than the terminal is cut with `…`. Init fetches the list from `rtk-ai.app/pipelines/index.json` with a 2-second limit and drops revoked entries. When the site cannot be reached, it uses the newer of two copies: the last list this computer fetched, or the list shipped with your rtk version.
+
+When the pipeline you pick declares a [local service](./writing-pipelines.md#dependencyname), such as Laya, init shows what it installs and runs, and asks before installing it (the answer defaults to No). After a yes it installs the pinned packages, registers the service so it starts now and at every login, and sets the variable the pipeline's judge reads in Claude Code's settings. Without a terminal it installs nothing and says how to install it. `rtk init -g --uninstall` removes the service and that variable, and keeps the installed files.
+
+If init finds a file of the same name that it did not install, or that you edited since, it keeps your file as it is and installs nothing over it; to use the reviewed one, move your file aside and run init again. A reviewed pipeline you pick again while it is already installed is never turned off; an unedited copy older than the catalog's reviewed commit is updated.
+
+A pipeline that calls a service on your computer, such as a local decision model, needs that service running: RTK does not install or start it. The pipeline's `note` in the menu says what it needs.
 ```bash
 rtk pipeline add github:owner/repo              # a published repo (see `share publish`)
 rtk pipeline add github:owner/repo@<ref>        # a specific commit, tag, or branch

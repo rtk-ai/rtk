@@ -49,7 +49,7 @@ uuid = { version = "1", features = ["v4"] }
 utoipa = { version = "5", features = ["chrono"] }
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.7", features = ["macros"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "cors", "catch-panic"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
@@ -74,12 +74,26 @@ dirs = "5"
 icm-core = { git = "https://github.com/rtk-ai/icm", rev = "831e915b", default-features = false }
 icm-store = { git = "https://github.com/rtk-ai/icm", rev = "831e915b", default-features = false, features = ["backend-sqlite"] }
 
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", features = ["no_thp"] }
+
 [dev-dependencies]
 wiremock = "0.6"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tempfile = "3"
 temp-env = "0.3"
+
+# `proxy/` is its own workspace root, so the root crate's `[profile.release]`, same as root
+# does not reach it: without this the daemon shipped with 16 codegen units, no
+# LTO and a symbol table. NOT
+# `panic = "abort"`: tower-http's CatchPanicLayer (server.rs) turns a handler
+# panic into a 500 and needs unwinding.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
 
 [lints.rust]
 unsafe_code = "deny"

@@ -19,6 +19,7 @@ pub const DIRECTIVE_CHANNELS: &[&str] = &["awareness_file", "session_start", "pe
 
 const FILTER_KEYS: &[&str] = &[
     "match_command",
+    "exclude_command",
     "match_output",
     "strip_ansi",
     "strip_lines_matching",
