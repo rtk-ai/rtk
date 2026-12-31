@@ -46,6 +46,7 @@ fn locked(path: &Path) -> anyhow::Result<std::fs::File> {
 
 fn write_list(path: &Path, list: &[PathBuf]) -> anyhow::Result<()> {
     let text = serde_json::to_string_pretty(list)?;
+    let _scope = super::ProjectScope::suspend();
     super::atomic_write(path, &text)
 }
 
