@@ -610,7 +610,7 @@ pub(super) fn write_if_changed(
 }
 
 /// [`write_if_changed`] for a config file RTK edits but does not own: the existing file is
-/// backed up, then replaced atomically (see [`patch_config`]).
+/// backed up, then replaced atomically (see [`WriteKind::Config`]).
 pub(super) fn patch_if_changed(
     path: &Path,
     content: &str,
@@ -641,74 +641,39 @@ fn write_if_changed_internal(
     allow_read_error: bool,
     kind: WriteKind,
 ) -> Result<bool> {
-    let InitContext {
-        verbose, dry_run, ..
-    } = ctx;
-    if path.exists() {
-        let existing = match fs::read_to_string(path) {
-            Ok(existing) => existing,
-            Err(_) if allow_read_error => {
-                if dry_run {
-                    preview(path, kind);
-                    println!("[dry-run] would update {}: {}", name, path.display());
-                    if verbose > 0 {
-                        println!("[dry-run] content:\n{}", content);
-                    }
-                } else {
-                    write_file(path, kind, content)
-                        .map(|_| ())
-                        .with_context(|| format!("Failed to write {}: {}", name, path.display()))?;
-                    if verbose > 0 {
-                        eprintln!("Updated {}: {}", name, path.display());
-                    }
+    let verb = if path.exists() {
+        match fs::read_to_string(path) {
+            Ok(existing) if existing == content => {
+                if ctx.verbose > 0 {
+                    eprintln!("{} already up to date: {}", name, path.display());
                 }
-                return Ok(true);
+                return Ok(false);
             }
+            Ok(_) => "update",
+            Err(_) if allow_read_error => "update",
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("Failed to read {}: {}", name, path.display()));
             }
-        };
-
-        if existing == content {
-            if verbose > 0 {
-                eprintln!("{} already up to date: {}", name, path.display());
-            }
-            Ok(false)
-        } else {
-            if dry_run {
-                preview(path, kind);
-                println!("[dry-run] would update {}: {}", name, path.display());
-                if verbose > 0 {
-                    println!("[dry-run] content:\n{}", content);
-                }
-            } else {
-                write_file(path, kind, content)
-                    .map(|_| ())
-                    .with_context(|| format!("Failed to write {}: {}", name, path.display()))?;
-                if verbose > 0 {
-                    eprintln!("Updated {}: {}", name, path.display());
-                }
-            }
-            Ok(true)
         }
     } else {
-        if dry_run {
-            preview(path, kind);
-            println!("[dry-run] would create {}: {}", name, path.display());
-            if verbose > 0 {
-                println!("[dry-run] content:\n{}", content);
-            }
-        } else {
-            write_file(path, kind, content)
-                .map(|_| ())
-                .with_context(|| format!("Failed to write {}: {}", name, path.display()))?;
-            if verbose > 0 {
-                eprintln!("Created {}: {}", name, path.display());
-            }
-        }
-        Ok(true)
-    }
+        "create"
+    };
+    let done = if verb == "create" {
+        "Created"
+    } else {
+        "Updated"
+    };
+    let report = Report::new(format!(
+        "[dry-run] would {verb} {}: {}",
+        name,
+        path.display()
+    ))
+    .with_content()
+    .done_verbose(format!("{done} {}: {}", name, path.display()));
+    write_reported(path, kind, content, ctx, report)
+        .with_context(|| format!("Failed to write {}: {}", name, path.display()))?;
+    Ok(true)
 }
 
 /// Write `content` to a temp file beside `target`, give it `access` (a new file's
@@ -851,7 +816,8 @@ pub(super) fn canonicalize_path_for_comparison(path: &Path) -> PathBuf {
     }
 }
 
-/// Where [`patch_config`] and [`patch_instructions`] put the copy taken before writing `path`.
+/// Where [`write_file`] puts the copy it takes of a config or instructions file before writing
+/// `path`. Named so a caller that has to vouch for where it writes can vouch for this one too.
 pub(super) fn backup_path_for(path: &Path) -> PathBuf {
     if path
         .file_name()
@@ -894,47 +860,18 @@ fn personal_backup_dir(path: &Path) -> Option<PathBuf> {
     )
 }
 
-/// What to say on stderr, under `-v`, once [`update_json_file`] has written a file.
-pub(super) enum Written {
-    /// `Backup: <path>` when a backup was taken, nothing otherwise.
-    Backup,
-    /// A fixed line.
-    Line(String),
-}
-
-/// Serialise `root` and write it to `path` atomically, backing the old file up first; under
-/// `--dry-run` print `dry_run_message` instead (and the content under `-v` when
-/// `content_on_dry_run`). `label` names the file in the serialisation error.
+/// Serialise `root` and write it to `path` as a config RTK edits, reported by `report`.
+/// `label` names the file in the serialisation error.
 pub(super) fn update_json_file(
     path: &Path,
     root: &serde_json::Value,
     ctx: InitContext,
     label: &str,
-    dry_run_message: &str,
-    content_on_dry_run: bool,
-    written: Written,
+    report: Report,
 ) -> Result<()> {
     let serialized = serde_json::to_string_pretty(root)
         .with_context(|| format!("Failed to serialize {label}"))?;
-    if ctx.dry_run {
-        preview(path, WriteKind::Config);
-        println!("{dry_run_message}");
-        if content_on_dry_run && ctx.verbose > 0 {
-            println!("[dry-run] content:\n{serialized}");
-        }
-        return Ok(());
-    }
-    let backup = patch_config(path, &serialized)?;
-    if ctx.verbose > 0 {
-        match written {
-            Written::Backup => {
-                if let Some(backup) = backup {
-                    eprintln!("Backup: {}", backup.display());
-                }
-            }
-            Written::Line(line) => eprintln!("{line}"),
-        }
-    }
+    write_reported(path, WriteKind::Config, &serialized, ctx, report)?;
     Ok(())
 }
 
@@ -1611,7 +1548,7 @@ fn offer_proxy_onramp(
             insert_session_start_entry(&mut root)?;
         }
         let serialized = serde_json::to_string_pretty(&root)?;
-        let backup = patch_config(settings_path, &serialized)?;
+        let backup = write_file(settings_path, WriteKind::Config, &serialized)?;
         if project_local {
             project_setups::record_if_set_up(settings_path);
         }
@@ -2068,9 +2005,7 @@ pub fn uninstall_with_patch_mode(
     ctx: InitContext,
 ) -> Result<i32> {
     let _scope = (!global).then(|| ProjectScope::enter(ctx));
-    let InitContext {
-        verbose, dry_run, ..
-    } = ctx;
+    let InitContext { dry_run, .. } = ctx;
     if codex {
         let outcome = uninstall_codex(global, ctx)?;
         if dry_run {
@@ -2247,17 +2182,20 @@ pub fn uninstall_with_patch_mode(
                 }
                 removed.retain(|r| !r.starts_with("CLAUDE.md:"));
                 removed.push("CLAUDE.md: removed (was empty after cleanup)".to_string());
-            } else if dry_run {
-                preview(&claude_md_path, WriteKind::Instructions);
-                println!(
+            } else {
+                let report = Report::new(format!(
                     "[dry-run] would update CLAUDE.md: {}",
                     claude_md_path.display()
-                );
-                if verbose > 0 {
-                    println!("[dry-run] content:\n{}", working_content);
-                }
-            } else {
-                patch_instructions(&claude_md_path, &working_content).with_context(|| {
+                ))
+                .with_content();
+                write_reported(
+                    &claude_md_path,
+                    WriteKind::Instructions,
+                    &working_content,
+                    ctx,
+                    report,
+                )
+                .with_context(|| {
                     format!("Failed to write CLAUDE.md: {}", claude_md_path.display())
                 })?;
             }
@@ -2545,9 +2483,7 @@ pub(super) fn project_filters_template_path() -> PathBuf {
 }
 
 pub(super) fn generate_project_filters_template(ctx: InitContext) -> Result<()> {
-    let InitContext {
-        verbose, dry_run, ..
-    } = ctx;
+    let InitContext { verbose, .. } = ctx;
     let path = project_filters_template_path();
 
     if path.exists() {
@@ -2557,30 +2493,22 @@ pub(super) fn generate_project_filters_template(ctx: InitContext) -> Result<()> 
         return Ok(());
     }
 
-    if dry_run {
-        preview(&path, WriteKind::Owned);
-        println!(
-            "[dry-run] would create .rtk/filters.toml template: {}",
-            path.display()
-        );
-        return Ok(());
-    }
-
-    atomic_write(&path, FILTERS_TEMPLATE)
-        .with_context(|| format!("Failed to write {}", path.display()))?;
-
-    println!(
+    let report = Report::new(format!(
+        "[dry-run] would create .rtk/filters.toml template: {}",
+        path.display()
+    ))
+    .done(format!(
         "  filters:   {} (template, edit to add project filters)",
         path.display()
-    );
+    ));
+    write_reported(&path, WriteKind::Owned, FILTERS_TEMPLATE, ctx, report)
+        .with_context(|| format!("Failed to write {}", path.display()))?;
     Ok(())
 }
 
 /// Generate ~/.config/rtk/filters.toml template if not present.
 pub(super) fn generate_global_filters_template(ctx: InitContext) -> Result<()> {
-    let InitContext {
-        verbose, dry_run, ..
-    } = ctx;
+    let InitContext { verbose, .. } = ctx;
     let rtk_dir = user_dirs::config().unwrap_or_else(|| {
         std::path::PathBuf::from(".config").join(crate::core::constants::RTK_DATA_DIR)
     });
@@ -2593,21 +2521,22 @@ pub(super) fn generate_global_filters_template(ctx: InitContext) -> Result<()> {
         return Ok(());
     }
 
-    if dry_run {
-        println!(
-            "[dry-run] would create global filters template: {}",
-            path.display()
-        );
-        return Ok(());
-    }
-
-    atomic_write(&path, FILTERS_GLOBAL_TEMPLATE)
-        .with_context(|| format!("Failed to write {}", path.display()))?;
-
-    println!(
+    let report = Report::new(format!(
+        "[dry-run] would create global filters template: {}",
+        path.display()
+    ))
+    .done(format!(
         "  filters:   {} (template, edit to add user-global filters)",
         path.display()
-    );
+    ));
+    write_reported(
+        &path,
+        WriteKind::Owned,
+        FILTERS_GLOBAL_TEMPLATE,
+        ctx,
+        report,
+    )
+    .with_context(|| format!("Failed to write {}", path.display()))?;
     Ok(())
 }
 
@@ -3693,14 +3622,14 @@ level = "high"
         assert!(json_content.get("hooks").is_some());
     }
 
-    // Tests for atomic_write()
+    // Tests for write_file() with RTK-owned files
     #[test]
-    fn test_atomic_write() {
+    fn test_owned_write() {
         let temp = TempDir::new().unwrap();
         let file_path = temp.path().join("test.json");
 
         let content = r#"{"key": "value"}"#;
-        atomic_write(&file_path, content).unwrap();
+        write_file(&file_path, WriteKind::Owned, content).unwrap();
 
         assert!(file_path.exists());
         let written = fs::read_to_string(&file_path).unwrap();
@@ -3740,25 +3669,25 @@ level = "high"
     }
 
     #[test]
-    fn test_atomic_write_creates_missing_parent_dirs() {
+    fn test_owned_write_creates_missing_parent_dirs() {
         let temp = TempDir::new().unwrap();
         let file_path = temp.path().join("agent").join("hooks").join("hooks.json");
 
-        atomic_write(&file_path, "{}").unwrap();
+        write_file(&file_path, WriteKind::Owned, "{}").unwrap();
 
         assert_eq!(fs::read_to_string(&file_path).unwrap(), "{}");
     }
 
     #[cfg(unix)]
     #[test]
-    fn test_atomic_write_through_a_dangling_symlink_creates_its_target() {
+    fn test_owned_write_through_a_dangling_symlink_creates_its_target() {
         let temp = TempDir::new().unwrap();
         let link_path = temp.path().join("hooks.json");
         let real_path = temp.path().join("dotfiles").join("hooks.json");
         fs::create_dir(temp.path().join("dotfiles")).unwrap();
         std::os::unix::fs::symlink("dotfiles/hooks.json", &link_path).unwrap();
 
-        atomic_write(&link_path, "{}").unwrap();
+        write_file(&link_path, WriteKind::Owned, "{}").unwrap();
 
         assert!(fs::symlink_metadata(&link_path).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(&real_path).unwrap(), "{}");
@@ -3766,7 +3695,7 @@ level = "high"
 
     #[cfg(unix)]
     #[test]
-    fn test_atomic_write_keeps_the_existing_mode() {
+    fn test_owned_write_keeps_the_existing_mode() {
         use std::os::unix::fs::PermissionsExt;
         let temp = TempDir::new().unwrap();
         for mode in [0o644, 0o600, 0o755, 0o664] {
@@ -3774,7 +3703,7 @@ level = "high"
             fs::write(&file_path, "old").unwrap();
             fs::set_permissions(&file_path, fs::Permissions::from_mode(mode)).unwrap();
 
-            atomic_write(&file_path, "new").unwrap();
+            write_file(&file_path, WriteKind::Owned, "new").unwrap();
 
             let actual = fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(actual, mode, "mode of {}", file_path.display());
@@ -3791,7 +3720,7 @@ level = "high"
         fs::write(&other, "notes").unwrap();
         std::os::unix::fs::symlink("CLAUDE.md", backup_path_for(&path)).unwrap();
 
-        patch_config(&path, "{\"new\":1}").unwrap();
+        write_file(&path, WriteKind::Config, "{\"new\":1}").unwrap();
 
         assert_eq!(fs::read_to_string(&other).unwrap(), "notes");
         let backup = backup_path_for(&path);
@@ -3807,7 +3736,7 @@ level = "high"
         fs::write(&path, "{}").unwrap();
         std::os::unix::fs::symlink("outside.json", backup_path_for(&path)).unwrap();
 
-        patch_config(&path, "{}").unwrap();
+        write_file(&path, WriteKind::Config, "{}").unwrap();
 
         assert!(!temp.path().join("outside.json").exists());
     }
@@ -3821,7 +3750,7 @@ level = "high"
         fs::write(&other, "notes").unwrap();
         fs::hard_link(&other, backup_path_for(&path)).unwrap();
 
-        patch_config(&path, "{\"new\":1}").unwrap();
+        write_file(&path, WriteKind::Config, "{\"new\":1}").unwrap();
 
         assert_eq!(fs::read_to_string(&other).unwrap(), "notes");
         assert_eq!(fs::read_to_string(backup_path_for(&path)).unwrap(), "{}");
@@ -3838,7 +3767,7 @@ level = "high"
         fs::hard_link(&path, &other).unwrap();
         let inode = fs::metadata(&path).unwrap().ino();
 
-        let backup = patch_instructions(&path, "notes\n\n@RTK.md\n")
+        let backup = write_file(&path, WriteKind::Instructions, "notes\n\n@RTK.md\n")
             .unwrap()
             .unwrap();
 
@@ -3849,12 +3778,12 @@ level = "high"
     }
 
     #[test]
-    fn test_atomic_write_takes_no_backup() {
+    fn test_owned_write_takes_no_backup() {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("RTK.md");
         fs::write(&path, "old").unwrap();
 
-        atomic_write(&path, "new").unwrap();
+        write_file(&path, WriteKind::Owned, "new").unwrap();
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
         assert!(!temp.path().join("RTK.md.bak").exists());
@@ -3869,7 +3798,9 @@ level = "high"
         fs::write(&path, "{}").unwrap();
         let inode = fs::metadata(&path).unwrap().ino();
 
-        let backup = patch_config(&path, "{\"hooks\":{}}").unwrap().unwrap();
+        let backup = write_file(&path, WriteKind::Config, "{\"hooks\":{}}")
+            .unwrap()
+            .unwrap();
 
         assert_ne!(fs::metadata(&path).unwrap().ino(), inode);
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"hooks\":{}}");
@@ -3888,7 +3819,7 @@ level = "high"
         fs::set_permissions(&protected, fs::Permissions::from_mode(0o444)).unwrap();
         std::os::unix::fs::symlink("protected", backup_path_for(&path)).unwrap();
 
-        patch_instructions(&path, "notes\n\n@RTK.md\n").unwrap();
+        write_file(&path, WriteKind::Instructions, "notes\n\n@RTK.md\n").unwrap();
 
         assert_eq!(fs::read_to_string(&protected).unwrap(), "keep\n");
         assert!(
@@ -3908,7 +3839,7 @@ level = "high"
         fs::write(backup_path_for(&path), "old backup\n").unwrap();
         fs::set_permissions(backup_path_for(&path), fs::Permissions::from_mode(0o444)).unwrap();
 
-        patch_instructions(&path, "@RTK.md\n").unwrap();
+        write_file(&path, WriteKind::Instructions, "@RTK.md\n").unwrap();
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "@RTK.md\n");
     }
@@ -3926,7 +3857,7 @@ level = "high"
             return;
         }
 
-        let backup = patch_instructions(&path, "notes\n\n@RTK.md\n").unwrap();
+        let backup = write_file(&path, WriteKind::Instructions, "notes\n\n@RTK.md\n").unwrap();
 
         assert_eq!(backup, None);
         assert_eq!(fs::read_to_string(&path).unwrap(), "notes\n\n@RTK.md\n");
@@ -3978,7 +3909,7 @@ level = "high"
             return;
         }
 
-        patch_config(&path, "{\"hooks\":{}}").unwrap();
+        write_file(&path, WriteKind::Config, "{\"hooks\":{}}").unwrap();
 
         assert_eq!(fs::read_to_string(backup_path_for(&path)).unwrap(), "{}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"hooks\":{}}");
@@ -3991,7 +3922,7 @@ level = "high"
         let path = temp.path().join("CLAUDE.md");
         std::os::unix::fs::symlink("unmounted/dotfiles/CLAUDE.md", &path).unwrap();
 
-        let error = patch_instructions(&path, "@RTK.md\n").unwrap_err();
+        let error = write_file(&path, WriteKind::Instructions, "@RTK.md\n").unwrap_err();
 
         assert!(format!("{error:#}").contains("does not exist"), "{error:#}");
         assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
@@ -4014,7 +3945,7 @@ level = "high"
         // Root ignores the directory's mode, and then the backup is simply replaced.
         let locked_for_us = tempfile::NamedTempFile::new_in(&locked).is_err();
 
-        let result = patch_config(&path, "{\"hooks\":{}}");
+        let result = write_file(&path, WriteKind::Config, "{\"hooks\":{}}");
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
         if locked_for_us {
@@ -4045,7 +3976,7 @@ level = "high"
         fs::write(&path, "# mine\n").unwrap();
         fs::write(backup_path_for(&path), "my hand-made rescue copy\n").unwrap();
 
-        let backup = patch_instructions(&path, "# mine\n\n@RTK.md\n").unwrap();
+        let backup = write_file(&path, WriteKind::Instructions, "# mine\n\n@RTK.md\n").unwrap();
 
         assert_eq!(backup, None);
         assert_eq!(
@@ -4097,7 +4028,7 @@ level = "high"
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
         let locked_for_us = tempfile::NamedTempFile::new_in(&locked).is_err();
 
-        let result = patch_config(&path, "{}");
+        let result = write_file(&path, WriteKind::Config, "{}");
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
         if locked_for_us {
@@ -4113,7 +4044,7 @@ level = "high"
         let path = temp.path().join("CLAUDE.md");
         std::os::unix::fs::symlink("CLAUDE.md", &path).unwrap();
 
-        let error = patch_instructions(&path, "x").unwrap_err();
+        let error = write_file(&path, WriteKind::Instructions, "x").unwrap_err();
 
         assert!(
             format!("{error:#}").contains("cannot be followed"),
@@ -4129,7 +4060,8 @@ level = "high"
         let cursor_dir = temp.path().join(".cursor");
         std::os::unix::fs::symlink("dotfiles/cursor", &cursor_dir).unwrap();
 
-        let error = patch_config(&cursor_dir.join("hooks.json"), "{}").unwrap_err();
+        let error =
+            write_file(&cursor_dir.join("hooks.json"), WriteKind::Config, "{}").unwrap_err();
 
         assert!(format!("{error:#}").contains("does not exist"), "{error:#}");
         assert!(ensure_patchable(&cursor_dir.join("hooks.json")).is_err());
@@ -4143,7 +4075,7 @@ level = "high"
         std::os::unix::fs::symlink("link2", &path).unwrap();
         std::os::unix::fs::symlink("missing/dir/CLAUDE.md", temp.path().join("link2")).unwrap();
 
-        let error = patch_instructions(&path, "x").unwrap_err();
+        let error = write_file(&path, WriteKind::Instructions, "x").unwrap_err();
 
         assert!(format!("{error:#}").contains("does not exist"), "{error:#}");
     }
@@ -4156,7 +4088,7 @@ level = "high"
         fs::write(&path, "{\"keep\":1}").unwrap();
         std::os::unix::fs::symlink("settings.json", backup_path_for(&path)).unwrap();
 
-        patch_config(&path, "{}").unwrap();
+        write_file(&path, WriteKind::Config, "{}").unwrap();
 
         assert_eq!(
             fs::read_to_string(backup_path_for(&path)).unwrap(),
@@ -4176,8 +4108,8 @@ level = "high"
         let path = temp.path().join("AGENTS.md");
         fs::write(&path, "original\n").unwrap();
 
-        patch_instructions(&path, "first edit\n").unwrap();
-        patch_instructions(&path, "second edit\n").unwrap();
+        write_file(&path, WriteKind::Instructions, "first edit\n").unwrap();
+        write_file(&path, WriteKind::Instructions, "second edit\n").unwrap();
 
         assert_eq!(
             fs::read_to_string(backup_path_for(&path)).unwrap(),
@@ -4322,7 +4254,7 @@ level = "high"
         // Root ignores the directory's mode, and then the backup is simply taken.
         let locked = tempfile::NamedTempFile::new_in(&dir).is_err();
 
-        let result = patch_instructions(&path, "team rules\nrtk\n");
+        let result = write_file(&path, WriteKind::Instructions, "team rules\nrtk\n");
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
 
         let backup = result.unwrap();
@@ -4645,7 +4577,7 @@ level = "high"
             fs::write(&path, "{\"token\":1}").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
 
-            patch_config(&path, "{}").unwrap();
+            write_file(&path, WriteKind::Config, "{}").unwrap();
 
             let backup = fs::metadata(backup_path_for(&path)).unwrap();
             assert_eq!(backup.permissions().mode() & 0o777, mode);
@@ -5062,7 +4994,7 @@ level = "high"
             return;
         }
 
-        let err = patch_config(&path, "new").unwrap_err();
+        let err = write_file(&path, WriteKind::Config, "new").unwrap_err();
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         fs::set_permissions(&path, permissions).unwrap();
@@ -5072,7 +5004,7 @@ level = "high"
     }
 
     #[test]
-    fn test_atomic_write_refuses_a_read_only_file() {
+    fn test_owned_write_refuses_a_read_only_file() {
         let temp = TempDir::new().unwrap();
         let file_path = temp.path().join(".clinerules");
         fs::write(&file_path, "mine").unwrap();
@@ -5083,7 +5015,7 @@ level = "high"
             return;
         }
 
-        let err = atomic_write(&file_path, "new").unwrap_err();
+        let err = write_file(&file_path, WriteKind::Owned, "new").unwrap_err();
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         fs::set_permissions(&file_path, permissions).unwrap();
@@ -5094,14 +5026,14 @@ level = "high"
 
     #[cfg(unix)]
     #[test]
-    fn test_atomic_write_does_not_carry_setuid_over() {
+    fn test_owned_write_does_not_carry_setuid_over() {
         use std::os::unix::fs::PermissionsExt;
         let temp = TempDir::new().unwrap();
         let file_path = temp.path().join("tool");
         fs::write(&file_path, "old").unwrap();
         fs::set_permissions(&file_path, fs::Permissions::from_mode(0o4755)).unwrap();
 
-        atomic_write(&file_path, "new").unwrap();
+        write_file(&file_path, WriteKind::Owned, "new").unwrap();
 
         let actual = fs::metadata(&file_path).unwrap().permissions().mode() & 0o7777;
         assert_eq!(actual, 0o755);
@@ -5109,14 +5041,14 @@ level = "high"
 
     #[cfg(unix)]
     #[test]
-    fn test_atomic_write_new_file_gets_the_same_mode_as_fs_write() {
+    fn test_owned_write_new_file_gets_the_same_mode_as_fs_write() {
         use std::os::unix::fs::PermissionsExt;
         let temp = TempDir::new().unwrap();
         let reference = temp.path().join("reference");
         let file_path = temp.path().join("written");
         test_isolation::with_umask(0o022, || {
             fs::write(&reference, "x").unwrap();
-            atomic_write(&file_path, "x").unwrap();
+            write_file(&file_path, WriteKind::Owned, "x").unwrap();
             let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode(&file_path), mode(&reference));
         });
@@ -5124,7 +5056,7 @@ level = "high"
 
     #[cfg(unix)]
     #[test]
-    fn test_atomic_write_preserves_symlink() {
+    fn test_owned_write_preserves_symlink() {
         use std::os::unix::fs::symlink;
 
         let temp = TempDir::new().unwrap();
@@ -5134,7 +5066,7 @@ level = "high"
         fs::write(&target_path, "{}").expect("seed target file");
         symlink(&target_path, &link_path).expect("create symlink");
 
-        atomic_write(&link_path, "{\"hooks\":{}}").unwrap();
+        write_file(&link_path, WriteKind::Owned, "{\"hooks\":{}}").unwrap();
 
         let meta = fs::symlink_metadata(&link_path).unwrap();
         assert!(meta.file_type().is_symlink(), "symlink must survive");
@@ -5144,7 +5076,7 @@ level = "high"
 
     #[cfg(unix)]
     #[test]
-    fn test_atomic_write_preserves_relative_symlink() {
+    fn test_owned_write_preserves_relative_symlink() {
         use std::os::unix::fs::symlink;
 
         let temp = TempDir::new().unwrap();
@@ -5156,7 +5088,7 @@ level = "high"
         fs::write(&target_path, "{}").expect("seed target file");
         symlink(Path::new("real/settings.json"), &link_path).expect("create relative symlink");
 
-        atomic_write(&link_path, "{\"patched\":true}").unwrap();
+        write_file(&link_path, WriteKind::Owned, "{\"patched\":true}").unwrap();
 
         let meta = fs::symlink_metadata(&link_path).unwrap();
         assert!(meta.file_type().is_symlink(), "symlink must survive");
@@ -5593,7 +5525,9 @@ level = "high"
         let path = temp.path().join("hooks.json");
         fs::write(&path, "old").unwrap();
 
-        let backup = patch_config(&path, "new").unwrap().unwrap();
+        let backup = write_file(&path, WriteKind::Config, "new")
+            .unwrap()
+            .unwrap();
 
         assert_eq!(backup, path.with_extension("json.bak"));
         assert_eq!(fs::read_to_string(path).unwrap(), "new");
@@ -5607,7 +5541,7 @@ level = "high"
         fs::write(&path, "old").unwrap();
         fs::create_dir(path.with_extension("json.bak")).unwrap();
 
-        let err = patch_config(&path, "new").unwrap_err();
+        let err = write_file(&path, WriteKind::Config, "new").unwrap_err();
 
         assert!(format!("{err:#}").contains("backup"));
         assert_eq!(fs::read_to_string(path).unwrap(), "old");
