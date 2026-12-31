@@ -378,19 +378,11 @@ mod tests {
             "$HOME".to_string(),
         ];
         let command = ready(direct_command(&args).expect("build direct command"));
-        let actual: Vec<String> = command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
 
-        // On Windows an argument is encoded for the child when it is appended,
-        // and that is the form `get_args` reports: `*` is one of the characters
-        // Cygwin's `globify` reinterprets, a space and `$` are not.
-        #[cfg(windows)]
-        let expected = ["a b", r#""*""#, "$HOME"];
-        #[cfg(not(windows))]
-        let expected = ["a b", "*", "$HOME"];
-        assert_eq!(actual, expected);
+        // As written: how each one is encoded on Windows depends on which
+        // `echo` the machine resolves.
+        let actual: Vec<_> = command.args_as_written().collect();
+        assert_eq!(actual, ["a b", "*", "$HOME"]);
     }
 
     #[test]
@@ -545,7 +537,14 @@ mod tests {
         const LITERAL: &str = r#""\"C:\Program Files\Git\bin\git.exe\" log --format=\"%h %s\"""#;
         const CMD_WRAPPED: &str = r##"""C:\Program Files\Git\bin\git.exe" log --format="%h %s"""##;
 
-        for shell in ["sh", "bash", "/usr/bin/bash", "pwsh", "PowerShell.exe"] {
+        // Not the bare `sh`/`bash`: on Windows those resolve to Git's, which is
+        // encoded as an MSYS child.
+        for shell in [
+            "/rtk-no-msys/sh",
+            "/rtk-no-msys/bash",
+            "pwsh",
+            "PowerShell.exe",
+        ] {
             let flag = match shell_kind(shell) {
                 ShellKind::Posix => "-c",
                 ShellKind::PowerShell => "-Command",

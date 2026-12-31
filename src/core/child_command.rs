@@ -5,7 +5,9 @@
 //! (Git for Windows' `grep`, `find`, `ls`, …) does it with Cygwin's
 //! `build_argv` and `globify`, which strip quotes, expand globs and read
 //! response files, so an argument meant literally is quoted for those rules
-//! (#3727). A program cmd.exe parses — `cmd` itself and every `.bat`/`.cmd`
+//! (#3727, #5579). A program recognised as MSYS/Cygwin by the runtime DLL it
+//! loads gets the exact bytes for those rules; any other gets bytes a native
+//! child reads exactly too. A program cmd.exe parses — `cmd` itself and every `.bat`/`.cmd`
 //! shim — decodes none of that quoting and is left on std's encoders instead,
 //! and on Windows cmd's `/S /C` script is written verbatim to its command line.
 //! On Unix the argument vector reaches the child as it is, so none of this
@@ -27,6 +29,11 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 #[cfg(any(windows, test))]
 const CYGWIN_REINTERPRETED: &[char] = &['"', '\'', '(', ')', '*', '?', '[', '{', '}'];
 
+#[cfg(any(windows, test))]
+const QUOTE: u16 = b'"' as u16;
+#[cfg(any(windows, test))]
+const BACKSLASH: u16 = b'\\' as u16;
+
 /// Arguments are handled as UTF-16 code units, what a Windows command line is
 /// made of, so an unpaired surrogate is encoded like any other text (#4116).
 /// Every character the rules test for is ASCII.
@@ -43,7 +50,6 @@ fn starts_with(units: &[u16], c: char) -> bool {
 /// `globify`'s `is_dos_path` for a UNC path: `\\`, a letter, and a later `\`.
 #[cfg(any(windows, test))]
 fn is_unc_path(units: &[u16]) -> bool {
-    const BACKSLASH: u16 = b'\\' as u16;
     matches!(units, [BACKSLASH, BACKSLASH, host, rest @ ..]
         if u8::try_from(*host).is_ok_and(|h| h.is_ascii_alphabetic()) && rest.contains(&BACKSLASH))
 }
@@ -67,14 +73,13 @@ fn needs_quoting(units: &[u16]) -> bool {
 /// is what leaves MSYS children with a mangled command line (#3727).
 ///
 /// These bytes are exact for a native child, which parses by the MSVCRT rules.
-/// An MSYS/Cygwin child differs in one case: inside the quotes `globify`
-/// collapses every `\\` to `\`, so a run of two or more backslashes that is not
-/// in front of a quote loses one backslash of each pair there. No single
-/// encoding is exact for both parsers in that case (see #4326).
+/// An MSYS/Cygwin child differs: inside the quotes `globify` collapses every
+/// `\\` to `\`, not only a run in front of a quote. A child recognised as one
+/// ([`argv_parser`]) gets [`quote_arg_for_msys_child`] instead; one that is not,
+/// such as a Scoop or Chocolatey shim, still loses a backslash of each pair
+/// (#4326).
 #[cfg(any(windows, test))]
 fn quote_arg_for_child(units: &[u16]) -> Vec<u16> {
-    const QUOTE: u16 = b'"' as u16;
-    const BACKSLASH: u16 = b'\\' as u16;
     let mut out = Vec::with_capacity(units.len() + 2);
     out.push(QUOTE);
     let mut backslashes = 0usize;
@@ -97,6 +102,84 @@ fn quote_arg_for_child(units: &[u16]) -> Vec<u16> {
     out.extend(std::iter::repeat_n(BACKSLASH, backslashes * 2));
     out.push(QUOTE);
     out
+}
+
+/// Encode one argument for an MSYS/Cygwin child that globs its command line:
+/// wrapped in `"`, every `\` written `\\` and every `"` written `\"`, which is
+/// what `quoted` and `globify` undo (#5579).
+#[cfg(any(windows, test))]
+fn quote_arg_for_msys_child(units: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(units.len() + 2);
+    out.push(QUOTE);
+    for &unit in units {
+        if unit == QUOTE || unit == BACKSLASH {
+            out.push(BACKSLASH);
+        }
+        out.push(unit);
+    }
+    out.push(QUOTE);
+    out
+}
+
+/// How a program reads its command line, where cmd.exe does not.
+#[cfg(any(windows, test))]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum ArgvParser {
+    /// By the MSVCRT rules, or unknown.
+    Native,
+    /// By the MSYS/Cygwin runtime. Globbing is its default; with `noglob` set,
+    /// `quoted` only drops the quote pair, so nothing inside it may be escaped.
+    Msys { glob: bool },
+}
+
+/// The environment variable configuring the runtime `program` loads, or `None`
+/// for a program that loads neither. Both installers keep the DLL beside their
+/// programs; Git for Windows' `bin\sh.exe` and `bin\bash.exe` are launchers for
+/// the ones in `usr\bin`. A bare name has no directory to look in.
+#[cfg(any(windows, test))]
+fn msys_options_var(program: &std::path::Path) -> Option<&'static str> {
+    let dir = program.parent().filter(|d| !d.as_os_str().is_empty())?;
+    if dir.join("msys-2.0.dll").is_file() {
+        return Some("MSYS");
+    }
+    if dir.join("cygwin1.dll").is_file() {
+        return Some("CYGWIN");
+    }
+    let launcher = program
+        .file_stem()
+        .is_some_and(|s| s.eq_ignore_ascii_case("sh") || s.eq_ignore_ascii_case("bash"));
+    (launcher && dir.parent()?.join("usr/bin/msys-2.0.dll").is_file()).then_some("MSYS")
+}
+
+/// Whether the `MSYS`/`CYGWIN` options leave globbing on, read as the runtime's
+/// `parse_options` and `glob_init` do: the last `glob` setting wins, and `no`,
+/// `-` or an empty value turns it off.
+#[cfg(any(windows, test))]
+fn globbing_enabled(options: &str) -> bool {
+    let mut enabled = true;
+    for token in options.split([' ', '\t']) {
+        let token = token.to_ascii_lowercase();
+        let negated = token.strip_prefix("no").or_else(|| token.strip_prefix('-'));
+        let setting = negated.unwrap_or(&token);
+        let (name, value) = setting
+            .split_once('=')
+            .or_else(|| setting.split_once(':'))
+            .map_or((setting, None), |(name, value)| (name, Some(value)));
+        if name == "glob" {
+            enabled = negated.is_none() && value != Some("");
+        }
+    }
+    enabled
+}
+
+#[cfg(any(windows, test))]
+fn argv_parser(program: &OsStr, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> ArgvParser {
+    match msys_options_var(program.as_ref()) {
+        None => ArgvParser::Native,
+        Some(var) => ArgvParser::Msys {
+            glob: env(var).is_none_or(|v| globbing_enabled(&v.to_string_lossy())),
+        },
+    }
 }
 
 /// A shell family, told apart by the program's name.
@@ -176,6 +259,8 @@ pub struct ChildCommand {
     /// Only the encoder reads it, and only Windows encodes.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     cmd_parsed: bool,
+    #[cfg(any(windows, test))]
+    parser: ArgvParser,
     /// The arguments as the caller passed them. On Windows the command line
     /// carries their encoding instead, so they are kept for whoever reads the
     /// argv (see [`ChildCommand::args_as_written`]).
@@ -185,11 +270,15 @@ pub struct ChildCommand {
 impl ChildCommand {
     pub fn new<S: AsRef<OsStr>>(program: S) -> Self {
         let cmd_parsed = parses_like_cmd(program.as_ref());
+        #[cfg(any(windows, test))]
+        let parser = argv_parser(program.as_ref(), crate::core::user_env::var_os);
         Self {
             #[allow(clippy::disallowed_methods)] // the one place a child is built
             // nosemgrep: dynamic-command-execution -- program is a tool path rtk resolved itself, never a shell string
             inner: Command::new(program),
             cmd_parsed,
+            #[cfg(any(windows, test))]
+            parser,
             written: Vec::new(),
         }
     }
@@ -231,7 +320,19 @@ impl ChildCommand {
             return None;
         }
         let needs = needs_quoting(units);
-        if is_unc_path(units) && (needs || has_any(units, &['\t', ' '])) {
+        let needs_wrapping = needs || has_any(units, &['\t', ' ']);
+        match self.parser {
+            ArgvParser::Msys { glob: true } => {
+                return needs_wrapping.then(|| quote_arg_for_msys_child(units));
+            }
+            // Nothing can escape a `"` here, so such an argument is left to the
+            // native encoding below.
+            ArgvParser::Msys { glob: false } if !has_any(units, &['"']) => {
+                return needs_wrapping.then(|| [&[QUOTE], units, &[QUOTE]].concat());
+            }
+            ArgvParser::Msys { glob: false } | ArgvParser::Native => {}
+        }
+        if is_unc_path(units) && needs_wrapping {
             // Wrapped whole, `globify` halves the leading `\\`; left bare, it
             // expands the globs and braces in it. With `\\` and the host's first
             // letter outside the quotes it still reads a DOS path, so it keeps
@@ -452,13 +553,151 @@ mod tests {
 
     /// Pins the one case where these bytes are exact for a native child but not
     /// for an MSYS one: inside the quotes Cygwin's `globify` collapses `\\`
-    /// to `\`, so MSYS grep receives `\(` and `C:\Temp (x86)` for these two
+    /// to `\`, so MSYS grep would receive `\(` and `C:\Temp (x86)` for these two
     /// (verified against msys2-runtime's own `build_argv`/`globify`). A native
-    /// child, which parses by the MSVCRT rules, receives them intact (#4326).
+    /// child, which parses by the MSVCRT rules, receives them intact; a child
+    /// recognised as MSYS gets [`quote_arg_for_msys_child`] instead.
     #[test]
     fn test_quote_arg_keeps_a_backslash_run_before_ordinary_text() {
         assert_eq!(quote(r"\\("), r#""\\(""#);
         assert_eq!(quote(r"C:\\Temp (x86)"), r#""C:\\Temp (x86)""#);
+    }
+
+    // ===== MSYS/Cygwin children (#5579) =====
+
+    /// A directory laid out with `files`, all empty.
+    fn layout(files: &[&str]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("temp dir");
+        for file in files {
+            let path = root.path().join(file);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+            std::fs::write(path, "").expect("write file");
+        }
+        root
+    }
+
+    fn encoding(program: &std::path::Path, options: Option<&str>, arg: &str) -> Option<String> {
+        // nosemgrep: dynamic-command-execution -- a path in a temp dir, never spawned
+        let mut cmd = ChildCommand::new(program);
+        cmd.parser = argv_parser(program.as_os_str(), |_| options.map(Into::into));
+        cmd.literal_encoding(arg)
+    }
+
+    #[test]
+    fn an_msys_child_gets_every_backslash_doubled_in_a_wrapped_argument() {
+        let root = layout(&["msys-2.0.dll"]);
+        let grep = root.path().join("grep.exe");
+        for (arg, sent) in [
+            (r"C:\\U*sers", r#""C:\\\\U*sers""#),
+            (r"a\*b", r#""a\\*b""#),
+            (r"C:\\Temp dir", r#""C:\\\\Temp dir""#),
+            (r"\\srv\a*", r#""\\\\srv\\a*""#),
+            (r#"a\"b"#, r#""a\\\"b""#),
+            ("a b\\", r#""a b\\""#),
+            ("a\tb", "\"a\tb\""),
+        ] {
+            assert_eq!(encoding(&grep, None, arg).as_deref(), Some(sent), "{arg:?}");
+        }
+    }
+
+    #[test]
+    fn an_msys_child_gets_no_wrapping_it_does_not_need() {
+        let root = layout(&["msys-2.0.dll"]);
+        let grep = root.path().join("grep.exe");
+        for options in [None, Some("noglob")] {
+            for arg in ["-c", r"a\.b", r"a\\b", r"\\srv\share", ""] {
+                assert_eq!(encoding(&grep, options, arg), None, "{arg:?} {options:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_msys_child_under_noglob_is_wrapped_with_nothing_doubled() {
+        let root = layout(&["msys-2.0.dll"]);
+        let grep = root.path().join("grep.exe");
+        for (arg, sent) in [
+            (r"C:\\U*sers", r#""C:\\U*sers""#),
+            (r"\\srv\a b", r#""\\srv\a b""#),
+            ("it's\\", r#""it's\""#),
+            // Nothing escapes a `"` there, so the native encoding stays.
+            (r#"a\"b"#, r#""a\\\"b""#),
+        ] {
+            assert_eq!(
+                encoding(&grep, Some("noglob"), arg).as_deref(),
+                Some(sent),
+                "{arg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn globbing_follows_the_last_setting_in_the_runtime_options() {
+        for on in [
+            "",
+            "winsymlinks:nativestrict",
+            "glob",
+            "glob:ignorecase",
+            "noglob glob",
+            "noglobstar",
+        ] {
+            assert!(globbing_enabled(on), "{on:?}");
+        }
+        for off in [
+            "noglob",
+            "NoGlob",
+            "-glob",
+            "glob=",
+            "noglob:ignorecase",
+            "glob winsymlinks\tnoglob",
+        ] {
+            assert!(!globbing_enabled(off), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn the_runtime_is_told_from_the_dll_the_program_loads() {
+        let parser = |files: &[&str], program: &str, set: &str| {
+            let root = layout(files);
+            argv_parser(root.path().join(program).as_os_str(), |var| {
+                (var == set).then(|| "noglob".into())
+            })
+        };
+        let msys = ["usr/bin/msys-2.0.dll", "bin/x", "cmd/x"];
+        for (files, program, var) in [
+            (&msys[..], "usr/bin/grep.exe", "MSYS"),
+            (&msys[..], "bin/sh.exe", "MSYS"),
+            (&msys[..], "bin/Bash.exe", "MSYS"),
+            (&["bin/cygwin1.dll"][..], "bin/grep.exe", "CYGWIN"),
+        ] {
+            assert_eq!(
+                parser(files, program, ""),
+                ArgvParser::Msys { glob: true },
+                "{program}"
+            );
+            assert_eq!(
+                parser(files, program, var),
+                ArgvParser::Msys { glob: false },
+                "{program} reads {var}"
+            );
+        }
+        for program in ["cmd/git.exe", "bin/git.exe"] {
+            assert_eq!(parser(&msys, program, ""), ArgvParser::Native, "{program}");
+        }
+    }
+
+    #[test]
+    fn new_detects_an_msys_program() {
+        let root = layout(&["msys-2.0.dll"]);
+        // nosemgrep: dynamic-command-execution -- a path in a temp dir, never spawned
+        let cmd = ChildCommand::new(root.path().join("grep.exe"));
+        assert_eq!(cmd.parser, ArgvParser::Msys { glob: true });
+    }
+
+    #[test]
+    fn a_batch_shim_beside_the_msys_dll_stays_on_stds_encoder() {
+        let root = layout(&["msys-2.0.dll"]);
+        let shim = root.path().join("tool.cmd");
+        assert_eq!(encoding(&shim, None, r"a\*b"), None);
     }
 
     #[test]
