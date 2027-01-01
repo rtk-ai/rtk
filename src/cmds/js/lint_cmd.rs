@@ -217,6 +217,12 @@ pub fn run(runner: Option<&str>, args: &[String], verbose: u8) -> Result<i32> {
         plan.render(&result.stdout, result.exit_code)
     } else {
         match linter {
+            // Nothing to parse: the linter never ran, and stderr says why.
+            "eslint" | "ruff" | "pylint"
+                if !result.success() && result.stdout.trim().is_empty() =>
+            {
+                raw.trim().to_string()
+            }
             "eslint" => filter_eslint_json(&result.stdout),
             "ruff" => {
                 // Reuse ruff_cmd's JSON parser
@@ -228,7 +234,7 @@ pub fn run(runner: Option<&str>, args: &[String], verbose: u8) -> Result<i32> {
             }
             "pylint" => filter_pylint_json(&result.stdout),
             "mypy" => mypy_cmd::filter_mypy_output(&raw),
-            _ => filter_generic_lint(&raw),
+            _ => filter_generic_lint(&raw, result.success()),
         }
     };
 
@@ -477,7 +483,7 @@ fn filter_pylint_json(output: &str) -> String {
 }
 
 /// Filter generic linter output (fallback for non-ESLint linters)
-fn filter_generic_lint(output: &str) -> String {
+fn filter_generic_lint(output: &str, success: bool) -> String {
     let mut warnings = 0;
     let mut errors = 0;
     let mut issues: Vec<String> = Vec::new();
@@ -495,6 +501,9 @@ fn filter_generic_lint(output: &str) -> String {
     }
 
     if errors == 0 && warnings == 0 {
+        if !success {
+            return output.trim().to_string();
+        }
         return "Lint: No issues found".to_string();
     }
 
@@ -584,6 +593,16 @@ mod tests {
         assert!(result.contains("prefer-const"));
         assert!(result.contains("no-unused-vars"));
         assert!(result.contains("src/utils.ts"));
+    }
+
+    #[test]
+    fn test_generic_lint_failure_is_not_reported_clean() {
+        let output = "undefined\nCommand \"biome\" not found\n";
+        assert_eq!(filter_generic_lint(output, false), output.trim());
+        assert_eq!(
+            filter_generic_lint("Checked 3 files\n", true),
+            "Lint: No issues found"
+        );
     }
 
     #[test]

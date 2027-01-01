@@ -94,6 +94,11 @@ static GIT_GLOBAL_OPT: LazyLock<Regex> = LazyLock::new(|| {
 static PNPM_GLOBAL_OPT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:(?:-r|--recursive|-w|--workspace-root|--filter(?:=\S+|\s+\S+)|-F(?:=\S+|\s+\S+))\s+)+").unwrap()
 });
+// Package runner in front of a tool or script name (`npx <tool>`, `pnpm run <script>`).
+static PACKAGE_RUNNER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:p?npx|p?npm\s+(?:exec|run|run-script)|npm\s+(?:rum|urn|x)|pnpm\s+dlx)\s+")
+        .unwrap()
+});
 // Issue #1362: each capture expects a SINGLE file argument (`\S+$`). Multi-file
 // invocations like `head -3 a b c` fail to match so the segment is passed through
 // to the native `head`/`tail` binary — which already handles multi-file with
@@ -2417,6 +2422,10 @@ fn tool_form(cmd_clean: &str, rtk_equivalent: &str) -> String {
     if rtk_equivalent == "rtk cargo" {
         return normalize_cargo_command(&normalized);
     }
+    // These rules keep the runner in the rewrite, so their prefixes cannot peel it.
+    if matches!(rtk_equivalent, "rtk npm" | "rtk npx" | "rtk pnpm") {
+        return PACKAGE_RUNNER.replace(&normalized, "").into_owned();
+    }
     RULES
         .iter()
         .find(|r| r.rtk_cmd == rtk_equivalent)
@@ -3870,8 +3879,8 @@ mod tests {
 
     #[test]
     fn test_rewrite_pnpm_recursive_lint_safe_noop() {
-        // `pnpm lint` classifies as Supported, but the ORIGINAL `pnpm -r lint`
-        // matches no lint rewrite-prefix → safe no-op (never a malformed rewrite).
+        // `lint` is a package script, which no rule names → safe no-op (never a
+        // malformed rewrite).
         assert_eq!(rewrite_command_no_prefixes("pnpm -r lint", &[]), None);
     }
 
@@ -6920,47 +6929,21 @@ mod tests {
     #[test]
     fn test_classify_lint() {
         let commands = vec![
-            "npm exec biome",
             "npm exec eslint",
-            "npm rum biome",
             "npm rum eslint",
-            "npm rum lint",
-            "npm run biome",
             "npm run eslint",
-            "npm run lint",
-            "npm run-script biome",
             "npm run-script eslint",
-            "npm run-script lint",
-            "npm urn biome",
             "npm urn eslint",
-            "npm urn lint",
-            "npm x biome",
             "npm x eslint",
-            "pnpm dlx biome",
             "pnpm dlx eslint",
-            "pnpm exec biome",
             "pnpm exec eslint",
-            "pnpm run biome",
             "pnpm run eslint",
-            "pnpm run lint",
-            "pnpm run-script biome",
             "pnpm run-script eslint",
-            "pnpm run-script lint",
-            "npm biome",
             "npm eslint",
-            "npm lint",
-            "npx biome",
             "npx eslint",
-            "npx lint",
-            "pnpm biome",
             "pnpm eslint",
-            "pnpm lint",
-            "pnpx biome",
             "pnpx eslint",
-            "pnpx lint",
-            "biome",
             "eslint",
-            "lint",
         ];
         for command in commands {
             assert!(
@@ -6980,52 +6963,50 @@ mod tests {
     #[test]
     fn test_rewrite_lint() {
         let commands = vec![
-            "npm exec biome",
             "npm exec eslint",
-            "npm rum biome",
             "npm rum eslint",
-            "npm rum lint",
-            "npm run biome",
             "npm run eslint",
-            "npm run lint",
-            "npm run-script biome",
             "npm run-script eslint",
-            "npm run-script lint",
-            "npm urn biome",
             "npm urn eslint",
-            "npm urn lint",
-            "npm x biome",
             "npm x eslint",
-            "pnpm dlx biome",
             "pnpm dlx eslint",
-            "pnpm exec biome",
             "pnpm exec eslint",
-            "pnpm run biome",
             "pnpm run eslint",
-            "pnpm run lint",
-            "pnpm run-script biome",
             "pnpm run-script eslint",
-            "pnpm run-script lint",
-            "npm biome",
             "npm eslint",
-            "npm lint",
-            "npx biome",
             "npx eslint",
-            "npx lint",
-            "pnpm biome",
             "pnpm eslint",
-            "pnpm lint",
-            "pnpx biome",
             "pnpx eslint",
-            "pnpx lint",
-            "biome",
             "eslint",
-            "lint",
         ];
         for command in commands {
             assert_eq!(
                 rewrite_command_no_prefixes(command, &[]),
                 Some("rtk lint".into()),
+                "Failed for command: {}",
+                command
+            );
+        }
+    }
+
+    #[test]
+    fn test_rewrite_biome_and_lint_scripts_keep_the_command() {
+        // #3117: `rtk lint` runs ESLint, which is not what these commands run.
+        for (command, expected) in [
+            ("biome check src", Some("rtk biome check src")),
+            ("npx biome check src", Some("rtk npx biome check src")),
+            (
+                "pnpm exec biome check src",
+                Some("rtk pnpm exec biome check src"),
+            ),
+            ("npm run lint", Some("rtk npm run lint")),
+            ("pnpm run lint", Some("rtk pnpm run lint")),
+            ("pnpm lint", None),
+            ("npx eslint src/", Some("rtk lint src/")),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &[]).as_deref(),
+                expected,
                 "Failed for command: {}",
                 command
             );
@@ -8064,6 +8045,27 @@ mod tests {
     }
 
     #[test]
+    fn test_exclude_matches_tool_or_script_behind_package_runner() {
+        // #3117: these rewrites keep the runner, the entry still names the tool.
+        for (pattern, cmd) in [
+            ("biome", "biome check ."),
+            ("biome", "npx biome check ."),
+            ("biome", "pnpm exec biome check ."),
+            ("lint", "npm run lint"),
+            ("lint", "pnpm run lint"),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[pattern.to_string()]),
+                None,
+                "expected `{}` to be excluded by `{}`",
+                cmd,
+                pattern
+            );
+        }
+        assert!(rewrite_command_no_prefixes("npx biome check .", &["lint".to_string()]).is_some());
+    }
+
+    #[test]
     fn test_exclude_covers_interpreter_and_path_forms() {
         // #3035: the interpreter form, and the path forms noted in #1053.
         for (pattern, cmd) in [
@@ -8086,12 +8088,12 @@ mod tests {
 
     #[test]
     fn test_exclude_covers_wrapper_when_tool_name_differs_from_target() {
-        // `eslint` and `biome` both resolve to `rtk lint`, so matching the resolved
-        // target instead of the peeled command would miss the wrapper form entirely.
+        // `eslint` resolves to `rtk lint`, so matching the resolved target instead of
+        // the peeled command would miss the wrapper form entirely.
         let excluded = vec!["eslint".to_string()];
         assert_eq!(rewrite_command_no_prefixes("eslint .", &excluded), None);
         assert_eq!(rewrite_command_no_prefixes("npx eslint .", &excluded), None);
-        // ...and does not reach the other tool sharing that target.
+        // ...and does not reach another linter behind the same wrapper.
         assert!(rewrite_command_no_prefixes("npx biome check .", &excluded).is_some());
     }
 
