@@ -1825,6 +1825,23 @@ fn read_consent_answer(
     }
 }
 
+pub fn print_pro_line(dry_run: bool) {
+    use std::io::IsTerminal;
+    if pro_line_due(
+        dry_run,
+        std::io::stdout().is_terminal(),
+        crate::core::ask::in_ci(),
+        crate::core::pro_hint::enabled(),
+    ) {
+        println!();
+        crate::core::pro_hint::print(crate::core::pro_hint::Place::Init);
+    }
+}
+
+fn pro_line_due(dry_run: bool, terminal: bool, ci: bool, enabled: bool) -> bool {
+    !dry_run && terminal && !ci && enabled
+}
+
 pub fn ask_telemetry_consent(dry_run: bool) -> Result<()> {
     if dry_run {
         return Ok(());
@@ -3152,6 +3169,15 @@ pub(super) fn seed_with_mode(path: &Path, content: &[u8], mode: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::hooks::constants::POST_TOOL_USE_KEY;
+
+    #[test]
+    fn pro_line_only_after_a_real_setup_on_a_terminal() {
+        assert!(super::pro_line_due(false, true, false, true));
+        assert!(!super::pro_line_due(true, true, false, true));
+        assert!(!super::pro_line_due(false, false, false, true));
+        assert!(!super::pro_line_due(false, true, true, true));
+        assert!(!super::pro_line_due(false, true, false, false));
+    }
 
     fn settings_with(entries: serde_json::Value) -> serde_json::Value {
         serde_json::json!({ "hooks": entries })

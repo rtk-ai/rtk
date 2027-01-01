@@ -293,6 +293,19 @@ jobs:
           prerelease: ${{ inputs.prerelease }}
           token: ${{ steps.app-token.outputs.token }}
 
+      - name: Add the RTK Pro line to the release notes
+        if: ${{ !inputs.prerelease }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TAG: ${{ steps.version.outputs.version }}
+        run: |
+          gh release view "$TAG" --json body --jq .body > notes.md
+          if ! grep -qF "utm_medium=release" notes.md; then
+            printf '\n---\n\n**Scale AI agents. Stay in control.** [RTK Pro](https://pro.rtk-ai.app/?utm_source=github&utm_medium=release&utm_campaign=oss&utm_content=release-notes) is the control layer for every AI agent in your team: it stops risky commands, masks secrets and cuts wasted spend. Free up to 20 people.\n' >> notes.md
+            gh release edit "$TAG" --notes-file notes.md
+          fi
+
   notify-discord:
     name: Notify Discord
     needs: [release]
