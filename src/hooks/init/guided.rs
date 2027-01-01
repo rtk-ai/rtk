@@ -264,6 +264,9 @@ pub fn run_guided(
     super::warn_if_rtk_missing(ctx.dry_run);
     super::ask_auto_update_consent(ctx.dry_run)?;
     super::ask_telemetry_consent(ctx.dry_run)?;
+    if code == 0 {
+        super::print_pro_line(ctx.dry_run);
+    }
     Ok(code)
 }
 

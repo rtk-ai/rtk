@@ -2,6 +2,7 @@
 
 use crate::core::http;
 use crate::core::pipeline_config::{self, LoadedPipeline};
+use crate::core::pro_hint;
 use anyhow::{Context, Result};
 use regex::Regex;
 use rtk_engine::block::{Event, Subject};
@@ -564,7 +565,11 @@ pub fn run_add(
 ) -> Result<i32> {
     Ok(
         match add_pipeline(source, name_override, force, shadow, None)? {
-            Added::Live | Added::Kept => 0,
+            Added::Live => {
+                pro_hint::print_after_command(pro_hint::Place::PipelineAdd);
+                0
+            }
+            Added::Kept => 0,
             Added::Code(code) => code,
         },
     )
@@ -1334,13 +1339,18 @@ pub fn run_share(name: Option<&str>, force_md: bool, gist: bool, force: bool) ->
     // and the two renderings never mix on one stream.
     if gist {
         let card_md = card.card_md();
-        return publish_gist(&card.display, &card.sources, &card_md, force);
+        let code = publish_gist(&card.display, &card.sources, &card_md, force)?;
+        if code == 0 {
+            pro_hint::print_after_command(pro_hint::Place::PipelineShare);
+        }
+        return Ok(code);
     }
     use std::io::IsTerminal;
     if force_md || !std::io::stdout().is_terminal() {
         print!("{}", card.card_md());
     } else {
         card.print_terminal();
+        pro_hint::print_after_command(pro_hint::Place::PipelineShare);
     }
     Ok(0)
 }

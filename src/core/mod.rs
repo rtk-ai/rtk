@@ -35,6 +35,7 @@ pub mod pipeline_log;
 pub mod pipeline_remote;
 #[cfg(feature = "engine")]
 pub mod plugins_cmd;
+pub mod pro_hint;
 #[cfg_attr(not(feature = "engine"), allow(dead_code))]
 pub mod process;
 #[cfg(feature = "engine")]

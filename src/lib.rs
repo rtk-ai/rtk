@@ -3286,6 +3286,7 @@ fn run_parsed(parsed: Result<Cli, clap::Error>) -> Result<i32> {
                 if pipeline_code != 0 {
                     return Ok(pipeline_code);
                 }
+                hooks::init::print_pro_line(dry_run);
             }
             0
         }

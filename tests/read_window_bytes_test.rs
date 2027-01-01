@@ -255,3 +255,56 @@ fn rewritten_head_spellings_match_native_on_non_utf8_files() {
         assert_eq!(actual.stdout, native.stdout, "{command}");
     }
 }
+
+#[test]
+fn read_tail_lines_keeps_line_numbers_for_files() {
+    let dir = tempfile::tempdir().expect("create test directory");
+    let file = dir.path().join("lines.txt");
+    fs::write(&file, "alpha\nbravo\ncharlie\n").expect("write file");
+
+    let output = common::rtk_command()
+        .arg("read")
+        .arg("-n")
+        .arg(&file)
+        .args(["--tail-lines", "2"])
+        .output()
+        .expect("run rtk read");
+
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let numbered = String::from_utf8(output.stdout).expect("utf-8 output");
+    let lines: Vec<&str> = numbered.lines().collect();
+    assert_eq!(lines.len(), 2, "{numbered}");
+    for (line, text) in lines.iter().zip(["bravo", "charlie"]) {
+        assert!(line.ends_with(text), "{line}");
+        assert!(
+            line.trim_start().starts_with(|c: char| c.is_ascii_digit()),
+            "{line}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn read_tail_lines_reads_a_named_pipe() {
+    let dir = tempfile::tempdir().expect("create test directory");
+    let pipe = dir.path().join("pipe");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success());
+
+    let child = common::rtk_command()
+        .arg("read")
+        .arg(&pipe)
+        .args(["--tail-lines", "2"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run rtk read");
+    fs::write(&pipe, "line1\nline2\nline3\n").expect("write pipe");
+    let output = child.wait_with_output().expect("wait for rtk read");
+
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(output.stdout, b"line2\nline3\n");
+}
