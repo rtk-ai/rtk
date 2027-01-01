@@ -117,7 +117,7 @@ const PUBLIC_TOOL_NAMES: &str = "
     dmesg dnf docker docker-buildx docker-compose doctl dotnet dpkg drush du duckdb echo ecs
     eksctl elixir emulator entr env erl err esbuild eslint exa expo export eza fail2ban-client
     fastlane fd ffmpeg find firebase fish flake8 flatpak flutter flux fly flyctl fnm
-    format free fzf g++ gain gcc gcloud gdb gem gemini gh ghc git git-lfs gitleaks glab go gofmt
+    format free fvm fzf g++ gain gcc gcloud gdb gem gemini gh ghc git git-lfs gitleaks glab go gofmt
     golangci-lint goose gopls gpg gradle gradlew grep grpcurl gron grype gsutil gt gunzip gzip
     hadolint hatch head helm heroku hey hg hook hook-audit host hostname htmlq htop http httpie
     hub id ifconfig init iostat ip ipython iptables irb isort istioctl java javac jest jira jj

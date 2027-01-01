@@ -103,6 +103,15 @@ listing into `head`, `tail`, or `cat`.
 | `dotnet build` | Errors and warnings only |
 | `dotnet restore` | Restore summary, errors and warnings kept |
 
+## Flutter / Dart
+
+| Command | What changes |
+|---------|--------------|
+| `flutter analyze` / `dart analyze` | SDK warm-up noise stripped, long issue lists capped |
+| `flutter pub get` / `dart pub get` | Blank lines stripped, long dependency listings capped |
+| `fvm flutter analyze` / `fvm dart analyze` | Same as above, run through the FVM-pinned SDK |
+| `fvm flutter pub get` / `fvm dart pub get` | Same as above, run through the FVM-pinned SDK |
+
 ## Docker / Kubernetes
 
 | Command | What changes |
