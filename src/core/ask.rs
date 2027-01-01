@@ -136,6 +136,14 @@ mod raw_signals {
     }
 }
 
+/// A classic Windows console prints escape codes as text until it is told to
+/// read them. crossterm tells it with its first command, but a menu's first
+/// frame is colored text written directly, before any command.
+fn read_escape_codes() {
+    #[cfg(windows)]
+    let _ = crossterm::ansi_support::supports_ansi();
+}
+
 fn drop_pending_keys() {
     use crossterm::event::{poll, read};
     while poll(std::time::Duration::ZERO).unwrap_or(false) {
@@ -336,6 +344,7 @@ fn run_menu(
         return select_menu_plain(&items, default, shortcuts);
     }
     drop_pending_keys();
+    read_escape_codes();
     let mut run = || -> Result<Outcome> {
         render(&mut std::io::stdout(), idx)?;
         loop {
@@ -569,6 +578,7 @@ pub(crate) fn pick_many(
         return pick_many_plain(&items, &chosen);
     }
     drop_pending_keys();
+    read_escape_codes();
     let mut run = || -> Result<ManyStep> {
         render(idx, &chosen)?;
         loop {
@@ -658,6 +668,15 @@ fn parse_numbers(answer: &str, len: usize, chosen: &[bool]) -> Option<Vec<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tests run with their output captured: there is no console to set.
+    /// Asking for escape codes must then do nothing, and never fail, as when
+    /// a menu's output is a pipe.
+    #[test]
+    fn asking_for_escape_codes_without_a_console_does_nothing() {
+        read_escape_codes();
+        read_escape_codes();
+    }
 
     #[test]
     fn a_hint_wider_than_the_room_left_is_cut() {
