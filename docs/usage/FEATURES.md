@@ -474,6 +474,8 @@ rtk git add [args...]    # Supports -A, -p, --all, etc.
 
 **Output:** `ok` (a single word)
 
+With no pathspec, `rtk git add` stages nothing and passes git's own message through, matching native `git add` (it does not implicitly add `.`).
+
 ---
 
 ### `rtk git commit` -- Compact commit

@@ -3559,13 +3559,11 @@ fn run_add(args: &[String], verbose: u8, global_args: &[String]) -> Result<i32> 
     let mut cmd = git_cmd(global_args);
     cmd.arg("add");
 
-    // Pass all arguments directly to git (flags like -A, -p, --all, etc.)
-    if args.is_empty() {
-        cmd.arg(".");
-    } else {
-        for arg in args {
-            cmd.arg(arg);
-        }
+    // Pass all arguments directly to git (flags like -A, -p, --all, etc.).
+    // No pathspec stays no pathspec: real `git add` is a no-op that prints
+    // guidance, not `git add .` (#3408).
+    for arg in args {
+        cmd.arg(arg);
     }
 
     let result = exec_capture(&mut cmd).context("Failed to run git add")?;

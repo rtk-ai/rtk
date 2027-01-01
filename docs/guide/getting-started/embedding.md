@@ -55,7 +55,7 @@ A person approving a command then sees the command the agent asked for, not the 
 
 ## Rewrites that are more than a prefix
 
-The exit-code contract says nothing about the shape of the rewritten command. Most rewrites only insert `rtk` in front of a command segment (`git log -n 3` becomes `rtk git log -n 3`, `FOO=1 git status` becomes `FOO=1 rtk git status`, `cd x && git status` becomes `cd x && rtk git status`), but some rules rename the command or reorder its arguments. On rtk 1.2.0:
+The exit-code contract says nothing about the shape of the rewritten command. Most rewrites only insert `rtk` in front of a command segment (`git log -n 3` becomes `rtk git log -n 3`, `FOO=1 git status` becomes `FOO=1 rtk git status`, `cd x && git status` becomes `cd x && rtk git status`, `yadm status` becomes `rtk yadm status`), but some rules rename the command or reorder its arguments. On rtk 1.2.0:
 
 | Command | `rtk rewrite` output |
 |---------|----------------------|
@@ -63,7 +63,6 @@ The exit-code contract says nothing about the shape of the rewritten command. Mo
 | `head -n 5 foo.txt` | `rtk read foo.txt --head-lines 5` |
 | `python -m pytest -x` | `rtk pytest -x` |
 | `npm run lint` | `rtk lint` |
-| `yadm status` | `rtk git status` |
 
 If your transcript shows the rewritten command, nothing more is needed. If your audit log or permission prompt records only the command the agent asked for and what runs must match it token for token, accept only rewrites that are pure insertions and run the original command otherwise:
 

@@ -3380,36 +3380,38 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_yadm_status() {
+    fn test_classify_yadm_is_not_git() {
+        // #3408: yadm manages its own dotfiles repository; it must not be
+        // classified as the git rule's `rtk git` target.
         assert_eq!(
             classify_command("yadm status"),
-            Classification::Supported {
-                rtk_equivalent: "rtk git",
-                category: "Git",
-                estimated_savings_pct: 70.0,
-                status: RtkStatus::Existing,
+            Classification::Unsupported {
+                base_command: "yadm status".to_string(),
             }
         );
-    }
-
-    #[test]
-    fn test_classify_yadm_diff() {
         assert_eq!(
             classify_command("yadm diff"),
-            Classification::Supported {
-                rtk_equivalent: "rtk git",
-                category: "Git",
-                estimated_savings_pct: 80.0,
-                status: RtkStatus::Existing,
+            Classification::Unsupported {
+                base_command: "yadm diff".to_string(),
             }
         );
     }
 
     #[test]
-    fn test_rewrite_yadm_status() {
+    fn test_rewrite_yadm_routes_through_toml_filter() {
+        // #3408: every yadm subcommand routes through the yadm TOML filter
+        // (`rtk yadm …`), never through `rtk git …`.
         assert_eq!(
             rewrite_command_no_prefixes("yadm status", &[]),
-            Some("rtk git status".to_string())
+            Some("rtk yadm status".to_string())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("yadm diff", &[]),
+            Some("rtk yadm diff".to_string())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("yadm commit -m x", &[]),
+            Some("rtk yadm commit -m x".to_string())
         );
     }
 
@@ -8119,7 +8121,6 @@ mod tests {
             ("read", "cat foo.txt"),
             ("lint", "eslint ."),
             ("lint", "biome check ."),
-            ("git", "yadm status"),
         ] {
             assert!(
                 rewrite_command_no_prefixes(cmd, &[pattern.to_string()]).is_some(),
