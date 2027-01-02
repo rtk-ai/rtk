@@ -1706,6 +1706,16 @@ const PROCESS_WRAPPERS: &[ProcessWrapper] = &[
         positionals: 0,
         numeric_opts: false,
     },
+    // macOS. `-p pid` retargets a running process and runs nothing, so it is
+    // left out and that form stays unrewritten.
+    ProcessWrapper {
+        name: "taskpolicy",
+        value_opts: &["-d", "-g", "-c", "-t", "-l", "-S", "-m", "-j", "-P"],
+        flag_opts: &["-b", "-a", "-s"],
+        attached_opts: &["-d", "-g", "-c", "-t", "-l", "-S", "-m", "-j", "-P"],
+        positionals: 0,
+        numeric_opts: false,
+    },
 ];
 
 /// Wrappers a permission rule looks past but the rewrite does not go through.
@@ -2485,8 +2495,8 @@ fn strip_wrapper_prefix_from_any<'a>(
 /// this.
 ///
 /// The line is drawn at the shell: anything that only runs the next word as
-/// the command is peeled, which also takes in `env`, `exec` and `nocorrect`
-/// where the host's list stops short. A program's own arguments are not —
+/// the command is peeled, which also takes in `env`, `exec`, `nocorrect` and
+/// `taskpolicy` where the host's list stops short. A program's own arguments are not —
 /// `git -C . push` stays `git`, as the host documents — since that would
 /// mean knowing every program's option grammar. Nor is `env` or a keyword
 /// prefix written with an option of its own (`env -i`, `command -p`,
@@ -9111,6 +9121,14 @@ mod tests {
             ("nice -n10 cargo test", "nice -n10 rtk cargo test"),
             ("nice -10 cargo test", "nice -10 rtk cargo test"),
             ("nice +5 cargo test", "nice +5 rtk cargo test"),
+            (
+                "taskpolicy -b grep foo bar",
+                "taskpolicy -b rtk grep foo bar",
+            ),
+            (
+                "taskpolicy -c background -d throttle cargo test",
+                "taskpolicy -c background -d throttle rtk cargo test",
+            ),
         ] {
             assert_eq!(
                 rewrite_command_no_prefixes(input, &[]),
@@ -9129,6 +9147,11 @@ mod tests {
         );
         assert_eq!(
             rewrite_command_no_prefixes("nice --unknown cargo test", &[]),
+            None
+        );
+        // `-p pid` changes a running process; there is no command to rewrite.
+        assert_eq!(
+            rewrite_command_no_prefixes("taskpolicy -b -p 123", &[]),
             None
         );
     }
