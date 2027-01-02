@@ -80,13 +80,28 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     }
 
     let owned_args = args.to_vec();
-    runner::run_filtered(
+    runner::run_filtered_with_exit(
         cmd,
         "ruff",
         &display_args(args),
-        move |stdout| filter_ruff_output(&owned_args, stdout),
+        move |stdout, status| {
+            if is_check && failed_without_findings(status, stdout) {
+                stdout.to_owned()
+            } else {
+                filter_ruff_output(&owned_args, stdout)
+            }
+        },
         runner::RunOptions::stdout_only().clean_outputs(clean_outputs),
     )
+}
+
+fn failed_without_findings(status: i32, stdout: &str) -> bool {
+    status != 0
+        && (status != 1
+            || stdout
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .eq(['[', ']']))
 }
 
 fn is_analyze_graph_invocation(args: &[String]) -> bool {
