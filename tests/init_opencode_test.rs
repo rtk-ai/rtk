@@ -2,8 +2,11 @@
 //! `rtk init -g --opencode` installs the Claude Code setup and the OpenCode plugin
 //! together, from a home that has neither, and re-running it repairs a missing plugin.
 
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 mod common;
 
@@ -28,6 +31,53 @@ fn path_with_opencode(home: &Path, version: Option<&str>) -> std::ffi::OsString 
     path.push(":");
     path.push(std::env::var_os("PATH").unwrap_or_default());
     path
+}
+
+/// `opencode` that never exits. `exec` so the sleep is the process init kills.
+fn path_with_sleeping_opencode(home: &Path) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = home.join("opencode-hang");
+    std::fs::create_dir_all(&bin).expect("create stub bin");
+    let opencode = bin.join("opencode");
+    std::fs::write(&opencode, "#!/bin/sh\nexec sleep 60\n").expect("write opencode stub");
+    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755))
+        .expect("make opencode stub executable");
+    let mut path = std::ffi::OsString::from(&bin);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    path
+}
+
+/// Run `cmd` to completion, or kill it and panic once `limit` passes.
+fn output_within(cmd: &mut Command, limit: Duration) -> std::process::Output {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn rtk");
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait().expect("wait rtk") {
+            Some(status) => break status,
+            None if started.elapsed() > limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("rtk init did not finish within {limit:?}");
+            }
+            None => thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_end(&mut stdout);
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_end(&mut stderr);
+    }
+    std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }
 }
 
 /// Runs rtk with `home` as its home, and its configuration, data and history
@@ -176,6 +226,29 @@ fn opencode_claude_md_rerun_restores_missing_plugin() {
     assert!(
         plugin(home.path()).exists(),
         "re-running init must restore the OpenCode plugin"
+    );
+}
+
+#[test]
+fn a_hanging_opencode_is_installed_as_if_no_version_was_read() {
+    let home = tempfile::tempdir().unwrap();
+    let path = path_with_sleeping_opencode(home.path());
+    let mut cmd = rtk(home.path());
+    cmd.env("PATH", &path).args(["init", "-g", "--opencode"]);
+    let out = output_within(&mut cmd, Duration::from_secs(15));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "rtk init failed: {}\n{stdout}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !stdout.contains("older than"),
+        "a hung probe must not be reported as an old OpenCode:\n{stdout}"
+    );
+    assert!(
+        plugin(home.path()).exists(),
+        "a hung probe reads as no version, so the plugin is installed:\n{stdout}"
     );
 }
 
