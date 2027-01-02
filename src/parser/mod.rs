@@ -106,6 +106,14 @@ pub fn truncate_passthrough(output: &str) -> String {
     truncate_output(output, max_chars)
 }
 
+/// Whether [`truncate_passthrough`] cuts `output` at the configured limit.
+///
+/// Callers that recover truncated passthrough output on success use this to
+/// decide whether a recall hint is needed.
+pub fn passthrough_truncated(output: &str) -> bool {
+    output.chars().count() > crate::core::config::limits().passthrough_max_chars
+}
+
 /// Truncate output to max length with ellipsis
 pub fn truncate_output(output: &str, max_chars: usize) -> String {
     let chars: Vec<char> = output.chars().collect();
@@ -389,5 +397,15 @@ Scope: all 6 workspace projects
         ] {
             assert_eq!(extract_json_object(input), None, "input: {input:?}");
         }
+    }
+
+    #[test]
+    fn test_passthrough_truncated_counts_characters() {
+        let max_chars = crate::core::config::limits().passthrough_max_chars;
+        assert!(!passthrough_truncated(&"x".repeat(max_chars)));
+        assert!(passthrough_truncated(&"x".repeat(max_chars + 1)));
+        // Multibyte text is truncated by character count, not byte length.
+        assert!(!passthrough_truncated(&"界".repeat(max_chars)));
+        assert!(passthrough_truncated(&"界".repeat(max_chars + 1)));
     }
 }
