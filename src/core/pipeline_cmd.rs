@@ -2430,6 +2430,26 @@ mod tests {
     }
 
     #[test]
+    fn share_cards_prioritize_under_cap_rows_over_oversized_rows() {
+        let (terminal, markdown) = cards(Some(&filtering(1, 1)), None);
+
+        assert!(terminal.contains("command filtering"), "{terminal}");
+        assert!(terminal.contains("1 commands"), "{terminal}");
+        assert!(
+            !terminal.contains("oversized outputs excluded"),
+            "{terminal}"
+        );
+        assert!(
+            markdown.contains("| command filtering (rtk git/npm/…) | 1 commands |"),
+            "{markdown}"
+        );
+        assert!(
+            !markdown.contains("oversized outputs excluded"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
     fn share_cards_without_filtering_rows_have_no_filtering_row() {
         // Nothing recorded at all: still the empty state.
         let (terminal, markdown) = cards(Some(&filtering(0, 0)), None);
