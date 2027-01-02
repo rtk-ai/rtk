@@ -84,7 +84,7 @@ rtk gain --weekly
 rtk gain --monthly
 ```
 
-Same columns as daily, aggregated by Monday-Sunday week or calendar month.
+Same columns as daily, aggregated by Monday–Sunday week or calendar month. All three breakdowns use UTC calendar boundaries, including in CSV and JSON exports. `rtk gain --history` shows timestamps in your local time zone, so a command near midnight can appear on a different date in the history and the breakdowns.
 
 ## Export formats
 
