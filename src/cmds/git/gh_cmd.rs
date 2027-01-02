@@ -565,10 +565,11 @@ fn format_pr_checks(stdout: &str) -> String {
         .iter()
         .filter(|check| check.2 == PrCheckStatus::Failed)
         .count();
-    let pending = checks
+    let pending: Vec<_> = checks
         .iter()
         .filter(|check| check.2 == PrCheckStatus::Pending)
-        .count();
+        .map(|check| check.0.as_str())
+        .collect();
 
     let other = checks
         .iter()
@@ -579,8 +580,12 @@ fn format_pr_checks(stdout: &str) -> String {
     out.push_str("CI Checks Summary:\n");
     out.push_str(&format!("  [ok] Passed: {}\n", passed));
     out.push_str(&format!("  [FAIL] Failed: {}\n", failed));
-    if pending > 0 {
-        out.push_str(&format!("  [pending] Pending: {}\n", pending));
+    if !pending.is_empty() {
+        out.push_str(&format!(
+            "  [pending] Pending: {} ({})\n",
+            pending.len(),
+            pending.join(", ")
+        ));
     }
     if other > 0 {
         out.push_str(&format!("  [skip] Skipped/cancelled: {}\n", other));
@@ -1331,6 +1336,24 @@ mod tests {
         assert!(result.contains("Failed: 1"));
         assert!(!result.contains("Pending:"));
         assert!(result.contains("Unit tests\tfail"));
+    }
+
+    #[test]
+    fn test_format_pr_checks_names_only_still_pending_checks() {
+        let output = concat!(
+            "Lint\tpending\t0\thttps://example.com/lint\n",
+            "Test (macOS)\tpending\t0\thttps://example.com/test\n",
+            "Lint\tpass\t30s\thttps://example.com/lint\n",
+            "Test (macOS)\tpending\t0\thttps://example.com/test\n",
+            "Package\t*\t0\thttps://example.com/package\n",
+        );
+
+        let result = format_pr_checks(output);
+
+        assert!(result.contains("Pending: 2"));
+        assert_eq!(result.matches("Test (macOS)").count(), 1);
+        assert!(result.contains("Package"));
+        assert!(!result.contains("Lint"));
     }
 
     #[test]
