@@ -18,6 +18,9 @@ import type {
 } from "@earendil-works/pi-coding-agent"
 
 const REWRITE_TIMEOUT_MS = 2_000
+// Larger than the rewrite budget: the probe runs once per session, and a failure
+// disables rewriting for all of it.
+const PROBE_TIMEOUT_MS = 10_000
 const MIN_SUPPORTED_RTK_MINOR = 25
 
 // Local reimplementation of the package's `isToolCallEventType("bash", event)` type
@@ -35,6 +38,34 @@ function parseSemver(raw: string): [number, number, number] | null {
   const m = raw.trim().match(/(\d+)\.(\d+)\.(\d+)/)
   if (!m) return null
   return [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)]
+}
+
+function describeSpawnError(message: string): string | null {
+  return /ENOENT|not found in \$PATH/.test(message) ? "rtk binary not found in PATH" : null
+}
+
+// Runs `rtk --version`; returns its output, or the reason it failed.
+async function probeRtkVersion(
+  pi: ExtensionAPI
+): Promise<{ stdout: string } | { failure: string }> {
+  try {
+    const ver = await pi.exec("rtk", ["--version"], { timeout: PROBE_TIMEOUT_MS })
+    // Check `killed` first: the exit code of a killed probe differs between hosts.
+    if (ver.killed) {
+      return { failure: `rtk --version timed out after ${PROBE_TIMEOUT_MS / 1_000}s` }
+    }
+    if (ver.code !== 0) {
+      // Pi resolves with the spawn error in stderr when the binary is missing.
+      return {
+        failure: describeSpawnError(ver.stderr) ?? `rtk --version exited with code ${ver.code}`,
+      }
+    }
+    return { stdout: ver.stdout }
+  } catch (err) {
+    // OMP throws instead.
+    const message = err instanceof Error ? err.message : String(err)
+    return { failure: describeSpawnError(message) ?? `rtk --version failed: ${message}` }
+  }
 }
 
 // Calls `rtk rewrite`; returns the rewritten command or null (pass through).
@@ -94,11 +125,11 @@ function registerRtkUnavailableNotice(pi: ExtensionAPI) {
 export default async function (pi: ExtensionAPI) {
   const reportRtkUnavailable = registerRtkUnavailableNotice(pi)
 
-  // Probe rtk version at load time; disables extension if missing or too old.
-  const ver = await pi.exec("rtk", ["--version"], { timeout: REWRITE_TIMEOUT_MS })
-  if (ver.code !== 0) {
-    reportRtkUnavailable("rtk binary not found in PATH")
-    console.warn("[rtk] rtk binary not found in PATH — extension disabled")
+  // Probe rtk version at load time; disables extension if the probe fails or rtk is too old.
+  const ver = await probeRtkVersion(pi)
+  if ("failure" in ver) {
+    reportRtkUnavailable(ver.failure)
+    console.warn(`[rtk] ${ver.failure} — extension disabled`)
     return
   }
 
