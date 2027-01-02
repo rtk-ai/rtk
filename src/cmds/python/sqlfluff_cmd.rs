@@ -437,22 +437,19 @@ fn location(path: &str, line: Option<u64>, col: Option<u64>) -> String {
 
 /// Compact file path for dbt/SQL projects, preserving meaningful directory prefixes.
 fn compact_path(path: &str) -> String {
-    let path = path.replace('\\', "/");
-
     // Absolute paths: extract from known dbt directory roots
-    for prefix in &[
+    let roots = [
         "models",
         "tests",
         "macros",
         "seeds",
         "snapshots",
         "analyses",
-    ] {
-        let needle = format!("/{}/", prefix);
-        if let Some(pos) = path.rfind(&needle) {
-            return format!("{}/{}", prefix, &path[pos + needle.len()..]);
-        }
+    ];
+    if let Some(from_root) = crate::core::path_utils::from_root(path, &roots) {
+        return from_root;
     }
+    let path = path.replace('\\', "/");
 
     // Relative paths already starting with a known dbt root - keep as-is
     for prefix in &[

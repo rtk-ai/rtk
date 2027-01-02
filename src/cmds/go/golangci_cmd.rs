@@ -454,19 +454,7 @@ pub(crate) fn filter_golangci_json(output: &str, version: u32) -> String {
 
 /// Compact file path (remove common prefixes)
 fn compact_path(path: &str) -> String {
-    let path = path.replace('\\', "/");
-
-    if let Some(pos) = path.rfind("/pkg/") {
-        format!("pkg/{}", &path[pos + 5..])
-    } else if let Some(pos) = path.rfind("/cmd/") {
-        format!("cmd/{}", &path[pos + 5..])
-    } else if let Some(pos) = path.rfind("/internal/") {
-        format!("internal/{}", &path[pos + 10..])
-    } else if let Some(pos) = path.rfind('/') {
-        path[pos + 1..].to_string()
-    } else {
-        path
-    }
+    crate::core::path_utils::from_root_or_file_name(path, &["pkg", "cmd", "internal"])
 }
 
 #[cfg(test)]
