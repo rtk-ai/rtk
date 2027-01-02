@@ -130,7 +130,7 @@ pub fn run(args: &[OsString], verbose: u8) -> Result<i32> {
         CargoCommand::Clippy => run_clippy(args, &command_args, verbose),
         CargoCommand::Check => run_check(args, &command_args, verbose),
         CargoCommand::Install => run_install(args, verbose),
-        CargoCommand::Nextest => run_nextest(args, verbose),
+        CargoCommand::Nextest => run_nextest(args, &command_args, verbose),
         CargoCommand::Fmt => runner::run_passthrough("cargo", args, verbose),
     }
 }
@@ -512,7 +512,22 @@ fn run_install(args: &[OsString], verbose: u8) -> Result<i32> {
     run_cargo_filtered("install", args, verbose, filter_cargo_install)
 }
 
-fn run_nextest(args: &[OsString], verbose: u8) -> Result<i32> {
+fn run_nextest(args: &[OsString], command_args: &[String], verbose: u8) -> Result<i32> {
+    let mut format = None;
+    let mut options = command_args
+        .iter()
+        .map(String::as_str)
+        .take_while(|arg| *arg != "--");
+    while let Some(option) = options.next() {
+        if let Some(value) = option.strip_prefix("--message-format=") {
+            format = Some(value);
+        } else if option == "--message-format" {
+            format = options.next();
+        }
+    }
+    if matches!(format, Some("libtest-json" | "libtest-json-plus")) {
+        return runner::run_passthrough("cargo", args, verbose);
+    }
     run_cargo_filtered("nextest", args, verbose, filter_cargo_nextest)
 }
 
