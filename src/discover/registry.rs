@@ -3825,6 +3825,84 @@ mod tests {
         );
     }
 
+    // --- npm/pnpm test and install coverage (#5322) ---
+
+    #[test]
+    fn test_rewrite_npm_test() {
+        assert_eq!(
+            rewrite_command_no_prefixes("npm test", &[]),
+            Some("rtk npm test".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_npm_t_alias() {
+        assert_eq!(
+            rewrite_command_no_prefixes("npm t", &[]),
+            Some("rtk npm t".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_npm_install() {
+        assert_eq!(
+            rewrite_command_no_prefixes("npm install", &[]),
+            Some("rtk npm install".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_npm_install_with_args() {
+        assert_eq!(
+            rewrite_command_no_prefixes("npm install --save-dev vitest", &[]),
+            Some("rtk npm install --save-dev vitest".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_npm_i_alias() {
+        assert_eq!(
+            rewrite_command_no_prefixes("npm i", &[]),
+            Some("rtk npm i".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_npm_ci() {
+        assert_eq!(
+            rewrite_command_no_prefixes("npm ci", &[]),
+            Some("rtk npm ci".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pnpm_test() {
+        assert_eq!(
+            rewrite_command_no_prefixes("pnpm test", &[]),
+            Some("rtk pnpm test".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_env_assignment_npm_test() {
+        assert_eq!(
+            rewrite_command_no_prefixes("env CI=1 npm test", &[]),
+            Some("env CI=1 rtk npm test".into())
+        );
+    }
+
+    // Lookalike subcommand names must keep passing through: the subcommand
+    // boundary is part of the match, so `npm tester` is not `npm test`.
+    #[test]
+    fn test_no_rewrite_npm_tester() {
+        assert_eq!(rewrite_command_no_prefixes("npm tester", &[]), None);
+    }
+
+    #[test]
+    fn test_no_rewrite_pnpm_testcase() {
+        assert_eq!(rewrite_command_no_prefixes("pnpm testcase", &[]), None);
+    }
+
     // No-regression: bare forms behave exactly as before.
     #[test]
     fn test_rewrite_pnpm_bare_install_unchanged() {
