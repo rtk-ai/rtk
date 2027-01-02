@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
 import RtkOpenCodePlugin, {
   candidateRtkDirs,
+  envVar,
   probeRtkHookOpencode,
   resolveRtkPath,
   runHookOpencode,
@@ -296,6 +297,28 @@ test("RTK_DISABLED=1 passes commands through with a live rtk behind it", async (
     assert.equal(off.args.command, "ls -la")
   } finally {
     delete process.env.RTK_DISABLED
+  }
+})
+
+test("envVar reads PATH under Windows' native `Path` casing", () => {
+  // OpenCode's Bun runtime on Windows exposes the variable as `Path` only
+  // (#4625); Node's process.env hides that, so a plain object stands in.
+  assert.equal(envVar({ Path: "C:\tools" }, "PATH", "win32"), "C:\tools")
+  assert.equal(envVar({ PathExt: ".EXE;.CMD" }, "PATHEXT", "win32"), ".EXE;.CMD")
+  // An exact key still wins over a differently-cased one.
+  assert.equal(envVar({ path: "lower", PATH: "upper" }, "PATH", "win32"), "upper")
+  assert.equal(envVar({ HOME: "/root" }, "PATH", "win32"), undefined)
+  assert.equal(envVar({}, "PATH", "win32"), undefined)
+})
+
+test("envVar stays case-sensitive off Windows", () => {
+  // POSIX environments distinguish `path` from `PATH`, so only the exact name
+  // counts there; the Windows fallback must not leak into them.
+  for (const platform of ["linux", "darwin"]) {
+    assert.equal(envVar({ Path: "/opt/bin" }, "PATH", platform), undefined)
+    assert.equal(envVar({ path: "/opt/bin" }, "PATH", platform), undefined)
+    assert.equal(envVar({ PATH: "/usr/bin" }, "PATH", platform), "/usr/bin")
+    assert.equal(envVar({ PathExt: ".EXE" }, "PATHEXT", platform), undefined)
   }
 })
 
