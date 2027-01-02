@@ -1,7 +1,9 @@
+use crate::core::child_command::ChildCommand;
+use crate::core::raw_text;
 use anyhow::{Context, Result};
 use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 
 #[cfg(test)]
@@ -24,19 +26,24 @@ use regex::Regex;
 /// read, so the streamed path decodes them the same way the captured path
 /// does rather than going straight to U+FFFD.
 fn read_lines_lossy(reader: impl Read) -> impl Iterator<Item = String> {
-    BufReader::new(reader).split(b'\n').filter_map(|res| {
-        let mut buf = match res {
-            Ok(buf) => buf,
+    read_lines(reader, decode_message_line)
+}
+
+fn decode_message_line(line: &[u8]) -> String {
+    super::utils::decode_process_output(line.strip_suffix(b"\r").unwrap_or(line))
+}
+
+/// `reader` line by line, each read by `decode` without its newline.
+fn read_lines(reader: impl Read, decode: fn(&[u8]) -> String) -> impl Iterator<Item = String> {
+    BufReader::new(reader)
+        .split(b'\n')
+        .filter_map(move |res| match res {
+            Ok(line) => Some(decode(&line)),
             Err(e) => {
                 eprintln!("rtk: stream read error: {}", e);
-                return None;
+                None
             }
-        };
-        if buf.last() == Some(&b'\r') {
-            buf.pop();
-        }
-        Some(super::utils::decode_process_output(&buf))
-    })
+        })
 }
 
 pub trait StreamFilter {
@@ -240,6 +247,9 @@ pub trait StdinFilter: Send {
 
 pub enum FilterMode<'a> {
     Streaming(Box<dyn StreamFilter + 'a>),
+    /// `Streaming` for a stdout that is file content: the lines reach the filter as [`raw_text`],
+    /// and what it returns for them is printed with its bytes restored.
+    StreamingContent(Box<dyn StreamFilter + 'a>),
     #[allow(dead_code)]
     Buffered(Box<dyn Fn(&str) -> String + 'a>),
     CaptureOnly,
@@ -424,7 +434,7 @@ pub fn status_to_exit_code(status: std::process::ExitStatus) -> i32 {
 pub const RAW_CAP: usize = 10_485_760; // 10 MiB
 
 pub fn run_streaming(
-    cmd: &mut Command,
+    cmd: &mut ChildCommand,
     stdin_mode: StdinMode,
     stdout_mode: FilterMode<'_>,
 ) -> Result<StreamResult> {
@@ -467,7 +477,8 @@ pub fn run_streaming(
         }
     }
 
-    let is_streaming = matches!(stdout_mode, FilterMode::Streaming(_));
+    let is_content = matches!(stdout_mode, FilterMode::StreamingContent(_));
+    let is_streaming = is_content || matches!(stdout_mode, FilterMode::Streaming(_));
 
     let mut child = ChildGuard(cmd.spawn().context("Failed to spawn process")?);
     let _signal_relay = signal_relay::Relay::install(child.0.id());
@@ -517,7 +528,12 @@ pub fn run_streaming(
         let (tx, rx) = mpsc::channel();
         let tx_out = tx.clone();
         let stdout_thread = std::thread::spawn(move || {
-            for line in read_lines_lossy(stdout) {
+            let decode = if is_content {
+                raw_text::decode_line
+            } else {
+                decode_message_line
+            };
+            for line in read_lines(stdout, decode) {
                 if tx_out.send(StreamLine::Stdout(line)).is_err() {
                     break;
                 }
@@ -532,7 +548,9 @@ pub fn run_streaming(
             }
         });
 
-        if let FilterMode::Streaming(mut filter) = stdout_mode {
+        if let FilterMode::Streaming(mut filter) | FilterMode::StreamingContent(mut filter) =
+            stdout_mode
+        {
             let stdout_handle = io::stdout();
             let mut out = stdout_handle.lock();
             let stderr_handle = io::stderr();
@@ -566,7 +584,12 @@ pub fn run_streaming(
                 if let Some(output) = filter.feed_line(&line) {
                     filtered.push_str(&output);
                     let dest: &mut dyn Write = if is_stderr { &mut err_out } else { &mut out };
-                    match write!(dest, "{}", output) {
+                    let bytes = if is_content && !is_stderr {
+                        raw_text::for_stdout(&output)
+                    } else {
+                        Cow::Borrowed(output.as_bytes())
+                    };
+                    match dest.write_all(&bytes) {
                         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
                         Err(e) => return Err(e.into()),
                         Ok(_) => {}
@@ -611,7 +634,9 @@ pub fn run_streaming(
 
             match stdout_mode {
                 FilterMode::Passthrough => unreachable!("handled by early-return above"),
-                FilterMode::Streaming(_) => unreachable!("handled by is_streaming branch"),
+                FilterMode::Streaming(_) | FilterMode::StreamingContent(_) => {
+                    unreachable!("handled by is_streaming branch")
+                }
                 FilterMode::Buffered(filter_fn) => {
                     for line in read_lines_lossy(stdout) {
                         if raw_stdout.len() + line.len() < RAW_CAP {
@@ -708,7 +733,7 @@ impl CaptureResult {
     }
 }
 
-pub fn exec_capture(cmd: &mut Command) -> Result<CaptureResult> {
+pub fn exec_capture(cmd: &mut ChildCommand) -> Result<CaptureResult> {
     cmd.stdin(Stdio::null());
     show_usage_if_asked(cmd)?;
     capture(cmd)
@@ -717,7 +742,7 @@ pub fn exec_capture(cmd: &mut Command) -> Result<CaptureResult> {
 /// Like [`exec_capture`] but inherits stdin so a wrapped engine can read a piped stdin, and
 /// without the usage guard: its callers pass the caller's argv through verbatim or decide on
 /// it first.
-pub fn exec_capture_stdin(cmd: &mut Command) -> Result<CaptureResult> {
+pub fn exec_capture_stdin(cmd: &mut ChildCommand) -> Result<CaptureResult> {
     cmd.stdin(Stdio::inherit());
     capture(cmd)
 }
@@ -727,7 +752,7 @@ pub fn exec_capture_stdin(cmd: &mut Command) -> Result<CaptureResult> {
 /// Unlike the line-oriented streaming runner, this preserves CRLF and a missing
 /// final newline and does not cap either stream. The caller must emit the result,
 /// flush its output, then call [`die_by_relayed_signal`], as the shared runner does.
-pub fn exec_capture_stdin_with_relay(cmd: &mut Command) -> Result<CaptureResult> {
+pub fn exec_capture_stdin_with_relay(cmd: &mut ChildCommand) -> Result<CaptureResult> {
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -747,7 +772,7 @@ pub fn exec_capture_stdin_with_relay(cmd: &mut Command) -> Result<CaptureResult>
 /// `-h` is not the caller asking the tool for its usage: a probe RTK runs for itself, or a
 /// command whose flags RTK does not read. A caller that has already answered the usage
 /// question on the caller's own argv uses it too.
-pub fn exec_capture_unguarded(cmd: &mut Command) -> Result<CaptureResult> {
+pub fn exec_capture_unguarded(cmd: &mut ChildCommand) -> Result<CaptureResult> {
     cmd.stdin(Stdio::null());
     capture(cmd)
 }
@@ -757,7 +782,7 @@ pub fn exec_capture_unguarded(cmd: &mut Command) -> Result<CaptureResult> {
 /// "48 outdated packages" and `jest --help` lost 24 KB of its 26 (#4198). Show it as the
 /// tool printed it and end with the tool's own code: there is no captured output to hand
 /// back, and an empty capture would get a summary written under it.
-fn show_usage_if_asked(cmd: &mut Command) -> Result<()> {
+fn show_usage_if_asked(cmd: &mut ChildCommand) -> Result<()> {
     if !crate::core::runner::requests_help(cmd) {
         return Ok(());
     }
@@ -777,7 +802,7 @@ fn show_usage_if_asked(cmd: &mut Command) -> Result<()> {
 /// announces that on stderr, so callers moving here from a hand-rolled
 /// `.output()` keep the diagnostic instead of losing it. The program name is
 /// used as the label so no call site has to pass one.
-fn capture(cmd: &mut Command) -> Result<CaptureResult> {
+fn capture(cmd: &mut ChildCommand) -> Result<CaptureResult> {
     let raw = capture_raw(cmd)?;
     Ok(CaptureResult {
         stdout: super::utils::decode_process_output(&raw.stdout),
@@ -792,7 +817,7 @@ fn capture(cmd: &mut Command) -> Result<CaptureResult> {
 /// `process terminated by signal N` diagnostic is emitted uniformly whether the
 /// caller decodes the bytes ([`capture`]) or keeps them raw ([`exec_capture_bytes`]),
 /// instead of the raw path silently dropping it.
-fn capture_raw(cmd: &mut Command) -> Result<CaptureBytes> {
+fn capture_raw(cmd: &mut ChildCommand) -> Result<CaptureBytes> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     let output = cmd.output().context("Failed to execute command")?;
     let exit_code = super::utils::exit_code_from_output(&output, &program);
@@ -818,15 +843,20 @@ impl CaptureBytes {
 }
 
 /// Like [`exec_capture`] but returns raw bytes so the caller decides how to decode.
-pub fn exec_capture_bytes(cmd: &mut Command) -> Result<CaptureBytes> {
+pub fn exec_capture_bytes(cmd: &mut ChildCommand) -> Result<CaptureBytes> {
     cmd.stdin(Stdio::null());
+    capture_raw(cmd)
+}
+
+/// Like [`exec_capture_stdin`] but returns raw bytes so the caller decides how to decode.
+pub fn exec_capture_stdin_bytes(cmd: &mut ChildCommand) -> Result<CaptureBytes> {
+    cmd.stdin(Stdio::inherit());
     capture_raw(cmd)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::process::Command;
 
     #[test]
     fn test_read_lines_lossy_preserves_lines_after_invalid_utf8() {
@@ -921,28 +951,31 @@ pub(crate) mod tests {
 
     #[test]
     fn test_exit_code_zero() {
-        let status = Command::new("true").status().unwrap();
+        let status = ChildCommand::new("true").status().expect("spawn true");
         assert_eq!(status_to_exit_code(status), 0);
     }
 
     #[test]
     fn test_exit_code_nonzero() {
-        let status = Command::new("false").status().unwrap();
+        let status = ChildCommand::new("false").status().expect("spawn false");
         assert_eq!(status_to_exit_code(status), 1);
     }
 
     #[cfg(unix)]
     #[test]
     fn test_exit_code_signal_kill() {
-        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
-        child.kill().unwrap();
-        let status = child.wait().unwrap();
+        let mut child = ChildCommand::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        child.kill().expect("kill sleep");
+        let status = child.wait().expect("wait for sleep");
         assert_eq!(status_to_exit_code(status), 137);
     }
 
     #[test]
     fn test_exec_capture_decodes_and_reports_exit_code() {
-        let captured = exec_capture(&mut Command::new("false")).expect("spawn");
+        let captured = exec_capture(&mut ChildCommand::new("false")).expect("spawn");
         assert_eq!(captured.exit_code, 1);
         assert!(!captured.success());
     }
@@ -954,7 +987,8 @@ pub(crate) mod tests {
     #[test]
     fn test_exec_capture_reports_signal_exit_code() {
         // `kill -TERM $$` makes the shell terminate itself by signal 15.
-        let mut cmd = Command::new("sh");
+        // nosemgrep: interpreter-execution -- a signal-killed child needs a shell to kill
+        let mut cmd = ChildCommand::new("sh");
         cmd.arg("-c").arg("kill -TERM $$");
         let captured = exec_capture(&mut cmd).expect("spawn");
         assert_eq!(captured.exit_code, 128 + 15);
@@ -1023,7 +1057,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_run_streaming_passthrough_echo() {
-        let mut cmd = Command::new("echo");
+        let mut cmd = ChildCommand::new("echo");
         cmd.arg("hello");
         let result = run_streaming(&mut cmd, StdinMode::Null, FilterMode::Passthrough).unwrap();
         assert_eq!(result.exit_code, 0);
@@ -1034,7 +1068,7 @@ pub(crate) mod tests {
     #[test]
     fn test_run_streaming_exit_code_preserved() {
         // nosemgrep: interpreter-execution
-        let mut cmd = Command::new("sh");
+        let mut cmd = ChildCommand::new("sh");
         cmd.args(["-c", "exit 42"]);
         let result = run_streaming(&mut cmd, StdinMode::Null, FilterMode::Passthrough).unwrap();
         assert_eq!(result.exit_code, 42);
@@ -1042,7 +1076,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_run_streaming_exit_code_zero() {
-        let mut cmd = Command::new("true");
+        let mut cmd = ChildCommand::new("true");
         let result = run_streaming(&mut cmd, StdinMode::Null, FilterMode::Passthrough).unwrap();
         assert_eq!(result.exit_code, 0);
         assert!(result.success());
@@ -1050,7 +1084,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_run_streaming_exit_code_one() {
-        let mut cmd = Command::new("false");
+        let mut cmd = ChildCommand::new("false");
         let result = run_streaming(&mut cmd, StdinMode::Null, FilterMode::Passthrough).unwrap();
         assert_eq!(result.exit_code, 1);
         assert!(!result.success());
@@ -1059,7 +1093,7 @@ pub(crate) mod tests {
     #[cfg(not(windows))]
     #[test]
     fn test_run_streaming_streaming_filter_drops_lines() {
-        let mut cmd = Command::new("printf");
+        let mut cmd = ChildCommand::new("printf");
         cmd.arg("a\nb\nc\n");
         let filter = LineFilter::new(|l| {
             if l == "b" {
@@ -1083,7 +1117,7 @@ pub(crate) mod tests {
     #[cfg(not(windows))]
     #[test]
     fn test_run_streaming_buffered_filter() {
-        let mut cmd = Command::new("printf");
+        let mut cmd = ChildCommand::new("printf");
         cmd.arg("line1\nline2\nline3\n");
         let result = run_streaming(
             &mut cmd,
@@ -1099,7 +1133,7 @@ pub(crate) mod tests {
     #[test]
     fn test_run_streaming_raw_cap_at_10mb() {
         // nosemgrep: interpreter-execution
-        let mut cmd = Command::new("sh");
+        let mut cmd = ChildCommand::new("sh");
         // ~11 MiB of 80-char lines (fast: fewer lines than `yes | head -6M`)
         cmd.args([
             "-c",
@@ -1120,7 +1154,7 @@ pub(crate) mod tests {
     #[test]
     fn test_run_streaming_stderr_cap_at_10mb() {
         // nosemgrep: interpreter-execution
-        let mut cmd = Command::new("sh");
+        let mut cmd = ChildCommand::new("sh");
         // ~11 MiB on stderr, nothing on stdout
         cmd.args([
             "-c",
@@ -1137,7 +1171,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_child_guard_prevents_zombie() {
-        let mut cmd = Command::new("true");
+        let mut cmd = ChildCommand::new("true");
         let result = run_streaming(&mut cmd, StdinMode::Null, FilterMode::CaptureOnly);
         assert!(result.is_ok());
         assert_eq!(result.unwrap().exit_code, 0);
@@ -1145,14 +1179,14 @@ pub(crate) mod tests {
 
     #[test]
     fn test_run_streaming_null_stdin_cat() {
-        let mut cmd = Command::new("cat");
+        let mut cmd = ChildCommand::new("cat");
         let result = run_streaming(&mut cmd, StdinMode::Null, FilterMode::Passthrough).unwrap();
         assert_eq!(result.exit_code, 0);
     }
 
     #[test]
     fn test_run_streaming_raw_contains_stdout() {
-        let mut cmd = Command::new("echo");
+        let mut cmd = ChildCommand::new("echo");
         cmd.arg("test_output_xyz");
         let result = run_streaming(&mut cmd, StdinMode::Null, FilterMode::CaptureOnly).unwrap();
         assert!(result.raw.contains("test_output_xyz"));
@@ -1160,7 +1194,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_run_streaming_capture_only_filtered_equals_raw() {
-        let mut cmd = Command::new("echo");
+        let mut cmd = ChildCommand::new("echo");
         cmd.arg("check_equality");
         let result = run_streaming(&mut cmd, StdinMode::Null, FilterMode::CaptureOnly).unwrap();
         assert_eq!(result.filtered.trim(), result.raw_stdout.trim());
@@ -1168,7 +1202,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_exec_capture_success() {
-        let mut cmd = Command::new("echo");
+        let mut cmd = ChildCommand::new("echo");
         cmd.arg("hello_capture");
         let result = exec_capture(&mut cmd).unwrap();
         assert!(result.success());
@@ -1178,7 +1212,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_exec_capture_failure() {
-        let mut cmd = Command::new("false");
+        let mut cmd = ChildCommand::new("false");
         let result = exec_capture(&mut cmd).unwrap();
         assert!(!result.success());
         assert_eq!(result.exit_code, 1);
@@ -1187,7 +1221,7 @@ pub(crate) mod tests {
     #[test]
     fn test_exec_capture_stderr() {
         // nosemgrep: interpreter-execution
-        let mut cmd = Command::new("sh");
+        let mut cmd = ChildCommand::new("sh");
         cmd.args(["-c", "echo err_msg >&2"]);
         let result = exec_capture(&mut cmd).unwrap();
         assert!(result.stderr.contains("err_msg"));
@@ -1196,7 +1230,7 @@ pub(crate) mod tests {
     #[test]
     fn test_exec_capture_combined() {
         // nosemgrep: interpreter-execution
-        let mut cmd = Command::new("sh");
+        let mut cmd = ChildCommand::new("sh");
         cmd.args(["-c", "echo out_msg; echo err_msg >&2"]);
         let result = exec_capture(&mut cmd).unwrap();
         let combined = result.combined();
@@ -1371,7 +1405,7 @@ pub(crate) mod tests {
     #[test]
     fn test_streaming_filters_both_fds_and_routes_to_correct_fd() {
         // nosemgrep: interpreter-execution
-        let mut cmd = Command::new("sh");
+        let mut cmd = ChildCommand::new("sh");
         cmd.args(["-c", "echo 'error[E0308]: type mismatch'; echo '   Compiling foo v1.0' >&2; echo '   Downloading bar v2.0' >&2; echo '   Finished dev' >&2; echo 'real error on stderr' >&2"]);
 
         struct CargoLikeHandler;
