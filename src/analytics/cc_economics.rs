@@ -518,7 +518,7 @@ fn display_summary(tracker: &Tracker, verbose: u8) -> Result<()> {
                 blended_pct
             );
         }
-        println!("  Note: Saved tokens estimated via chars/4 heuristic, not exact tokenizer.");
+        println!("  Note: Saved tokens estimated via bytes/4 heuristic, not exact tokenizer.");
         println!();
     }
 

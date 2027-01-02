@@ -76,10 +76,12 @@ pub fn smart_truncate(content: &str, max_lines: usize) -> String {
     result.join("\n")
 }
 
+/// Estimate tokens as the UTF-8 byte length divided by four, rounded up.
 pub fn estimate_tokens(text: &str) -> usize {
     estimate_tokens_from_len(text.len())
 }
 
+/// Estimate tokens from a byte count.
 pub fn estimate_tokens_from_len(len: usize) -> usize {
     (len as f64 / 4.0).ceil() as usize
 }
@@ -135,5 +137,6 @@ mod tests {
         assert_eq!(estimate_tokens("abcd"), 1);
         assert_eq!(estimate_tokens("abcde"), 2);
         assert_eq!(estimate_tokens("hello world"), 3);
+        assert_eq!(estimate_tokens("ééé"), 2);
     }
 }
