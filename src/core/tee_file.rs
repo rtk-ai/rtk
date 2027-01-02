@@ -242,7 +242,7 @@ fn hint_home() -> Option<PathBuf> {
     from_env.or_else(user_dirs::home)
 }
 
-fn display_path(path: &Path) -> String {
+pub(crate) fn display_path(path: &Path) -> String {
     if let Some(home) = hint_home()
         && let Ok(relative) = path.strip_prefix(&home)
     {
