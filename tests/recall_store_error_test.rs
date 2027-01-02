@@ -120,6 +120,7 @@ fn a_command_that_cannot_save_its_output_points_at_rtk_init() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(stderr.matches(REPAIR_HINT).count(), 1, "{stderr}");
+    assert!(!stderr.contains("recall store unavailable"), "{stderr}");
 }
 
 #[test]

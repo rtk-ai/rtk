@@ -678,7 +678,20 @@ pub fn store(
     match store_inner(cfg, content, command, exit_code, shown_upto.max(1)) {
         Ok(r) => Stored::Saved(r),
         Err(e) => {
-            hint_missing_table(cfg, &e);
+            if db::missing_table(&e).is_some() {
+                hint_missing_table(cfg, &e);
+            } else {
+                // Without this a cut carries no hint and no reason (#5107), e.g. in a
+                // sandbox that cannot write the data folder. Once per run. Some callers
+                // print everything when nothing is stored, so it claims no cut.
+                static NOTICED: std::sync::Once = std::sync::Once::new();
+                NOTICED.call_once(|| {
+                    eprintln!(
+                        "[rtk] recall store unavailable ({e:#}): `rtk recall` has nothing from \
+                         this run; if lines are missing, run `rtk bypass <command>`"
+                    )
+                });
+            }
             Stored::Unavailable
         }
     }
