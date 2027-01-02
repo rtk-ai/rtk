@@ -176,7 +176,7 @@ A flag's value is a `ValueSpec`, not a `bool`: one table per tool, answering eve
 - `ValueSpec::value()` — `--flag=v` or `--flag v`, and a literal `--` is the boundary. The common case.
 - `ValueSpec::attached_only()` — `--flag=v` only, the next argument is never the value (git's `-M`/`-U`/`-C`/`-B` take an optional attached number and nothing else).
 - `ValueSpec::solo_only()` — a `Short` flag takes a separate value only when it is the whole argument: `git log -n 2` does, `git log -pn 2` does not. A `Flag` records the spec per spelling, and a long spelling is always the whole argument, so `Flag::pair("c", "config").takes(ValueSpec::solo_only())` records `solo_only()` for `-c` and `value()` for `--config`; `token.value_spec()` reads that one record. A flag with no short spelling declares `value()`: solo-only there panics in `Flag::takes`, which is a compile error in the `const` that declares the flag.
-- `.claiming_dash_dash()` — lets a literal `--` be this flag's value. A per-tool split, not per-flag: grep and rg let any value-taking flag swallow it, git and cargo reject it whichever flag is asking.
+- `.claiming_dash_dash()` — lets a literal `--` be this flag's value. Not always a per-tool split: grep and rg let any value-taking flag swallow it, git rejects it whichever flag is asking, and cargo rejects it everywhere except `-j`/`--jobs` under `build`/`check`/`test`, which takes hyphen-leading values so it can accept negative job counts — but not under `clippy`, whose separate wrapper binary splits argv on the first `--` before cargo's parser runs.
 
 ### Dialects
 

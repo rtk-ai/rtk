@@ -441,23 +441,62 @@ fn run_cargo_streamed(
     )
 }
 
-fn has_json_message_format(args: &[String]) -> bool {
-    let mut json = false;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if let Some(val) = arg.strip_prefix("--message-format=") {
-            json = val.contains("json");
-        } else if arg == "--message-format"
-            && let Some(val) = iter.next()
-        {
-            json = val.contains("json");
-        }
-    }
-    json
+const CARGO_FORMAT_FLAGS: &[Flag] = &[
+    Flag::long("bench").takes(ValueSpec::value()),
+    Flag::long("bin").takes(ValueSpec::value()),
+    COLOR,
+    CONFIG,
+    Flag::long("example").takes(ValueSpec::value()),
+    Flag::long("exclude").takes(ValueSpec::value()),
+    Flag::pair("F", "features").takes(ValueSpec::value()),
+    Flag::pair("m", "manifest-path").takes(ValueSpec::value()),
+    Flag::long("message-format").takes(ValueSpec::value()),
+    Flag::pair("p", "package").takes(ValueSpec::value()),
+    Flag::long("profile").takes(ValueSpec::value()),
+    Flag::long("target").takes(ValueSpec::value()),
+    Flag::long("target-dir").takes(ValueSpec::value()),
+    Flag::long("test").takes(ValueSpec::value()),
+    UNSTABLE,
+];
+// Clippy splits at `--` before Cargo can treat it as a jobs value.
+const JOBS: Flag = Flag::pair("j", "jobs").takes(ValueSpec::value().claiming_dash_dash());
+const CLIPPY_JOBS: Flag = Flag::pair("j", "jobs").takes(ValueSpec::value());
+const BUILD_FORMAT_GRAMMAR: Grammar = Grammar::new(
+    Dialect::Posix,
+    &[
+        CARGO_FORMAT_FLAGS,
+        &[JOBS, Flag::long("artifact-dir").takes(ValueSpec::value())],
+    ],
+);
+const CHECK_FORMAT_GRAMMAR: Grammar = Grammar::new(Dialect::Posix, &[CARGO_FORMAT_FLAGS, &[JOBS]]);
+const CLIPPY_FORMAT_GRAMMAR: Grammar = Grammar::new(
+    Dialect::Posix,
+    &[
+        CARGO_FORMAT_FLAGS,
+        &[CLIPPY_JOBS, Flag::long("explain").takes(ValueSpec::value())],
+    ],
+);
+
+/// True when cargo will emit JSON diagnostics, so the caller picks the JSON filter over the
+/// human one. `args` are the arguments after the subcommand: `cargo clippy --
+/// --message-format=json` hands that flag to rustc, not to cargo, and reading it as cargo's own
+/// swaps the filter.
+fn has_json_message_format(subcommand: &str, args: &[String]) -> bool {
+    let grammar = match subcommand {
+        "build" => &BUILD_FORMAT_GRAMMAR,
+        "clippy" => &CLIPPY_FORMAT_GRAMMAR,
+        _ => &CHECK_FORMAT_GRAMMAR,
+    };
+    let tokens = arg_tokenizer::tokenize_grammar(args, grammar);
+    // Cargo rejects two conflicting kinds outright and merges modifiers, so last-wins only has
+    // to agree with it on whether json was asked for at all — every json spelling contains
+    // "json". No `before_dashdash` slice: `Dialect::Posix` ends option parsing at the boundary.
+    let values = arg_tokenizer::double_dash_flag_values(&tokens, grammar, "message-format");
+    values.last().is_some_and(|value| value.contains("json"))
 }
 
 fn run_build(args: &[OsString], command_args: &[String], verbose: u8) -> Result<i32> {
-    if has_json_message_format(command_args) {
+    if has_json_message_format("build", command_args) {
         return run_cargo_filtered_with_exit("build", args, verbose, |o, exit| {
             filter_cargo_build_labeled(o, "build", exit)
         });
@@ -486,14 +525,14 @@ fn run_test(args: &[OsString], verbose: u8) -> Result<i32> {
 }
 
 fn run_clippy(args: &[OsString], command_args: &[String], verbose: u8) -> Result<i32> {
-    if has_json_message_format(command_args) {
+    if has_json_message_format("clippy", command_args) {
         return run_cargo_filtered_with_exit("clippy", args, verbose, filter_cargo_clippy_json);
     }
     run_cargo_filtered("clippy", args, verbose, filter_cargo_clippy)
 }
 
 fn run_check(args: &[OsString], command_args: &[String], verbose: u8) -> Result<i32> {
-    if has_json_message_format(command_args) {
+    if has_json_message_format("check", command_args) {
         return run_cargo_filtered_with_exit("check", args, verbose, |o, exit| {
             filter_cargo_build_labeled(o, "check", exit)
         });
@@ -3311,80 +3350,124 @@ error: aborting due to 1 previous error
         );
     }
 
+    fn json_format(subcommand: &str, args: &[&str]) -> bool {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        has_json_message_format(subcommand, &args)
+    }
+
     #[test]
     fn test_json_format_inline_eq() {
-        assert!(has_json_message_format(&["--message-format=json".into()]));
+        assert!(json_format("build", &["--message-format=json"]));
     }
 
     #[test]
     fn test_json_format_space_separated() {
-        assert!(has_json_message_format(&[
-            "--message-format".into(),
-            "json".into(),
-        ]));
+        assert!(json_format("build", &["--message-format", "json"]));
     }
 
     #[test]
     fn test_json_format_rendered_ansi() {
-        assert!(has_json_message_format(&[
-            "--message-format=json-diagnostic-rendered-ansi".into()
-        ]));
+        assert!(json_format(
+            "build",
+            &["--message-format=json-diagnostic-rendered-ansi"]
+        ));
     }
 
     #[test]
     fn test_json_format_render_diagnostics() {
-        assert!(has_json_message_format(&[
-            "--message-format=json-render-diagnostics".into()
-        ]));
+        assert!(json_format(
+            "build",
+            &["--message-format=json-render-diagnostics"]
+        ));
     }
 
     #[test]
     fn test_json_format_space_rendered() {
-        assert!(has_json_message_format(&[
-            "--message-format".into(),
-            "json-diagnostic-rendered-ansi".into(),
-        ]));
+        assert!(json_format(
+            "build",
+            &["--message-format", "json-diagnostic-rendered-ansi"]
+        ));
     }
 
     #[test]
     fn test_non_json_format_not_detected() {
-        assert!(!has_json_message_format(&["--message-format=human".into()]));
+        assert!(!json_format("build", &["--message-format=human"]));
     }
 
     #[test]
     fn test_no_format_flag() {
-        assert!(!has_json_message_format(&[
-            "--release".into(),
-            "-p".into(),
-            "my-crate".into(),
-        ]));
+        assert!(!json_format("build", &["--release", "-p", "my-crate"]));
     }
 
     #[test]
     fn test_json_format_among_other_args() {
-        assert!(has_json_message_format(&[
-            "--release".into(),
-            "-p".into(),
-            "my-crate".into(),
-            "--message-format=json".into(),
-        ]));
+        assert!(json_format(
+            "build",
+            &["--release", "-p", "my-crate", "--message-format=json"]
+        ));
     }
 
     #[test]
     fn test_json_format_trailing_message_format_no_value() {
-        assert!(!has_json_message_format(&["--message-format".into()]));
+        assert!(!json_format("build", &["--message-format"]));
+    }
+
+    #[test]
+    fn test_json_format_ignores_args_past_double_dash() {
+        // `cargo clippy -- --message-format=json` hands that flag to rustc.
+        for subcommand in ["build", "check", "clippy"] {
+            assert!(!json_format(subcommand, &["--", "--message-format=json"]));
+            assert!(!json_format(
+                subcommand,
+                &["--", "--message-format", "json"]
+            ));
+        }
+        assert!(json_format(
+            "clippy",
+            &["--message-format=json", "--", "-D", "warnings"]
+        ));
+    }
+
+    #[test]
+    fn test_json_format_explain_is_clippy_only() {
+        // clippy's `--explain` eats the next token; cargo check has no such flag.
+        assert!(!json_format(
+            "clippy",
+            &["--explain", "--message-format=json"]
+        ));
+        assert!(json_format(
+            "check",
+            &["--explain", "--message-format=json"]
+        ));
+    }
+
+    #[test]
+    fn test_json_format_jobs_dash_dash_is_clippy_only_boundary() {
+        // `cargo clippy -j --` reports a missing --jobs value, `cargo build -j --` reports an
+        // unparseable one: only clippy's wrapper claims the `--` first.
+        assert!(!json_format(
+            "clippy",
+            &["-j", "--", "--message-format=json"]
+        ));
+        assert!(json_format("build", &["-j", "--", "--message-format=json"]));
+    }
+
+    #[test]
+    fn test_json_format_after_short_cluster_value() {
+        assert!(json_format("build", &["-j4", "--message-format=json"]));
+        assert!(json_format("build", &["-j", "4", "--message-format=json"]));
     }
 
     #[test]
     fn test_json_format_last_occurrence_wins() {
-        assert!(!has_json_message_format(&[
-            "--message-format=json".into(),
-            "--message-format=human".into(),
-        ]));
-        assert!(has_json_message_format(&[
-            "--message-format=human".into(),
-            "--message-format=json".into(),
-        ]));
+        assert!(!json_format(
+            "build",
+            &["--message-format=json", "--message-format=human"]
+        ));
+        assert!(json_format(
+            "build",
+            &["--message-format=human", "--message-format=json"]
+        ));
     }
 
     #[test]
