@@ -452,12 +452,28 @@ fn extract_pattern_path(
     (patterns, paths, flags, has_format_flag, detected)
 }
 
-fn unparsed_signal(stdout: &str) -> usize {
+// GNU and BSD grep differ on filename defaults for single-file recursion, so defer to the engine.
+// When no NUL filename is emitted, normalize unprefixed numeric rows for the existing parser.
+fn parse_row<'a>(line: &'a str, implicit: Option<&str>) -> Option<(String, usize, bool, &'a str)> {
+    let Some(file) = implicit else {
+        return parse_match_line(line);
+    };
+    let sep = line.find([':', '-'])?;
+    let number = line[..sep].parse().ok()?;
+    Some((
+        file.to_owned(),
+        number,
+        line.as_bytes()[sep] == b':',
+        &line[sep + 1..],
+    ))
+}
+
+fn unparsed_signal(stdout: &str, implicit: Option<&str>) -> usize {
     stdout
         .lines()
         .filter(|line| {
             let trimmed = line.trim();
-            !trimmed.is_empty() && trimmed != "--" && parse_match_line(line).is_none()
+            !trimmed.is_empty() && trimmed != "--" && parse_row(line, implicit).is_none()
         })
         .count()
 }
@@ -567,6 +583,24 @@ impl Engine {
     }
 }
 
+fn implicit_file<'a>(file: Option<&'a str>, stdout: &str) -> Option<&'a str> {
+    file.filter(|path| {
+        !stdout
+            .strip_prefix(*path)
+            .is_some_and(|rest| rest.starts_with('\0'))
+    })
+}
+
+fn recursive_file(engine: Engine, paths: &[String], flags: DetectedFlags) -> Option<&str> {
+    let [path] = paths else { return None };
+    (engine == Engine::Grep
+        && flags.recursive
+        && flags.show_file.is_none()
+        && path != "-"
+        && std::path::Path::new(path).is_file())
+    .then_some(path)
+}
+
 /// Runs the agent's exact engine + flags for the grouping path, appending only the
 /// parse aids (see `Engine::parse_flags`).
 fn engine_capture<T: AsRef<str>>(
@@ -574,8 +608,14 @@ fn engine_capture<T: AsRef<str>>(
     extra_args: &[T],
     patterns: &[String],
     paths: &[String],
+    native_filename: bool,
 ) -> Result<CaptureResult> {
-    let mut cmd = engine_command(engine, extra_args, patterns, paths, false);
+    let flags = if native_filename {
+        &["-n", "-I", "--null"][..]
+    } else {
+        engine.parse_flags()
+    };
+    let mut cmd = engine_command(engine, extra_args, patterns, paths, flags, false);
     exec_capture_stdin(&mut cmd).context("search failed")
 }
 
@@ -584,10 +624,11 @@ fn engine_command<T: AsRef<str>>(
     extra_args: &[T],
     patterns: &[String],
     paths: &[String],
+    flags: &[&str],
     line_buffered: bool,
 ) -> Command {
     let mut cmd = resolved_command(engine.bin());
-    cmd.child_args(engine.parse_flags());
+    cmd.child_args(flags);
     for a in extra_args {
         cmd.child_arg(a.as_ref());
     }
@@ -603,8 +644,13 @@ fn engine_command<T: AsRef<str>>(
     cmd
 }
 
-fn format_match_line(line: &str, show_file: bool, show_line: bool) -> Option<String> {
-    let (file, line_num, is_match, content) = parse_match_line(line)?;
+fn format_match_line(
+    line: &str,
+    show_file: bool,
+    show_line: bool,
+    implicit: Option<&str>,
+) -> Option<String> {
+    let (file, line_num, is_match, content) = parse_row(line, implicit)?;
     let sep = if is_match { ':' } else { '-' };
     let mut output = String::new();
     if show_file {
@@ -632,7 +678,7 @@ struct SearchStreamFilter {
 
 impl StreamFilter for SearchStreamFilter {
     fn feed_line(&mut self, line: &str) -> Option<String> {
-        let Some(output) = format_match_line(line, self.show_file, self.show_line) else {
+        let Some(output) = format_match_line(line, self.show_file, self.show_line, None) else {
             if line == "--" && self.shown >= self.max_results {
                 return None;
             }
@@ -661,9 +707,7 @@ impl StreamFilter for SearchStreamFilter {
 
 /// The default for "should the filename be shown", when the user asked for neither `-H` nor
 /// `-h` (`DetectedFlags::show_file`): multiple paths, or a directory among them, or any
-/// recursion, however many operands. BSD grep prefixes a lone file operand under `-r`, and GNU
-/// grep 3.12 does not; RTK forces `-H` on the engine and cannot tell which grep it runs, so it
-/// keeps the prefix, which is never wrong information.
+/// recursion. `recursive_file` handles the lone-file exception.
 fn wants_show_file(paths: &[String], recursive: bool) -> bool {
     recursive || paths.len() > 1 || paths.iter().any(|p| std::path::Path::new(p).is_dir())
 }
@@ -688,7 +732,14 @@ fn run_streaming_search(
         shown: 0,
         cap_reported: false,
     };
-    let mut cmd = engine_command(engine, extra_args, patterns, paths, true);
+    let mut cmd = engine_command(
+        engine,
+        extra_args,
+        patterns,
+        paths,
+        engine.parse_flags(),
+        true,
+    );
     let result = stream::run_streaming(
         &mut cmd,
         StdinMode::Inherit,
@@ -919,14 +970,21 @@ pub fn run(
         );
     }
 
-    let result = engine_capture(engine, &extra_args, &patterns, &paths)?;
-
+    let native_file = recursive_file(engine, &paths, detected_flags);
+    let result = engine_capture(
+        engine,
+        &extra_args,
+        &patterns,
+        &paths,
+        native_file.is_some(),
+    )?;
+    let implicit = implicit_file(native_file, &result.stdout);
     let exit_code = result.exit_code;
-    let raw_output = result.stdout.clone();
+    let raw_output = result.stdout;
 
     // Unparseable shape re-runs verbatim below (with its own stderr), so handle it
     // before surfacing this run's stderr (#2333).
-    if unparsed_signal(&raw_output) > 0 {
+    if unparsed_signal(&raw_output, implicit) > 0 {
         return passthrough(&timer, engine, args, &real_cmd, false, false);
     }
 
@@ -944,7 +1002,7 @@ pub fn run(
         eprint!("{}", result.stderr);
     }
 
-    if result.stdout.trim().is_empty() {
+    if raw_output.trim().is_empty() {
         timer.track(&real_cmd, &rtk_label, &raw_output, "");
         return Ok(exit_code);
     }
@@ -961,7 +1019,7 @@ pub fn run(
 
     let mut by_file: HashMap<String, Vec<(usize, bool, String)>> = HashMap::new();
     for line in raw_output.lines() {
-        let Some((file, line_num, is_match, content)) = parse_match_line(line) else {
+        let Some((file, line_num, is_match, content)) = parse_row(line, implicit) else {
             continue;
         };
         let cleaned = clean_line(content, max_line_len, context_re.as_ref(), &pattern_display);
@@ -978,8 +1036,8 @@ pub fn run(
         .count();
 
     // Mirror what the real command prints: the filename only when grep/rg would
-    // show one (multiple files, a directory, any recursion, or -H), the
-    // line number only with -n. We force -nH --null for robust parsing, then drop what the
+    // show one (multiple files, a directory, recursion, or -H), the
+    // line number only with -n. We use -n and --null for robust parsing, then drop what the
     // engine itself would not have shown.
     // With no path given, rg walks the cwd, and there the filename is the only way to tell
     // matches apart -- real rg prints it even when a single file matched. grep with no path
@@ -987,14 +1045,15 @@ pub fn run(
     // so the same reasoning does not carry over.
     let walks_cwd = engine == Engine::Rg && paths.is_empty();
     let show_file = detected_flags.show_file.unwrap_or_else(|| {
-        by_file.len() > 1 || walks_cwd || wants_show_file(&paths, detected_flags.recursive)
+        implicit.is_none()
+            && (by_file.len() > 1 || walks_cwd || wants_show_file(&paths, detected_flags.recursive))
     });
     let show_line = detected_flags.show_line;
 
     // Faithful baseline: exactly what the real command prints, full content.
     let mut plain = String::new();
     for line in raw_output.lines() {
-        let Some(output) = format_match_line(line, show_file, show_line) else {
+        let Some(output) = format_match_line(line, show_file, show_line, implicit) else {
             if line == "--" {
                 plain.push_str("--\n");
             }
@@ -1332,6 +1391,59 @@ mod tests {
         engine: Engine,
     ) -> (Vec<String>, Vec<String>, Vec<String>, bool, DetectedFlags) {
         super::extract_pattern_path(&tokenize_search_args(args, engine), engine)
+    }
+
+    #[test]
+    fn recursive_file_requires_a_single_file_and_no_override() {
+        let path = tempfile::NamedTempFile::new().unwrap();
+        let file = path.path().to_str().unwrap().to_owned();
+        let one = std::slice::from_ref(&file);
+        let flags = DetectedFlags {
+            recursive: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            recursive_file(Engine::Grep, one, flags),
+            Some(file.as_str())
+        );
+        assert_eq!(recursive_file(Engine::Rg, one, flags), None);
+        assert_eq!(
+            recursive_file(Engine::Grep, one, DetectedFlags::default()),
+            None
+        );
+        assert_eq!(
+            recursive_file(
+                Engine::Grep,
+                one,
+                DetectedFlags {
+                    show_file: Some(true),
+                    ..flags
+                }
+            ),
+            None
+        );
+        assert_eq!(recursive_file(Engine::Grep, &[".".into()], flags), None);
+        assert_eq!(recursive_file(Engine::Grep, &[], flags), None);
+        assert_eq!(recursive_file(Engine::Grep, &["-".into()], flags), None);
+    }
+
+    #[test]
+    fn recursive_file_accepts_both_filename_defaults() {
+        for (row, show) in [("f.txt\x001:apple", true), ("1:apple", false)] {
+            let path = implicit_file(Some("f.txt"), row);
+            assert_eq!(path.is_none(), show);
+            assert_eq!(
+                parse_row(row, path),
+                Some(("f.txt".to_owned(), 1, true, "apple"))
+            );
+        }
+        assert_eq!(
+            parse_row("2-1:apple", Some("f")),
+            Some(("f".to_owned(), 2, false, "1:apple"))
+        );
+        assert_eq!(parse_row("--", Some("f")), None);
+        assert_eq!(parse_row("bad", Some("f")), None);
+        assert_eq!(implicit_file(Some("1"), "1:apple"), Some("1"));
     }
 
     #[test]
@@ -2529,7 +2641,7 @@ mod tests {
     fn test_unparsed_signal_parseable_lines_yield_zero() {
         // NUL-separated match lines all parse → signal == 0
         let stdout = "file.txt\x001:hello\nfile.txt\x002:world\n";
-        assert_eq!(unparsed_signal(stdout), 0);
+        assert_eq!(unparsed_signal(stdout, None), 0);
     }
 
     #[test]
@@ -2537,13 +2649,13 @@ mod tests {
         // The `--` context separator emitted by rg/grep between match groups
         // must not be counted as an unparsed line.
         let stdout = "file.txt\x001:hello\n--\nfile.txt\x003:world\n";
-        assert_eq!(unparsed_signal(stdout), 0);
+        assert_eq!(unparsed_signal(stdout, None), 0);
     }
 
     #[test]
     fn test_unparsed_signal_empty_line_not_counted() {
         let stdout = "file.txt\x001:hello\n\nfile.txt\x002:world\n";
-        assert_eq!(unparsed_signal(stdout), 0);
+        assert_eq!(unparsed_signal(stdout, None), 0);
     }
 
     #[test]
@@ -2551,14 +2663,14 @@ mod tests {
         // A line like "file.rs:1:content" (no NUL) is what --heading or
         // --no-filename output looks like — it must be counted.
         let stdout = "file.rs:1:content\n";
-        assert_eq!(unparsed_signal(stdout), 1);
+        assert_eq!(unparsed_signal(stdout, None), 1);
     }
 
     #[test]
     fn test_unparsed_signal_binary_notice_counted() {
         // rg emits "Binary file foo matches" for binary files; no NUL → counted.
         let stdout = "Binary file foo matches\n";
-        assert_eq!(unparsed_signal(stdout), 1);
+        assert_eq!(unparsed_signal(stdout, None), 1);
     }
 
     #[test]
@@ -2566,7 +2678,7 @@ mod tests {
         // Context lines (dash separator) parse via the updated regex → not counted.
         let stdout =
             "file.txt\x003-context_before\nfile.txt\x004:match\nfile.txt\x005-context_after\n";
-        assert_eq!(unparsed_signal(stdout), 0);
+        assert_eq!(unparsed_signal(stdout, None), 0);
     }
 
     // --- has_context_flag ---

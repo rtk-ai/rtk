@@ -88,11 +88,20 @@ fn single_multi_recursive_and_h_match_grep() {
 }
 
 #[test]
-fn directory_action_after_recursion_keeps_the_filename() {
+fn recursive_lone_file_follows_native_grep() {
+    let d = tempfile::tempdir().unwrap();
+    let f = write(d.path(), "a:b.txt", "1:apple\n2-more\n3\n4\napple\n");
+    for flag in ["-r", "-R", "--recursive", "-rH", "-rh"] {
+        assert_eq_grep_with_and_without_n(&[flag, "apple", &f]);
+    }
+    assert_eq_grep(&["-rn", "-C1", "apple", &f]);
+    assert_eq_grep(&["-rn", "absent", &f]);
+}
+
+#[test]
+fn directory_action_after_recursion_matches_grep() {
     let d = tempfile::tempdir().unwrap();
     let f = write(d.path(), "f1.txt", "apple\nzebra apple\nbanana\n");
-    let (recursive, _) = rtk_grep(&["-rn", "apple", &f]);
-    assert_eq!(recursive, format!("{f}:1:apple\n{f}:2:zebra apple\n"));
     for flags in [
         &["-rn", "-d", "read"][..],
         &["-rn", "-d", "skip"][..],
@@ -101,9 +110,7 @@ fn directory_action_after_recursion_keeps_the_filename() {
         &["-n", "-d", "recurse", "-d", "read"][..],
     ] {
         let args = [flags, &["apple", f.as_str()]].concat();
-        let (out, code) = rtk_grep(&args);
-        assert_eq!(out, recursive, "stdout for {args:?}");
-        assert_eq!(code, Some(0), "exit code for {args:?}");
+        assert_eq_grep(&args);
     }
 }
 
