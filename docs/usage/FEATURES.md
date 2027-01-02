@@ -282,6 +282,12 @@ rtk wc [args...]
 
 Supports all native `wc` flags (`-l`, `-w`, `-c`, etc.).
 
+### `rtk pdftotext`
+
+Use `rtk pdftotext --preview file.pdf -` to preview Poppler stdout up to 8192 bytes. Preview mode is opt-in, retains page breaks, marks omissions when truncated, and drains child output with bounded memory.
+
+Explicit page ranges like `-f N -l N` and other Poppler options are forwarded directly, while file outputs remain unchanged and child stderr and exit status are preserved. RTK never automatically rewrites `pdftotext` commands or shell pipelines and redirects. Omit `--preview` to run exact extraction.
+
 ---
 
 ## Git commands
