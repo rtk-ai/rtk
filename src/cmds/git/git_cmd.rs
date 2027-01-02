@@ -2428,12 +2428,15 @@ fn run_log(
     let has_format_flag = chosen_log_format(&tokens).is_some();
     let custom_nul_format = has_format_flag && tokens.iter().any(|token| token.is(&NUL_TERMINATED));
 
-    if custom_nul_format || tokens.iter().any(|t| log_wants_raw_shape(t, &tokens)) {
+    let raw_shape = tokens.iter().any(|t| log_wants_raw_shape(t, &tokens));
+    if custom_nul_format || raw_shape {
         let capped = raw_log_is_capped(&tokens);
-        let limit = if custom_nul_format {
-            COMPACT_LOG_LIMIT
-        } else {
+        // Preserve the established raw-shape budget even when a custom format and -z
+        // are present. Only a compact formatted walk gets the larger commit cap.
+        let limit = if raw_shape {
             DEFAULT_LOG_LIMIT
+        } else {
+            COMPACT_LOG_LIMIT
         };
         let passthrough_args = raw_log_passthrough_args(args, capped, limit);
         if !capped {
@@ -2446,17 +2449,36 @@ fn run_log(
         let timer = tracking::TimedExecution::start();
         let mut cmd = git_cmd(global_args);
         cmd.args(&passthrough_args);
-        let result = exec_capture(&mut cmd).context("Failed to run git log")?;
-        print!("{}", result.stdout);
-        if !result.stderr.trim().is_empty() {
-            eprint!("{}", result.stderr);
-        }
-        timer.track(
-            &tracked,
-            &tracking::passthrough_label(&tracked),
-            &result.stdout,
-            &result.stdout,
-        );
+        let passthrough_label = tracking::passthrough_label(&tracked);
+        let exit_code = if custom_nul_format {
+            use std::io::Write;
+
+            // Git's %xNN placeholders can emit arbitrary bytes, not just UTF-8.
+            // Keep the requested NUL records byte-exact, including those bytes.
+            let result = stream::exec_capture_bytes(&mut cmd).context("Failed to run git log")?;
+            std::io::stdout()
+                .lock()
+                .write_all(&result.stdout)
+                .context("Failed to write git log stdout")?;
+            std::io::stderr()
+                .lock()
+                .write_all(&result.stderr)
+                .context("Failed to write git log stderr")?;
+            if let Ok(stdout) = std::str::from_utf8(&result.stdout) {
+                timer.track(&tracked, &passthrough_label, stdout, stdout);
+            } else {
+                timer.track_passthrough(&tracked, &passthrough_label);
+            }
+            result.exit_code
+        } else {
+            let result = exec_capture(&mut cmd).context("Failed to run git log")?;
+            print!("{}", result.stdout);
+            if !result.stderr.trim().is_empty() {
+                eprint!("{}", result.stderr);
+            }
+            timer.track(&tracked, &passthrough_label, &result.stdout, &result.stdout);
+            result.exit_code
+        };
         // Asked whenever git ran the walk, and never skipped on empty output:
         // `--output=<file>` sends the whole run to a file and `--summary --pretty=format:`
         // prints nothing for a plain modification, and both of those are capped walks with a
@@ -2475,16 +2497,13 @@ fn run_log(
         //
         // A `-h` ran no walk either: git 2.56 answers it with its usage and exit 0, so the
         // exit code alone reads it as a walk that ran.
-        if !refused_by_git(result.exit_code)
+        if !refused_by_git(exit_code)
             && !asks_for_usage(&tokens)
             && walk_exceeds_limit(global_args, args, &tokens, limit) == Some(true)
         {
             eprintln!("{}", cap_notice(limit, "commits"));
         }
-        if !result.success() {
-            return Ok(result.exit_code);
-        }
-        return Ok(0);
+        return Ok(exit_code);
     }
 
     let timer = tracking::TimedExecution::start();

@@ -233,6 +233,43 @@ fn nul_delimited_formatted_walks_preserve_records_and_limits() {
     }
 }
 
+#[test]
+fn nul_delimited_format_keeps_non_utf8_bytes() {
+    let repo = repo_with(60);
+    let expected = git_log(&repo.path, &repo.home, &["-50", "--format=%xFF%H", "-z"]);
+    let actual = rtk_log(&repo.path, &repo.home, &["--format=%xFF%H", "-z"]);
+    assert!(expected.status.success());
+    assert!(actual.status.success());
+    assert_eq!(expected.stdout.iter().filter(|&&b| b == 0xff).count(), 50);
+    assert_eq!(actual.stdout, expected.stdout);
+    assert!(String::from_utf8_lossy(&actual.stderr).contains("[rtk] capped at 50 commits"));
+}
+
+#[test]
+fn nul_delimited_patch_format_keeps_raw_shape_limit() {
+    let repo = repo_with(60);
+    let expected = git_log(&repo.path, &repo.home, &["-10", "-p", "--format=%H", "-z"]);
+    let actual = rtk_log(&repo.path, &repo.home, &["-p", "--format=%H", "-z"]);
+    assert!(expected.status.success());
+    assert!(actual.status.success());
+    assert_eq!(actual.stdout, expected.stdout);
+    let stderr = String::from_utf8_lossy(&actual.stderr);
+    assert!(stderr.contains(NOTICE), "{stderr:?}");
+    assert!(!stderr.contains("[rtk] capped at 50 commits"), "{stderr:?}");
+}
+
+#[test]
+fn nul_delimited_compact_walk_below_its_own_cap_is_silent() {
+    let repo = repo_with(20);
+    let expected = git_log(&repo.path, &repo.home, &["--format=%H", "-z"]);
+    let actual = rtk_log(&repo.path, &repo.home, &["--format=%H", "-z"]);
+    assert!(expected.status.success());
+    assert!(actual.status.success());
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stdout.iter().filter(|&&b| b == 0).count(), 20);
+    assert_eq!(actual.stderr, expected.stderr);
+}
+
 /// Every output shape that once swallowed the notice.
 const CAPPED_SHAPES: &[&[&str]] = &[
     &["-p"],
