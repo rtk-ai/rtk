@@ -9,6 +9,7 @@ use crate::core::config;
 use crate::core::runner;
 use crate::core::shell::display_args;
 use crate::core::truncate::CAP_WARNINGS;
+use crate::core::user_env;
 use crate::core::utils::{resolved_command, truncate};
 use anyhow::Result;
 use serde::Deserialize;
@@ -55,30 +56,28 @@ struct RuffDiagnostic {
 
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     let args = &args_utils::restore_double_dash(args);
-    let route = route_ruff_args(args);
-    let is_check = matches!(route, RuffRoute::Check { .. });
-
+    let (argv, output) = plan_ruff_command(args);
     let mut cmd = resolved_command("ruff");
-
-    // Both spellings: injecting a second --output-format makes ruff reject the call.
-    let user_set_output_format = args
-        .iter()
-        .any(|a| a == "--output-format" || a.starts_with("--output-format="));
-
-    let clean_outputs: &[&str] = if is_check && !user_set_output_format {
-        &["[]"]
-    } else {
-        &[]
-    };
-
-    for arg in plan_ruff_command(args) {
-        cmd.arg(arg);
-    }
+    cmd.args(argv);
 
     if verbose > 0 {
         eprintln!("Running: ruff {}", args.join(" "));
     }
 
+    if output == RuffOutput::ReportFile {
+        return runner::run(
+            cmd,
+            "ruff",
+            &display_args(args),
+            runner::RunMode::Passthrough,
+            runner::RunOptions::default(),
+        );
+    }
+    let clean_outputs: &[&str] = if output == RuffOutput::InjectedJson {
+        &["[]"]
+    } else {
+        &[]
+    };
     let owned_args = args.to_vec();
     runner::run_filtered(
         cmd,
@@ -197,6 +196,11 @@ const RUFF_GLOBAL_FLAGS: &[Flag] = &[
 /// The grammar ruff's arguments are read with before the subcommand.
 const RUFF_GLOBAL_GRAMMAR: Grammar = Grammar::new(Dialect::Posix, &[RUFF_GLOBAL_FLAGS]);
 
+// `-o` consumes the rest of its short-option cluster as the path.
+const OUTPUT_FILE: Flag = Flag::pair("o", "output-file").takes(ValueSpec::value());
+const RUFF_REPORT_GRAMMAR: Grammar =
+    Grammar::new(Dialect::Posix, &[RUFF_GLOBAL_FLAGS, &[OUTPUT_FILE]]);
+
 /// How an invocation routes once global option values are consumed.
 #[derive(Clone, Copy, Debug)]
 enum RuffRoute {
@@ -219,12 +223,31 @@ fn requests_top_level(token: Token<'_>) -> bool {
     )
 }
 
-/// The complete argument vector rtk passes to ruff.
-fn plan_ruff_command(args: &[String]) -> Vec<String> {
-    let user_set_output_format = args
-        .iter()
-        .any(|a| a == "--output-format" || a.starts_with("--output-format="));
+#[derive(PartialEq, Eq)]
+enum RuffOutput {
+    InjectedJson,
+    ReportFile,
+    ToolFormat,
+}
+
+/// Plan the child's arguments together with the output those arguments produce.
+fn plan_ruff_command(args: &[String]) -> (Vec<String>, RuffOutput) {
     if let RuffRoute::Check { explicit_at } = route_ruff_args(args) {
+        let tokens = tokenize_grammar(args, &RUFF_REPORT_GRAMMAR);
+        if user_env::var_os("RUFF_OUTPUT_FILE").is_some()
+            || before_dashdash(&tokens).iter().any(|t| t.is(&OUTPUT_FILE))
+        {
+            // An injected format would change the file Ruff writes, including a format
+            // chosen in ruff.toml or RUFF_OUTPUT_FORMAT. Ruff also owns any remaining stdout.
+            let mut argv = args.to_vec();
+            if explicit_at.is_none() {
+                argv.insert(0, "check".to_string());
+            }
+            return (argv, RuffOutput::ReportFile);
+        }
+        let user_set_output_format = args
+            .iter()
+            .any(|a| a == "--output-format" || a.starts_with("--output-format="));
         let forwarded: Vec<&str> = args
             .iter()
             .enumerate()
@@ -232,9 +255,12 @@ fn plan_ruff_command(args: &[String]) -> Vec<String> {
             .map(|(_, arg)| arg.as_str())
             .collect();
         let mut plan = vec!["check".to_string()];
-        if !user_set_output_format {
+        let output = if user_set_output_format {
+            RuffOutput::ToolFormat
+        } else {
             plan.push("--output-format=json".to_string());
-        }
+            RuffOutput::InjectedJson
+        };
         plan.extend(forwarded.iter().map(|arg| (*arg).to_string()));
         if forwarded
             .iter()
@@ -242,9 +268,9 @@ fn plan_ruff_command(args: &[String]) -> Vec<String> {
         {
             plan.push(".".to_string());
         }
-        return plan;
+        return (plan, output);
     }
-    args.to_vec()
+    (args.to_vec(), RuffOutput::ToolFormat)
 }
 
 /// Filter ruff check JSON output - group by rule and file
@@ -902,7 +928,7 @@ Would reformat: tests/test_utils.py
 
     fn assert_plan(args: &[&str], expected: &[&str]) {
         assert_eq!(
-            plan_ruff_command(&owned(args)),
+            plan_ruff_command(&owned(args)).0,
             owned(expected),
             "plan for {args:?}"
         );
@@ -989,13 +1015,7 @@ Would reformat: tests/test_utils.py
     fn ruff_check_options_before_positionals_keep_their_values() {
         assert_plan(
             &["--output-file", "check", "keep.py"],
-            &[
-                "check",
-                "--output-format=json",
-                "--output-file",
-                "check",
-                "keep.py",
-            ],
+            &["check", "--output-file", "check", "keep.py"],
         );
         assert_plan(
             &["--extend-exclude", "check", "src/pkg/bad.py"],
@@ -1016,6 +1036,32 @@ Would reformat: tests/test_utils.py
                 "--extend-exclude",
                 "config",
                 "src/pkg/bad.py",
+            ],
+        );
+    }
+
+    #[test]
+    fn ruff_report_file_defers_format_selection_to_ruff() {
+        for args in [
+            vec!["check", "--output-file", "ci report.xml", "src"],
+            vec!["check", "--output-file=report.xml"],
+            vec!["--color", "never", "check", "-o", "report.xml", "src"],
+            vec!["check", "-voreport.xml", "src"],
+            vec!["check", "--output-format", "sarif", "-oreport.sarif", "src"],
+        ] {
+            assert_plan(&args, &args);
+        }
+        crate::core::user_env::with_vars(&[("RUFF_OUTPUT_FILE", Some("report.xml"))], || {
+            assert_plan(&["src"], &["check", "src"]);
+        });
+        assert_plan(
+            &["check", "--", "--output-file", "src"],
+            &[
+                "check",
+                "--output-format=json",
+                "--",
+                "--output-file",
+                "src",
             ],
         );
     }
