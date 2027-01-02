@@ -467,7 +467,7 @@ fn call_text<'a>(code: &'a str, head: regex::Match<'_>) -> (&'a str, &'a str) {
 
 /// The environment reads that stay direct, as written, each with its reason.
 /// Each covers one read: a second identical call in the same file is refused.
-const DIRECT_READS: [(&str, &str); 12] = [
+const DIRECT_READS: [(&str, &str); 11] = [
     // The fixed list of variables `rtk init` passes on to npm and to the local
     // service it installs; rtk itself never acts on their values.
     ("src/core/deps.rs", "var_os(name)"),
@@ -483,10 +483,6 @@ const DIRECT_READS: [(&str, &str); 12] = [
     // the process environment is the only place it arrives: `user_env` holds
     // what the calling thread set, and nothing more, in a test build.
     ("src/core/task_cmd.rs", "var_os(WRAPPER_DIR)"),
-    // Only `rtk hook audit` reaches it, and no test runs that in-process.
-    // `user_dirs::home` would move it to the Windows profile folder, which is
-    // #1681's question, not this scan's.
-    ("src/hooks/hook_audit_cmd.rs", r#"var("HOME")"#),
     // `rtk env` shows the environment it runs in; that is its output.
     ("src/cmds/system/env_cmd.rs", "vars()"),
     // Reads the developer's values of the variables a child keeps, and finds

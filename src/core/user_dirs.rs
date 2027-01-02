@@ -44,6 +44,31 @@ pub fn data() -> Option<PathBuf> {
     }
 }
 
+/// Shared location for the native hook writer and `hook-audit` reader.
+/// An explicit audit directory wins over XDG_DATA_HOME, then the platform's
+/// local data directory (LocalAppData on Windows). Relative XDG paths are
+/// ignored, as required by the XDG base directory specification.
+///
+/// The log used to be under `~/.local/share/rtk` on every platform. One that is
+/// already there stays in use, so its history is not left behind.
+pub fn hook_audit_log() -> Option<PathBuf> {
+    const LOG: &str = "hook-audit.log";
+    if let Some(dir) = env_path("RTK_AUDIT_DIR") {
+        return Some(PathBuf::from(dir).join(LOG));
+    }
+    let log = env_path("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join(constants::RTK_DATA_DIR))
+        .or_else(data)?
+        .join(LOG);
+    let earlier = home().map(|home| home.join(".local").join("share").join("rtk").join(LOG));
+    match earlier {
+        Some(earlier) if !log.exists() && earlier.exists() => Some(earlier),
+        _ => Some(log),
+    }
+}
+
 /// rtk's own directory inside the user's configuration directory, holding
 /// `filters.toml` and `config.toml`.
 ///
