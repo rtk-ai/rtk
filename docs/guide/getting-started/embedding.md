@@ -35,7 +35,7 @@ Three more details of the call:
 
 - **Read stdout only.** Stderr can carry advisory lines: a once-a-day "No hook installed" notice on machines where the Claude Code config directory (`~/.claude`, or `$CLAUDE_CONFIG_DIR`) exists without an RTK hook, or an `RTK_DISABLED=1 detected` message.
 - **Compare output with input.** A command that already starts with `rtk` comes back unchanged (still exit 3), and there is nothing to substitute.
-- **Check `RTK_DISABLED` yourself before spawning `rtk rewrite`**, as the Pi extension does. Releases up to 1.2.0 honor it only as an in-command prefix (`rtk rewrite -- "RTK_DISABLED=1 git status"` exits 1); [rtk-ai/rtk#3917](https://github.com/rtk-ai/rtk/pull/3917) makes `rtk rewrite` honor the exported variable as well.
+- **An exported `RTK_DISABLED=1` makes `rtk rewrite` exit 1 with empty stdout.** Only the exact value `1` enables the opt-out. Check the variable before spawning older RTK releases that support only the in-command prefix (`rtk rewrite -- "RTK_DISABLED=1 git status"`).
 
 `rtk rewrite` does not run the command and does not open the savings database. Compound commands are handled (`cargo fmt --all && cargo test` becomes `rtk cargo fmt --all && rtk cargo test`); commands containing a file redirect (`> out.txt`) or command substitution pass through with exit 1; a file-descriptor duplication such as `2>&1` does not block the rewrite.
 
