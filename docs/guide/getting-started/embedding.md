@@ -62,7 +62,7 @@ The exit-code contract says nothing about the shape of the rewritten command. Mo
 | `cat foo.txt` | `rtk read foo.txt` |
 | `head -n 5 foo.txt` | `rtk read foo.txt --head-lines 5` |
 | `python -m pytest -x` | `rtk pytest -x` |
-| `npm run lint` | `rtk lint` |
+| `npx eslint .` | `rtk lint .` |
 | `yadm status` | `rtk git status` |
 
 If your transcript shows the rewritten command, nothing more is needed. If your audit log or permission prompt records only the command the agent asked for and what runs must match it token for token, accept only rewrites that are pure insertions and run the original command otherwise:

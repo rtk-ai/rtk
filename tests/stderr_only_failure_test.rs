@@ -376,3 +376,26 @@ fn plain_path_fallback_emits_exactly_the_command_bytes() {
         context(&out)
     );
 }
+
+/// #3117: a linter that could not run must not read as a clean pass, whichever
+/// filter its output goes through.
+#[test]
+fn lint_that_could_not_run_shows_the_reason_and_is_not_clean() {
+    for linter in ["eslint", "ruff", "biome"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Longer than any "No issues found" line, or `never_worse` would print it raw.
+        let reason = "could not start: the configuration in this directory names a plugin \
+                      that is not installed, run the package manager and try again";
+        fake_tool(dir.path(), linter, &format!("echo '{reason}' >&2\nexit 1"));
+
+        let out = rtk_with(dir.path(), &["lint", linter, "src"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+
+        assert!(
+            stdout.contains(reason) && !stdout.contains("No issues found"),
+            "{linter}: {}",
+            context(&out)
+        );
+        assert_eq!(out.status.code(), Some(1), "{linter}: {}", context(&out));
+    }
+}
