@@ -1,6 +1,6 @@
 //! Deduplicates repeated log lines and shows counts instead.
 
-use crate::core::guard::never_worse;
+use crate::core::runner::emit_guarded;
 use crate::core::tracking;
 use crate::core::truncate::{CAP_WARNINGS, reduced};
 use crate::core::utils::truncate;
@@ -8,7 +8,7 @@ use anyhow::Result;
 use regex::Regex;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead};
+use std::io;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -32,10 +32,8 @@ pub fn run_file(file: &Path, verbose: u8) -> Result<()> {
     }
 
     let content = fs::read_to_string(file)?;
-    let result = analyze_logs(&content);
-    let shown = never_worse(&content, &result);
-    println!("{}", shown);
-    timer.track(&super::read::cat_label(file), "rtk log", &content, shown);
+    let shown = emit_guarded(&analyze_logs(&content), None, &content);
+    timer.track(&super::read::cat_label(file), "rtk log", &content, &shown);
     Ok(())
 }
 
@@ -43,18 +41,9 @@ pub fn run_file(file: &Path, verbose: u8) -> Result<()> {
 pub fn run_stdin(_verbose: u8) -> Result<()> {
     let timer = tracking::TimedExecution::start();
 
-    let mut content = String::new();
-    let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        content.push_str(&line?);
-        content.push('\n');
-    }
-
-    let result = analyze_logs(&content);
-    let shown = never_worse(&content, &result);
-    println!("{}", shown);
-
-    timer.track("log (stdin)", "rtk log (stdin)", &content, shown);
+    let content = io::read_to_string(io::stdin().lock())?;
+    let shown = emit_guarded(&analyze_logs(&content), None, &content);
+    timer.track("log (stdin)", "rtk log (stdin)", &content, &shown);
 
     Ok(())
 }
