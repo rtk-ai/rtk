@@ -1,6 +1,8 @@
 [filters.du]
 description = "Compact du output"
 match_command = "^du\\b"
+# -s / -d N print one total per row in glob order: a line cap drops arbitrary rows (#5552).
+exclude_command = "\\s(?:-[A-Za-z]*[sd]|--summarize\\b|--max-depth\\b)"
 strip_lines_matching = ["^\\s*$"]
 truncate_lines_at = 120
 max_lines = 40
