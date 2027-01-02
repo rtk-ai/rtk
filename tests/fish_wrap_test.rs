@@ -255,6 +255,45 @@ mod unix {
         );
     }
 
+    /// Valid JSON with a wrong permissions shape may have dropped a deny rule,
+    /// so RTK cannot attest that no deny rule exists and must withhold the
+    /// fish wrap.
+    #[test]
+    fn a_settings_file_with_wrong_permissions_shape_keeps_the_wrap_off() {
+        if which::which("fish").is_err() {
+            return;
+        }
+        for valid in [
+            "{}",
+            r#"{"permissions":{"defaultMode":"default","allowAll":true}}"#,
+        ] {
+            assert!(
+                wrapped(&claude_hook(
+                    FISH_CHAIN,
+                    &[(".claude/settings.json", valid)]
+                )),
+                "control: valid {valid} with no deny rule must wrap"
+            );
+        }
+        for bad in [
+            "null",
+            "[]",
+            r#"{"permissions":null}"#,
+            r#"{"permissions":[]}"#,
+            r#"{"permissions":{"deny":"Bash(rm:*)"}}"#,
+            r#"{"permissions":{"ask":"Bash(rm:*)"}}"#,
+            r#"{"permissions":{"allow":"Bash(git status)"}}"#,
+            r#"{"permissions":{"deny":[123]}}"#,
+            r#"{"permissions":{"ask":[123]}}"#,
+            r#"{"permissions":{"allow":[123]}}"#,
+        ] {
+            assert!(
+                !wrapped(&claude_hook(FISH_CHAIN, &[(".claude/settings.json", bad)])),
+                "wrong permissions shape {bad} must keep the wrap off"
+            );
+        }
+    }
+
     /// "No deny rule" means no entry at all, not "no entry this gate
     /// understands": `Bash` on its own denies every Bash call, and the Bash
     /// extractor keeps only the `Bash(…)` forms.

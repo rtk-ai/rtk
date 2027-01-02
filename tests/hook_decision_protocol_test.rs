@@ -791,6 +791,61 @@ mod rewrite_host_scoping {
         }
     }
 
+    /// Valid JSON whose permissions structure does not match Claude Code's
+    /// expected shape may have dropped a deny rule, so it fails closed to exit
+    /// 3 (even under a self-approving delegate) with a warning naming the file,
+    /// while preserving any sibling valid deny rules (exit 2) and leaving valid
+    /// shapes untouched.
+    #[test]
+    fn openclaw_asks_when_a_settings_file_has_wrong_permissions_shape() {
+        let warning = "[rtk] warning: invalid permissions shape in ";
+        let file = std::path::Path::new("project")
+            .join(".claude")
+            .join("settings.json")
+            .display()
+            .to_string();
+        let assert_case = |raw: &str, cmd: &str, expected: (i32, &str), expect_warn: bool| {
+            let sb = Sandbox::bare();
+            std::fs::write(sb.project.join(".claude/settings.json"), raw).expect("write settings");
+            let (code, stdout, stderr) =
+                sb.run_with_env(&["rewrite", cmd], &[("RTK_REWRITE_HOST", "openclaw")]);
+            assert_eq!((code, stdout.as_str()), expected, "{raw} ({cmd}): {stderr}");
+            let warned = stderr
+                .lines()
+                .any(|line| line.starts_with(warning) && line.contains(&file));
+            assert_eq!(warned, expect_warn, "{raw} ({cmd}): {stderr}");
+        };
+
+        for raw in [
+            "null",
+            r#"{"permissions":null}"#,
+            r#"{"permissions":{"deny":"Bash(git push *)"}}"#,
+            r#"{"permissions":{"deny":[123]}}"#,
+            r#"{"permissions":{"ask":null}}"#,
+            r#"{"permissions":{"allow":{}}}"#,
+        ] {
+            assert_case(
+                raw,
+                "git push origin main",
+                (3, "rtk git push origin main"),
+                true,
+            );
+        }
+
+        let mixed = r#"{"permissions":{"deny":[123,"Bash(git push *)"]}}"#;
+        assert_case(mixed, "git push origin main", (2, ""), true);
+        assert_case(mixed, "git status", (3, "rtk git status"), true);
+
+        for valid in [
+            "{}",
+            r#"{"hooks":{}}"#,
+            r#"{"permissions":{"defaultMode":"default","allowAll":true}}"#,
+            r#"{"permissions":{"allow":["Bash(git status)"]}}"#,
+        ] {
+            assert_case(valid, "git status", (0, "rtk git status"), false);
+        }
+    }
+
     /// The suite is hermetic against the variable: `run_with_env` scrubs it, so
     /// exporting `RTK_REWRITE_HOST=openclaw` in a developer's shell cannot turn
     /// `default_verdict_exits_three_never_zero` red on that machine and green

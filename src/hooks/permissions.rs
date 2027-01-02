@@ -195,7 +195,8 @@ pub(crate) fn check_claude_hook_command(cmd: &str) -> ClaudeHookPermissions {
 
 /// What [`load_permission_rules_tracking`] saw besides the rules themselves.
 struct SettingsScan {
-    /// Every settings file that exists was opened, decoded and parsed.
+    /// Every settings file that exists was opened, decoded, parsed, and had a
+    /// valid permissions shape.
     every_file_read: bool,
     /// At least one entry appears under `permissions.deny`, whatever its tool.
     any_deny_entry: bool,
@@ -456,9 +457,10 @@ fn check_shell_wrapper_permissions(
 /// 3. `~/.claude/settings.json`
 /// 4. `~/.claude/settings.local.json`
 ///
-/// Missing and empty files are skipped. A file that exists but cannot be read
-/// or parsed may hold deny rules that can no longer be applied, so it fails
-/// closed: a warning is printed and every command gets at least `Ask`.
+/// Missing and empty files are skipped. A file that exists but cannot be read,
+/// parsed, or has an unexpected permissions shape may hold deny rules that can
+/// no longer be applied, so it fails closed: a warning is printed and every
+/// command gets at least `Ask`.
 fn load_permission_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
     load_permission_rules_from(&get_settings_paths())
 }
@@ -468,8 +470,8 @@ fn load_permission_rules_from(paths: &[PathBuf]) -> (Vec<String>, Vec<String>, V
 }
 
 /// [`load_permission_rules_from`], recording in `scan` what the walk saw
-/// besides the rules it extracts: a file it could not read or parse, and
-/// whether any deny entry exists at all.
+/// besides the rules it extracts: a file it could not read, parse, or validate
+/// as the expected permissions shape, and whether any deny entry exists at all.
 ///
 /// Both are the difference between "this user configured no deny rule" and
 /// "RTK saw none" — see [`ClaudeHookPermissions::deny_rules`]. The rules
@@ -521,7 +523,15 @@ fn load_permission_rules_tracking(
             scan.every_file_read = false;
             continue;
         };
-        let Some(permissions) = json.get("permissions") else {
+        let Some(root) = json.as_object() else {
+            fail_closed_shape(path, &mut ask_rules, scan);
+            continue;
+        };
+        let Some(permissions_value) = root.get("permissions") else {
+            continue;
+        };
+        let Some(permissions) = permissions_value.as_object() else {
+            fail_closed_shape(path, &mut ask_rules, scan);
             continue;
         };
 
@@ -529,28 +539,53 @@ fn load_permission_rules_tracking(
             .get("deny")
             .and_then(Value::as_array)
             .is_some_and(|rules| !rules.is_empty());
-        append_bash_rules(permissions.get("deny"), &mut deny_rules);
-        append_bash_rules(permissions.get("ask"), &mut ask_rules);
-        append_bash_rules(permissions.get("allow"), &mut allow_rules);
+        let deny_ok = append_bash_rules(permissions.get("deny"), &mut deny_rules);
+        let ask_ok = append_bash_rules(permissions.get("ask"), &mut ask_rules);
+        let allow_ok = append_bash_rules(permissions.get("allow"), &mut allow_rules);
+        if !(deny_ok && ask_ok && allow_ok) {
+            fail_closed_shape(path, &mut ask_rules, scan);
+        }
     }
 
     (deny_rules, ask_rules, allow_rules)
 }
 
+fn fail_closed_shape(path: &std::path::Path, ask_rules: &mut Vec<String>, scan: &mut SettingsScan) {
+    eprintln!(
+        "[rtk] warning: invalid permissions shape in {}",
+        path.display()
+    );
+    ask_rules.push("*".to_string());
+    scan.every_file_read = false;
+}
+
 /// Extract Bash-scoped patterns from a JSON array and append them to `target`.
 ///
-/// Only rules with a `Bash(...)` prefix are kept. Non-Bash rules (e.g. `Read(...)`) are ignored.
-fn append_bash_rules(rules_value: Option<&Value>, target: &mut Vec<String>) {
-    let Some(arr) = rules_value.and_then(|v| v.as_array()) else {
-        return;
+/// Only rules with a `Bash(...)` prefix are kept. Non-Bash string rules (e.g.
+/// `Read(...)`) are valid and ignored.
+///
+/// Returns `false` if the field is present with a non-array value or if any
+/// array entry is not a string; valid entries in the same array are still
+/// extracted so sibling deny rules remain active.
+fn append_bash_rules(rules_value: Option<&Value>, target: &mut Vec<String>) -> bool {
+    let Some(value) = rules_value else {
+        return true;
     };
+    let Some(arr) = value.as_array() else {
+        return false;
+    };
+    let mut valid = true;
     for rule in arr {
-        if let Some(s) = rule.as_str()
-            && s.starts_with("Bash(")
-        {
-            target.push(extract_bash_pattern(s).to_string());
+        match rule.as_str() {
+            Some(s) => {
+                if s.starts_with("Bash(") {
+                    target.push(extract_bash_pattern(s).to_string());
+                }
+            }
+            None => valid = false,
         }
     }
+    valid
 }
 
 /// Return the ordered list of Claude Code settings file paths to check.
@@ -983,7 +1018,9 @@ mod tests {
         );
     }
 
-    fn rules_from_files(files: &[(&str, Option<&str>)]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    type RuleLists = (Vec<String>, Vec<String>, Vec<String>);
+
+    fn scan_from_files(files: &[(&str, Option<&str>)]) -> (RuleLists, SettingsScan) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let paths: Vec<PathBuf> = files
             .iter()
@@ -997,7 +1034,13 @@ mod tests {
                 path
             })
             .collect();
-        load_permission_rules_from(&paths)
+        let mut scan = SettingsScan::default();
+        let rules = load_permission_rules_tracking(&paths, &mut scan);
+        (rules, scan)
+    }
+
+    fn rules_from_files(files: &[(&str, Option<&str>)]) -> RuleLists {
+        scan_from_files(files).0
     }
 
     #[test]
@@ -1166,6 +1209,215 @@ mod tests {
         assert_eq!(deny, ["rm *"], "a BOM before rules dropped them");
         assert!(scan.every_file_read, "a BOM before rules marked unread");
         assert!(scan.any_deny_entry, "a BOM before rules hid the deny");
+    }
+
+    #[test]
+    fn test_wrong_shape_settings_fail_closed_and_unattest() {
+        let mut cases: Vec<String> = [
+            "null",
+            "[]",
+            r#""text""#,
+            "42",
+            "true",
+            r#"{"permissions":null}"#,
+            r#"{"permissions":[]}"#,
+            r#"{"permissions":"Bash(git push *)"}"#,
+            r#"{"permissions":123}"#,
+            r#"{"permissions":true}"#,
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        for bad in [r#""Bash(git push *)""#, "null", "{}", "42", "true"] {
+            cases.push(format!(
+                r#"{{"permissions":{{"deny":{bad},"allow":["Bash(git status)"]}}}}"#
+            ));
+            cases.push(format!(
+                r#"{{"permissions":{{"ask":{bad},"allow":["Bash(git status)"]}}}}"#
+            ));
+            cases.push(format!(r#"{{"permissions":{{"allow":{bad}}}}}"#));
+        }
+        for key in ["deny", "ask", "allow"] {
+            for entry in ["123", "null", r#"{"tool":"Bash"}"#, "true"] {
+                cases.push(format!(r#"{{"permissions":{{"{key}":[{entry}]}}}}"#));
+            }
+        }
+
+        for raw in &cases {
+            let ((deny, ask, allow), scan) = scan_from_files(&[
+                ("settings.json", Some(raw)),
+                (
+                    "settings.local.json",
+                    Some(r#"{"permissions":{"allow":["Bash(git status)"]}}"#),
+                ),
+            ]);
+            let perms = ClaudeHookPermissions {
+                verdict: check_command_with_rules("git status", &deny, &ask, &allow),
+                scan,
+            };
+            assert_eq!(perms.verdict, PermissionVerdict::Ask, "{raw}");
+            assert!(!perms.scan.every_file_read, "{raw}");
+            assert_eq!(perms.deny_rules(), DenyRules::Unattested, "{raw}");
+        }
+    }
+
+    #[test]
+    fn test_wrong_shape_preserves_sibling_deny_rules() {
+        let assert_deny_and_ask = |files: &[(&str, Option<&str>)], denied: &[&str], asked: &str| {
+            let ((deny, ask, allow), scan) = scan_from_files(files);
+            for cmd in denied {
+                assert_eq!(
+                    check_command_with_rules(cmd, &deny, &ask, &allow),
+                    PermissionVerdict::Deny,
+                    "{cmd}"
+                );
+            }
+            assert_eq!(
+                check_command_with_rules(asked, &deny, &ask, &allow),
+                PermissionVerdict::Ask,
+                "{asked}"
+            );
+            assert!(!scan.every_file_read);
+            scan
+        };
+
+        // Same array: valid entries before and after a non-string remain active.
+        let scan = assert_deny_and_ask(
+            &[(
+                "settings.json",
+                Some(
+                    r#"{"permissions":{"deny":["Bash(rm *)",123,"Bash(git push *)"],"allow":["Bash(git status)"]}}"#,
+                ),
+            )],
+            &["rm -rf build", "git push origin main"],
+            "git status",
+        );
+        assert!(scan.any_deny_entry);
+
+        // Same file: valid deny survives malformed sibling ask or allow.
+        for settings in [
+            r#"{"permissions":{"deny":["Bash(rm *)"],"ask":"Bash(git push *)","allow":["Bash(git status)"]}}"#,
+            r#"{"permissions":{"deny":["Bash(rm *)"],"allow":"Bash(git status)"}}"#,
+        ] {
+            assert_deny_and_ask(
+                &[("settings.json", Some(settings))],
+                &["rm -rf build"],
+                "git status",
+            );
+        }
+
+        // Across files: wrong shape in settings.json keeps deny in settings.local.json.
+        for bad in [
+            "null",
+            r#"{"permissions":null}"#,
+            r#"{"permissions":{"deny":"Bash(git push *)"}}"#,
+            r#"{"permissions":{"deny":[123]}}"#,
+            r#"{"permissions":{"ask":null}}"#,
+            r#"{"permissions":{"allow":{}}}"#,
+        ] {
+            assert_deny_and_ask(
+                &[
+                    ("settings.json", Some(bad)),
+                    (
+                        "settings.local.json",
+                        Some(r#"{"permissions":{"deny":["Bash(rm *)"]}}"#),
+                    ),
+                ],
+                &["rm -rf build"],
+                "git push origin main",
+            );
+        }
+    }
+
+    #[test]
+    fn test_valid_settings_shapes_produce_no_false_positives() {
+        for raw in [
+            "{}",
+            r#"{"hooks":{}}"#,
+            r#"{"permissions":{}}"#,
+            r#"{"permissions":{"defaultMode":"default","allowAll":true}}"#,
+            r#"{"permissions":{"deny":[],"ask":[],"allow":[]}}"#,
+            r#"{"permissions":{"ask":["Read(**/.env*)","WebFetch"],"allow":["Read(**/.env*)","Bash(git status)"]}}"#,
+            r#"{"permissions":{"allow":["Bash(git status)"]}}"#,
+        ] {
+            let ((deny, ask, allow), scan) = scan_from_files(&[
+                ("settings.json", Some(raw)),
+                (
+                    "settings.local.json",
+                    Some(r#"{"permissions":{"allow":["Bash(git status)"]}}"#),
+                ),
+            ]);
+            assert!(deny.is_empty() && ask.is_empty(), "{raw}: {deny:?} {ask:?}");
+            assert!(scan.every_file_read && !scan.any_deny_entry, "{raw}");
+            let perms = ClaudeHookPermissions {
+                verdict: check_command_with_rules("git status", &deny, &ask, &allow),
+                scan,
+            };
+            assert_eq!(
+                (perms.verdict, perms.deny_rules()),
+                (PermissionVerdict::Allow, DenyRules::NoneConfigured),
+                "{raw}"
+            );
+        }
+
+        // Non-Bash deny strings are valid shape (no Ask, every_file_read stays
+        // true) while still marking any_deny_entry for fish-wrap attestation.
+        let ((deny, ask, allow), scan) = scan_from_files(&[(
+            "settings.json",
+            Some(
+                r#"{"permissions":{"deny":["Read(**/.env*)","WebFetch"],"allow":["Bash(git status)"]}}"#,
+            ),
+        )]);
+        assert!(deny.is_empty() && ask.is_empty() && allow == ["git status"]);
+        assert!(scan.every_file_read && scan.any_deny_entry);
+        let perms = ClaudeHookPermissions {
+            verdict: check_command_with_rules("git status", &deny, &ask, &allow),
+            scan,
+        };
+        assert_eq!(
+            (perms.verdict, perms.deny_rules()),
+            (PermissionVerdict::Allow, DenyRules::Unattested)
+        );
+    }
+
+    #[test]
+    fn test_check_claude_hook_command_unattests_wrong_shape_settings() {
+        let tmp = crate::core::test_isolation::tempdir();
+        let claude_dir = tmp.path().join("claude");
+        std::fs::create_dir_all(&claude_dir).expect("create claude dir");
+        let settings = claude_dir.join(SETTINGS_JSON);
+
+        user_env::with_path("CLAUDE_CONFIG_DIR", Some(&claude_dir), || {
+            for valid in [
+                "{}",
+                r#"{"permissions":{"defaultMode":"default","allowAll":true}}"#,
+            ] {
+                std::fs::write(&settings, valid).expect("write valid settings");
+                assert_eq!(
+                    check_claude_hook_command("git status").deny_rules(),
+                    DenyRules::NoneConfigured,
+                    "{valid}"
+                );
+            }
+            for bad in [
+                "null",
+                r#"{"permissions":null}"#,
+                r#"{"permissions":{"deny":"Bash(rm *)"}}"#,
+                r#"{"permissions":{"ask":"Bash(rm *)"}}"#,
+                r#"{"permissions":{"allow":"Bash(git status)"}}"#,
+                r#"{"permissions":{"deny":[123]}}"#,
+                r#"{"permissions":{"ask":[123]}}"#,
+                r#"{"permissions":{"allow":[123]}}"#,
+            ] {
+                std::fs::write(&settings, bad).expect("write wrong-shape settings");
+                let perms = check_claude_hook_command("git status");
+                assert_eq!(
+                    (perms.verdict, perms.deny_rules()),
+                    (PermissionVerdict::Ask, DenyRules::Unattested),
+                    "{bad}"
+                );
+            }
+        });
     }
 
     #[test]
