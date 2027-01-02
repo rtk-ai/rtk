@@ -13,7 +13,7 @@ strip_lines_matching = [
   "^  Resolving",
 ]
 match_output = [
-  { pattern = "Output created:", message = "ok (output created)" },
+  { pattern = "Output created:", message = "ok (output created)", unless = "(?i)error" },
 ]
 max_lines = 20
 
@@ -39,3 +39,24 @@ caused by:
   syntax error at line 10
 """
 expected = "ERROR: Render failed\ncaused by:\n  syntax error at line 10"
+
+[[tests.quarto-render]]
+name = "error after a successful document is kept"
+input = """
+processing file: good.qmd
+Output created: _site/good.html
+processing file: broken.qmd
+ERROR: Render failed
+"""
+expected = "Output created: _site/good.html\nERROR: Render failed"
+
+[[tests.quarto-render]]
+name = "jupyter cell failure after a successful document is kept"
+input = """
+Output created: _site/good.html
+An error occurred while executing the following cell:
+undefined_name
+NameError: name 'undefined_name' is not defined
+WARN: Error encountered when rendering files
+"""
+expected = "Output created: _site/good.html\nAn error occurred while executing the following cell:\nundefined_name\nNameError: name 'undefined_name' is not defined\nWARN: Error encountered when rendering files"
