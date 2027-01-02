@@ -336,6 +336,19 @@ fn docker_images(_verbose: u8) -> Result<i32> {
     Ok(0)
 }
 
+const DEFAULT_LOG_TAIL: &str = "100";
+
+fn format_log_summary(raw: &str, tool: &str, default_tail: bool) -> String {
+    let summary = crate::log_cmd::run_stdin_str(raw);
+    if default_tail {
+        format!(
+            "(up to the last {DEFAULT_LOG_TAIL} lines. Run `{tool} logs` directly for the full log.)\n{summary}"
+        )
+    } else {
+        summary
+    }
+}
+
 fn docker_logs(args: &[String], _verbose: u8) -> Result<i32> {
     let container = args.first().map(|s| s.as_str()).unwrap_or("");
     if container.is_empty() {
@@ -343,7 +356,7 @@ fn docker_logs(args: &[String], _verbose: u8) -> Result<i32> {
         return Ok(0);
     }
 
-    let argv = ["logs", "--tail", "100", container];
+    let argv = ["logs", "--tail", DEFAULT_LOG_TAIL, container];
     let mut cmd = resolved_command("docker");
     cmd.args(argv);
 
@@ -356,7 +369,7 @@ fn docker_logs(args: &[String], _verbose: u8) -> Result<i32> {
             format!(
                 "[docker] Logs for {}:\n{}",
                 container,
-                crate::log_cmd::run_stdin_str(raw)
+                format_log_summary(raw, "docker", true)
             )
         },
         RunOptions::default().early_exit_on_failure(),
@@ -524,7 +537,11 @@ pub fn k8s_logs(tool: &str, args: &[String], _verbose: u8) -> Result<i32> {
         return Ok(0);
     }
 
-    let argv: Vec<&str> = ["logs", "--tail", "100"]
+    let default_tail = !args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "--tail" || arg.starts_with("--tail="));
+    let argv: Vec<&str> = ["logs", "--tail", DEFAULT_LOG_TAIL]
         .into_iter()
         .chain(args.iter().map(String::as_str))
         .collect();
@@ -540,7 +557,7 @@ pub fn k8s_logs(tool: &str, args: &[String], _verbose: u8) -> Result<i32> {
             format!(
                 "Logs for {}:\n{}",
                 pod,
-                crate::log_cmd::run_stdin_str(stdout)
+                format_log_summary(stdout, tool, default_tail)
             )
         },
         RunOptions::stdout_only().early_exit_on_failure(),
@@ -857,6 +874,20 @@ pub fn run_oc_passthrough(args: &[OsString], verbose: u8) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_log_summary_discloses_only_the_default_tail() {
+        let raw = "ERROR failed to open input\n";
+        for tool in ["docker", "kubectl", "oc"] {
+            let capped = format_log_summary(raw, tool, true);
+            assert!(capped.contains("up to the last 100 lines"));
+            assert!(capped.contains(&format!("`{tool} logs`")));
+            assert!(capped.contains("failed to open input"));
+
+            let explicit = format_log_summary(raw, tool, false);
+            assert_eq!(explicit, crate::log_cmd::run_stdin_str(raw));
+        }
+    }
 
     // ── format_compose_ps ──────────────────────────────────
 
