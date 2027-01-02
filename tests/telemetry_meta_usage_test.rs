@@ -79,3 +79,33 @@ fn test_a_database_that_cannot_be_opened_changes_nothing() {
         "not a sqlite database"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn forget_is_quiet_about_missing_history_sidecars() {
+    let (_tmp, home) = fresh_home();
+    let out = run_rtk(&["telemetry", "forget"], &home, &home.join("rtk.db"));
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("could not delete"), "{stderr}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forget_clears_orphaned_history_sidecars_without_touching_other_logs() {
+    let (_tmp, home) = fresh_home();
+    let dir = home.join(".local/share/rtk");
+    std::fs::create_dir_all(&dir).unwrap();
+    for file in ["history.db-wal", "history.db-shm", "other.db-wal"] {
+        std::fs::write(dir.join(file), b"retain only unrelated data").unwrap();
+    }
+
+    let out = run_rtk(&["telemetry", "forget"], &home, &home.join("rtk.db"));
+    assert!(out.status.success(), "{out:?}");
+    assert!(!dir.join("history.db-wal").exists());
+    assert!(!dir.join("history.db-shm").exists());
+    assert_eq!(
+        std::fs::read(dir.join("other.db-wal")).unwrap(),
+        b"retain only unrelated data"
+    );
+}

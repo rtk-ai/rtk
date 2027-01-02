@@ -4,6 +4,7 @@
 //! its own steps; this module applies them.
 
 use anyhow::{Context, Result};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, params};
 use std::path::{Path, PathBuf};
 
@@ -541,10 +542,15 @@ fn claim<V: Version>(
     // WAL for concurrent access (multiple Claude Code instances). It is refused
     // on some filesystems (NFS, read-only), which stays non-fatal. It is cheap on
     // every open: WAL persists in the DB file.
-    let _ = conn.execute_batch("PRAGMA journal_mode=WAL;");
+    let wal = conn
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))
+        .is_ok_and(|mode| mode == "wal");
     // A loose `-wal`/`-shm` (a restored backup) is repaired before a step writes
     // history into it. What SQLite creates from here on copies the file's mode.
     restrict_sidecars(path);
+    if wal {
+        keep_log(&conn, path);
+    }
     let gated = matches!(mode, MigrationMode::GatedByVersion);
     match run_steps(&conn, schema, mode, stamp) {
         Ok(()) => Ok(Opened { conn, behind: None }),
@@ -559,6 +565,25 @@ fn claim<V: Version>(
             })
         }
         Err(e) => Err(e),
+    }
+}
+
+/// A `-wal` above this size is not kept: the last close writes it back and deletes it.
+const MAX_KEPT_LOG_BYTES: u64 = 1024 * 1024;
+
+/// Keeps a WAL-mode database from waiting for the disk in every short-lived process:
+/// `synchronous=NORMAL` does not sync a commit, and the last close leaves the `-wal`
+/// instead of syncing it into the file. A power cut can lose the latest commits, but
+/// cannot corrupt the database.
+fn keep_log(conn: &Connection, path: &Path) {
+    let _ = conn.execute_batch("PRAGMA synchronous=NORMAL;");
+    // SQLite's automatic checkpoint is not enough for a bound: a process that opens a
+    // log nobody else holds reads it as not written back yet, so it appends to it.
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let kept = std::fs::metadata(sibling(&resolved, "-wal"))
+        .map_or(true, |log| log.len() <= MAX_KEPT_LOG_BYTES);
+    if kept {
+        let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
     }
 }
 
@@ -997,6 +1022,44 @@ mod tests {
             open_existing_and_migrate(path, &schema, mode)
                 .map(|opened| opened.expect("the file is there").conn)
         }
+    }
+
+    #[test]
+    fn test_the_last_close_keeps_a_small_log_and_writes_back_a_large_one() {
+        let tmp = crate::core::test_isolation::tempdir();
+        let path = tmp.path().join("history.db");
+        let wal = sibling(&path, "-wal");
+        let open = || {
+            let (schema, mode) = (schema(OWNED, true), MigrationMode::GatedByVersion);
+            open_and_migrate(&path, &schema, mode)
+                .expect("the file should open")
+                .conn
+        };
+
+        let conn = open();
+        let synchronous: i64 = conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .expect("synchronous should be readable");
+        assert_eq!(synchronous, 1, "NORMAL");
+        drop(conn);
+        assert!(wal.exists(), "a small log stays");
+
+        let conn = open();
+        conn.execute(
+            "INSERT INTO owned VALUES (zeroblob(?1))",
+            [MAX_KEPT_LOG_BYTES as i64],
+        )
+        .expect("the row should be written");
+        drop(conn);
+        assert!(wal.exists(), "the size is read when the file is opened");
+
+        let conn = open();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM owned", [], |row| row.get(0))
+            .expect("the row should be readable");
+        assert_eq!(rows, 1);
+        drop(conn);
+        assert!(!wal.exists(), "a large log is written back and deleted");
     }
 
     #[test]
