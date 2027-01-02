@@ -1578,6 +1578,43 @@ mod tests {
         }
     }
 
+    /// env's unset options are env arguments, not commands of their own. Deny
+    /// and ask rules still read the command behind them, including through a
+    /// process wrapper and in a compound line.
+    #[test]
+    fn test_deny_reads_past_env_unset_options() {
+        let deny = vec!["git push *".to_string()];
+        let ask = vec!["git push *".to_string()];
+        let allow = vec!["env *".to_string(), "timeout *".to_string()];
+        for cmd in [
+            "env -u FOO git push -f",
+            "env -u FOO -u BAR git push -f",
+            "env \"-u\" FOO git push -f",
+            "env --unset FOO git push -f",
+            "env --unset=FOO git push -f",
+            "env -uFOO git push -f",
+            "env -u PATH git push -f",
+            "timeout 30 env -u FOO git push -f",
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Deny,
+                "deny did not fire: {cmd}"
+            );
+            assert_eq!(
+                check_command_with_rules(cmd, &[], &ask, &allow),
+                PermissionVerdict::Ask,
+                "ask did not fire: {cmd}"
+            );
+        }
+
+        let deny_rm = vec!["rm *".to_string()];
+        assert_eq!(
+            check_command_with_rules("git status && env -u FOO rm -rf /", &deny_rm, &[], &allow,),
+            PermissionVerdict::Deny
+        );
+    }
+
     /// Where the peel stops. A shell prefix that only runs the next word is
     /// peeled; a program's own arguments are not, since reading past them
     /// means knowing every program's option grammar — `git -C . push` is the
@@ -2639,6 +2676,9 @@ mod tests {
             "env FOO=1 timeout 5 bash -c 'git push'",
             "env zsh -c 'git status; git push'",
             "ls && env bash -c 'git push'",
+            "ls && FOO=a&>/dev/null timeout 5 bash -c 'git push'",
+            "git status && FOO=a>/dev/null bash -c 'git push'",
+            "ls && env FOO=a>/dev/null bash -c 'git push'",
         ] {
             assert_eq!(
                 check_command_with_rules(cmd, &deny, &[], &allow),
@@ -2788,13 +2828,10 @@ mod tests {
         let ten = format!("{}bash -c 'git push'", "exec ".repeat(10));
         let eleven = format!("{}bash -c 'git push'", "exec ".repeat(11));
         for cmd in [
-            "FOO=a>/dev/null bash -c 'git push'",
-            "FOO=a&>/dev/null timeout 5 bash -c 'git push'",
             "bash -c \\\n'git push'",
             "bash \\\n-c 'git push'",
             "timeout 5 \\\nbash -c 'git push'",
             "true &&\\\nbash -c 'git push'",
-            "ls && FOO=a>/dev/null bash -c 'git push'",
             ten.as_str(),
         ] {
             assert!(
@@ -2807,11 +2844,57 @@ mod tests {
                 "{cmd:?}"
             );
         }
+        // A redirect byte in the assignment prefix defers the rewrite itself,
+        // but the permission scan still looks behind that prefix. Otherwise a
+        // rewrite anywhere else in a compound line could auto-allow a wrapped
+        // deny rule the redirect hid from the outer segment.
+        for cmd in [
+            "FOO=a>/dev/null bash -c 'git push'",
+            "FOO=a&>/dev/null timeout 5 bash -c 'git push'",
+        ] {
+            assert!(
+                registry::rewrite_command(cmd, &[], &[]).is_none(),
+                "{cmd:?}"
+            );
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Defer,
+                "{cmd:?}"
+            );
+        }
+        // The compound form is the dangerous one: `ls` rewrites, so missing
+        // the wrapper would auto-allow the whole line under a broad allow.
+        let compound = "ls && FOO=a>/dev/null bash -c 'git push'";
+        assert!(registry::rewrite_command(compound, &[], &[]).is_some());
+        assert_eq!(
+            check_command_with_rules(compound, &deny, &[], &allow),
+            PermissionVerdict::Defer
+        );
         assert!(registry::rewrite_command(&eleven, &[], &[]).is_none());
         assert_eq!(
             check_command_with_rules(&eleven, &deny, &[], &allow),
             PermissionVerdict::Allow
         );
+    }
+
+    /// An `env *` allow must not hide a denied command inside a shell wrapper
+    /// merely because a redirect in the assignment prefix truncates the outer
+    /// permission segment. These are compound forms: another segment matches
+    /// the allow rule, so missing the wrapper would auto-allow the whole line.
+    #[test]
+    fn test_env_allow_does_not_hide_wrapper_deny_behind_redirect_assignment() {
+        let deny = vec!["git push:*".to_string()];
+        let allow = vec!["env *".to_string()];
+        for cmd in [
+            "env git status && env FOO=a>/dev/null bash -c 'git push'",
+            "env -u BAR git status && env FOO=1>/dev/null bash -c 'git push'",
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Defer,
+                "{cmd:?}"
+            );
+        }
     }
 
     #[test]

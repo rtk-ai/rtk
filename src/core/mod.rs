@@ -33,6 +33,7 @@ pub mod pipeline_log;
 pub mod pipeline_remote;
 #[cfg(feature = "engine")]
 pub mod plugins_cmd;
+pub mod pro_hint;
 #[cfg(feature = "engine")]
 pub mod process;
 #[cfg(feature = "engine")]
@@ -55,3 +56,6 @@ pub mod truncate;
 pub mod user_dirs;
 pub mod user_env;
 pub mod utils;
+
+#[cfg(windows)]
+mod windows_path;

@@ -7,7 +7,7 @@ use crate::core::tracking::{self, estimate_tokens};
 use anyhow::{Context, Result};
 use std::borrow::Cow;
 use std::fs;
-use std::io::{self, Read as IoRead, Write};
+use std::io::{self, Read as IoRead, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub fn run(
@@ -51,6 +51,26 @@ pub fn run(
             .context("Failed to write line window")?;
         // The user asked for these lines, so the baseline is the window itself
         // (what `head -n N` would have printed), not the rest of the file.
+        let window = String::from_utf8_lossy(&window);
+        timer.track(&cat_label(file), "rtk read", &window, &window);
+        return Ok(());
+    }
+
+    // The mirror of the head window above: a tail only needs the end of the file, so seek
+    // backward rather than materializing all of it. A filter level or `--line-numbers` still
+    // needs the whole file (the filter sees text, not a byte window), and `--max-lines` alone
+    // is a different, unbounded scan.
+    if level == FilterLevel::None
+        && !line_numbers
+        && let Some(tail) = tail_lines
+    {
+        let window = read_tail_lines_bounded(file, tail)?;
+        io::stdout()
+            .lock()
+            .write_all(&window)
+            .context("Failed to write line window")?;
+        // The user asked for these lines, so the baseline is the window itself, exactly as
+        // on the head path.
         let window = String::from_utf8_lossy(&window);
         timer.track(&cat_label(file), "rtk read", &window, &window);
         return Ok(());
@@ -328,8 +348,8 @@ const READ_CHUNK: usize = 8192;
 /// whose last line is unterminated, comes back whole, matching [`head_window`].
 ///
 /// Only the unfiltered head window is served this way. A filter level or `--line-numbers`
-/// still needs the file whole -- `--tail-lines` inherently so -- and none of those is reachable
-/// from a `head` rewrite, which is what made this path the one that had to stop early.
+/// still needs the file whole, and neither is reachable from a `head` rewrite, which is what
+/// made this path the one that had to stop early.
 fn read_head_lines(file: &Path, n: usize) -> Result<Vec<u8>> {
     let mut handle =
         fs::File::open(file).with_context(|| format!("Failed to read file: {}", file.display()))?;
@@ -361,6 +381,81 @@ fn read_head_lines(file: &Path, n: usize) -> Result<Vec<u8>> {
         }
     }
     Ok(window)
+}
+
+/// The last `n` lines of `file`. A regular file is read backward from the end in
+/// [`READ_CHUNK`] pieces until the `n`th newline from the end has been seen, so memory is
+/// bounded by the tail content plus one chunk instead of the file size. Returns bytes, matching
+/// [`tail_window`] byte-for-byte on every shape -- CRLF endings and an unterminated final line
+/// included.
+///
+/// Served only when no filter level and no line numbers are set, for the same reason as
+/// [`read_head_lines`]: both need text from the whole file, not a byte window.
+fn read_tail_lines_bounded(file: &Path, n: usize) -> Result<Vec<u8>> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let context = || format!("Failed to read file: {}", file.display());
+    let mut handle = fs::File::open(file).with_context(context)?;
+    let metadata = handle.metadata().with_context(context)?;
+    // The reported length can be wrong (`/proc` says 0, `/sys` says a full page) or go stale
+    // while a log is being rotated, and a pipe has none. So the backward read is only an
+    // attempt: whatever it cannot serve is read through and windowed in memory.
+    if metadata.is_file() && metadata.len() > 0 {
+        if let Ok(tail) = read_tail_lines_from(&mut handle, metadata.len(), n) {
+            return Ok(tail);
+        }
+        handle.rewind().with_context(context)?;
+    }
+    let mut bytes = Vec::new();
+    handle.read_to_end(&mut bytes).with_context(context)?;
+    Ok(tail_window(&bytes, n).to_vec())
+}
+
+/// The seekable core of [`read_tail_lines_bounded`], over any `Read + Seek` source of known
+/// length so a test can count exactly how many bytes the backward read touches. Fails when the
+/// source turns out to be shorter than `len`.
+fn read_tail_lines_from<R: IoRead + Seek>(
+    reader: &mut R,
+    len: u64,
+    n: usize,
+) -> io::Result<Vec<u8>> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mut chunk = [0u8; READ_CHUNK];
+    let mut pos = len;
+    let mut start = 0;
+    let mut seen = 0;
+    // How many newlines lie between the window and the end. A trailing newline terminates the
+    // last line rather than starting one, so `tail_window` ignores it and the search needs one
+    // more separator than `n` in that case. Only knowable from the first (last-in-file) chunk.
+    let mut needed = None;
+    'scan: while pos > 0 {
+        let size = pos.min(READ_CHUNK as u64) as usize;
+        let piece = &mut chunk[..size];
+        pos -= size as u64;
+        reader.seek(SeekFrom::Start(pos))?;
+        reader.read_exact(piece)?;
+        let needed =
+            *needed.get_or_insert(n.saturating_add(usize::from(piece.last() == Some(&b'\n'))));
+        for (idx, &byte) in piece.iter().enumerate().rev() {
+            if byte == b'\n' {
+                seen += 1;
+                if seen == needed {
+                    start = pos + idx as u64 + 1;
+                    break 'scan;
+                }
+            }
+        }
+    }
+    reader.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    reader.by_ref().take(len - start).read_to_end(&mut tail)?;
+    if tail.len() as u64 != len - start {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(tail)
 }
 
 /// First `n` lines, sliced on byte offsets rather than round-tripped through
@@ -503,6 +598,194 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// `read_tail_lines_bounded` must agree with `tail_window` byte-for-byte on every shape,
+    /// since it replaces the whole-file read on the unfiltered tail path -- CRLF endings and an
+    /// unterminated last line included. Inputs span more than one `READ_CHUNK` because reading
+    /// across chunk boundaries backward is the only thing the rewrite added.
+    #[test]
+    fn test_read_tail_lines_bounded_matches_tail_window() -> Result<()> {
+        let long_line = "x".repeat(READ_CHUNK * 2);
+        // A newline sitting exactly on a chunk edge, as the first and as the last byte of a
+        // backward chunk.
+        let edge_last = format!("{}\n{}", "y".repeat(READ_CHUNK - 1), "z".repeat(READ_CHUNK));
+        let edge_first = format!("{}\n{}", "y".repeat(READ_CHUNK), "z".repeat(READ_CHUNK - 1));
+
+        let mut contents: Vec<String> = [
+            "",
+            "a",
+            "a\n",
+            "a\nb\nc\n",
+            "a\nb\nc",
+            "a\r\nb\r\nc\r\n",
+            "\n\n\n",
+        ]
+        .iter()
+        .map(|c| (*c).to_string())
+        .collect();
+        contents.push(long_line.clone());
+        contents.push(format!("{long_line}\n"));
+        contents.push(edge_last);
+        contents.push(edge_first);
+        // Many short lines over several chunks, so the Nth newline lands deep in.
+        contents.push((0..4000).map(|i| format!("line {i}\n")).collect());
+        // A CRLF straddling a chunk boundary: the `\r` and its `\n` must not come apart.
+        contents.push(format!(
+            "{}\r\n{}\r\n",
+            "w".repeat(READ_CHUNK - 1),
+            "v".repeat(50)
+        ));
+
+        for content in &contents {
+            let mut file = NamedTempFile::new()?;
+            file.write_all(content.as_bytes())?;
+            file.flush()?;
+            for n in [0, 1, 2, 3, 10, 1000, 4000] {
+                assert_eq!(
+                    read_tail_lines_bounded(file.path(), n)?,
+                    tail_window(content.as_bytes(), n),
+                    "content of {} bytes, n {n}",
+                    content.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The exact edge cases a hand-rolled backward reader gets wrong: a line break right on a
+    /// chunk edge, an empty file, a zero tail, a file with no final newline, CRLF kept, and
+    /// more lines asked for than the file has.
+    #[test]
+    fn test_read_tail_lines_bounded_edge_cases() -> Result<()> {
+        let write_temp = |content: &str| -> Result<NamedTempFile> {
+            let mut file = NamedTempFile::new()?;
+            file.write_all(content.as_bytes())?;
+            file.flush()?;
+            Ok(file)
+        };
+
+        // Line break exactly on a chunk edge, on either side of the boundary.
+        for content in [
+            format!("{}\n{}", "y".repeat(READ_CHUNK - 1), "z".repeat(READ_CHUNK)),
+            format!("{}\n{}", "y".repeat(READ_CHUNK), "z".repeat(READ_CHUNK - 1)),
+        ] {
+            let file = write_temp(&content)?;
+            for n in [1, 2] {
+                assert_eq!(
+                    read_tail_lines_bounded(file.path(), n)?,
+                    tail_window(content.as_bytes(), n)
+                );
+            }
+        }
+
+        // Empty file.
+        assert_eq!(read_tail_lines_bounded(write_temp("")?.path(), 5)?, b"");
+
+        // Tail 0 is empty even for a non-empty file.
+        assert_eq!(
+            read_tail_lines_bounded(write_temp("a\nb\nc\n")?.path(), 0)?,
+            b""
+        );
+
+        // No trailing newline: the last line is still a line.
+        assert_eq!(
+            read_tail_lines_bounded(write_temp("a\nb\nc")?.path(), 2)?,
+            b"b\nc"
+        );
+
+        // CRLF is kept verbatim, `\r` included.
+        assert_eq!(
+            read_tail_lines_bounded(write_temp("a\r\nb\r\nc\r\n")?.path(), 2)?,
+            b"b\r\nc\r\n"
+        );
+
+        // More lines asked for than the file has: the whole file comes back.
+        assert_eq!(
+            read_tail_lines_bounded(write_temp("a\nb\n")?.path(), 100)?,
+            b"a\nb\n"
+        );
+        Ok(())
+    }
+
+    /// Counts the bytes a read actually pulls, to show the backward reader touches only the
+    /// end of the file while the whole-file read it replaces touches all of it.
+    struct CountingReader<R> {
+        inner: R,
+        bytes_read: usize,
+    }
+
+    impl<R: IoRead> IoRead for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let read = self.inner.read(buf)?;
+            self.bytes_read += read;
+            Ok(read)
+        }
+    }
+
+    impl<R: Seek> Seek for CountingReader<R> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    /// A log cut back between the length check and the read must be an error here, so that the
+    /// caller falls back to reading the whole file, never a shorter tail.
+    #[test]
+    fn test_read_tail_lines_from_fails_when_the_source_is_shorter_than_its_length() {
+        let content = b"a\nb\nc\n";
+        for claimed in [content.len() as u64 + 1, READ_CHUNK as u64 * 3] {
+            let result = read_tail_lines_from(&mut io::Cursor::new(content), claimed, 2);
+            assert!(result.is_err(), "claimed {claimed}: {result:?}");
+        }
+    }
+
+    /// `/proc` files report a length of 0 and `/sys` files a full page, whatever they hold.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_read_tail_lines_bounded_ignores_a_wrong_reported_length() -> Result<()> {
+        for path in ["/proc/version", "/sys/devices/system/cpu/online"] {
+            let whole = fs::read(path)?;
+            assert!(!whole.is_empty(), "{path}");
+            assert_eq!(
+                read_tail_lines_bounded(Path::new(path), 1)?,
+                whole,
+                "{path}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The point of the fix (#3107): a bounded tail must not materialize the file. The old
+    /// path read every byte; the new one stops a chunk past the tail.
+    #[test]
+    fn test_read_tail_lines_bounded_reads_only_the_end() -> Result<()> {
+        let mut file = NamedTempFile::new()?;
+        for i in 0..20_000 {
+            writeln!(file, "line-{i:06}-{}", "x".repeat(60))?;
+        }
+        file.flush()?;
+
+        // What the old code did: the whole file, every byte.
+        let whole = fs::read(file.path())?;
+        let len = whole.len() as u64;
+        assert_eq!(len, file.as_file().metadata()?.len());
+
+        let mut content = whole.clone();
+        let mut counting = CountingReader {
+            inner: std::io::Cursor::new(&mut content),
+            bytes_read: 0,
+        };
+        let tail = read_tail_lines_from(&mut counting, len, 3)?;
+
+        assert_eq!(tail, tail_window(&whole, 3));
+        assert!(
+            counting.bytes_read <= READ_CHUNK + 3 * 100,
+            "bounded read touched {} of {len} bytes",
+            counting.bytes_read
+        );
+        assert!(counting.bytes_read < whole.len() / 100);
         Ok(())
     }
 

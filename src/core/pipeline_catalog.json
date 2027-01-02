@@ -1,11 +1,10 @@
 {
-  "generated": "2026-11-21T14:01:07.554Z",
-  "rtk_min": "v1.0.1",
+  "generated": "2026-12-16T11:21:20.985Z",
+  "rtk_min": "v1.4.0",
   "pipelines": [
     {
       "id": "aeppling/rtk-pipeline-laya-tiered",
       "name": "laya-tiered",
-      "note": "runs on your CPU, needs 2 GB of free RAM",
       "summary": "Sends file reads and shell commands to a worker model, compresses shell commands output, and briefs your agent.",
       "aim": "cost",
       "result": {
@@ -44,17 +43,16 @@
           "env": "ANTHROPIC_API_KEY"
         }
       ],
-      "sha": "26b8683d0eeffde220a8d25a60b9654f752c7eb4",
-      "install": "rtk pipeline add github:aeppling/rtk-pipeline-laya-tiered@26b8683d0eeffde220a8d25a60b9654f752c7eb4",
+      "sha": "72985908cefb3a6acfd9b2605c39be658f72190b",
+      "install": "rtk pipeline add github:aeppling/rtk-pipeline-laya-tiered@72985908cefb3a6acfd9b2605c39be658f72190b",
       "tier": "text",
-      "stars": 2,
-      "approvedAt": "2026-10-23T14:35:05.005Z",
+      "stars": 3,
+      "approvedAt": "2026-12-16T11:10:55.106Z",
       "url": "https://www.rtk-ai.app/pipelines/aeppling/rtk-pipeline-laya-tiered/"
     },
     {
       "id": "aeppling/rtk-pipeline-laya-delegate",
       "name": "laya-delegate",
-      "note": "runs on your CPU, needs 2 GB of free RAM",
       "summary": "Sends file reads and shell commands to a worker model, and briefs your agent.",
       "aim": "cost",
       "result": {
@@ -93,11 +91,11 @@
           "env": "ANTHROPIC_API_KEY"
         }
       ],
-      "sha": "6452459d550853f14fac8a400fb6704cea983900",
-      "install": "rtk pipeline add github:aeppling/rtk-pipeline-laya-delegate@6452459d550853f14fac8a400fb6704cea983900",
+      "sha": "492acadfabed5469bc6d91b4adc210f8261260b2",
+      "install": "rtk pipeline add github:aeppling/rtk-pipeline-laya-delegate@492acadfabed5469bc6d91b4adc210f8261260b2",
       "tier": "text",
       "stars": 7,
-      "approvedAt": "2026-10-23T13:42:12.642Z",
+      "approvedAt": "2026-12-16T11:10:55.106Z",
       "url": "https://www.rtk-ai.app/pipelines/aeppling/rtk-pipeline-laya-delegate/"
     },
     {

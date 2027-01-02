@@ -110,9 +110,9 @@ Same columns as daily, aggregated by Monday-Sunday week or calendar month.
 }
 ```
 
-## The RTK Pro line
+## The RTK Pro message
 
-After a week of data, `rtk gain` ends with one dim line about [RTK Pro](https://pro.rtk-ai.app), at most once a day and only on a terminal: a piped `rtk gain`, and so an agent reading it, never sees it. `pro_hint = false` under `[display]` in `config.toml`, or `RTK_PRO_HINT=0`, turns it off.
+After a week of data, `rtk gain` ends with a short message about [RTK Pro](https://pro.rtk-ai.app?utm_source=github&utm_medium=docs&utm_campaign=oss&utm_content=gain-message), the control layer for a whole team's agents. `rtk init`, `rtk pipeline add`, `rtk pipeline share` and `rtk llm-proxy setup` end with one too. `rtk init` always shows it; the others show at most one a day between them. It appears only on a terminal: a piped `rtk gain`, and so an agent reading it, never sees it. `pro_hint = false` under `[display]` in `config.toml`, or `RTK_PRO_HINT=0`, turns them all off.
 
 ## How token estimation works
 

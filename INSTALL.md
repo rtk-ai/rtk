@@ -407,7 +407,7 @@ cargo install --path . --force
 
 ## Support and Contributing
 
-- **Website**: https://www.rtk-ai.app
+- **Website**: https://www.rtk-ai.app?utm_source=github&utm_medium=docs&utm_campaign=oss&utm_content=support-website
 - **Contact**: contact@rtk-ai.app
 - **Troubleshooting**: See [Troubleshooting](docs/guide/resources/troubleshooting.md) for common issues
 - **GitHub issues**: https://github.com/rtk-ai/rtk/issues

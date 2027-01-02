@@ -23,7 +23,7 @@ docs/
                        directives, tasks, reference-pipelines, commands, errors, plugins
     proxy/             the RTK Proxy daemon: overview, compression, configuration
     resources/         what-rtk-covers, savings-explained, troubleshooting, telemetry,
-                       editions, agent-coverage
+                       editions, agent-coverage, move-to-rtk-pro
 ```
 
 Engine and proxy user documentation lives here, not in `engine/README.md` or
