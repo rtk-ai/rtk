@@ -2566,14 +2566,15 @@ fn run_cli() -> Result<i32> {
 
     // Warn if installed hook is outdated/missing (1/day, non-blocking).
     // Skip for Gain (shows its own inline warning), Init/Verify (manage the
-    // hook themselves), and Hook: its stderr lands in the agent's hook
-    // stream, and the parse behind the check has no place on the hook path.
+    // hook themselves), and Hook and Rewrite: their stderr lands in the agent's
+    // hook stream, and the parse behind the check has no place on the hook path.
     if !matches!(
         cli.command,
         Commands::Gain(..)
             | Commands::Init { .. }
             | Commands::Verify { .. }
             | Commands::Hook { .. }
+            | Commands::Rewrite { .. }
     ) {
         hooks::hook_check::maybe_warn();
     }

@@ -95,6 +95,22 @@ fn a_meta_command_leaves_the_daily_reminder_for_the_next_filtered_command() {
     );
 }
 
+#[test]
+fn rewrite_leaves_the_daily_reminder_for_the_next_filtered_command() {
+    // Hook scripts call `rtk rewrite`, so its stderr reaches the agent.
+    let home = fresh_home();
+    let stderr = run(home.path(), &["rewrite", "git", "status"]);
+    assert!(
+        !stderr.contains(REMINDER),
+        "rtk rewrite must not print the daily reminder: {stderr}"
+    );
+    let stderr = run(home.path(), &["ls"]);
+    assert!(
+        stderr.contains(REMINDER),
+        "the reminder must survive a preceding rewrite: {stderr}"
+    );
+}
+
 /// Writes `hooks.suppress_hook_warning` into every location the config loader
 /// may pick for this home: `dirs::config_dir` is `$XDG_CONFIG_HOME` on Linux but
 /// `~/Library/Application Support` on macOS, so writing only one of them passes
