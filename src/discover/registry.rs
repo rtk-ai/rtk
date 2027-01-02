@@ -1307,6 +1307,7 @@ struct PipelineAnalysis {
     next_clause_offset: Option<usize>,
     final_stage_start: Option<usize>,
     all_consumers_safe: bool,
+    positional_consumer: bool,
 }
 
 fn analyze_pipeline(
@@ -1329,6 +1330,7 @@ fn analyze_pipeline(
     let mut final_stage_start = None;
     let mut has_supported_structure = true;
     let mut consumers_all_safe = true;
+    let mut positional_consumer = false;
 
     for (i, token) in tokens.iter().enumerate() {
         if token.offset >= end_offset {
@@ -1350,10 +1352,11 @@ fn analyze_pipeline(
         if cmd[stage_start..token.offset].trim().is_empty() || kind == PipeKind::StdoutAndStderr {
             has_supported_structure = false;
         }
-        if token.offset > first_pipe_offset
-            && !is_safe_pipe_consumer(cmd[stage_start..token.offset].trim())
-        {
-            consumers_all_safe = false;
+        if token.offset > first_pipe_offset {
+            match safe_pipe_consumer(cmd[stage_start..token.offset].trim()) {
+                Some(consumer) => positional_consumer |= consumer.positional,
+                None => consumers_all_safe = false,
+            }
         }
 
         stage_start = token.offset + token.value.len();
@@ -1362,8 +1365,11 @@ fn analyze_pipeline(
 
     if cmd[stage_start..end_offset].trim().is_empty() {
         has_supported_structure = false;
-    } else if !is_safe_pipe_consumer(cmd[stage_start..end_offset].trim()) {
-        consumers_all_safe = false;
+    } else {
+        match safe_pipe_consumer(cmd[stage_start..end_offset].trim()) {
+            Some(consumer) => positional_consumer |= consumer.positional,
+            None => consumers_all_safe = false,
+        }
     }
 
     PipelineAnalysis {
@@ -1375,6 +1381,7 @@ fn analyze_pipeline(
             None
         },
         all_consumers_safe: has_supported_structure && consumers_all_safe,
+        positional_consumer,
     }
 }
 
@@ -1448,7 +1455,9 @@ fn rewrite_pipeline_producer(
         cmd,
         segment_start,
         first_pipe_offset,
-        RewriteContext::PipelineProducer,
+        RewriteContext::PipelineProducer {
+            positional_consumer: analysis.positional_consumer,
+        },
         excluded,
         transparent_prefixes,
         shell_wrapper_depth,
@@ -1737,6 +1746,8 @@ const MATCH_ONLY_WRAPPERS: &[ProcessWrapper] = &[
 
 struct SafePipeConsumer {
     name: &'static str,
+    /// Picks lines by position, so a header or a cap in the producer's output changes the pick.
+    positional: bool,
     unsafe_flags: &'static [&'static str],
     unsafe_flag_chars: &'static [char],
 }
@@ -1744,17 +1755,20 @@ struct SafePipeConsumer {
 const SAFE_PIPE_CONSUMERS: &[SafePipeConsumer] = &[
     SafePipeConsumer {
         name: "cat",
+        positional: false,
         unsafe_flags: &[],
         unsafe_flag_chars: &[],
     },
     SafePipeConsumer {
         name: "head",
+        positional: true,
         unsafe_flags: &[],
         unsafe_flag_chars: &[],
     },
     // #3171: only non-following tail is display-only
     SafePipeConsumer {
         name: "tail",
+        positional: true,
         unsafe_flags: &["--follow"],
         unsafe_flag_chars: &['f', 'F'],
     },
@@ -1775,16 +1789,14 @@ fn arg_matches_unsafe_flag(consumer: &SafePipeConsumer, arg: &str) -> bool {
     })
 }
 
-fn is_safe_pipe_consumer(stage: &str) -> bool {
+fn safe_pipe_consumer(stage: &str) -> Option<&'static SafePipeConsumer> {
     let words = shell_split(stage);
     let mut words = words.iter();
-    let Some(head) = words.next() else {
-        return false;
-    };
-    let Some(consumer) = SAFE_PIPE_CONSUMERS.iter().find(|c| c.name == head.as_str()) else {
-        return false;
-    };
-    !words.any(|arg| arg_matches_unsafe_flag(consumer, arg))
+    let head = words.next()?;
+    let consumer = SAFE_PIPE_CONSUMERS
+        .iter()
+        .find(|c| c.name == head.as_str())?;
+    (!words.any(|arg| arg_matches_unsafe_flag(consumer, arg))).then_some(consumer)
 }
 
 /// Every built-in transparent wrapper, paired with whether it may fall through.
@@ -1805,7 +1817,7 @@ const MAX_SHELL_WRAPPER_DEPTH: usize = 1;
 enum RewriteContext {
     Normal,
     PipelineFinal,
-    PipelineProducer,
+    PipelineProducer { positional_consumer: bool },
 }
 
 /// Checks whether grep or rg reads patterns from a file.
@@ -1828,12 +1840,15 @@ fn pipeline_command_is_safe(rtk_cmd: &str, cmd: &str) -> bool {
     !matches!(rtk_cmd, "rtk grep" | "rtk rg") || !search_uses_pattern_file(cmd)
 }
 
+/// `rtk grep`/`rtk rg` print a header first and cap the matches per file, so `head -2` gets the
+/// header and `tail -3` the last lines under the cap, not the last matches (#4207).
 /// A folded file list (`-l`/`-L`/`--files`) carries its shared prefix in a header line, so a
 /// display consumer that keeps only some lines (`tail`) would return tails with no prefix.
 /// A folded `git ls-tree` path list puts many paths on one line, so `head -5` or `cat` would
 /// no longer see git's lines either.
-fn producer_output_is_line_faithful(rtk_cmd: &str, cmd: &str) -> bool {
+fn producer_output_is_line_faithful(rtk_cmd: &str, cmd: &str, positional_consumer: bool) -> bool {
     let engine = match rtk_cmd {
+        "rtk grep" | "rtk rg" if positional_consumer => return false,
         "rtk grep" => Engine::Grep,
         "rtk rg" => Engine::Rg,
         "rtk git" => return !git_ls_tree_folds(cmd),
@@ -2291,10 +2306,12 @@ fn rewrite_segment_inner(
         return None;
     }
     // #3171
-    if context == RewriteContext::PipelineProducer
+    if let RewriteContext::PipelineProducer {
+        positional_consumer,
+    } = context
         && (!rule.pipeline_safety.producer_safe()
             || !pipeline_command_is_safe(rule.rtk_cmd, cmd_part)
-            || !producer_output_is_line_faithful(rule.rtk_cmd, cmd_part))
+            || !producer_output_is_line_faithful(rule.rtk_cmd, cmd_part, positional_consumer))
     {
         return None;
     }
@@ -4927,8 +4944,33 @@ mod tests {
             None
         );
         assert_eq!(
-            rewrite_command_no_prefixes("grep foo src/main.rs | head -5", &[]),
-            Some("rtk grep foo src/main.rs | head -5".into())
+            rewrite_command_no_prefixes("grep foo src/main.rs | cat", &[]),
+            Some("rtk grep foo src/main.rs | cat".into())
+        );
+    }
+
+    /// #4207: `head`/`tail` pick lines by position; the grep header and cap shift them.
+    #[test]
+    fn test_rewrite_pipe_search_before_positional_consumer_stays_raw() {
+        for cmd in [
+            "grep -n foo src/main.rs | head -2",
+            "grep -rn foo src | tail -3",
+            "rg -n foo src | head -3",
+            "rg foo | tail -n 5",
+            "grep -rn foo src 2>/dev/null | head -5",
+            "grep -rn foo src | head -20 | cat",
+            "grep -rn foo src | cat | tail -1",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+        // Only the search stays raw: the rest of the line, and other producers, still rewrite.
+        assert_eq!(
+            rewrite_command_no_prefixes("grep -rn foo src | head -5 && git status", &[]),
+            Some("grep -rn foo src | head -5 && rtk git status".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("git log | head -5", &[]),
+            Some("rtk git log | head -5".into())
         );
     }
 
@@ -4945,12 +4987,12 @@ mod tests {
         }
         // `-c` with `-l` is not folded, and `-e -l` makes `-l` the pattern.
         assert_eq!(
-            rewrite_command_no_prefixes("grep -rlc foo src | tail -3", &[]),
-            Some("rtk grep -rlc foo src | tail -3".into())
+            rewrite_command_no_prefixes("grep -rlc foo src | cat", &[]),
+            Some("rtk grep -rlc foo src | cat".into())
         );
         assert_eq!(
-            rewrite_command_no_prefixes("grep -e -l src | tail -3", &[]),
-            Some("rtk grep -e -l src | tail -3".into())
+            rewrite_command_no_prefixes("grep -e -l src | cat", &[]),
+            Some("rtk grep -e -l src | cat".into())
         );
     }
 
