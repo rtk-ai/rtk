@@ -1,6 +1,10 @@
 use anyhow::Result;
+use regex::Regex;
 use std::io::Read;
+use std::sync::LazyLock;
 
+use crate::cmds::python::pytest_cmd::filter_pytest_output;
+use crate::cmds::rust::cargo_cmd::filter_cargo_test;
 use crate::core::guard::never_worse;
 use crate::core::stream::RAW_CAP;
 use crate::core::truncate::{CAP_LIST, CAP_WARNINGS};
@@ -11,8 +15,8 @@ const MAX_PIPE_DIRS: usize = CAP_LIST;
 
 pub fn resolve_filter(name: &str) -> Option<fn(&str) -> String> {
     match name {
-        "cargo-test" | "cargo" => Some(crate::cmds::rust::cargo_cmd::filter_cargo_test),
-        "pytest" => Some(crate::cmds::python::pytest_cmd::filter_pytest_output),
+        "cargo-test" | "cargo" => Some(cargo_test_wrapper),
+        "pytest" => Some(pytest_wrapper),
         "go-test" => Some(go_test_wrapper),
         "go-build" => Some(crate::cmds::go::go_cmd::filter_go_build),
         "ctest" => Some(crate::cmds::system::ctest_cmd::filter_ctest_output),
@@ -23,7 +27,7 @@ pub fn resolve_filter(name: &str) -> Option<fn(&str) -> String> {
         "git-log" => Some(git_log_wrapper),
         "git-diff" => Some(git_diff_wrapper),
         "git-status" => Some(git_status_wrapper),
-        "log" => Some(crate::cmds::system::log_cmd::run_stdin_str),
+        "log" => Some(log_wrapper),
         "mypy" => Some(crate::cmds::python::mypy_cmd::filter_mypy_output),
         "ruff-check" => Some(crate::cmds::python::ruff_cmd::filter_ruff_check_json),
         "ruff-format" => Some(crate::cmds::python::ruff_cmd::filter_ruff_format),
@@ -38,6 +42,77 @@ pub fn resolve_filter(name: &str) -> Option<fn(&str) -> String> {
         "pint" => Some(pint_wrapper),
         _ => None,
     }
+}
+
+// Explicit pipe input can interleave reports with arbitrary diagnostics. Only
+// give the lossy reducers complete runs of known boilerplate. Leave the last
+// line ending outside the replacement so adjacent records stay separate.
+fn summarize_run(raw: &str, filter: fn(&str) -> String) -> String {
+    let mut summary = filter(raw);
+    summary.truncate(summary.trim_end().len());
+    if summary.is_empty() || summary.len() >= raw.len() {
+        return raw.to_string();
+    }
+    summary
+}
+
+fn pytest_wrapper(input: &str) -> String {
+    static QUIET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?mR)^(?:\.+(?: +\[ *[0-9]+%\])?\r?\n)*",
+            r"(?:=+ )?([1-9][0-9]*) passed in [0-9]+(?:\.[0-9]+)?s(?: =+)?$",
+        ))
+        .expect("valid quiet pytest report")
+    });
+    QUIET
+        .replace_all(input, |caps: &regex::Captures<'_>| {
+            // The pytest parser treats an unparseable count as zero tests.
+            if caps[1].parse::<usize>().is_err() {
+                return caps[0].to_string();
+            }
+            summarize_run(&caps[0], filter_pytest_output)
+        })
+        .into_owned()
+}
+
+fn cargo_test_wrapper(input: &str) -> String {
+    static QUIET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?mR)^(?:\.+\r?\n)*test result: ok\. [0-9]+ passed; 0 failed; ",
+            r"[0-9]+ ignored; 0 measured; [0-9]+ filtered out(?:; finished in [0-9]+(?:\.[0-9]+)?s)?$",
+        ))
+        .expect("valid quiet cargo test report")
+    });
+    QUIET
+        .replace_all(input, |caps: &regex::Captures<'_>| {
+            summarize_run(&caps[0], filter_cargo_test)
+        })
+        .into_owned()
+}
+
+fn log_wrapper(input: &str) -> String {
+    // Even a single INFO word can be a diagnostic. Count exact repeats of
+    // liveness messages in place, without reporting totals for the whole log.
+    static HEARTBEAT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z? )?",
+            r"INFO (?:heartbeat|keepalive)$",
+        ))
+        .expect("valid heartbeat line")
+    });
+    let mut lines = input.split_inclusive('\n').peekable();
+    let mut output = String::new();
+    while let Some(line) = lines.next() {
+        if lines.peek() == Some(&line) && HEARTBEAT.is_match(line.trim_end()) {
+            let mut count = 1;
+            while lines.next_if_eq(&line).is_some() {
+                count += 1;
+            }
+            output.push_str(&format!("[×{count}] "));
+        }
+        output.push_str(line);
+    }
+    output
 }
 
 fn go_test_wrapper(input: &str) -> String {
@@ -217,11 +292,11 @@ pub fn auto_detect_filter(input: &str) -> fn(&str) -> String {
     let first_1k = &input[..end];
 
     if first_1k.contains("test result:") && first_1k.contains("passed;") {
-        return crate::cmds::rust::cargo_cmd::filter_cargo_test;
+        return filter_cargo_test;
     }
 
     if first_1k.contains("=== test session starts") {
-        return crate::cmds::python::pytest_cmd::filter_pytest_output;
+        return filter_pytest_output;
     }
 
     if crate::cmds::system::ctest_cmd::looks_like_ctest_output(first_1k) {
@@ -359,6 +434,56 @@ mod tests {
         let out = f(input);
         assert!(out.contains("12 passed"), "out={}", out);
         assert!(!out.contains("No tests collected"), "out={}", out);
+    }
+
+    #[test]
+    fn explicit_filters_still_shrink_quiet_runs() {
+        use crate::core::tracking::estimate_tokens;
+
+        let pytest = concat!(
+            "........................................................................ [ 90%]\n",
+            "........                                                                 [100%]\n",
+            "80 passed in 0.02s\n",
+        );
+        let cargo = concat!(
+            "\nrunning 54 tests\n",
+            "......................................................\n",
+            "test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 5229 filtered out; finished in 0.04s\n\n",
+        );
+        let log = "INFO heartbeat\n".repeat(40);
+        for (filter, input, expected) in [
+            ("pytest", pytest, "Pytest: 80 passed in 0.02s\n"),
+            (
+                "cargo-test",
+                cargo,
+                "\nrunning 54 tests\ncargo test: 54 passed, 5229 filtered out (1 suite, 0.04s)\n\n",
+            ),
+            ("log", log.as_str(), "[×40] INFO heartbeat\n"),
+        ] {
+            let shown = resolve_filter(filter).expect("known filter")(input);
+            assert_eq!(shown, expected);
+            assert!(estimate_tokens(&shown) * 5 <= estimate_tokens(input) * 4);
+        }
+    }
+
+    #[test]
+    fn explicit_filters_leave_unrecognized_and_short_runs_intact() {
+        for (filter, input) in [
+            ("pytest", "..... [100%]\n2 passed in 0.02s session=abc\n"),
+            (
+                "pytest",
+                "..... [100%]\n99999999999999999999999999999 passed in 0.02s\n",
+            ),
+            (
+                "cargo",
+                "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; src/lib.rs:3\n",
+            ),
+            ("log", "INFO ready\nINFO ready\n"),
+        ] {
+            let f = resolve_filter(filter).expect("known filter");
+            assert_eq!(f(""), "");
+            assert_eq!(f(input), input);
+        }
     }
 
     #[test]
