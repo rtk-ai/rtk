@@ -461,7 +461,10 @@ pub fn run(
                 total_commands += 1;
 
                 // Detect RTK_DISABLED= bypass before classification
-                let (env_prefix, actual_cmd) = strip_disabled_prefix_for_analytics(part);
+                let (env_prefix, actual_cmd) = strip_disabled_prefix_for_analytics(
+                    part,
+                    &coverage_ctx.normalized_transparent_prefixes,
+                );
                 let unbypassed;
                 let part = if prefix_contains_rtk_disabled(env_prefix) {
                     // A bypass counts only if the hook would have covered the line
@@ -809,7 +812,8 @@ mod tests {
         // sudo-wrapped bypass recovers no savings: it is judged as the line
         // without the assignment, not as a bypass.
         fn judge(raw: &str, ctx: &CoverageContext) -> DisabledSegment {
-            let (env_prefix, actual_cmd) = strip_disabled_prefix_for_analytics(raw);
+            let (env_prefix, actual_cmd) =
+                strip_disabled_prefix_for_analytics(raw, &ctx.normalized_transparent_prefixes);
             judge_disabled_segment(raw, env_prefix, actual_cmd, ctx)
         }
         let unbypassed = |line: &str| DisabledSegment::Unbypassed(line.to_string());
@@ -857,6 +861,83 @@ mod tests {
         assert_eq!(
             judge("RTK_DISABLED=1 frobnicate x", &ctx),
             DisabledSegment::Unhandled
+        );
+        for raw in [
+            "nice RTK_DISABLED=1 docker ps",
+            "nice -n5 RTK_DISABLED=1 docker ps",
+            "timeout 30 RTK_DISABLED=1 docker ps",
+            "command RTK_DISABLED=1 docker ps",
+            "nice RTK_DISABLED+=1 docker ps",
+            "nice RTK_DISABLED=1 uv run pytest",
+        ] {
+            assert_eq!(judge(raw, &ctx), DisabledSegment::Bypass, "{raw}");
+        }
+        let mut ctx_mywrap = test_ctx(true);
+        ctx_mywrap.normalized_transparent_prefixes = vec!["mywrap".to_string()];
+        assert_eq!(
+            judge("mywrap RTK_DISABLED=1 docker ps", &ctx_mywrap),
+            DisabledSegment::Bypass
+        );
+        assert_eq!(
+            judge("mywrap RTK_DISABLED=1 docker ps", &ctx),
+            unbypassed("mywrap docker ps")
+        );
+        assert_eq!(
+            judge("xargs -n1 RTK_DISABLED=1 git show", &ctx),
+            unbypassed("xargs -n1 git show")
+        );
+    }
+
+    #[test]
+    fn test_rtk_disabled_argument_of_a_covered_command_is_not_a_bypass() {
+        let mut ctx = test_ctx(true);
+        ctx.normalized_transparent_prefixes = ["direnv exec .", "mywrap", "sudo"]
+            .map(String::from)
+            .to_vec();
+
+        for raw in [
+            "rtk npx cross-env RTK_DISABLED=1 vitest run",
+            "rtk ssh host RTK_DISABLED=1 docker ps",
+            "rtk docker run -e RTK_DISABLED=1 git status",
+            "rtk proxy RTK_DISABLED=1 git status",
+            "FOO=1 rtk npx cross-env RTK_DISABLED=1 vitest run",
+            "nice rtk ssh host RTK_DISABLED=1 docker ps",
+            "mywrap rtk ssh host RTK_DISABLED=1 docker ps",
+            "direnv exec . npx cross-env RTK_DISABLED=1 vitest run",
+            "mywrap ssh host RTK_DISABLED=1 docker ps",
+            "sudo docker run -e RTK_DISABLED=1 git status",
+        ] {
+            let (env_prefix, actual_cmd) =
+                strip_disabled_prefix_for_analytics(raw, &ctx.normalized_transparent_prefixes);
+
+            assert_ne!(
+                judge_disabled_segment(raw, env_prefix, actual_cmd, &ctx),
+                DisabledSegment::Bypass,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rewrite_of_a_later_command_is_not_a_bypass() {
+        let ctx = test_ctx(true);
+        let judge = |raw: &str| {
+            let (env_prefix, actual_cmd) = strip_disabled_prefix_for_analytics(raw, &[]);
+            prefix_contains_rtk_disabled(env_prefix)
+                .then(|| judge_disabled_segment(raw, env_prefix, actual_cmd, &ctx))
+        };
+
+        for raw in [
+            "export RTK_DISABLED=1\ngit status\ngit diff",
+            "export RTK_DISABLED=1 git status & git diff",
+            "echo RTK_DISABLED=1 git status\ngit diff",
+            "echo RTK_DISABLED=1 git status & git diff",
+        ] {
+            assert_eq!(judge(raw), None, "{raw:?}");
+        }
+        assert_eq!(
+            judge("cd /repo\nRTK_DISABLED=1 git status\ngit diff"),
+            Some(DisabledSegment::Bypass)
         );
     }
 
