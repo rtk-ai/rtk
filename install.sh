@@ -223,6 +223,13 @@ main() {
 
     echo ""
     info "Installation complete! Run '$BINARY_NAME --help' to get started."
+    if [ -t 1 ] && [ -z "${CI:-}" ] && [ "${RTK_PRO_HINT:-}" != "0" ]; then
+        echo ""
+        echo "Scale AI agents. Stay in control."
+        echo "RTK Pro is the control layer for every AI agent in your team: it stops risky"
+        echo "commands, masks secrets and cuts wasted spend. Free up to 20 people."
+        echo "Learn more: https://pro.rtk-ai.app/?rtk_from=oss-install"
+    fi
 }
 
 main

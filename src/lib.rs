@@ -3214,6 +3214,7 @@ fn run_cli() -> Result<i32> {
                 if pipeline_code != 0 {
                     return Ok(pipeline_code);
                 }
+                hooks::init::print_pro_line(dry_run);
             }
             0
         }

@@ -556,17 +556,22 @@ pub fn run_publish(name: Option<&str>, force: bool) -> Result<i32> {
         0,
     )?;
     let card_md = card.card_md();
-    match choice {
-        Some(0) => publish_repo(&card, &card_md, force, false),
-        Some(1) => publish_repo(&card, &card_md, force, true),
+    let code = match choice {
+        Some(0) => publish_repo(&card, &card_md, force, false)?,
+        Some(1) => publish_repo(&card, &card_md, force, true)?,
         Some(_) => {
-            crate::core::pipeline_cmd::publish_gist(&card.display, &card.sources, &card_md, force)
+            crate::core::pipeline_cmd::publish_gist(&card.display, &card.sources, &card_md, force)?
         }
         None => {
             println!("nothing published");
-            Ok(1)
+            1
         }
+    };
+    if code == 0 {
+        use crate::core::pro_hint;
+        pro_hint::print_after_command(pro_hint::Place::PipelineShare);
     }
+    Ok(code)
 }
 
 fn deep_merge(base: &mut toml::Value, add: toml::Value) {
