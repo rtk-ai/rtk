@@ -851,7 +851,8 @@ fn normalize_command_text(text: &str) -> String {
 
 /// Pattern forms:
 /// - `*` → matches everything
-/// - `prefix:*` or `prefix *` (trailing `*`, no other wildcards) → prefix match with word boundary
+/// - `prefix:*` or `prefix *` (trailing `*` after a delimiter, no other wildcards) → prefix match with word boundary
+/// - `prefix*` (trailing `*` attached to a token, no other wildcards) → literal prefix match
 /// - `* suffix`, `pre * suf` → glob matching where `*` matches any sequence of characters
 /// - `pattern` → exact match or prefix match (cmd must equal pattern or start with `{pattern} `)
 pub(crate) fn command_matches_pattern(cmd: &str, pattern: &str) -> bool {
@@ -865,17 +866,22 @@ pub(crate) fn command_matches_pattern(cmd: &str, pattern: &str) -> bool {
         return true;
     }
 
-    // 2. Trailing-only wildcard: fast path with word-boundary preservation
-    //    Handles: "git push*", "git push *", "sudo:*"
+    // 2. Trailing-only wildcard: fast path
+    //    - "git push *", "sudo:*" (delimited before `*`): word-boundary prefix match
+    //    - "curl -d @*" (attached to token): literal prefix match
     if let Some(p) = pattern.strip_suffix('*') {
+        let delimited = p.ends_with(' ') || p.ends_with(':');
         let prefix = p.trim_end_matches(':').trim_end();
         // Bug 2 fix: after stripping, if prefix is empty or just wildcards, match everything
         if prefix.is_empty() || prefix == "*" {
             return true;
         }
-        // No other wildcards in prefix -> use word-boundary fast path
+        // No other wildcards in prefix -> use fast path
         if !prefix.contains('*') {
-            return cmd == prefix || cmd.starts_with(&format!("{} ", prefix));
+            if delimited {
+                return cmd == prefix || cmd.starts_with(&format!("{} ", prefix));
+            }
+            return cmd.starts_with(p);
         }
         // Prefix still contains '*' -> fall through to glob matching
     }
@@ -1347,6 +1353,67 @@ mod tests {
     fn test_sudo_wildcard_no_false_positive() {
         // "sudoedit" must NOT match "sudo:*" (word boundary respected).
         assert!(!command_matches_pattern("sudoedit /etc/hosts", "sudo:*"));
+    }
+
+    #[test]
+    fn test_trailing_attached_wildcard_matches_token_prefix() {
+        assert!(command_matches_pattern(
+            "curl -d @f.txt http://127.0.0.1:9/",
+            "curl -d @*"
+        ));
+        assert!(command_matches_pattern(
+            "curl --data @f.txt http://127.0.0.1:9/",
+            "curl --data @*"
+        ));
+        assert!(command_matches_pattern(
+            "curl --data-binary @/dev/null http://127.0.0.1:9/",
+            "curl --data-binary @*"
+        ));
+        assert!(command_matches_pattern(
+            "curl --data-raw @payload http://127.0.0.1:9/",
+            "curl --data-raw @*"
+        ));
+        assert!(!command_matches_pattern(
+            "curl -d hello http://127.0.0.1:9/",
+            "curl -d @*"
+        ));
+        // Space-delimited trailing wildcard still enforces a word boundary.
+        assert!(command_matches_pattern(
+            "curl -T f.txt http://x/",
+            "curl -T *"
+        ));
+        assert!(!command_matches_pattern(
+            "curl -Test http://x/",
+            "curl -T *"
+        ));
+    }
+
+    #[test]
+    fn test_deny_trailing_attached_wildcard_overrides_allow() {
+        let allow = vec!["curl *".to_string()];
+        let deny = vec![
+            "curl -d @*".to_string(),
+            "curl --data @*".to_string(),
+            "curl --data-binary @*".to_string(),
+            "curl --data-raw @*".to_string(),
+        ];
+        assert_eq!(
+            check_command_with_rules("curl -d @f.txt http://127.0.0.1:9/", &deny, &[], &allow),
+            PermissionVerdict::Deny
+        );
+        assert_eq!(
+            check_command_with_rules(
+                "curl --data-binary @/dev/null http://127.0.0.1:9/",
+                &deny,
+                &[],
+                &allow
+            ),
+            PermissionVerdict::Deny
+        );
+        assert_eq!(
+            check_command_with_rules("curl -s http://127.0.0.1:9/", &deny, &[], &allow),
+            PermissionVerdict::Allow
+        );
     }
 
     // Bug 2: *:* catch-all must match everything
