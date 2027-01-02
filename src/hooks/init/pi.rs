@@ -80,6 +80,7 @@ const KNOWN_PI_PLUGIN_HASHES: &[&str] = &[
     "def594058835ce23d82abd6872a8359144a4486ed0905ff12e59fedb2260b472",
     "cb9979fb2082cd3107be675aca87e95d9f3920080b85b7fab75247b91c338a44",
     "6b4405419c4e60ad44d7bd296b179d32d759cfc824ddf8eeac45b4e3a03824d5",
+    "d21bbe5168d1b761a4ca025b0446ef33e5a5a9279e5ebaeb6ea83a9ecd01bcc9",
 ];
 
 /// Resolve Pi config directory, honouring `PI_CODING_AGENT_DIR` override.

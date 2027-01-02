@@ -91,6 +91,12 @@ function registerRtkUnavailableNotice(pi: ExtensionAPI) {
   }
 }
 
+// Windows rejects an oversized command line before rtk can run.
+function reportRewriteError(err: unknown) {
+  if ((err as { code?: string } | null)?.code === "ENAMETOOLONG") return
+  console.warn("[rtk] unexpected error in tool_call handler; passing through command", err)
+}
+
 export default async function (pi: ExtensionAPI) {
   const reportRtkUnavailable = registerRtkUnavailableNotice(pi)
 
@@ -129,8 +135,7 @@ export default async function (pi: ExtensionAPI) {
         event.input.command = rewritten
       }
     } catch (err) {
-      // Fail open: never block execution on an unexpected error.
-      console.warn("[rtk] unexpected error in tool_call handler; passing through command", err)
+      reportRewriteError(err)
       return
     }
   })
