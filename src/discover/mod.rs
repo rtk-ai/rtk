@@ -2,6 +2,7 @@
 
 pub mod fish_script;
 pub mod lexer;
+pub(crate) mod misses;
 pub mod provider;
 pub mod registry;
 mod report;
@@ -324,14 +325,12 @@ struct UnsupportedBucket {
     example: String,
 }
 
-pub fn run(
+fn project_sessions(
     project: Option<&str>,
     all: bool,
     since_days: u64,
-    limit: usize,
-    format: &str,
     verbose: u8,
-) -> Result<()> {
+) -> Result<(report::ScanScope, Vec<std::path::PathBuf>)> {
     let provider = ClaudeProvider;
 
     // Determine project filter
@@ -360,6 +359,20 @@ pub fn run(
             eprintln!("  {}", s.display());
         }
     }
+
+    Ok((scope, sessions))
+}
+
+pub fn run(
+    project: Option<&str>,
+    all: bool,
+    since_days: u64,
+    limit: usize,
+    format: &str,
+    verbose: u8,
+) -> Result<()> {
+    let provider = ClaudeProvider;
+    let (scope, sessions) = project_sessions(project, all, since_days, verbose)?;
 
     // Transcripts record commands as the model emitted them, before the PreToolUse
     // hook rewrites them. Prefer ground truth from the `hook_decisions` log (keyed by
