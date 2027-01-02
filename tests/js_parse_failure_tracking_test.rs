@@ -250,6 +250,116 @@ fn playwright_parsed_run_is_still_savings() {
 }
 
 #[test]
+fn playwright_explicit_reporter_is_preserved_without_json_injection() {
+    let bin = common::tempdir();
+    let script = concat!(
+        "#!/bin/sh\n",
+        "for a in \"$@\"; do\n",
+        "  if [ \"$a\" = \"--reporter=json\" ]; then\n",
+        "    echo 'unexpected --reporter=json injected' >&2\n",
+        "    exit 99\n",
+        "  fi\n",
+        "done\n",
+        "echo 'Running 2 tests using 1 worker'\n",
+        "echo '  ✓  1 [chromium] › e2e/foo.spec.ts:3:1 › loads home (120ms)'\n",
+        "echo '  ✘  2 [chromium] › e2e/foo.spec.ts:8:1 › submits form (340ms)'\n",
+        "echo '  1 failed'\n",
+        "echo '  1 passed (1.2s)'\n",
+        "exit 1\n",
+    );
+    let path = bin.path().join("npx");
+    fs::write(&path, script).expect("write fake npx");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake npx");
+
+    for args in [
+        vec![
+            "playwright",
+            "test",
+            "tests/e2e/foo.spec.ts",
+            "--reporter=list",
+        ],
+        vec![
+            "playwright",
+            "test",
+            "tests/e2e/foo.spec.ts",
+            "--reporter",
+            "list",
+        ],
+    ] {
+        let run = rtk_with(bin.path(), &args);
+        let stdout = run.stdout();
+        let stderr = String::from_utf8_lossy(&run.out.stderr);
+
+        assert_eq!(run.out.status.code(), Some(1), "stderr:\n{stderr}");
+        assert!(
+            stdout.contains("submits form"),
+            "native list reporter output must reach user, got:\n{stdout}"
+        );
+        assert!(
+            !stderr.contains("[RTK:PASSTHROUGH]"),
+            "explicit reporter must not emit parse failure banner, got:\n{stderr}"
+        );
+        assert!(
+            run.failures.is_empty(),
+            "explicit reporter passthrough must not be booked as parse failure: {:?}",
+            run.failures
+        );
+        assert_eq!(run.commands.len(), 1, "{:?}", run.commands);
+        assert!(
+            run.commands[0]
+                .0
+                .starts_with("rtk:passthrough playwright test"),
+            "expected passthrough tracking row, got {:?}",
+            run.commands[0]
+        );
+    }
+}
+
+#[test]
+fn playwright_noisy_stdout_with_injected_json_parses_instead_of_dumping_raw_json() {
+    let bin = common::tempdir();
+    let script = format!(
+        concat!(
+            "#!/bin/sh\n",
+            "saw_json=0\n",
+            "for a in \"$@\"; do\n",
+            "  if [ \"$a\" = \"--reporter=json\" ]; then saw_json=1; fi\n",
+            "done\n",
+            "if [ \"$saw_json\" -ne 1 ]; then exit 98; fi\n",
+            "echo '[dotenv] injecting env (5) from .env'\n",
+            "echo '{{\"level\":\"info\",\"msg\":\"listening\"}}'\n",
+            "cat '{FIXTURES}/playwright_test_reporter_json_raw.json'\n",
+            "echo ''\n",
+            "echo 'Teardown complete'\n",
+            "exit 1\n",
+        ),
+        FIXTURES = FIXTURES
+    );
+    let path = bin.path().join("npx");
+    fs::write(&path, script).expect("write fake npx");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake npx");
+
+    let run = rtk_with(bin.path(), &["playwright", "test"]);
+    let stdout = run.stdout();
+    let stderr = String::from_utf8_lossy(&run.out.stderr);
+
+    assert_eq!(run.out.status.code(), Some(1));
+    assert!(
+        stdout.contains("FAIL (1)") && stdout.contains("fails"),
+        "expected formatted summary, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("\"configFile\""),
+        "must not dump raw JSON, got:\n{stdout}"
+    );
+    assert!(
+        !stderr.contains("[RTK:PASSTHROUGH]"),
+        "must not emit passthrough failure warning, got:\n{stderr}"
+    );
+    assert_booked_as_savings(&run, "playwright test");
+}
+
+#[test]
 fn vitest_parsed_run_is_still_savings() {
     let bin = common::tempdir();
     fake_tool(
