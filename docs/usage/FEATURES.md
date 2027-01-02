@@ -581,7 +581,9 @@ rtk gh <subcommand> [args...]
 | `rtk gh pr checks` | CI check status |
 | `rtk gh issue list` | Compact issue list |
 | `rtk gh run list` | Workflow run status |
-| `rtk gh api <endpoint>` | Compact API response |
+| `rtk gh api <endpoint>` | Full API response (intentional passthrough; 0% savings) |
+
+`rtk gh api` intentionally preserves the full API response rather than compacting it, so no token savings are recorded. Use GitHub CLI's `--jq` flag to filter the response at the source when you only need specific fields.
 
 **Before / After:**
 ```
