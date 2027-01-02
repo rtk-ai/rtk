@@ -233,15 +233,15 @@ fn run_forget() -> Result<()> {
         let _ = std::fs::remove_file(&marker_path);
     }
 
-    // Purge local tracking database (GDPR Art. 17 — right to erasure applies to local data too)
-    let db_path = super::user_dirs::data_under(".").join(super::constants::HISTORY_DB);
-    if db_path.exists() {
-        match std::fs::remove_file(&db_path) {
-            Ok(()) => println!("Local tracking database deleted: {}", db_path.display()),
-            Err(e) => eprintln!("rtk: could not delete {}: {}", db_path.display(), e),
-        }
-    }
+    let history = forget_history();
 
+    request_erasure(device_hash);
+    history?;
+    println!("Local telemetry data deleted. Telemetry disabled.");
+    Ok(())
+}
+
+fn request_erasure(device_hash: Option<String>) {
     // Send server-side erasure request
     if let Some(hash) = device_hash {
         match send_erasure_request(&hash) {
@@ -255,9 +255,58 @@ fn run_forget() -> Result<()> {
             }
         }
     }
+}
 
-    println!("Local telemetry data deleted. Telemetry disabled.");
+fn forget_history() -> Result<()> {
+    let path = super::tracking::get_db_path()?;
+    let redirected = path != super::tracking::default_db_path();
+    let exists = path
+        .try_exists()
+        .with_context(|| format!("Could not inspect tracking path {}", path.display()))?;
+    if redirected && !exists {
+        return Ok(());
+    }
+    if redirected {
+        anyhow::ensure!(
+            path.is_file() && !path.is_symlink() && is_tracking_database(&path)?,
+            "Cannot verify {} is RTK tracking data, so it was kept",
+            path.display()
+        );
+    }
+    for file in std::iter::once(path.clone()).chain(super::db::db_sidecars(&path)) {
+        remove_history_file(&file)?;
+    }
+    if exists {
+        println!("Local tracking database deleted: {}", path.display());
+    }
     Ok(())
+}
+
+fn remove_history_file(path: &std::path::Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e)
+            .with_context(|| format!("Could not delete tracking database file {}", path.display())),
+    }
+}
+
+// Redirected paths can name unrelated files, so open read-only and check
+// the RTK tag or legacy commands schema before deleting.
+fn is_tracking_database(path: &std::path::Path) -> Result<bool> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("Could not inspect tracking path {}", path.display()))?;
+    let id: i32 = conn
+        .pragma_query_value(None, "application_id", |row| row.get(0))
+        .with_context(|| format!("Could not inspect tracking path {}", path.display()))?;
+    Ok(match id {
+        0 => conn.prepare(
+            "SELECT original_cmd, rtk_cmd, input_tokens, output_tokens, saved_tokens FROM commands"
+        ).is_ok(),
+        _ => id == super::db::DbKind::Tracking.application_id(),
+    })
 }
 
 fn send_erasure_request(device_hash: &str) -> Result<()> {
@@ -285,6 +334,126 @@ fn send_erasure_request(device_hash: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_forget_only_erases_the_active_tracking_database() {
+        use crate::core::{config::Config, test_isolation, tracking::Tracker};
+
+        let dir = test_isolation::tempdir();
+        test_isolation::with_root(dir.path(), || {
+            let default = crate::core::tracking::get_db_path().unwrap();
+            drop(Tracker::new().unwrap());
+            let configured = dir.path().join("configured.sqlite");
+            let mut config = Config::default();
+            config.tracking.database_path = Some(configured.clone());
+            config.save().unwrap();
+            drop(Tracker::new().unwrap());
+
+            let override_path = dir.path().join("override.sqlite");
+            user_env::with_path("RTK_DB_PATH", Some(&override_path), || {
+                drop(Tracker::new().unwrap());
+                assert!(override_path.exists());
+                run_forget().unwrap();
+                assert!(!override_path.exists());
+                run_forget().unwrap();
+                assert!(configured.exists());
+                assert!(default.exists());
+            });
+
+            run_forget().unwrap();
+            assert!(!configured.exists());
+            assert!(default.exists());
+        });
+    }
+
+    #[test]
+    fn test_forget_recognizes_untagged_tracking_data() {
+        use crate::core::{test_isolation, tracking::Tracker};
+
+        let dir = test_isolation::tempdir();
+        let path = dir.path().join("legacy.db");
+        test_isolation::with_root(dir.path(), || {
+            user_env::with_path("RTK_DB_PATH", Some(&path), || {
+                drop(Tracker::new().unwrap());
+                rusqlite::Connection::open(&path)
+                    .unwrap()
+                    .pragma_update(None, "application_id", 0)
+                    .unwrap();
+                run_forget().unwrap();
+                assert!(!path.exists());
+            });
+        });
+    }
+
+    #[test]
+    fn test_forget_rejects_an_unrelated_tracking_override() {
+        use crate::core::test_isolation;
+
+        let dir = test_isolation::tempdir();
+        let path = dir.path().join("unrelated.db");
+        test_isolation::with_root(dir.path(), || {
+            user_env::with_path("RTK_DB_PATH", Some(&path), || {
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                conn.execute_batch("CREATE TABLE commands (id INTEGER)")
+                    .unwrap();
+                drop(conn);
+                for original in [std::fs::read(&path).unwrap(), b"unrelated file".to_vec()] {
+                    std::fs::write(&path, &original).unwrap();
+                    assert!(run_forget().is_err());
+                    assert_eq!(std::fs::read(&path).unwrap(), original);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn test_forget_never_follows_an_override_to_a_different_file() {
+        use crate::core::{db::DbKind, test_isolation, tracking::Tracker};
+
+        let dir = test_isolation::tempdir();
+        let path = dir.path().join("data.db");
+        test_isolation::with_root(dir.path(), || {
+            user_env::with_path("RTK_DB_PATH", Some(&path), || {
+                drop(Tracker::new().unwrap());
+                #[cfg(unix)]
+                {
+                    let link = dir.path().join("link.db");
+                    std::os::unix::fs::symlink(&path, &link).unwrap();
+                    user_env::with_path("RTK_DB_PATH", Some(&link), || {
+                        assert!(run_forget().is_err());
+                        assert!(link.is_symlink());
+                        assert!(path.exists());
+                    });
+                }
+                rusqlite::Connection::open(&path)
+                    .unwrap()
+                    .pragma_update(None, "application_id", DbKind::Recall.application_id())
+                    .unwrap();
+                assert!(run_forget().is_err());
+                assert!(path.exists());
+            });
+        });
+    }
+
+    #[test]
+    fn test_forget_cleans_only_history_sidecars_in_the_default_directory() {
+        use crate::core::{db, test_isolation, tracking};
+
+        let dir = test_isolation::tempdir();
+        test_isolation::with_root(dir.path(), || {
+            let default = tracking::get_db_path().unwrap();
+            std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+            let other = default.with_file_name("other.db-wal");
+            std::fs::write(&other, b"keep").unwrap();
+            let sidecars = db::db_sidecars(&default);
+            for file in &sidecars {
+                std::fs::write(file, b"history").unwrap();
+            }
+            run_forget().unwrap();
+            assert!(sidecars.iter().all(|path| !path.exists()));
+            assert_eq!(std::fs::read(other).unwrap(), b"keep");
+        });
+    }
 
     /// Regression for #1307: the env opt-out must short-circuit telemetry
     /// consent paths so `rtk init` cannot hang in non-interactive environments.
