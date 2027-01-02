@@ -79,15 +79,15 @@ All values below are illustrative.
 ### Daily Breakdown
 
 ```
-📅 Daily Breakdown (3 days)
-════════════════════════════════════════════════════════════════
-Date            Cmds      Input     Output      Saved   Save%
-────────────────────────────────────────────────────────────────
-2026-01-01       100     500.0K     100.0K     400.0K   80.0%
-2026-01-02       100     500.0K     100.0K     400.0K   80.0%
-2026-01-03       100     500.0K     100.0K     400.0K   80.0%
-────────────────────────────────────────────────────────────────
-TOTAL            300       1.5M     300.0K       1.2M   80.0%
+D Daily Breakdown (3 days)
+══════════════════════════════════════════════════════════════════════════
+Date            Cmds      Input     Output      Saved   Save%     Time
+──────────────────────────────────────────────────────────────────────────
+2026-01-01       100     500.0K     100.0K     400.0K   80.0%     20ms
+2026-01-02       100     500.0K     100.0K     400.0K   80.0%     30ms
+2026-01-03       100     500.0K     100.0K     400.0K   80.0%     40ms
+──────────────────────────────────────────────────────────────────────────
+TOTAL            300       1.5M     300.0K       1.2M   80.0%     30ms
 ```
 
 **Metrics explained:**
@@ -96,17 +96,18 @@ TOTAL            300       1.5M     300.0K       1.2M   80.0%
 - **Output**: Estimated tokens after rtk filtering
 - **Saved**: Input - Output (tokens prevented from reaching LLM)
 - **Save%**: Percentage reduction (Saved / Input × 100)
+- **Time**: Average execution time per timed command
 
 ### Weekly Breakdown
 
 ```
-📊 Weekly Breakdown (1 weeks)
-════════════════════════════════════════════════════════════════════════
-Week                      Cmds      Input     Output      Saved   Save%
-────────────────────────────────────────────────────────────────────────
-12-29 → 01-04              300       1.5M     300.0K       1.2M   80.0%
-────────────────────────────────────────────────────────────────────────
-TOTAL                      300       1.5M     300.0K       1.2M   80.0%
+W Weekly Breakdown (1 week)
+══════════════════════════════════════════════════════════════════════════════════
+Week                      Cmds      Input     Output      Saved   Save%     Time
+──────────────────────────────────────────────────────────────────────────────────
+12-29 → 01-04              300       1.5M     300.0K       1.2M   80.0%     30ms
+──────────────────────────────────────────────────────────────────────────────────
+TOTAL                      300       1.5M     300.0K       1.2M   80.0%     30ms
 ```
 
 **Week definition**: Monday to Sunday.
@@ -114,13 +115,13 @@ TOTAL                      300       1.5M     300.0K       1.2M   80.0%
 ### Monthly Breakdown
 
 ```
-📆 Monthly Breakdown (1 months)
-════════════════════════════════════════════════════════════════
-Month         Cmds      Input     Output      Saved   Save%
-────────────────────────────────────────────────────────────────
-2026-01        300       1.5M     300.0K       1.2M   80.0%
-────────────────────────────────────────────────────────────────
-TOTAL          300       1.5M     300.0K       1.2M   80.0%
+M Monthly Breakdown (1 month)
+══════════════════════════════════════════════════════════════════════════
+Month         Cmds      Input     Output      Saved   Save%     Time
+──────────────────────────────────────────────────────────────────────────
+2026-01        300       1.5M     300.0K       1.2M   80.0%     30ms
+──────────────────────────────────────────────────────────────────────────
+TOTAL          300       1.5M     300.0K       1.2M   80.0%     30ms
 ```
 
 **Month format**: YYYY-MM (calendar month)
@@ -161,17 +162,18 @@ TOTAL          300       1.5M     300.0K       1.2M   80.0%
 
 ```csv
 # Daily Data
-date,commands,input_tokens,output_tokens,saved_tokens,savings_pct
-2026-01-01,100,500000,100000,400000,80.0
-2026-01-02,100,500000,100000,400000,80.0
+date,commands,input_tokens,output_tokens,saved_tokens,savings_pct,total_time_ms,avg_time_ms
+2026-01-01,100,500000,100000,400000,80.00,2000,20
+2026-01-02,100,500000,100000,400000,80.00,3000,30
+2026-01-03,100,500000,100000,400000,80.00,4000,40
 
 # Weekly Data
-week_start,week_end,commands,input_tokens,output_tokens,saved_tokens,savings_pct
-2025-12-29,2026-01-04,300,1500000,300000,1200000,80.0
+week_start,week_end,commands,input_tokens,output_tokens,saved_tokens,savings_pct,total_time_ms,avg_time_ms
+2025-12-29,2026-01-04,300,1500000,300000,1200000,80.00,9000,30
 
 # Monthly Data
-month,commands,input_tokens,output_tokens,saved_tokens,savings_pct
-2026-01,300,1500000,300000,1200000,80.0
+month,commands,input_tokens,output_tokens,saved_tokens,savings_pct,total_time_ms,avg_time_ms
+2026-01,300,1500000,300000,1200000,80.00,9000,30
 ```
 
 **Use cases:**
