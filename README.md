@@ -252,7 +252,7 @@ Nothing changes for the developer. No secret value ever leaves the machine. The 
 
 ## Works in your agent
 
-RTK supports 18 AI coding tools. With a **hook** or **plugin**, `rtk init` installs it and compression is automatic. With a **rules file**, RTK asks the model to prefer `rtk` commands instead.
+RTK supports 18 AI coding tools. With a **hook** or **plugin**, `rtk init` installs it and compression is automatic. With a **rules file**, RTK asks the model to prefer `rtk` commands instead. A **host** calls `rtk rewrite` from its own shell tool, so it uses RTK whenever `rtk` is on `PATH`.
 
 In a terminal, `rtk init -g` shows a menu of the agents it can set up for your user account, with the ones on your computer already ticked, so you can set up several at once. Each line below sets up one agent directly, which is also what scripts and CI jobs use.
 
@@ -275,6 +275,7 @@ In a terminal, `rtk init -g` shows a menu of the agents it can set up for your u
 | **Kilo Code** | `rtk init --agent kilocode` | rules file |
 | **Google Antigravity** | `rtk init --agent antigravity` (or `-g`) | rules file |
 | **Kimi AI** | `rtk init --agent kimi` | rules file |
+| **Crumb** | nothing to install: built in | host |
 
 Per-agent setup, what each hook API allows, override controls: **[Supported Agents](https://www.rtk-ai.app/docs/getting-started/supported-agents/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=agents-supported)** · **[Agent Coverage](https://www.rtk-ai.app/docs/resources/agent-coverage/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=agents-coverage)**
 
