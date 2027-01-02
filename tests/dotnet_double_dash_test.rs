@@ -549,3 +549,49 @@ fn dotnet_test_owned_results_directory_is_cleaned_up_control() {
         results_dir.display()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn oversize_output_cleans_only_rtk_owned_dotnet_artifacts() {
+    let dir = common::tempdir();
+    let root = dir.path();
+    pin_classic_runner(root);
+    let tmp = root.join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let path = install_dotnet_stub(
+        root,
+        r#"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -bl:*) echo binlog > "${1#-bl:}" ;;
+        --report) shift; echo report > "$1" ;;
+        --results-directory) shift; mkdir -p "$1"; echo trx > "$1/test.trx" ;;
+    esac
+    shift
+done
+head -c 10485761 /dev/zero
+exit 3
+"#,
+    );
+    for args in [
+        &["format"][..],
+        &["build"],
+        &["test"],
+        &["format", "--report", "mine.json"],
+        &["test", "--results-directory", "mine"],
+    ] {
+        let out = common::rtk_command()
+            .current_dir(root)
+            .env("PATH", &path)
+            .env("TMPDIR", &tmp)
+            .arg("dotnet")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{args:?}");
+        assert_eq!(out.stdout.len(), 10485761);
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "{args:?}");
+    }
+    assert_eq!(std::fs::read(root.join("mine.json")).unwrap(), b"report\n");
+    assert_eq!(std::fs::read(root.join("mine/test.trx")).unwrap(), b"trx\n");
+}

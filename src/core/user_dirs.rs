@@ -183,7 +183,7 @@ pub fn project_root(marker: &str) -> Option<PathBuf> {
         // Fallback: git (spawns a subprocess, slower but handles monorepo layouts).
         let mut cmd = std::process::Command::new("git");
         cmd.args(["rev-parse", "--show-toplevel"]);
-        let result = crate::core::stream::exec_capture(&mut cmd).ok()?;
+        let result = crate::core::stream::exec_probe(&mut cmd).ok()?;
         result
             .success()
             .then(|| PathBuf::from(result.stdout.trim()))

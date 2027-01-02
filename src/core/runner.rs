@@ -288,6 +288,26 @@ pub enum RunMode<'a> {
     Passthrough,
 }
 
+// After byte-bounded capture, normalize_lines preserves existing filter line semantics for CRLF
+// endings and final unterminated lines.
+fn normalize_lines(text: &mut String) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if text.contains("\r\n") {
+        *text = text.replace("\r\n", "\n");
+    }
+}
+
+fn emit_failure(result: &stream::CaptureResult) {
+    if !result.stdout.trim().is_empty() {
+        print!("{}", result.stdout);
+    }
+    if !result.stderr.trim().is_empty() {
+        eprint!("{}", result.stderr);
+    }
+}
+
 fn run_captured_filter<F>(
     mut cmd: Command,
     tool_name: &str,
@@ -299,25 +319,16 @@ fn run_captured_filter<F>(
 where
     F: Fn(&str, i32) -> String,
 {
-    let stdin_mode = if opts.inherit_stdin {
-        StdinMode::Inherit
-    } else {
-        StdinMode::Null
-    };
-    let result = stream::run_streaming(&mut cmd, stdin_mode, FilterMode::CaptureOnly)
+    let mut result = stream::capture_with_relay(&mut cmd, opts.inherit_stdin)
         .with_context(|| format!("Failed to run {}", tool_name))?;
-
+    normalize_lines(&mut result.stdout);
+    normalize_lines(&mut result.stderr);
     let exit_code = result.exit_code;
-    let raw = &result.raw;
-    let raw_stdout = &result.raw_stdout;
+    let raw = &result.combined();
+    let raw_stdout = &result.stdout;
 
     if opts.skip_filter_on_failure && exit_code != 0 {
-        if !result.raw_stdout.trim().is_empty() {
-            print!("{}", result.raw_stdout);
-        }
-        if !result.raw_stderr.trim().is_empty() {
-            eprint!("{}", result.raw_stderr);
-        }
+        emit_failure(&result);
         timer.track(cmd_label, &format!("rtk {}", cmd_label), raw, raw);
         return Ok(exit_code);
     }
@@ -329,47 +340,35 @@ where
     };
     let filtered = filter_fn(text_to_filter, exit_code);
 
-    let raw_for_tracking = if opts.filter_stdout_only {
-        raw_stdout
-    } else {
-        raw
-    };
-
     // The guard governs the stdout rtk replaces. stderr is forwarded separately below, and
     // only ever shrinks there, so it cannot push the total past what the command emitted.
-    let shown = if let Some(label) = opts.tee_label {
-        print_with_hint(&filtered, raw, raw_for_tracking, label, exit_code)
+    let mut shown = if let Some(label) = opts.tee_label {
+        print_with_hint(&filtered, raw, text_to_filter, label, exit_code)
     } else if opts.no_trailing_newline {
         // The filters that opt out own their line endings: what they return is already
         // exactly what the command would have printed, terminator included.
-        let guarded = guard_stdout(raw_for_tracking, &filtered, opts.clean_outputs).to_string();
+        let guarded = guard_stdout(text_to_filter, &filtered, opts.clean_outputs).to_string();
         print!("{}", guarded);
         guarded
     } else {
-        emit(&filtered, None, raw_for_tracking, opts.clean_outputs)
+        emit(&filtered, None, text_to_filter, opts.clean_outputs)
     };
 
     // Stdout-only filters parse structured stdout; stderr still carries diagnostics
     // (config errors, missing linters) that the user needs.
-    let forwarded = (opts.filter_stdout_only && !result.raw_stderr.trim().is_empty()).then(|| {
-        forwarded_stderr(&result.raw_stderr, exit_code, &shown, |stderr| {
+    if opts.filter_stdout_only && !result.stderr.trim().is_empty() {
+        let forwarded = forwarded_stderr(&result.stderr, exit_code, &shown, |stderr| {
             crate::core::tee::force_tee_hint(
                 stderr,
                 &format!("{}-stderr", opts.tee_label.unwrap_or(tool_name)),
             )
-        })
-    });
-    if let Some(text) = &forwarded {
-        eprint!("{}", text);
+        });
+        eprint!("{}", forwarded);
+        // Forwarded stderr reaches the user just as much as stdout does, so counting only
+        // stdout would book a passed-through stream as if the filter had removed it.
+        shown.push_str(&forwarded);
     }
-
-    // Forwarded stderr reaches the user just as much as stdout does, so counting only
-    // stdout would book a passed-through stream as if the filter had removed it.
-    let emitted = match &forwarded {
-        Some(text) => Cow::Owned(format!("{}{}", shown, text)),
-        None => Cow::Borrowed(shown.as_str()),
-    };
-    timer.track(cmd_label, &format!("rtk {}", cmd_label), raw, &emitted);
+    timer.track(cmd_label, &format!("rtk {}", cmd_label), raw, &shown);
     Ok(exit_code)
 }
 

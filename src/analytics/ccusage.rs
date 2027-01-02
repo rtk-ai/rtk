@@ -4,7 +4,7 @@
 //! Claude Code API usage metrics. Handles subprocess execution, JSON parsing,
 //! and graceful degradation when ccusage is unavailable.
 
-use crate::core::stream::exec_capture;
+use crate::core::stream::exec_probe;
 use crate::core::utils::{resolved_command, tool_exists};
 use anyhow::{Context, Result};
 use chrono::{Datelike, NaiveDate, Weekday};
@@ -150,7 +150,7 @@ pub fn fetch(granularity: Granularity) -> Result<Option<Vec<CcusagePeriod>>> {
 
     let mut requested_monday = false;
     loop {
-        let result = match exec_capture(&mut cmd) {
+        let result = match exec_probe(&mut cmd) {
             Err(e) => {
                 eprintln!("[warn] ccusage execution failed: {}", e);
                 return Ok(None);

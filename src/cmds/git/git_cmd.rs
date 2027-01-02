@@ -9,7 +9,7 @@ use crate::core::runner::{self, RunOptions};
 use crate::core::shell::{display_args, quote_word, with_args};
 use crate::core::stream::{
     self, CaptureResult, FilterMode, LineHandler, LineStreamFilter, StdinMode, exec_capture,
-    exec_capture_stdin, exec_capture_unguarded,
+    exec_capture_stdin, exec_probe,
 };
 use crate::core::tracking;
 use crate::core::truncate::{CAP_LIST, CAP_WARNINGS};
@@ -418,7 +418,7 @@ fn run_diff(
         cmd.arg(arg);
     }
 
-    let result = exec_capture(&mut cmd).context("Failed to run git diff")?;
+    let result = exec_probe(&mut cmd).context("Failed to run git diff")?;
 
     if verbose > 0 {
         eprintln!("Git diff summary:");
@@ -710,7 +710,7 @@ fn run_show(
         &["--no-patch", "--pretty=format:%h %s (%ar) <%an>"],
         true,
     );
-    let summary_result = exec_capture(&mut summary_cmd).context("Failed to run git show")?;
+    let summary_result = exec_probe(&mut summary_cmd).context("Failed to run git show")?;
     if !summary_result.success() {
         eprintln!("{}", summary_result.stderr);
         return Ok(summary_result.exit_code);
@@ -745,7 +745,7 @@ fn run_show(
         &["--no-patch", "--stat", "--pretty=format:"],
         true,
     );
-    let stat_result = exec_capture(&mut stat_cmd).context("Failed to run git show --stat")?;
+    let stat_result = exec_probe(&mut stat_cmd).context("Failed to run git show --stat")?;
     let stat_text = stat_result.stdout.trim();
     if !stat_text.is_empty() {
         printed.push('\n');
@@ -756,7 +756,7 @@ fn run_show(
     // No `--patch` here: a patch is `show`'s default, and forcing it would override a user
     // `-s`/`--no-patch`, whose whole point is that there is no body to print.
     let mut diff_cmd = show_cmd(global_args, args, &tokens, &["--pretty=format:"], false);
-    let diff_result = exec_capture(&mut diff_cmd).context("Failed to run git show (diff)")?;
+    let diff_result = exec_probe(&mut diff_cmd).context("Failed to run git show (diff)")?;
     let diff_text = diff_result.stdout.trim();
 
     if !diff_text.is_empty() {
@@ -975,7 +975,7 @@ fn commit_or_stat_route(tokens: &[Token<'_>]) -> ShowRoute {
 fn probe_is_blob(global_args: &[String], arg: &str) -> bool {
     let mut cmd = git_cmd(global_args);
     cmd.args(["cat-file", "-t", arg]);
-    match exec_capture_unguarded(&mut cmd) {
+    match exec_probe(&mut cmd) {
         Ok(result) if result.success() => result.stdout.trim() == "blob",
         _ => false,
     }
@@ -1669,7 +1669,7 @@ fn walk_exceeds_limit(
     }
     cmd.args(log_probe_args(args, tokens));
 
-    let result = exec_capture_unguarded(&mut cmd).ok()?;
+    let result = exec_probe(&mut cmd).ok()?;
     if !result.success() {
         return None;
     }
@@ -2533,7 +2533,17 @@ fn run_log(
         cmd
     };
 
-    let mut result = exec_capture(&mut log_command(overfetch)).context("Failed to run git log")?;
+    // Never send internal Git log formatting or lookahead markers to the user on overflow.
+    let capture_log = |overfetch| {
+        let mut cmd = log_command(overfetch);
+        if !has_format_flag || overfetch {
+            exec_probe(&mut cmd)
+        } else {
+            exec_capture(&mut cmd)
+        }
+        .context("Failed to run git log")
+    };
+    let mut result = capture_log(overfetch)?;
 
     // The commit past the limit was fetched to answer one question and is not part of the
     // walk the user asked for, so everything downstream works from the run without it: the
@@ -2550,7 +2560,7 @@ fn run_log(
             Some(entries_window(&result.stdout, limit, wants_graph(&tokens)))
         };
         if window.is_none() {
-            result = exec_capture(&mut log_command(false)).context("Failed to run git log")?;
+            result = capture_log(false)?;
         }
     }
 
@@ -3512,11 +3522,11 @@ fn run_status(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
     raw_cmd.arg("status");
     raw_cmd.args(args);
     let raw_output = exec_capture(&mut raw_cmd)
-        .map(|r| r.stdout)
-        .unwrap_or_default();
+        .context("Failed to run git status")?
+        .stdout;
 
     let mut cmd = build_status_command(args, global_args);
-    let result = exec_capture(&mut cmd).context("Failed to run git status")?;
+    let result = exec_probe(&mut cmd).context("Failed to run git status")?;
 
     if !result.success() {
         let message = if result.stderr.contains("not a git repository") {
@@ -3553,6 +3563,31 @@ fn run_status(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
     Ok(0)
 }
 
+fn staged_summary(global_args: &[String]) -> String {
+    let mut stat_cmd = git_cmd(global_args);
+    stat_cmd.args(["diff", "--cached", "--stat", "--shortstat"]);
+    // The staged stat is purely decorative, so a failed or oversized probe should never
+    // change the outcome of a successful git add.
+    let stat = exec_probe(&mut stat_cmd)
+        .map(|result| result.stdout)
+        .unwrap_or_default();
+
+    // Mirror git's own behaviour: a no-op `git add` is silent. Emitting a
+    // generic "ok" here is misleading — an agent can't tell "staged N files"
+    // from "staged nothing" when both print "ok".
+    if stat.trim().is_empty() {
+        String::new()
+    } else {
+        // Parse "1 file changed, 5 insertions(+)" format
+        let short = stat.lines().last().unwrap_or("").trim();
+        if short.is_empty() {
+            "ok".to_string()
+        } else {
+            format!("ok {}", short)
+        }
+    }
+}
+
 fn run_add(args: &[String], verbose: u8, global_args: &[String]) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
 
@@ -3577,26 +3612,7 @@ fn run_add(args: &[String], verbose: u8, global_args: &[String]) -> Result<i32> 
     let raw_output = format!("{}\n{}", result.stdout, result.stderr);
 
     if result.success() {
-        // Count what was added
-        let mut stat_cmd = git_cmd(global_args);
-        stat_cmd.args(["diff", "--cached", "--stat", "--shortstat"]);
-        let stat_result = exec_capture(&mut stat_cmd).context("Failed to check staged files")?;
-
-        // Mirror git's own behaviour: a no-op `git add` is silent. Emitting a
-        // generic "ok" here is misleading — an agent can't tell "staged N files"
-        // from "staged nothing" when both print "ok".
-        let compact = if stat_result.stdout.trim().is_empty() {
-            String::new()
-        } else {
-            // Parse "1 file changed, 5 insertions(+)" format
-            let short = stat_result.stdout.lines().last().unwrap_or("").trim();
-            if short.is_empty() {
-                "ok".to_string()
-            } else {
-                format!("ok {}", short)
-            }
-        };
-
+        let compact = staged_summary(global_args);
         if !compact.is_empty() {
             println!("{}", compact);
         } else if !result.stderr.trim().is_empty() {

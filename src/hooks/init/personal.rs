@@ -168,7 +168,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<crate::core::stream::CaptureResult> 
     cmd.args(["-c", "core.fsmonitor=false"])
         .args(args)
         .current_dir(dir);
-    crate::core::stream::exec_capture_unguarded(&mut cmd).ok()
+    crate::core::stream::exec_probe(&mut cmd).ok()
 }
 
 fn global_excludes_file(
