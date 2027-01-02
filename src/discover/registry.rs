@@ -4492,6 +4492,17 @@ mod tests {
     }
 
     #[test]
+    fn test_no_rewrite_env_unset_with_unterminated_quote() {
+        for cmd in [
+            "env --unset \"FOO git status",
+            "env --unset=\"FOO git status",
+            "env -u FOO=\"a git status",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+    }
+
+    #[test]
     fn test_no_rewrite_env_unset_with_shell_expansion() {
         for cmd in [
             "env -u $EMPTY git status",
