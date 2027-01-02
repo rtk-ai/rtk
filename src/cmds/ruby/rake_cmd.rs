@@ -161,6 +161,12 @@ fn filter_minitest_output(output: &str) -> String {
         failures.push(current_failure.join("\n"));
     }
 
+    // No Minitest summary means this wasn't Minitest output (a non-test task or
+    // a rake crash) — return the command's own output instead of claiming no tests ran.
+    if summary_line.is_empty() && !clean.trim().is_empty() {
+        return clean.trim_end().to_string();
+    }
+
     build_minitest_summary(&summary_line, &failures)
 }
 
@@ -333,6 +339,56 @@ RuntimeError: something went wrong
     fn test_filter_minitest_empty() {
         let result = filter_minitest_output("");
         assert!(result.contains("no tests ran"));
+    }
+
+    #[test]
+    fn test_non_minitest_task_output_passthrough() {
+        let output = r#"== 20240101120000 CreateUsers: migrating =====================================
+-- create_table(:users)
+   -> 0.0021s
+== 20240101120000 CreateUsers: migrated (0.0023s) ================================
+== 20240101120100 CreatePosts: migrating ======================================
+-- create_table(:posts)
+   -> 0.0014s
+== 20240101120100 CreatePosts: migrated (0.0016s) ==============================="#;
+
+        let result = filter_minitest_output(output);
+        assert!(
+            result.contains("create_table(:users)"),
+            "non-test task output was replaced by: {result}"
+        );
+        assert!(
+            result.contains("migrated (0.0023s)"),
+            "non-test task output was replaced by: {result}"
+        );
+        assert!(
+            !result.contains("no tests ran"),
+            "non-test task output was replaced by: {result}"
+        );
+    }
+
+    #[test]
+    fn test_crashed_rake_test_output_preserved() {
+        let output = "rake aborted!\n\
+Could not find gem 'minitest-reporters' in locally installed gems.\n\
+\n\
+/usr/local/lib/ruby/gems/3.3.0/gems/rake-13.1.0/lib/rake/application.rb:184:in `standard_exception_handling'\n\
+\tfrom /usr/local/lib/ruby/gems/3.3.0/gems/rake-13.1.0/lib/rake/application.rb:186:in `rake_run'\n\
+\tfrom /usr/local/bin/rake:14:in `<main>'";
+
+        let result = filter_minitest_output(output);
+        assert!(
+            result.contains("rake aborted!"),
+            "crashed rake test output was replaced by: {result}"
+        );
+        assert!(
+            result.contains("rake_run"),
+            "crashed rake test output was replaced by: {result}"
+        );
+        assert!(
+            !result.contains("no tests ran"),
+            "crashed rake test output was replaced by: {result}"
+        );
     }
 
     #[test]
