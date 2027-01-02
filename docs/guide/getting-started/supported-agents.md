@@ -121,6 +121,8 @@ rtk init --global --agent cursor
 
 Restart Cursor. The hook uses `preToolUse` with Cursor's `updated_input` format.
 
+With `rtk hook cursor`, default and mixed unallowed calls keep the original input because affected Cursor CLI and IDE versions reject `preToolUse` `ask`. RTK does not broaden permissions or upgrade `ask` to `allow`, so only calls with an explicit `Allow` are rewritten.
+
 ### GitHub Copilot (VS Code Chat + CLI)
 
 ```bash

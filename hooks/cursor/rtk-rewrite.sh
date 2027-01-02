@@ -47,7 +47,8 @@ fi
 # rely on it.
 REWRITTEN=$(env -u RTK_REWRITE_HOST rtk rewrite -- "$CMD" 2>/dev/null)
 RC=$?
-if [ "$RC" -ne 0 ] && [ "$RC" -ne 3 ]; then
+# Exit 3 means ask, so leave the original command to Cursor. Exit 0 still rewrites.
+if [ "$RC" -ne 0 ]; then
   echo '{}'
   exit 0
 fi
@@ -58,14 +59,8 @@ if [ -z "$REWRITTEN" ] || [ "$CMD" = "$REWRITTEN" ]; then
   exit 0
 fi
 
-# RC 3 = ask (not enforced by Cursor yet, but future-proof).
-PERMISSION="allow"
-if [ "$RC" -eq 3 ]; then
-  PERMISSION="ask"
-fi
-
-jq -n --arg cmd "$REWRITTEN" --arg perm "$PERMISSION" '{
+jq -n --arg cmd "$REWRITTEN" '{
   "continue": true,
-  "permission": $perm,
+  "permission": "allow",
   "updated_input": { "command": $cmd }
 }'

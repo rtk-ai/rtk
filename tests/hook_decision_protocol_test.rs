@@ -220,15 +220,19 @@ impl Sandbox {
 impl Sandbox {
     /// Feed a Claude PreToolUse payload to the in-process hook and return stdout.
     fn hook_claude(&self, cmd: &str) -> String {
+        self.hook_reply("claude", "Bash", cmd)
+    }
+
+    fn hook_reply(&self, host: &str, tool: &str, cmd: &str) -> String {
         use std::io::Write;
         use std::process::Stdio;
         let payload = serde_json::json!({
-            "tool_name": "Bash",
+            "tool_name": tool,
             "tool_input": { "command": cmd },
         })
         .to_string();
         let mut child = common::rtk_command()
-            .args(["hook", "claude"])
+            .args(["hook", host])
             .current_dir(&self.project)
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
@@ -241,7 +245,7 @@ impl Sandbox {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn rtk hook claude");
+            .expect("spawn rtk hook");
         child
             .stdin
             .take()
@@ -255,7 +259,7 @@ impl Sandbox {
         assert_eq!(
             out.status.code(),
             Some(0),
-            "rtk hook claude exited non-zero for {cmd:?}: {}",
+            "rtk hook {host} exited non-zero for {cmd:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).into_owned()
@@ -503,6 +507,48 @@ mod decision_consistency {
 mod hook_check {
     use super::Sandbox;
 
+    #[cfg(unix)]
+    #[test]
+    fn cursor_defers_mixed_chains_without_changing_explicit_permissions() {
+        let sb = Sandbox::bare();
+        let cursor = sb.home.join(".cursor");
+        std::fs::create_dir_all(&cursor).unwrap();
+        let reply = |cmd| -> serde_json::Value {
+            serde_json::from_str(&sb.hook_reply("cursor", "Shell", cmd)).unwrap()
+        };
+        assert_eq!(reply("git status"), serde_json::json!({}));
+        std::fs::write(
+            cursor.join("cli-config.json"),
+            serde_json::json!({
+                "approvalMode": "unrestricted",
+                "permissions":{"allow":["Shell(docker)"],"deny":["Shell(git)"]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mixed = "docker ps && curl https://example.com";
+        let check = |cmd| sb.run(&["hook", "check", "--agent", "cursor", cmd]);
+        assert_eq!(reply(mixed), serde_json::json!({}));
+        let (code, text, error) = check(mixed);
+        assert_eq!((code, text.trim()), (1, ""));
+        assert!(!error.contains("Denied by a permission rule"));
+
+        assert_eq!(
+            reply("docker ps"),
+            serde_json::json!({
+                "permission": "allow", "continue":true, "updated_input":{"command":"rtk docker ps"}
+            })
+        );
+        let (code, text, _) = check("docker ps");
+        assert_eq!((code, text.trim()), (0, "rtk docker ps"));
+
+        assert_eq!(reply("git status"), serde_json::json!({}));
+        let (code, text, error) = check("git status");
+        assert_eq!((code, text.trim()), (1, ""));
+        assert!(error.contains("Denied by a permission rule"));
+    }
+
     #[test]
     fn reports_the_rewrite_for_a_plain_command() {
         let sb = Sandbox::bare();
@@ -599,11 +645,12 @@ mod hook_check {
             "kimi",
         ] {
             let (code, stdout, _) = sb.run(&["hook", "check", "--agent", agent, "git status"]);
-            assert_eq!(
-                (code, stdout.trim()),
-                (0, "rtk git status"),
-                "agent: {agent}"
-            );
+            let expected = if agent == "cursor" {
+                (1, "")
+            } else {
+                (0, "rtk git status")
+            };
+            assert_eq!((code, stdout.trim()), expected, "agent: {agent}");
         }
     }
 
@@ -676,8 +723,6 @@ mod rewrite_host_scoping {
     #[test]
     fn affirmative_allow_hooks_ignore_an_inherited_host() {
         let bare = Sandbox::bare();
-        // Each host reads its own keys, so each hook is held to its own shape: a
-        // Claude hook answering in Cursor's keys would be ignored by Claude Code.
         for (hook, command_at, permission_at) in [
             (
                 "hooks/claude/rtk-rewrite.sh",
@@ -688,11 +733,6 @@ mod rewrite_host_scoping {
                 ".claude/hooks/rtk-rewrite.sh",
                 "/hookSpecificOutput/updatedInput/command",
                 "/hookSpecificOutput/permissionDecision",
-            ),
-            (
-                "hooks/cursor/rtk-rewrite.sh",
-                "/updated_input/command",
-                "/permission",
             ),
         ] {
             let (code, stdout, stderr) =
@@ -709,6 +749,35 @@ mod rewrite_host_scoping {
                 reply.pointer(permission_at).and_then(|v| v.as_str()),
                 Some("allow"),
                 "{hook} auto-allowed under an inherited host: {reply}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cursor_shell_hook_keeps_the_original_on_ask_even_with_an_inherited_host() {
+        for (sb, expected) in [
+            (Sandbox::bare(), serde_json::json!({})),
+            (
+                Sandbox::with_rules(&[], &[], &["git status"]),
+                serde_json::json!({
+                    "permission":"allow","continue":true,"updated_input":{"command":"rtk git status"}
+                }),
+            ),
+            (
+                Sandbox::with_rules(&["git status"], &[], &[]),
+                serde_json::json!({}),
+            ),
+        ] {
+            let (code, stdout, stderr) = sb.run_hook(
+                "hooks/cursor/rtk-rewrite.sh",
+                "git status",
+                &[("RTK_REWRITE_HOST", "openclaw")],
+            );
+            assert_eq!(code, 0, "{stderr}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+                expected
             );
         }
     }

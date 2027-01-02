@@ -48,6 +48,15 @@ pub(crate) enum HookDecision {
     Deny,
 }
 
+// Cursor preToolUse rejects ask on some hosts, so leave the original command to Cursor for
+// permission checks and never upgrade ask to allow.
+pub(crate) fn for_cursor(decision: HookDecision) -> HookDecision {
+    match decision {
+        HookDecision::AskRewrite(..) => HookDecision::Defer,
+        other => other,
+    }
+}
+
 /// Whether an [`HookDecision::AskRewrite`] may be left to the host's own
 /// permission rules, or the hook has to ask itself.
 ///
@@ -394,7 +403,7 @@ pub(crate) fn in_claude_worktree(cwd: &str) -> bool {
 /// reports that is asking its host to apply an edit with no effect. What that
 /// costs is per host: Copilot IDE renders a rewrite as a deny-with-suggestion,
 /// so it refuses the command and tells the user to re-run the very thing they
-/// ran; Cursor raises a permission prompt for it. The plugins that shell out to
+/// ran. The plugins that shell out to
 /// `rtk rewrite` reach the same outcome in their own code --
 /// `hooks/pi/rtk.ts` (shared with omp), `hooks/hermes/rtk-rewrite/__init__.py`
 /// and `openclaw/index.ts` all gate on `rewritten != command`.
@@ -570,10 +579,13 @@ impl AgentPath {
             return decide_for_claude_hook_at(cmd, &permissions, None);
         }
         let verdict = self.verdict(cmd);
-        self.approval_owner().apply(
-            decide_for_agent(cmd, verdict, DenyRules::Unattested),
-            verdict,
-        )
+        let decision = decide_for_agent(cmd, verdict, DenyRules::Unattested);
+        // rtk hook check --agent cursor must match what the native hook actually returns so
+        // checks reflect real runtime behavior while preserving deny and defer.
+        if matches!(self, Self::InProcess(Host::Cursor)) {
+            return for_cursor(decision);
+        }
+        self.approval_owner().apply(decision, verdict)
     }
 }
 

@@ -416,7 +416,10 @@ mod unix {
             }),
         ];
         for (agent, payload) in payloads {
-            let home = home_with(&[]);
+            let home = home_with(&[(
+                ".cursor/cli-config.json",
+                r#"{"permissions":{"allow":["Shell(git status)"]}}"#,
+            )]);
             assert!(
                 !wrapped(&hook_stdin(agent, &payload(FISH_CHAIN), &home)),
                 "rtk hook {agent} must never wrap: {}",
