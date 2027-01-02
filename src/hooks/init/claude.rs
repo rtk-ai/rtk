@@ -1070,6 +1070,10 @@ fn print_registration_header(result: PatchResult, scope: &str) {
 
 /// Detailed hook status for Claude Code (used by `rtk discover` and warning coordinator).
 pub fn hook_status() -> crate::hooks::hook_check::HookStatus {
+    hook_status_with_managed(managed_settings_dir().as_deref())
+}
+
+fn hook_status_with_managed(managed_dir: Option<&Path>) -> crate::hooks::hook_check::HookStatus {
     let Ok(claude_dir) = resolve_claude_dir() else {
         return crate::hooks::hook_check::HookStatus::Ok;
     };
@@ -1078,7 +1082,10 @@ pub fn hook_status() -> crate::hooks::hook_check::HookStatus {
     }
 
     // Check for new binary command in settings.json first
-    if binary_hook_registered(&claude_dir) || project_hook_registered() {
+    if binary_hook_registered(&claude_dir)
+        || project_hook_registered()
+        || managed_dir.is_some_and(managed_hook_registered)
+    {
         // If old script file still exists alongside new command, report Outdated
         // (migration not complete — user should run `rtk init -g` to clean up)
         let old_hook = claude_dir.join(HOOKS_SUBDIR).join(REWRITE_HOOK_FILE);
@@ -1130,6 +1137,32 @@ pub(super) fn project_settings_with_hook() -> Option<PathBuf> {
     user_dirs::ancestors(&dir)
         .map(|dir| dir.join(CLAUDE_DIR).join(SETTINGS_LOCAL_JSON))
         .find(|path| settings_have_binary_hook(path))
+}
+
+/// Claude Code also loads hooks from its OS managed settings, which `rtk init` never writes.
+fn managed_settings_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    let dir = if cfg!(target_os = "macos") {
+        "/Library/Application Support/ClaudeCode"
+    } else if cfg!(windows) {
+        r"C:\Program Files\ClaudeCode"
+    } else {
+        "/etc/claude-code"
+    };
+    Some(PathBuf::from(dir))
+}
+
+fn managed_hook_registered(managed_dir: &Path) -> bool {
+    settings_have_binary_hook(&managed_dir.join("managed-settings.json"))
+        || fs::read_dir(managed_dir.join("managed-settings.d")).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .any(|path| settings_have_binary_hook(&path))
+        })
 }
 
 fn settings_have_binary_hook(settings_path: &Path) -> bool {
@@ -2716,6 +2749,25 @@ mod tests {
                 "registered v4 script must report Ok, not Outdated"
             );
         });
+    }
+
+    #[test]
+    fn test_hook_status_hook_in_managed_settings_is_ok() {
+        let hook = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook claude"}]}]}}"#;
+        for file in ["managed-settings.json", "managed-settings.d/rtk.json"] {
+            let tmp = test_isolation::tempdir();
+            let managed = test_isolation::tempdir();
+            let path = managed.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).expect("create managed dir");
+            fs::write(&path, hook).expect("write managed settings");
+            with_claude_dir_override(&tmp, |_| {
+                assert_eq!(
+                    hook_status_with_managed(Some(managed.path())),
+                    crate::hooks::hook_check::HookStatus::Ok,
+                    "a hook registered in {file} must not report Missing"
+                );
+            });
+        }
     }
 
     #[test]
