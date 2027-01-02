@@ -12,8 +12,12 @@ fn shell_quote(path: &std::path::Path) -> String {
 }
 
 fn run_stub(args: &[&str], child_exit: i32) -> (Output, bool) {
+    run_named_stub("rtk-fallback-probe", args, child_exit)
+}
+
+fn run_named_stub(name: &str, args: &[&str], child_exit: i32) -> (Output, bool) {
     let dir = common::tempdir();
-    let stub = dir.path().join("rtk-fallback-probe");
+    let stub = dir.path().join(name);
     let marker = dir.path().join("stub-was-run");
     std::fs::write(
         &stub,
@@ -70,4 +74,22 @@ fn fallback_dispatch_rejects_removed_flag_without_running_child() {
         "{stderr}"
     );
     assert!(stderr.contains("Usage: rtk"), "{stderr}");
+}
+
+// macOS ships `/usr/bin/read`, a wrapper around the shell builtin: running it
+// for `rtk read -40 f` printed nothing and blamed `read`, not rtk (#5500).
+#[test]
+fn rejected_read_reports_the_error_without_running_a_read_binary() {
+    let (output, ran) = run_named_stub("read", &["read", "-40", "f.txt"], 0);
+    assert!(!ran, "`read` on PATH must not run: {output:?}");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Usage: rtk read"), "{stderr}");
+}
+
+#[test]
+fn bare_read_reports_missing_files_without_running_a_read_binary() {
+    let (output, ran) = run_named_stub("read", &["read"], 0);
+    assert!(!ran, "`read` on PATH must not run: {output:?}");
+    assert_eq!(output.status.code(), Some(2));
 }
