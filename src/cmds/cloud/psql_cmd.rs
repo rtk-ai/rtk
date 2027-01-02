@@ -129,58 +129,47 @@ fn filter_table(output: &str) -> String {
 /// Convert -[ RECORD N ]- blocks to one-liner key=val format
 fn filter_expanded(output: &str) -> String {
     let mut result = Vec::new();
-    let mut current_pairs: Vec<String> = Vec::new();
-    let mut current_record: Option<String> = None;
     let mut record_count = 0;
+    let mut omitted = 0;
+    let mut in_record = false;
 
-    for line in output.lines() {
-        let trimmed = line.trim();
-
-        if ROW_COUNT.is_match(trimmed) {
-            continue;
-        }
-
-        if let Some(caps) = RECORD_HEADER.captures(trimmed) {
-            // Flush previous record
-            if let Some(rec) = current_record.take() {
-                if record_count <= MAX_EXPANDED_RECORDS {
-                    result.push(format!("{} {}", rec, current_pairs.join(" ")));
-                }
-                current_pairs.clear();
-            }
+    for line in output.lines().map(str::trim) {
+        if let Some(caps) = RECORD_HEADER.captures(line) {
+            in_record = true;
             record_count += 1;
-            current_record = Some(format!("[{}]", &caps[1]));
-        } else if trimmed.contains('|') && current_record.is_some() {
-            // key | value line
-            let parts: Vec<&str> = trimmed.splitn(2, '|').collect();
-            if parts.len() == 2 {
-                let key = parts[0].trim();
-                let val = parts[1].trim();
-                current_pairs.push(format!("{}={}", key, val));
+            if record_count <= MAX_EXPANDED_RECORDS {
+                result.push(format!("[{}]", &caps[1]));
+            } else {
+                omitted += 1;
             }
-        } else if trimmed.is_empty() {
-            continue;
-        } else if current_record.is_none() {
-            // Non-record line before any record (notices, etc.)
-            result.push(trimmed.to_string());
+        } else if in_record && let Some((key, value)) = line.split_once('|') {
+            if record_count <= MAX_EXPANDED_RECORDS
+                && let Some(record) = result.last_mut()
+            {
+                record.push(' ');
+                record.push_str(key.trim());
+                record.push('=');
+                record.push_str(value.trim());
+            }
+        } else {
+            in_record = false;
+            if !line.is_empty() && !ROW_COUNT.is_match(line) {
+                // A command tag belongs at its position in the batch, even past the row cap.
+                flush_omitted_records(&mut result, &mut omitted);
+                result.push(line.to_string());
+            }
         }
     }
 
-    // Flush last record
-    if let Some(rec) = current_record.take()
-        && record_count <= MAX_EXPANDED_RECORDS
-    {
-        result.push(format!("{} {}", rec, current_pairs.join(" ")));
-    }
-
-    if record_count > MAX_EXPANDED_RECORDS {
-        result.push(format!(
-            "... +{} more records",
-            record_count - MAX_EXPANDED_RECORDS
-        ));
-    }
-
+    flush_omitted_records(&mut result, &mut omitted);
     result.join("\n")
+}
+
+fn flush_omitted_records(result: &mut Vec<String>, omitted: &mut usize) {
+    if *omitted > 0 {
+        result.push(format!("... +{omitted} more records"));
+        *omitted = 0;
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +269,19 @@ name | bob
     }
 
     #[test]
+    fn expanded_results_keep_command_tags_between_and_after_queries() {
+        let input = concat!(
+            "BEGIN\n-[ RECORD 1 ]-------------\ncheckpoint | first result\n\n",
+            "CREATE TABLE\nUPDATE 0\n",
+            "-[ RECORD 1 ]--------------\ncheckpoint | second result\n\nROLLBACK\n",
+        );
+        assert_eq!(
+            filter_psql_output(input),
+            "BEGIN\n[1] checkpoint=first result\nCREATE TABLE\nUPDATE 0\n[1] checkpoint=second result\nROLLBACK"
+        );
+    }
+
+    #[test]
     fn test_filter_expanded_overflow() {
         let mut lines = Vec::new();
         for i in 1..=25 {
@@ -287,10 +289,15 @@ name | bob
             lines.push(format!("id   | {}", i));
             lines.push(format!("name | user{}", i));
         }
+        lines.push("COMMIT".to_string());
         let input = lines.join("\n");
 
         let result = filter_expanded(&input);
-        assert!(result.contains("... +5 more records"));
+        assert!(
+            result.ends_with("[20] id=20 name=user20\n... +5 more records\nCOMMIT"),
+            "{result}"
+        );
+        assert!(!result.contains("user21"));
     }
 
     #[test]
