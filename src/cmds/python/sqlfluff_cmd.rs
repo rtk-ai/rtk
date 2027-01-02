@@ -98,6 +98,14 @@ fn is_top_level_control(args: &[String]) -> bool {
         })
 }
 
+fn has_help_flag(args: &[String]) -> bool {
+    let tokens = arg_tokenizer::tokenize(args);
+    arg_tokenizer::before_dashdash(&tokens).iter().any(|token| {
+        (token.kind == TokenKind::Long && token.text == "help")
+            || (token.kind == TokenKind::Short && token.text == "h")
+    })
+}
+
 /// Build the sqlfluff invocation for a user-supplied argv (tool name excluded).
 pub fn plan(args: &[String]) -> Invocation {
     plan_inner(args, false)
@@ -135,10 +143,11 @@ fn plan_inner(args: &[String], generic_lint: bool) -> Invocation {
     // JSON-parse it and reports a parse failure. Proper flag-value parsing
     // belongs to the arg-tokenizer migration (#3681) - fix it there.
 
+    let help_requested = has_help_flag(args);
     let mut out = Vec::with_capacity(args.len() + 3);
     if is_lint {
         out.push("lint".to_string());
-        if !user_set_format {
+        if !user_set_format && !help_requested {
             out.push("--format".to_string());
             out.push("json".to_string());
         }
@@ -154,7 +163,7 @@ fn plan_inner(args: &[String], generic_lint: bool) -> Invocation {
 
     Invocation {
         args: out,
-        expect_json: is_lint && (!user_set_format || user_json_format),
+        expect_json: is_lint && !help_requested && (!user_set_format || user_json_format),
     }
 }
 
@@ -756,6 +765,44 @@ mod tests {
         assert_eq!(p.args, ["parse", "models/x.sql"]);
         assert!(!p.expect_json);
         assert_eq!(p.render("plain parse tree", 0), "plain parse tree");
+    }
+
+    #[test]
+    fn test_plan_skips_json_injection_for_lint_help() {
+        let cases: &[(&str, &[&str], &[&str], bool)] = &[
+            (
+                "lint --help",
+                &["lint", "--help"],
+                &["lint", "--help"],
+                false,
+            ),
+            ("lint -h", &["lint", "-h"], &["lint", "-h"], false),
+            (
+                "lint path --help",
+                &["lint", "models/", "--help"],
+                &["lint", "models/", "--help"],
+                false,
+            ),
+            (
+                "lint --format=json --help",
+                &["lint", "--format=json", "--help"],
+                &["lint", "--format=json", "--help"],
+                false,
+            ),
+            (
+                "lint -- --help is a filename",
+                &["lint", "--", "--help"],
+                &["lint", "--format", "json", "--", "--help"],
+                true,
+            ),
+        ];
+
+        for (name, input, expected_args, expect_json) in cases {
+            let input = input.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+            let planned = plan(&input);
+            assert_eq!(&planned.args, expected_args, "{name}");
+            assert_eq!(planned.expect_json, *expect_json, "{name}");
+        }
     }
 
     #[test]
