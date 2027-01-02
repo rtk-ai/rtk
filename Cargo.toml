@@ -89,6 +89,7 @@ which = "8"
 # Opt-in, not on the hot startup path -- doesn't affect the <10ms budget.
 ratatui = "0.30"
 crossterm = "0.29"
+minisign-verify = "0.3.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -118,6 +119,8 @@ mimalloc = { version = "0.1", features = ["no_thp"] }
 toml = "1.2"
 
 [dev-dependencies]
+blake2 = "0.11.0"
+ed25519-dalek = "3.0.0"
 # Safe, closure-scoped env mutation for tests. std::env::set_var is unsafe
 # in edition 2024 and has no safe std replacement; temp-env restores the
 # previous value on completion or panic and serializes callers internally.

@@ -17,4 +17,5 @@
 - Mutates command in-place (`event.input.command` in v2, `output.args.command` in v1) if the answered rewrite differs from the original
 - Any failure — non-zero exit, timeout, non-JSON stdout, missing binary — passes the command through unchanged
 - Installed to `~/.config/opencode/plugins/rtk.ts` by `rtk init -g --opencode`
+- New-release notice (OpenCode 2.x): `rtk-notice/tui.ts`, installed to `~/.config/opencode/plugins/rtk-notice/tui.ts` beside `rtk.ts`, is the plugin's TUI part. At TUI startup it runs `rtk hook notice` and shows the line as a toast. A toast never enters the session, so the model never sees it; the server part has no user-only channel, since whatever it writes into a tool call reaches the model. `rtk hook notice` prints a release once (the record every agent hook shares) and honors `RTK_NO_UPDATE_CHECK`. 2.x loads a TUI part only from a plugin directory, hence the subdirectory; 1.x loads only the files directly under `plugins/` and ignores it. `opencode run` has no TUI, so it shows nothing
 - Tests: `node --test hooks/opencode/rtk.test.mjs`

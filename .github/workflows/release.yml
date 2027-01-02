@@ -86,6 +86,7 @@ jobs:
         env:
           RTK_TELEMETRY_URL: ${{ vars.RTK_TELEMETRY_URL }}
           RTK_TELEMETRY_TOKEN: ${{ secrets.RTK_TELEMETRY_TOKEN }}
+          RTK_UPDATE_PUBLIC_KEYS: ${{ vars.RTK_UPDATE_PUBLIC_KEYS }}
 
       - name: Package deb and rpm
         if: matrix.musl
@@ -128,6 +129,7 @@ jobs:
         env:
           RTK_TELEMETRY_URL: ${{ vars.RTK_TELEMETRY_URL }}
           RTK_TELEMETRY_TOKEN: ${{ secrets.RTK_TELEMETRY_TOKEN }}
+          RTK_UPDATE_PUBLIC_KEYS: ${{ vars.RTK_UPDATE_PUBLIC_KEYS }}
 
       - name: Package deb and rpm (Apache-2.0 edition)
         if: matrix.musl
@@ -233,6 +235,9 @@ jobs:
     name: Create Release
     needs: [build]
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.version }}
+      checksums: ${{ steps.checksums.outputs.checksums }}
     steps:
       - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: app-token
@@ -281,9 +286,15 @@ jobs:
           done
 
       - name: Create checksums
+        id: checksums
         run: |
           cd release
           sha256sum * > checksums.txt
+          {
+            echo 'checksums<<RTK_CHECKSUMS_END'
+            cat checksums.txt
+            echo 'RTK_CHECKSUMS_END'
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload Release Assets
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
@@ -305,6 +316,18 @@ jobs:
             printf '\n---\n\n**Scale AI agents. Stay in control.** [RTK Pro](https://pro.rtk-ai.app/?utm_source=github&utm_medium=release&utm_campaign=oss&utm_content=release-notes) is the control layer for every AI agent in your team: it stops risky commands, masks secrets and cuts wasted spend. Free up to 20 people.\n' >> notes.md
             gh release edit "$TAG" --notes-file notes.md
           fi
+
+  sign-update-feed:
+    name: Sign update feed
+    needs: [release]
+    if: ${{ !inputs.prerelease }}
+    uses: ./.github/workflows/sign-update.yml
+    with:
+      built_tag: ${{ needs.release.outputs.tag }}
+      built_checksums: ${{ needs.release.outputs.checksums }}
+    permissions:
+      contents: write
+    secrets: inherit
 
   notify-discord:
     name: Notify Discord

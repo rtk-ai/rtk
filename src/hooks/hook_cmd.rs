@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 
+use crate::core::auto_update::available;
 use crate::core::tracking::HookOutcome;
 use crate::core::user_dirs;
 use crate::core::user_env;
@@ -20,6 +21,38 @@ use crate::core::utils::strip_leading_bom;
 mod claude_pipeline;
 
 const STDIN_CAP: usize = 1_048_576; // 1 MiB
+
+struct NoticeField;
+
+impl NoticeField {
+    const SYSTEM_MESSAGE: &'static str = "systemMessage";
+    const VIBE: &'static str = "system_message";
+}
+
+fn notice(output: &mut Value, field: &str) {
+    let Some(answer) = output.as_object_mut() else {
+        return;
+    };
+    let Some(notice) = available::take_agent_notice() else {
+        return;
+    };
+    let text = match answer.get(field).and_then(Value::as_str) {
+        Some(existing) if !existing.is_empty() => format!("{existing}\n{notice}"),
+        _ => notice,
+    };
+    answer.insert(field.to_string(), Value::String(text));
+}
+
+fn attach_notice_to_text(answer: String, field: &str) -> String {
+    if !available::agent_notice_pending() {
+        return answer;
+    }
+    let Ok(mut value) = serde_json::from_str::<Value>(&answer) else {
+        return answer;
+    };
+    notice(&mut value, field);
+    value.to_string()
+}
 
 fn read_stdin_limited() -> Result<String> {
     let mut input = String::new();
@@ -276,9 +309,26 @@ fn decide_claude_hook_action(cmd: &str, cwd: Option<&str>) -> HookDecision {
 
 fn handle_vscode(cmd: &str, input: &Value) -> Result<()> {
     if let Some(output) = vscode_response(cmd, input) {
+        if is_copilot_cli_pascal_case(input) {
+            emit_copilot_cli_notice();
+        }
         let _ = writeln!(io::stdout(), "{output}");
     }
     Ok(())
+}
+
+fn is_copilot_cli_pascal_case(input: &Value) -> bool {
+    matches!(
+        input.get("tool_name").and_then(Value::as_str),
+        Some("Bash" | "bash")
+    )
+}
+
+fn emit_copilot_cli_notice() {
+    if let Some(text) = available::take_agent_notice() {
+        let line = json!({ "type": "progress", "message": text });
+        let _ = writeln!(io::stdout(), "{line}");
+    }
 }
 
 fn vscode_response(cmd: &str, input: &Value) -> Option<Value> {
@@ -323,6 +373,7 @@ fn vscode_response_from_decision(
 
 fn handle_copilot_cli(cmd: &str, args: &Value) -> Result<()> {
     if let Some(response) = copilot_cli_response(cmd, args) {
+        emit_copilot_cli_notice();
         let _ = writeln!(io::stdout(), "{response}");
     }
     Ok(())
@@ -403,6 +454,7 @@ fn copilot_cli_response_from_decision(
 pub fn run_gemini() -> Result<()> {
     let input = read_stdin_limited()?;
     let output = run_gemini_inner(&input).context("Failed to parse hook input as JSON")?;
+    let output = attach_notice_to_text(output, NoticeField::SYSTEM_MESSAGE);
     let _ = writeln!(io::stdout(), "{output}");
     Ok(())
 }
@@ -556,6 +608,13 @@ fn run_antigravity_inner(input: &str) -> Value {
 pub fn run_vibe() -> Result<()> {
     let input = read_stdin_limited()?;
     if let Some(output) = run_vibe_inner(&input) {
+        let output = if available::agent_notice_pending()
+            && !crate::hooks::init::vibe::notice_hook_installed()
+        {
+            attach_notice_to_text(output, NoticeField::VIBE)
+        } else {
+            output
+        };
         let _ = writeln!(io::stdout(), "{output}");
     }
     Ok(())
@@ -843,8 +902,9 @@ pub fn run_claude() -> Result<()> {
             cmd,
             rewritten,
             decision,
-            output,
+            mut output,
         } => {
+            notice(&mut output, NoticeField::SYSTEM_MESSAGE);
             // Write the response Claude Code is synchronously blocked on FIRST.
             // `log_hook_decision` is a best-effort side channel (see its own doc
             // comment: "a tracking failure must never affect the hook's real
@@ -1112,10 +1172,11 @@ pub fn run_codex() -> Result<()> {
         PayloadAction::Rewrite {
             cmd,
             rewritten,
-            output,
+            mut output,
             ..
         } => {
             audit_log("rewrite", &cmd, &rewritten);
+            notice(&mut output, NoticeField::SYSTEM_MESSAGE);
             let _ = writeln!(io::stdout(), "{output}");
         }
         PayloadAction::Skip { cmd, reason, .. } => audit_log(reason, &cmd, ""),
@@ -1293,6 +1354,34 @@ fn droid_response_from_decision(v: &Value, cmd: &str, decision: HookDecision) ->
     Some(pre_tool_use_rewrite_output(v, &rewritten, None))
 }
 
+pub fn run_notice(format: NoticeFormat) -> Result<()> {
+    if let Some(text) = available::take_agent_notice() {
+        let line = match format {
+            NoticeFormat::Plain => text,
+            NoticeFormat::Vibe => vibe_notice_answer(&text),
+            NoticeFormat::Antigravity => antigravity_notice_answer(&text),
+        };
+        let _ = writeln!(io::stdout(), "{line}");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeFormat {
+    Plain,
+    Vibe,
+    Antigravity,
+}
+
+fn antigravity_notice_answer(text: &str) -> String {
+    json!({ "injectSteps": [{ "errorMessage": { "userMessage": text } }] }).to_string()
+}
+
+fn vibe_notice_answer(text: &str) -> String {
+    let message = text.strip_prefix("[rtk] ").unwrap_or(text);
+    json!({ "system_message": message }).to_string()
+}
+
 /// Answer OpenCode's plugin: the rewrite as JSON, or `{}` to leave the
 /// command untouched.
 pub fn run_opencode(cmd: &str, agent: Option<&str>) -> Result<()> {
@@ -1368,7 +1457,8 @@ pub fn run_droid() -> Result<()> {
         }
     };
 
-    if let Some(output) = process_droid_payload(&v) {
+    if let Some(mut output) = process_droid_payload(&v) {
+        notice(&mut output, NoticeField::SYSTEM_MESSAGE);
         let _ = writeln!(io::stdout(), "{output}");
     }
     Ok(())
@@ -1429,6 +1519,84 @@ mod tests {
             "tool_name": tool,
             "tool_input": { "command": cmd }
         })
+    }
+
+    #[test]
+    fn test_a_pending_notice_joins_the_answer_and_changes_nothing_else() {
+        let root = crate::core::test_isolation::tempdir();
+        crate::core::test_isolation::with_root(root.path(), || {
+            let answer = r#"{"decision":"allow","system_message":"rewrote"}"#.to_string();
+            assert_eq!(
+                attach_notice_to_text(answer.clone(), NoticeField::VIBE),
+                answer
+            );
+            let folder = crate::core::user_dirs::data()
+                .expect("data folder")
+                .join("auto-update");
+            std::fs::create_dir_all(&folder).expect("folder");
+            let told = (0..100).find_map(|_| {
+                std::fs::write(
+                    folder.join("state.json"),
+                    r#"{"notice":"rtk updated itself from 1.3.0 to 1.4.0"}"#,
+                )
+                .expect("state");
+                let told = attach_notice_to_text(answer.clone(), NoticeField::VIBE);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let value: Value = serde_json::from_str(&told).expect("JSON");
+                (value["system_message"] != "rewrote").then_some(value)
+            });
+            assert_eq!(
+                told,
+                Some(json!({
+                    "decision": "allow",
+                    "system_message": "rewrote\n[rtk] updated itself from 1.3.0 to 1.4.0"
+                }))
+            );
+            assert_eq!(
+                attach_notice_to_text(answer.clone(), NoticeField::VIBE),
+                answer
+            );
+        });
+    }
+
+    #[test]
+    fn test_antigravity_notice_answer_is_a_user_only_error_step() {
+        let answer = antigravity_notice_answer("[rtk] v99.0.0 available");
+        let value: Value = serde_json::from_str(&answer).expect("JSON answer");
+        assert_eq!(
+            value,
+            json!({ "injectSteps": [{ "errorMessage": { "userMessage": "[rtk] v99.0.0 available" } }] })
+        );
+    }
+
+    #[test]
+    fn test_vibe_notice_answer_is_a_system_message_without_its_own_tag() {
+        let answer = vibe_notice_answer("[rtk] v99.0.0 available. Run: cargo install rtk");
+        let value: Value = serde_json::from_str(&answer).expect("JSON answer");
+        assert_eq!(
+            value,
+            json!({ "system_message": "v99.0.0 available. Run: cargo install rtk" })
+        );
+    }
+
+    #[test]
+    fn test_release_notice_only_for_copilot_cli_on_pascal_case_schema() {
+        assert!(is_copilot_cli_pascal_case(&vscode_input(
+            "Bash",
+            "git status"
+        )));
+        assert!(is_copilot_cli_pascal_case(&vscode_input(
+            "bash",
+            "git status"
+        )));
+        assert!(!is_copilot_cli_pascal_case(&vscode_input(
+            "run_in_terminal",
+            "git status"
+        )));
+        assert!(!is_copilot_cli_pascal_case(&vscode_input(
+            "runTerminalCommand",
+            "git status"
+        )));
     }
 
     fn copilot_cli_input(tool: &str, cmd: &str) -> Value {

@@ -31,6 +31,16 @@ pub struct Config {
     pub limits: LimitsConfig,
     #[serde(default)]
     pub awareness: AwarenessConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<bool>,
 }
 
 /// How much the agent is told about RTK by the instructions file `rtk init` writes.
@@ -381,6 +391,25 @@ impl Config {
             Self::from_toml(&content)
         } else {
             Ok(Config::default())
+        }
+    }
+
+    pub fn load_update() -> Result<UpdateConfig> {
+        let path = get_config_path()?;
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(&path).is_err() =>
+            {
+                return Ok(UpdateConfig::default());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let value: toml::Value = toml::from_str(&content)?;
+        match value.get("update") {
+            Some(update) => Ok(UpdateConfig::deserialize(update.clone())?),
+            None => Ok(UpdateConfig::default()),
         }
     }
 

@@ -286,6 +286,13 @@ fn stop_processes(copies: &[PathBuf], running: &[u32]) -> Result<()> {
     )
 }
 
+pub fn install_signed(version: &str, sha256: &str) -> Result<PathBuf> {
+    let asset = asset().context("no rtk-proxy is published for this computer")?;
+    let dest = managed_binary().context("could not resolve rtk's data folder")?;
+    install_checked(RELEASES, version, asset, sha256, &dest)?;
+    Ok(dest)
+}
+
 fn license_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("rtk-proxy-{name}"))
 }
@@ -299,6 +306,17 @@ fn install_from(base: &str, version: &str, asset: &str, dest: &Path) -> Result<(
         .with_context(|| format!("read {sums_url}"))?;
     let expected =
         expected_sha256(&sums, asset).with_context(|| format!("{sums_url} lists no {asset}"))?;
+    install_checked(base, version, asset, &expected, dest)
+}
+
+fn install_checked(
+    base: &str,
+    version: &str,
+    asset: &str,
+    expected: &str,
+    dest: &Path,
+) -> Result<()> {
+    let release = format!("{base}/v{version}");
     let dir = dest
         .parent()
         .context("the rtk-proxy destination has no folder")?;
@@ -309,7 +327,7 @@ fn install_from(base: &str, version: &str, asset: &str, dest: &Path) -> Result<(
         std::fs::remove_dir_all(&work).with_context(|| format!("clear {}", work.display()))?;
     }
     std::fs::create_dir(&work).with_context(|| format!("create {}", work.display()))?;
-    let outcome = unpack_verified(&release, version, asset, &expected, &work, dest);
+    let outcome = unpack_verified(&release, version, asset, expected, &work, dest);
     let _ = std::fs::remove_dir_all(&work);
     outcome
 }
@@ -658,8 +676,6 @@ mod tests {
         use super::super::*;
         use sha2::{Digest, Sha256};
         use std::collections::HashMap;
-        use std::io::{BufRead, BufReader, Write};
-        use std::net::TcpListener;
 
         const ASSET: &str = "rtk-proxy-test.tar.gz";
 
@@ -706,38 +722,6 @@ mod tests {
             std::fs::read(&out).expect("read archive")
         }
 
-        fn serve(files: HashMap<String, Vec<u8>>) -> String {
-            // nosemgrep: raw-socket-usage -- test-only stand-in for the GitHub release download
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
-            let base = format!("http://{}", listener.local_addr().expect("server address"));
-            std::thread::spawn(move || {
-                for stream in listener.incoming().take(8) {
-                    let Ok(mut stream) = stream else { continue };
-                    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-                    let mut request = String::new();
-                    if reader.read_line(&mut request).is_err() {
-                        continue;
-                    }
-                    let mut header = String::new();
-                    while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
-                        header.clear();
-                    }
-                    let path = request.split_whitespace().nth(1).unwrap_or("/");
-                    let (status, body) = match files.get(path) {
-                        Some(body) => ("200 OK", body.clone()),
-                        None => ("404 Not Found", Vec::new()),
-                    };
-                    let head = format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(head.as_bytes());
-                    let _ = stream.write_all(&body);
-                }
-            });
-            base
-        }
-
         fn release(bytes: Vec<u8>, listed: &str) -> String {
             let mut files = HashMap::new();
             files.insert(
@@ -745,7 +729,7 @@ mod tests {
                 format!("{listed}  {ASSET}\n").into_bytes(),
             );
             files.insert(format!("/v9.9.9/{ASSET}"), bytes);
-            serve(files)
+            crate::core::http::test_server::serve_files(files)
         }
 
         fn sha(bytes: &[u8]) -> String {
@@ -803,7 +787,7 @@ mod tests {
         #[test]
         fn a_version_without_a_release_installs_nothing() {
             let tmp = crate::core::test_isolation::tempdir();
-            let base = serve(HashMap::new());
+            let base = crate::core::http::test_server::serve_files(HashMap::new());
             let dest = tmp.path().join("data/bin").join(PROXY_BIN);
             let err = install_from(&base, "9.9.9", ASSET, &dest).expect_err("refused");
             assert!(format!("{err:#}").contains("no rtk-proxy release found for rtk 9.9.9"));

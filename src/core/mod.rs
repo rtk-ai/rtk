@@ -3,6 +3,8 @@
 pub mod arg_tokenizer;
 pub mod args_utils;
 pub mod ask;
+pub mod auto_update;
+pub mod auto_update_cmd;
 #[cfg(feature = "engine")]
 pub mod call_context;
 #[cfg(feature = "engine")]
@@ -34,7 +36,7 @@ pub mod pipeline_remote;
 #[cfg(feature = "engine")]
 pub mod plugins_cmd;
 pub mod pro_hint;
-#[cfg(feature = "engine")]
+#[cfg_attr(not(feature = "engine"), allow(dead_code))]
 pub mod process;
 #[cfg(feature = "engine")]
 pub mod proxy_download;

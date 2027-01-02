@@ -514,6 +514,8 @@ fn env_var_name(arg: &str) -> Option<String> {
         "PI_CODING_AGENT_DIR_ENV" => PI_CODING_AGENT_DIR_ENV,
         "REWRITE_HOST_ENV" => crate::hooks::decision::REWRITE_HOST_ENV,
         "TELEMETRY_DISABLED_ENV" => crate::core::telemetry_cmd::TELEMETRY_DISABLED_ENV,
+        "DISABLE_ENV" => crate::core::auto_update::DISABLE_ENV,
+        "DISABLE_CHECK_ENV" => crate::core::auto_update::available::DISABLE_CHECK_ENV,
         _ => return None,
     };
     Some(value.to_string())

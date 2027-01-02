@@ -297,6 +297,7 @@ Per-agent setup, what each hook API allows, override controls: **[Supported Agen
 | [RTK Proxy](https://www.rtk-ai.app/docs/proxy/overview/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-proxy) | the daemon: setup, what it compresses, settings |
 | [Editions and Licensing](https://www.rtk-ai.app/docs/resources/editions/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-editions) | what each download contains |
 | [Telemetry & Privacy](https://www.rtk-ai.app/docs/resources/telemetry/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-telemetry) | what is collected, how to opt in, your GDPR rights |
+| [Automatic Updates](https://www.rtk-ai.app/docs/resources/auto-update/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-auto-update) | new version notice, opt-in signed updates for script installs, how to turn them off |
 | [Move to RTK Pro](https://www.rtk-ai.app/docs/resources/move-to-rtk-pro/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-move-to-pro) | switch a machine to RTK Pro, what is kept, how to go back |
 | [Troubleshooting](https://www.rtk-ai.app/docs/resources/troubleshooting/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=docs-troubleshooting) | common issues, prompt-cache questions |
 
