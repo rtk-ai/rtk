@@ -106,6 +106,15 @@ fn repo_committing(
     files: impl Fn(usize) -> Vec<String>,
     message: impl Fn(usize) -> Vec<String>,
 ) -> Repo {
+    repo_committing_with_contents(commits, files, message, |i| format!("content {i}\n"))
+}
+
+fn repo_committing_with_contents(
+    commits: usize,
+    files: impl Fn(usize) -> Vec<String>,
+    message: impl Fn(usize) -> Vec<String>,
+    content: impl Fn(usize) -> String,
+) -> Repo {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("repo");
     let home = dir.path().join("home");
@@ -132,7 +141,7 @@ fn repo_committing(
              data {}\n{message}\n",
             message.len()
         ));
-        let content = format!("content {i}\n");
+        let content = content(i);
         let files = files(i);
         assert!(
             !files.is_empty(),
@@ -155,6 +164,27 @@ fn repo_committing(
         path,
         home,
     }
+}
+
+fn repo_with_old_pickaxe_match() -> Repo {
+    repo_committing_with_contents(
+        21,
+        |i| vec![if i == 0 { "old.txt" } else { "filler.txt" }.to_string()],
+        |i| {
+            vec![if i == 0 {
+                "commit 0: introduces the needle".to_string()
+            } else {
+                format!("filler commit {i}")
+            }]
+        },
+        |i| {
+            if i == 0 {
+                "hello NEEDLE_XYZ world\n".to_string()
+            } else {
+                format!("line {i}\n")
+            }
+        },
+    )
 }
 
 /// The message `git commit -m p1 -m p2 …` records: the paragraphs a blank line apart, then
@@ -196,7 +226,6 @@ const CAPPED_SHAPES: &[&[&str]] = &[
     &["--stat", "-p"],
     &["--raw", "-z"],
     &["--name-only", "-z"],
-    &["--reverse", "-p"],
     &["--line-prefix=zz", "-p"],
     &["-p", "--", "f.txt"],
     &["-p", "f.txt"],
@@ -273,6 +302,28 @@ fn a_walk_shorter_than_the_cap_says_nothing() {
     assert!(
         stderr.contains(NOTICE),
         "eleven commits, cap of ten: {stderr:?}"
+    );
+}
+
+#[test]
+fn reverse_pickaxe_does_not_drop_an_older_matching_commit() {
+    // With the old injected `-10`, Git walked only the newest ten commits before applying
+    // `-S`, so this older match produced an apparently successful empty response.
+    let repo = repo_with_old_pickaxe_match();
+    let out = rtk_log(
+        &repo.path,
+        &repo.home,
+        &["-p", "--reverse", "-S", "NEEDLE_XYZ"],
+    );
+    assert!(
+        out.status.success(),
+        "reverse pickaxe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("NEEDLE_XYZ"),
+        "the oldest matching patch was lost; stdout was {stdout:?}"
     );
 }
 
@@ -1084,10 +1135,10 @@ fn a_graphed_walk_keeps_the_commits_its_parent_rewriting_adds() {
 }
 
 #[test]
-fn a_reversed_diff_selected_walk_is_still_measured_by_what_it_selects() {
+fn a_reversed_raw_diff_selected_walk_is_passed_through_in_full() {
     // `--reverse` makes git drain the whole walk before it shows anything, so `--max-count`
-    // bounds the walk rather than what came through the filter -- the counting probe asked
-    // for eleven and was handed a number with no relation to the selection.
+    // bounds the walk rather than what came through the filter. Raw output cannot be capped
+    // without changing the user's patch/stat result, so RTK leaves the walk uncapped.
     let repo = repo_growing_a_needle(25, 17);
     let filter = ["-S", "NEEDLE"];
     let native = native_commit_count(&repo, &filter);
@@ -1098,10 +1149,19 @@ fn a_reversed_diff_selected_walk_is_still_measured_by_what_it_selects() {
         args.extend_from_slice(&filter);
         let out = rtk_log(&repo.path, &repo.home, &args);
         assert!(out.status.success(), "rtk git log {args:?} failed");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let shown = stdout
+            .lines()
+            .filter(|line| line.starts_with("commit "))
+            .count();
+        assert_eq!(
+            shown, native,
+            "{args:?} should preserve all {native} selected commits: {stdout:?}"
+        );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains(NOTICE),
-            "{args:?} selects {native} commits; stderr was {stderr:?}"
+            !stderr.contains("[rtk]"),
+            "{args:?} is passed through in full and should not report a cap: {stderr:?}"
         );
     }
 }
