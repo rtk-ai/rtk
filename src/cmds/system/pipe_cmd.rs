@@ -5,7 +5,6 @@ use crate::core::guard::never_worse;
 use crate::core::stream::RAW_CAP;
 use crate::core::truncate::{CAP_LIST, CAP_WARNINGS};
 
-const MAX_PIPE_MATCHES: usize = CAP_WARNINGS;
 const MAX_PIPE_FILES: usize = CAP_WARNINGS;
 const MAX_PIPE_DIRS: usize = CAP_LIST;
 
@@ -139,23 +138,24 @@ fn grep_wrapper(input: &str) -> String {
         return input.to_string();
     }
 
+    let per_file = crate::core::config::limits().grep_max_per_file;
     let mut out = format!("{} matches in {}F:\n\n", total, by_file.len());
     let mut files: Vec<_> = by_file.iter().collect();
     files.sort_by_key(|(f, _)| *f);
 
     for (idx, (file, matches)) in files.into_iter().enumerate() {
         out.push_str(&format!("[file] {} ({}):\n", file, matches.len()));
-        for (line_num, content) in matches.iter().take(MAX_PIPE_MATCHES) {
+        for (line_num, content) in matches.iter().take(per_file) {
             out.push_str(&format!("  {:>4}: {}\n", line_num, content.trim()));
         }
-        if matches.len() > MAX_PIPE_MATCHES {
-            let remaining = matches.len() - MAX_PIPE_MATCHES;
+        if matches.len() > per_file {
+            let remaining = matches.len() - per_file;
             let mut full_block = String::new();
             for (line_num, content) in matches {
                 full_block.push_str(&format!("{}:{}:{}\n", file, line_num, content));
             }
             let slug = pipe_grep_slug(idx, file);
-            match crate::core::tee::force_tee_tail_hint(&full_block, &slug, MAX_PIPE_MATCHES + 1) {
+            match crate::core::tee::force_tee_tail_hint(&full_block, &slug, per_file + 1) {
                 Some(hint) => out.push_str(&format!("  +{} {}\n", remaining, hint)),
                 None => out.push_str(&format!("  +{}\n", remaining)),
             }
@@ -836,13 +836,14 @@ Total Test time (real) =   0.01 sec\n";
     #[test]
     fn test_grep_wrapper_truncation_emits_tee_tail_hint() {
         let mut input = String::new();
-        for line_num in 1..=15 {
+        // 30 matches = default grep_max_per_file (25) + 5 hidden.
+        for line_num in 1..=30 {
             input.push_str(&format!(
                 "src/cmds/system/pipe_cmd.rs:{line_num}:    let item_{line_num} = compute_value({line_num});\n"
             ));
         }
 
-        // 1. Legacy file tee mode writes recovery file into RTK_TEE_DIR and emits tail -n +11 hint
+        // 1. Legacy file tee mode writes recovery file into RTK_TEE_DIR and emits tail -n +26 hint
         let tmp = crate::core::test_isolation::tempdir();
         let tee_dir = tmp.path().join("tee");
         crate::core::test_isolation::with_root(tmp.path(), || {
@@ -854,7 +855,7 @@ Total Test time (real) =   0.01 sec\n";
             crate::core::user_env::with_path("RTK_TEE_DIR", Some(&tee_dir), || {
                 let out = grep_wrapper(&input);
                 assert!(
-                    out.contains("  +5 [see remaining: tail -n +11 "),
+                    out.contains("  +5 [see remaining: tail -n +26 "),
                     "expected tee tail hint in output, got:\n{out}"
                 );
                 let logs: Vec<_> = std::fs::read_dir(&tee_dir)
@@ -864,8 +865,8 @@ Total Test time (real) =   0.01 sec\n";
                     .collect();
                 assert_eq!(logs.len(), 1, "expected 1 tee log file");
                 let saved = std::fs::read_to_string(logs[0].path()).expect("read tee log");
-                assert_eq!(saved.lines().count(), 15);
-                assert!(saved.contains("src/cmds/system/pipe_cmd.rs:15:"));
+                assert_eq!(saved.lines().count(), 30);
+                assert!(saved.contains("src/cmds/system/pipe_cmd.rs:30:"));
             });
         });
 
