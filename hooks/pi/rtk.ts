@@ -18,6 +18,9 @@ import type {
 } from "@earendil-works/pi-coding-agent"
 
 const REWRITE_TIMEOUT_MS = 2_000
+// The version probe runs once per session and a failure disables rewriting for
+// the whole session, so it gets a larger budget than a single rewrite.
+const PROBE_TIMEOUT_MS = 10_000
 const MIN_SUPPORTED_RTK_MINOR = 25
 
 // Local reimplementation of the package's `isToolCallEventType("bash", event)` type
@@ -95,11 +98,24 @@ export default async function (pi: ExtensionAPI) {
   const reportRtkUnavailable = registerRtkUnavailableNotice(pi)
 
   // Probe rtk version at load time; disables extension if missing or too old.
-  const ver = await pi.exec("rtk", ["--version"], { timeout: REWRITE_TIMEOUT_MS })
+  const disable = (reason: string) => {
+    reportRtkUnavailable(reason)
+    console.warn(`[rtk] ${reason} — extension disabled`)
+  }
+
+  let ver
+  try {
+    ver = await pi.exec("rtk", ["--version"], { timeout: PROBE_TIMEOUT_MS })
+  } catch {
+    // OMP's exec throws when the executable is missing instead of returning a code.
+    return disable("rtk binary not found in PATH")
+  }
+  // A timed-out probe also reports a non-zero code, so check `killed` first.
+  if (ver.killed) {
+    return disable(`rtk --version timed out after ${PROBE_TIMEOUT_MS / 1000}s`)
+  }
   if (ver.code !== 0) {
-    reportRtkUnavailable("rtk binary not found in PATH")
-    console.warn("[rtk] rtk binary not found in PATH — extension disabled")
-    return
+    return disable(`rtk --version exited with code ${ver.code}`)
   }
 
   // Warn and bail if rtk predates 0.25.0 (when `rtk rewrite` was introduced).
