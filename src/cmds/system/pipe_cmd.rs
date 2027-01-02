@@ -156,6 +156,11 @@ fn grep_wrapper(input: &str) -> String {
             }
             let slug = pipe_grep_slug(idx, file);
             match crate::core::tee::force_tee_tail_hint(&full_block, &slug, MAX_PIPE_MATCHES + 1) {
+                // SQLite already reports the exact omitted count inside the hint.
+                // Keep the outer count for legacy tee or hints with a different count.
+                Some(hint) if hint.starts_with(&format!("[+{remaining} hidden: ")) => {
+                    out.push_str(&format!("  {hint}\n"));
+                }
                 Some(hint) => out.push_str(&format!("  +{} {}\n", remaining, hint)),
                 None => out.push_str(&format!("  +{}\n", remaining)),
             }
@@ -857,6 +862,10 @@ Total Test time (real) =   0.01 sec\n";
                     out.contains("  +5 [see remaining: tail -n +11 "),
                     "expected tee tail hint in output, got:\n{out}"
                 );
+                assert!(out.lines().any(|line| {
+                    line.starts_with("  +5 [see remaining:")
+                        && line.ends_with(" (unfiltered; potentially sensitive)")
+                }));
                 let logs: Vec<_> = std::fs::read_dir(&tee_dir)
                     .expect("tee dir created")
                     .filter_map(|e| e.ok())
@@ -874,9 +883,13 @@ Total Test time (real) =   0.01 sec\n";
         crate::core::test_isolation::with_root(tmp_sqlite.path(), || {
             let out = grep_wrapper(&input);
             assert!(
-                out.contains("  +5 [+5 hidden: rtk recall "),
-                "expected recall hint in default mode, got:\n{out}"
+                out.lines().any(|line| {
+                    line.starts_with("  [+5 hidden: rtk recall ")
+                        && line.ends_with(" (unfiltered; potentially sensitive)")
+                }),
+                "expected a single count and a warning on the recall hint, got:\n{out}"
             );
+            assert!(!out.contains("  +5 ["));
         });
 
         // 3. Disabled recovery falls back to bare +N count
