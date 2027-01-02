@@ -1825,7 +1825,7 @@ fn search_uses_pattern_file(cmd: &str) -> bool {
 }
 
 fn pipeline_command_is_safe(rtk_cmd: &str, cmd: &str) -> bool {
-    !matches!(rtk_cmd, "rtk grep" | "rtk rg") || !search_uses_pattern_file(cmd)
+    !matches!(rtk_cmd, "rtk grep" | "rtk rg" | "rtk bgrep") || !search_uses_pattern_file(cmd)
 }
 
 /// A folded file list (`-l`/`-L`/`--files`) carries its shared prefix in a header line, so a
@@ -1836,6 +1836,7 @@ fn producer_output_is_line_faithful(rtk_cmd: &str, cmd: &str) -> bool {
     let engine = match rtk_cmd {
         "rtk grep" => Engine::Grep,
         "rtk rg" => Engine::Rg,
+        "rtk bgrep" => Engine::Bgrep,
         "rtk git" => return !git_ls_tree_folds(cmd),
         _ => return true,
     };
@@ -3281,6 +3282,7 @@ mod tests {
             safe_rules,
             vec![
                 "rtk ast-grep",
+                "rtk bgrep",
                 "rtk brew",
                 "rtk bundle",
                 "rtk cargo",
@@ -3346,7 +3348,7 @@ mod tests {
             .map(|rule| rule.rtk_cmd)
             .collect();
 
-        assert_eq!(safe_rules, vec!["rtk grep", "rtk rg"]);
+        assert_eq!(safe_rules, vec!["rtk bgrep", "rtk grep", "rtk rg"]);
     }
 
     #[test]

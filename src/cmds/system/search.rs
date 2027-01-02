@@ -1,7 +1,7 @@
-//! Shared search-output filter for `rtk grep` and `rtk rg`.
+//! Shared search-output filter for `rtk grep`, `rtk rg`, and `rtk bgrep`.
 //!
-//! Runs the agent's exact engine (grep or rg) — never substituting one for the other — and
-//! compresses its output by grouping matches by file, capping, and teeing overflow.
+//! Runs the agent's exact engine (grep, rg, or bgrep) — never substituting one for the other
+//! — and compresses its output by grouping matches by file, capping, and teeing overflow.
 
 use crate::core::arg_tokenizer::{self, Dialect, Flag, Grammar, Token, TokenKind, ValueSpec};
 use crate::core::guard::never_worse;
@@ -238,7 +238,7 @@ const QUIET: Flag = Flag::pair("q", "quiet");
 /// separate-token value is the user's own text, and `rg -e '=='` must search for `==`.
 fn unwrap_attached_value(engine: Engine, value: &str) -> &str {
     match engine {
-        Engine::Rg => value.strip_prefix('=').unwrap_or(value),
+        Engine::Rg | Engine::Bgrep => value.strip_prefix('=').unwrap_or(value),
         Engine::Grep => value,
     }
 }
@@ -495,6 +495,8 @@ fn grep_supports_flags(flags: &[&str]) -> bool {
 pub enum Engine {
     Grep,
     Rg,
+    /// bgrep is a drop-in ripgrep replacement: same flags, grammar and output as rg.
+    Bgrep,
 }
 
 impl Engine {
@@ -502,6 +504,7 @@ impl Engine {
         match self {
             Engine::Grep => "grep",
             Engine::Rg => "rg",
+            Engine::Bgrep => "bgrep",
         }
     }
 
@@ -509,11 +512,16 @@ impl Engine {
         self.bin()
     }
 
+    /// Whether this engine follows ripgrep's flags and output (rg and bgrep).
+    fn is_ripgrep_compatible(self) -> bool {
+        matches!(self, Engine::Rg | Engine::Bgrep)
+    }
+
     /// This engine's flag grammar.
     fn grammar(self) -> &'static Grammar {
         match self {
             Engine::Grep => &GREP_GRAMMAR,
-            Engine::Rg => &RG_GRAMMAR,
+            Engine::Rg | Engine::Bgrep => &RG_GRAMMAR,
         }
     }
 
@@ -521,7 +529,7 @@ impl Engine {
     fn file_lists(self) -> &'static [Flag] {
         match self {
             Engine::Grep => GREP_FILE_LISTS,
-            Engine::Rg => RG_FILE_LISTS,
+            Engine::Rg | Engine::Bgrep => RG_FILE_LISTS,
         }
     }
 
@@ -529,7 +537,7 @@ impl Engine {
     fn shapes(self) -> &'static [Flag] {
         match self {
             Engine::Grep => GREP_SHAPES,
-            Engine::Rg => RG_SHAPES,
+            Engine::Rg | Engine::Bgrep => RG_SHAPES,
         }
     }
 
@@ -537,7 +545,7 @@ impl Engine {
     fn no_filename(self) -> &'static Flag {
         match self {
             Engine::Grep => &GREP_NO_FILENAME,
-            Engine::Rg => &RG_NO_FILENAME,
+            Engine::Rg | Engine::Bgrep => &RG_NO_FILENAME,
         }
     }
 
@@ -545,15 +553,15 @@ impl Engine {
     fn no_line_number(self) -> Option<&'static Flag> {
         match self {
             Engine::Grep => None,
-            Engine::Rg => Some(&NO_LINE_NUMBER),
+            Engine::Rg | Engine::Bgrep => Some(&NO_LINE_NUMBER),
         }
     }
 
-    /// This engine's help flag: `-h`/`--help` for rg, `--help` alone for grep.
+    /// This engine's help flag: `-h`/`--help` for rg and bgrep, `--help` alone for grep.
     fn help(self) -> &'static Flag {
         match self {
             Engine::Grep => &GREP_HELP,
-            Engine::Rg => &RG_HELP,
+            Engine::Rg | Engine::Bgrep => &RG_HELP,
         }
     }
 
@@ -562,7 +570,7 @@ impl Engine {
     fn parse_flags(self) -> &'static [&'static str] {
         match self {
             Engine::Grep => &["-n", "-H", "-I", "--null"],
-            Engine::Rg => &["-n", "--with-filename", "--null"],
+            Engine::Rg | Engine::Bgrep => &["-n", "--with-filename", "--null"],
         }
     }
 }
@@ -985,7 +993,7 @@ pub fn run(
     // matches apart -- real rg prints it even when a single file matched. grep with no path
     // reads stdin instead (whatever stdin is), where a filename would be `(standard input)`,
     // so the same reasoning does not carry over.
-    let walks_cwd = engine == Engine::Rg && paths.is_empty();
+    let walks_cwd = engine.is_ripgrep_compatible() && paths.is_empty();
     let show_file = detected_flags.show_file.unwrap_or_else(|| {
         by_file.len() > 1 || walks_cwd || wants_show_file(&paths, detected_flags.recursive)
     });
@@ -1177,7 +1185,7 @@ fn is_show_file_token(token: &Token<'_>) -> bool {
 /// `--max-depth`, see [`RG_GRAMMAR`]), so an rg token never sets it. `token` is read with
 /// `engine`'s grammar ([`tokenize_search_args`]).
 fn recursion_set_by(engine: Engine, token: &Token<'_>, tokens: &[Token<'_>]) -> Option<bool> {
-    if engine == Engine::Rg {
+    if engine.is_ripgrep_compatible() {
         return None;
     }
     match token.flag() {
@@ -1607,6 +1615,41 @@ mod tests {
         // A shape flag of one engine is not one of the other's.
         assert!(!has_format_flag(Engine::Grep, &["--json"]));
         assert!(!has_format_flag(Engine::Rg, &["--silent"]));
+    }
+
+    #[test]
+    fn test_bgrep_uses_ripgrep_grammar_and_flags() {
+        assert_eq!(Engine::Bgrep.label(), "bgrep");
+        assert!(Engine::Bgrep.is_ripgrep_compatible());
+
+        // bgrep follows rg, not GNU grep: -L is --follow and -Z is not --null.
+        assert!(is_bare_file_list(Engine::Bgrep, &["-l", "foo"]));
+        assert!(is_bare_file_list(Engine::Bgrep, &["--files", "src"]));
+        assert!(!is_bare_file_list(Engine::Bgrep, &["-L", "foo"]));
+        assert!(has_format_flag(Engine::Bgrep, &["-0"]));
+        assert!(has_format_flag(Engine::Bgrep, &["--json"]));
+        assert!(!has_format_flag(Engine::Bgrep, &["-Z"]));
+
+        let asks = |args: &[&str]| -> bool {
+            asks_for_help(Engine::Bgrep, &tokenize_search_args(args, Engine::Bgrep))
+        };
+        assert!(asks(&["-h"]));
+        assert!(asks(&["--help"]));
+        assert!(asks(&["-nV", "TODO"]));
+        assert!(!asks(&["--", "-V"]));
+
+        // Attached rg values (`-A=1`, `-E=utf8`) unwrap their `=`.
+        assert_eq!(unwrap_attached_value(Engine::Bgrep, "=1"), "1");
+        let (patterns, paths, _, _, _) =
+            extract_pattern_path(&["-E=utf8", "match", "a.txt"], Engine::Bgrep);
+        assert_eq!(patterns, vec!["match"]);
+        assert_eq!(paths, vec!["a.txt"]);
+
+        // `-1` is GNU grep's context shorthand; bgrep does not treat it as context.
+        assert!(!first_token_is(Engine::Bgrep, "-1", is_context_token));
+        // bgrep's `-r` is --replace, not recursion.
+        let tokens = tokenize_search_args(&["-r", "x", "foo", "."], Engine::Bgrep);
+        assert!(recursion_set_by(Engine::Bgrep, &tokens[0], &tokens).is_none());
     }
 
     #[test]

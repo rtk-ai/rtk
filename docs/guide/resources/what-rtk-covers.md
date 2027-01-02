@@ -129,6 +129,7 @@ listing into `head`, `tail`, or `cat`.
 | `ls` | Tree format with file counts |
 | `find` | Tree format |
 | `grep` | Truncated lines, grouped by file |
+| `bgrep` | Same ripgrep-compatible flags and grouping as `rg` |
 | `ast-grep` | Grouped by file, capped overflow; `--json` passes through |
 | `diff` | Context reduced |
 | `wc` | Compact counts |
