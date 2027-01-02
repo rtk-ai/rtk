@@ -82,6 +82,9 @@ static ENV_ASSIGN: LazyLock<Regex> =
 /// line it rewrote is still rewritten, and left alone for the names only [`ENV_ASSIGN`] knows.
 static UPPERCASE_ASSIGN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Z_][A-Z0-9_]*=").unwrap());
+/// A word that sets a shell variable or array element: `P=…`, `P+=…`, `A[0]=…`.
+static ASSIGNMENT_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=").unwrap());
 // Git global options that appear before the subcommand: -C <path>, -c <key=val>,
 // --git-dir <dir>, --work-tree <dir>, and flag-only options (#163)
 static GIT_GLOBAL_OPT: LazyLock<Regex> = LazyLock::new(|| {
@@ -561,6 +564,15 @@ fn parse_golangci_run_parts(cmd: &str) -> Option<GolangciRunParts<'_>> {
     }
 
     None
+}
+
+/// Whether the first word of `cmd` can name a program. An assignment, or the
+/// `(` of a subshell, cannot: [`strip_absolute_path`] would match the basename
+/// of `P=/a/jq` as `jq` and emit `rtk P=/a/jq`, which fails and leaves `P`
+/// unset (#5420).
+fn first_word_names_program(cmd: &str) -> bool {
+    let first = cmd.split_whitespace().next().unwrap_or("");
+    !(first.starts_with('(') || ASSIGNMENT_WORD.is_match(first))
 }
 
 /// Normalize absolute binary paths: `/usr/bin/grep -rn foo` → `grep -rn foo` (#485)
@@ -2265,6 +2277,9 @@ fn rewrite_segment_inner(
                 return None;
             }
             if crate::core::toml_filter::toml_disabled() {
+                return None;
+            }
+            if !first_word_names_program(cmd_part) {
                 return None;
             }
             let normalized = strip_absolute_path(cmd_part.trim());
@@ -4142,6 +4157,29 @@ mod tests {
         assert_eq!(
             rewrite_command_no_prefixes("FOO=bar jj log", &[]),
             Some("FOO=bar rtk jj log".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_toml_assignment_or_subshell_picks_no_filter() {
+        // #5420: the basename of an assigned value is not a command, and
+        // `rtk P=…` / `rtk (…` cannot run.
+        for cmd in [
+            "P=/a/jq",
+            "P+=/a/jq",
+            "A[0]=/a/just",
+            "(P=/a/stat; echo $P)",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
+        }
+        assert_eq!(
+            rewrite_command_no_prefixes("P=/a/xcodebuild; df -h /", &[]),
+            Some("P=/a/xcodebuild; rtk df -h /".into())
+        );
+        // A real env prefix still routes the command behind it.
+        assert_eq!(
+            rewrite_command_no_prefixes("P+=1 jq .", &[]),
+            Some("P+=1 rtk jq .".into())
         );
     }
 
