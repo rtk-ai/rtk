@@ -38,6 +38,49 @@ const IDENTICAL_FILES_MESSAGE: &str = "[ok] Files are identical\n";
 /// the two files differ — the distinction a caller's `if diff a b` relies on.
 const DIFF_EXIT_TROUBLE: i32 = 2;
 
+/// Dispatches `rtk diff <args...>`, preserving the condensed mode for two
+/// positional file operands or a lone `-` stdin operand, and passing through
+/// to native `diff` when flags (e.g. `-r`, `-q`, `-u`, `-rq`) or unusual arity
+/// are given so POSIX/GNU semantics and exit codes are preserved verbatim.
+pub fn run_from_args(args: &[std::ffi::OsString], verbose: u8) -> Result<i32> {
+    let args = crate::core::args_utils::restore_double_dash_os(args);
+    let mut operands: Vec<&std::ffi::OsStr> = Vec::with_capacity(args.len());
+    let mut after_double_dash = false;
+
+    for arg in &args {
+        if !after_double_dash {
+            if arg == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if arg != "-" && arg.as_encoded_bytes().starts_with(b"-") {
+                return crate::core::runner::run_passthrough("diff", &args, verbose);
+            }
+        }
+        operands.push(arg.as_os_str());
+    }
+
+    match operands.as_slice() {
+        [file1, file2] if *file1 != "-" && *file2 != "-" => {
+            run(Path::new(file1), Path::new(file2), verbose)
+        }
+        [file1] if *file1 == "-" => {
+            run_stdin(verbose)?;
+            Ok(0)
+        }
+        [file1] => {
+            // `diff` rejects a lone file operand as a usage error, exit 2,
+            // before opening it, so `diff <file> && next` stops here too.
+            eprintln!(
+                "diff: missing operand after '{}'",
+                Path::new(file1).display()
+            );
+            Ok(DIFF_EXIT_TROUBLE)
+        }
+        _ => crate::core::runner::run_passthrough("diff", &args, verbose),
+    }
+}
+
 /// Ultra-condensed diff - only changed lines, no context.
 /// Returns the diff-convention exit code: 0 if identical, 1 if files differ,
 /// 2 if an operand cannot be read.
