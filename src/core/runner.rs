@@ -480,7 +480,10 @@ fn help_spelling(stem: &str, first: Option<&str>) -> HelpSpelling {
                 ("cargo", "test" | "bench" | "run" | "nextest")
                     | ("go", "test" | "run")
                     | ("uv", "run")
-                    | ("npm" | "pnpm" | "yarn" | "bun", "run" | "exec" | "test")
+                    | (
+                        "npm" | "pnpm" | "yarn" | "bun",
+                        "run" | "run-script" | "exec" | "test" | "typecheck"
+                    )
             ),
         whole_arg: if stem == "go" { &["-help"] } else { &[] },
     }
@@ -1824,6 +1827,8 @@ mod requests_help_tests {
         assert!(asks("uv", &["run", "--", "pytest", "--help"]));
         assert!(asks("go", &["test", "--", "-h"]));
         assert!(asks("npx", &["--no-install", "--", "tsc", "--help"]));
+        assert!(asks("pnpm", &["typecheck", "--", "--help"]));
+        assert!(asks("pnpm", &["run-script", "typecheck", "--", "--help"]));
 
         // cargo build does not forward, so there the boundary still ends the scan.
         assert!(!asks("cargo", &["build", "--", "--help"]));

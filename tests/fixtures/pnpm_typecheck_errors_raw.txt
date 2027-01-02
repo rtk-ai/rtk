@@ -1,0 +1,75 @@
+
+> @acme/dashboard@2.4.0 typecheck /project/apps/dashboard
+> tsc --noEmit
+
+/project/apps/dashboard/src/api/auth.ts:8:9 - error TS2322: Type 'string' is not assignable to type 'number'.
+
+8   const ttl: number = "3600";
+          ~~~
+
+/project/apps/dashboard/src/api/auth.ts:9:3 - error TS2322: Type 'string' is not assignable to type 'number'.
+
+9   return userId;
+    ~~~~~~
+
+/project/apps/dashboard/src/api/auth.ts:18:52 - error TS2345: Argument of type '{ tokenTtlSeconds: string; refreshUrl: string; strictIpCheck: boolean; }' is not assignable to parameter of type 'SessionConfig'.
+  Types of property 'tokenTtlSeconds' are incompatible.
+    Type 'string' is not assignable to type 'number'.
+
+18 export const defaultSession = createSession("u_1", rawConfig);
+                                                      ~~~~~~~~~
+
+/project/apps/dashboard/src/api/auth.ts:21:3 - error TS2322: Type 'string' is not assignable to type 'number'.
+
+21   tokenTtlSeconds: "bad",
+     ~~~~~~~~~~~~~~~
+
+  /project/apps/dashboard/src/api/auth.ts:2:3
+    2   tokenTtlSeconds: number;
+        ~~~~~~~~~~~~~~~
+    The expected type comes from property 'tokenTtlSeconds' which is declared here on type 'SessionConfig'
+
+/project/apps/dashboard/src/api/auth.ts:22:3 - error TS2322: Type 'number' is not assignable to type 'string'.
+
+22   refreshUrl: 42,
+     ~~~~~~~~~~
+
+  /project/apps/dashboard/src/api/auth.ts:3:3
+    3   refreshUrl: string;
+        ~~~~~~~~~~
+    The expected type comes from property 'refreshUrl' which is declared here on type 'SessionConfig'
+
+/project/apps/dashboard/src/components/UserCard.ts:9:31 - error TS2339: Property 'avatarUrl' does not exist on type 'UserCardProps'.
+
+9   const badge: string = props.avatarUrl;
+                                ~~~~~~~~~
+
+/project/apps/dashboard/src/components/UserCard.ts:10:33 - error TS2345: Argument of type 'number' is not assignable to parameter of type 'string'.
+
+10   const session = createSession(12345, {
+                                   ~~~~~
+
+/project/apps/dashboard/src/utils/retry.ts:10:38 - error TS2322: Type 'string' is not assignable to type 'number'.
+
+10 export const fastRetry = withRetry({ maxAttempts: "three" });
+                                        ~~~~~~~~~~~
+
+  /project/apps/dashboard/src/utils/retry.ts:2:3
+    2   maxAttempts: number;
+        ~~~~~~~~~~~
+    The expected type comes from property 'maxAttempts' which is declared here on type 'RetryOptions'
+
+
+Found 8 errors in 3 files.
+
+Errors  Files
+     5  /project/apps/dashboard/src/api/auth.ts:8
+     2  /project/apps/dashboard/src/components/UserCard.ts:9
+     1  /project/apps/dashboard/src/utils/retry.ts:10
+ ELIFECYCLE  Command failed with exit code 2.
+
+   ╭──────────────────────────────────────────────────────────────────────╮
+   │                                                                      │
+   │                 Update available! 10.34.9 → 10.35.0.                 │
+   │                                                                      │
+   ╰──────────────────────────────────────────────────────────────────────╯

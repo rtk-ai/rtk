@@ -1,0 +1,43 @@
+Scope: 3 of 4 workspace projects
+apps/web typecheck$ tsc --noEmit --pretty true --skipLibCheck src/index.ts
+apps/web typecheck: [96msrc/index.ts[0m:[93m1[0m:[93m7[0m - [91merror[0m[90m TS2322: [0mType 'number' is not assignable to type 'string'.
+apps/web typecheck: [7m1[0m const workspaceTypecheckValue1: string = 1;
+apps/web typecheck: [7m [0m [91m      ~~~~~~~~~~~~~~~~~~~~~~~~[0m
+apps/web typecheck: [96msrc/index.ts[0m:[93m2[0m:[93m7[0m - [91merror[0m[90m TS2322: [0mType 'number' is not assignable to type 'string'.
+apps/web typecheck: [7m2[0m const workspaceTypecheckValue2: string = 2;
+apps/web typecheck: [7m [0m [91m      ~~~~~~~~~~~~~~~~~~~~~~~~[0m
+apps/web typecheck: [96msrc/index.ts[0m:[93m3[0m:[93m7[0m - [91merror[0m[90m TS2322: [0mType 'number' is not assignable to type 'string'.
+apps/web typecheck: [7m3[0m const workspaceTypecheckValue3: string = 3;
+apps/web typecheck: [7m [0m [91m      ~~~~~~~~~~~~~~~~~~~~~~~~[0m
+apps/web typecheck: Found 3 errors in the same file, starting at: src/index.ts[90m:1[0m
+apps/web typecheck: Failed
+packages/api typecheck$ tsc --noEmit --pretty true --skipLibCheck src/index.ts
+packages/api typecheck: [96msrc/index.ts[0m:[93m1[0m:[93m7[0m - [91merror[0m[90m TS2322: [0mType 'number' is not assignable to type 'boolean'.
+packages/api typecheck: [7m1[0m const workspaceTypecheckValue1: boolean = 1;
+packages/api typecheck: [7m [0m [91m      ~~~~~~~~~~~~~~~~~~~~~~~~[0m
+packages/api typecheck: [96msrc/index.ts[0m:[93m2[0m:[93m7[0m - [91merror[0m[90m TS2322: [0mType 'number' is not assignable to type 'boolean'.
+packages/api typecheck: [7m2[0m const workspaceTypecheckValue2: boolean = 2;
+packages/api typecheck: [7m [0m [91m      ~~~~~~~~~~~~~~~~~~~~~~~~[0m
+packages/api typecheck: [96msrc/index.ts[0m:[93m3[0m:[93m7[0m - [91merror[0m[90m TS2322: [0mType 'number' is not assignable to type 'boolean'.
+packages/api typecheck: [7m3[0m const workspaceTypecheckValue3: boolean = 3;
+packages/api typecheck: [7m [0m [91m      ~~~~~~~~~~~~~~~~~~~~~~~~[0m
+packages/api typecheck: Found 3 errors in the same file, starting at: src/index.ts[90m:1[0m
+packages/api typecheck: Failed
+packages/codegen typecheck$ rtk-fixture-codegen --check
+packages/codegen typecheck: sh: 1: rtk-fixture-codegen: not found
+ ERR_PNPM_RECURSIVE_FAIL 
+
+
+Summary: 3 fails, 0 passes
+
+/project/apps/web:
+ ERROR  @fixture/web@1.0.0 typecheck: `tsc --noEmit --pretty true --skipLibCheck src/index.ts`
+Exit status 2
+
+/project/packages/api:
+ ERROR  @fixture/api@1.0.0 typecheck: `tsc --noEmit --pretty true --skipLibCheck src/index.ts`
+Exit status 2
+
+/project/packages/codegen:
+ ERROR  @fixture/codegen@1.0.0 typecheck: `rtk-fixture-codegen --check`
+spawn ENOENT

@@ -1,5 +1,6 @@
-//! Filters pnpm output — dependency trees, install logs, outdated packages.
+//! Filters pnpm output — dependency trees, install logs, outdated packages, typecheck.
 
+use crate::core::args_utils::restore_double_dash;
 use crate::core::guard::never_worse;
 use crate::core::stream::{CaptureResult, exec_capture};
 use crate::core::tracking;
@@ -365,9 +366,18 @@ fn format_dependency_listing(state: &DependencyState, cap: bool) -> String {
 
 #[derive(Debug, Clone)]
 pub enum PnpmCommand {
-    List { depth: usize },
+    List {
+        depth: usize,
+    },
     Outdated,
     Install,
+    Typecheck {
+        /// `Some("run")` / `Some("run-script")` when invoked via `pnpm run typecheck`,
+        /// or `None` for shorthand `pnpm typecheck`.
+        via_run: Option<String>,
+        /// Workspace/global flags (`-r`, `-w`, `--filter=...`) placed before the subcommand.
+        global_args: Vec<String>,
+    },
 }
 
 pub fn run(cmd: PnpmCommand, args: &[String], verbose: u8) -> Result<i32> {
@@ -375,7 +385,66 @@ pub fn run(cmd: PnpmCommand, args: &[String], verbose: u8) -> Result<i32> {
         PnpmCommand::List { depth } => run_list(depth, args, verbose),
         PnpmCommand::Outdated => run_outdated(args, verbose),
         PnpmCommand::Install => run_install(args, verbose),
+        PnpmCommand::Typecheck {
+            via_run,
+            global_args,
+        } => run_typecheck(via_run.as_deref(), &global_args, args, verbose),
     }
+}
+
+pub(crate) fn build_typecheck_args(
+    via_run: Option<&str>,
+    global_args: &[String],
+    args: &[String],
+) -> Vec<String> {
+    let mut pnpm_args = Vec::with_capacity(global_args.len() + args.len() + 2);
+    pnpm_args.extend(global_args.iter().cloned());
+    if let Some(run_subcmd) = via_run {
+        pnpm_args.push(run_subcmd.to_string());
+    }
+    pnpm_args.push("typecheck".to_string());
+    pnpm_args.extend(args.iter().cloned());
+    pnpm_args
+}
+
+fn run_typecheck(
+    via_run: Option<&str>,
+    global_args: &[String],
+    args: &[String],
+    verbose: u8,
+) -> Result<i32> {
+    // `clap` consumes the `--` separating `typecheck` from script flags
+    // (`pnpm typecheck -- --watch`). Restore it so pnpm forwards the flags to the
+    // script instead of parsing them itself, and so the watch-mode passthrough
+    // check below can see the `--` it keys on.
+    let args = restore_double_dash(args);
+    let pnpm_args = build_typecheck_args(via_run, global_args, &args);
+    let mut cmd = resolved_command("pnpm");
+    cmd.args(&pnpm_args);
+
+    let args_display = crate::core::shell::display_args(&pnpm_args);
+    if verbose > 0 {
+        eprintln!("pnpm typecheck running...");
+    }
+
+    let script_args = args.strip_prefix(&["--".to_string()]).unwrap_or(&args);
+    if super::tsc_cmd::is_passthrough_tsc_args(script_args) {
+        return crate::core::runner::run(
+            cmd,
+            "pnpm",
+            &args_display,
+            crate::core::runner::RunMode::Passthrough,
+            crate::core::runner::RunOptions::default(),
+        );
+    }
+
+    crate::core::runner::run_filtered_with_exit(
+        cmd,
+        "pnpm",
+        &args_display,
+        super::tsc_cmd::filter_tsc_output_with_exit,
+        crate::core::runner::RunOptions::with_tee("pnpm-typecheck"),
+    )
 }
 
 fn run_list(depth: usize, args: &[String], verbose: u8) -> Result<i32> {
@@ -1109,5 +1178,40 @@ mod tests {
         };
 
         assert_eq!(display, "All packages up-to-date");
+    }
+
+    #[test]
+    fn test_build_typecheck_args_shorthand_and_workspace_flags() {
+        let globals = vec![
+            "-r".to_string(),
+            "-w".to_string(),
+            "--filter=@acme/web".to_string(),
+        ];
+        let script_args = vec!["--pretty".to_string(), "false".to_string()];
+        assert_eq!(
+            build_typecheck_args(None, &globals, &script_args),
+            vec![
+                "-r",
+                "-w",
+                "--filter=@acme/web",
+                "typecheck",
+                "--pretty",
+                "false"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_build_typecheck_args_preserves_run_and_run_script() {
+        let globals = vec!["--filter=@acme/api".to_string()];
+        let script_args = vec!["--".to_string(), "--noEmit".to_string()];
+        assert_eq!(
+            build_typecheck_args(Some("run"), &globals, &script_args),
+            vec!["--filter=@acme/api", "run", "typecheck", "--", "--noEmit"]
+        );
+        assert_eq!(
+            build_typecheck_args(Some("run-script"), &[], &[]),
+            vec!["run-script", "typecheck"]
+        );
     }
 }
