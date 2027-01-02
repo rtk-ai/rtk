@@ -89,7 +89,8 @@ fn analyze_logs(content: &str) -> String {
         // (CRITICAL, FATAL, ALERT, EMERGENCY, SEVERE, PANIC) — these are the most
         // important lines in a log and were previously dropped as noise when they
         // didn't literally contain "error".
-        if line_lower.contains("error")
+        if is_go_test_failure(line)
+            || line_lower.contains("error")
             || line_lower.contains("fatal")
             || line_lower.contains("panic")
             || line_lower.contains("critical")
@@ -135,6 +136,7 @@ fn analyze_logs(content: &str) -> String {
         warn_counts.len()
     ));
     result.push(format!("   [info] {} info messages", total_info));
+    let mut example_range = 0..0;
     if unclassified_count > 0 {
         let unit = if unclassified_count == 1 {
             "line"
@@ -144,6 +146,7 @@ fn analyze_logs(content: &str) -> String {
         result.push(format!(
             "   [other] {unclassified_count} unclassified {unit}"
         ));
+        example_range = result.len()..result.len() + examples.len();
         for line in examples {
             result.push(format!("      {}", truncate(line, 100)));
         }
@@ -234,7 +237,20 @@ fn analyze_logs(content: &str) -> String {
         }
     }
 
-    result.join("\n")
+    // Prefer the failed test names over samples if the full summary would fall back to raw.
+    let summary = result.join("\n");
+    if !example_range.is_empty()
+        && tracking::estimate_tokens(&summary) > tracking::estimate_tokens(content)
+        && unique_errors.iter().any(|line| is_go_test_failure(line))
+    {
+        result.drain(example_range);
+        return result.join("\n");
+    }
+    summary
+}
+
+fn is_go_test_failure(line: &str) -> bool {
+    line.trim_start().starts_with("--- FAIL: ")
 }
 
 fn normalize_log_line(
@@ -245,6 +261,10 @@ fn normalize_log_line(
     num_re: &Regex,
     path_re: &Regex,
 ) -> String {
+    // Go subtests use slashes in their names, so path normalization would merge siblings.
+    if is_go_test_failure(line) {
+        return line.trim().to_string();
+    }
     let mut normalized = timestamp_re.replace_all(line, "").to_string();
     normalized = uuid_re.replace_all(&normalized, "<UUID>").to_string();
     normalized = hex_re.replace_all(&normalized, "<HEX>").to_string();
@@ -296,6 +316,40 @@ mod tests {
             "{result}"
         );
         assert!(!run_stdin_str(" \nINFO ready\n").contains("unclassified"));
+    }
+
+    #[test]
+    fn go_test_failures_survive_the_log_summary() {
+        let log = concat!(
+            "--- FAIL: TestAdd (0.00s)\n",
+            "    math_test.go:5: want 5, got 4\n",
+            "--- FAIL: TestHalf (0.00s)\n",
+            "    math_test.go:6: want 2, got 3\n",
+            "--- FAIL: TestDouble (0.00s)\n",
+            "    math_test.go:7: want 8, got 6\n",
+            "--- FAIL: TestSquare (0.00s)\n",
+            "    math_test.go:8: want 9, got 6\n",
+            "FAIL\nexit status 1\nFAIL\texample.com/repro\t0.002s\n",
+        );
+        let summary = run_stdin_str(log);
+        let shown = never_worse(log, &summary);
+        assert!(shown.contains("[error] 4 errors (4 unique)"), "{shown}");
+        for name in ["TestAdd", "TestHalf", "TestDouble", "TestSquare"] {
+            assert!(shown.contains(name), "{shown}");
+        }
+    }
+
+    #[test]
+    fn go_test_failures_keep_distinct_subtest_names() {
+        let result = run_stdin_str(concat!(
+            "    --- FAIL: TestMath/add (0.00s)\r\n",
+            "    --- FAIL: TestMath/half (0.00s)\r\n",
+            "quoted --- FAIL: TestOther\r\n",
+            "FAIL\r\n",
+        ));
+        assert!(result.contains("[error] 2 errors (2 unique)"), "{result}");
+        assert!(result.contains("TestMath/add"), "{result}");
+        assert!(result.contains("TestMath/half"), "{result}");
     }
 
     #[test]
