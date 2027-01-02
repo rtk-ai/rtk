@@ -961,7 +961,7 @@ strip = true           # Remove debug symbols
 - **Derive Macros**: Less boilerplate (declarative CLI definition)
 - **Auto-Generated Help**: `--help` generated automatically
 - **Type Safety**: Parse arguments directly into typed structs
-- **Global Flags**: `-v` and `-u` work across all commands
+- **Global Flags**: `-v` and `--skip-env` work across all commands
 
 ---
 
