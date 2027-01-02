@@ -355,12 +355,21 @@ mod tests {
             "$HOME".to_string(),
         ];
         let command = ready(direct_command(&args).expect("build direct command"));
-        let actual: Vec<_> = command.get_args().collect();
+        let actual: Vec<_> = command
+            .get_args()
+            .map(|arg| {
+                let arg = arg.to_string_lossy();
+                // On Windows an MSYS `echo` (Git for Windows' usr\bin) gets every
+                // argument wrapped in quotes (#5579); none of these needs escaping.
+                if cfg!(windows) && arg.len() >= 2 && arg.starts_with('"') && arg.ends_with('"') {
+                    arg[1..arg.len() - 1].to_string()
+                } else {
+                    arg.into_owned()
+                }
+            })
+            .collect();
 
-        assert_eq!(
-            actual,
-            [OsStr::new("a b"), OsStr::new("*"), OsStr::new("$HOME")]
-        );
+        assert_eq!(actual, ["a b", "*", "$HOME"]);
     }
 
     #[test]
