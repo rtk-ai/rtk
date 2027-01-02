@@ -1037,6 +1037,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dagrobin_filter_covers_only_default_list() {
+        for cmd in ["dagRobin list", "dagRobin  list", "dagRobin\tlist"] {
+            assert_eq!(
+                find_matching_filter(cmd).map(|filter| filter.name.as_str()),
+                Some("dagrobin-list"),
+                "{cmd:?}"
+            );
+        }
+        for cmd in [
+            "dagRobin",
+            "dagRobin list --format=json",
+            "dagRobin list -fyaml",
+            "dagRobin list --format table",
+            "dagRobin list --status pending",
+            "dagRobin --db other list",
+            "dagRobin ready",
+            "dagRobin get t1",
+            "dagRobin claim t1",
+            "dagRobin listing",
+            "not-dagRobin list",
+        ] {
+            assert!(
+                find_matching_filter(cmd).is_none(),
+                "{cmd:?} must retain native output"
+            );
+        }
+    }
+
+    #[test]
+    fn dagrobin_list_cap_keeps_header_and_recovers_exactly_at_next_line() {
+        let filter = find_matching_filter("dagRobin list").expect("built-in dagRobin filter");
+        let header = format!(
+            "{:<12} {:<30} {:<10} {:<15} {:<15} {:?}",
+            "ID", "TITLE", "PRIORITY", "STATUS", "AGENT", "DEPS"
+        );
+        let mut lines = vec![header, "-".repeat(95)];
+        for i in 0..65 {
+            lines.push(format!(
+                "{:<12} {:<30} {:<10} {:<15} {:<15} {}",
+                format!("task-{i:03}"),
+                "Validate café ingest",
+                5,
+                "Pending",
+                "-",
+                "-"
+            ));
+        }
+        let boundary = lines[..42].join("\n");
+        let raw = lines.join("\n");
+        assert!(matches!(
+            apply_filter_with_info(filter, &boundary),
+            (output, Lossiness::None) if output == boundary
+        ));
+        let (output, recovery) = apply_filter_with_info(filter, &raw);
+        assert_eq!(output, format!("{boundary}\n... (25 lines truncated)"));
+        assert!(matches!(
+            recovery,
+            Lossiness::Tail { tee_payload, tail_offset: 43 } if tee_payload == raw
+        ));
+        assert!(output.len() * 5 < raw.len() * 4);
+    }
+
     /// #5132: the jj filter is tuned for `jj log`; its 30-line cap hid the
     /// changes in diffs and file contents. Bare `jj` runs whatever
     /// `ui.default-command` names, and `jj log-file` can be an alias, so both
@@ -2373,8 +2436,8 @@ match_command = "^make\\b"
         let filters = make_filters(BUILTIN_TOML);
         assert_eq!(
             filters.len(),
-            62,
-            "Expected exactly 62 built-in filters, got {}. \
+            63,
+            "Expected exactly 63 built-in filters, got {}. \
              Update this count when adding/removing filters in src/filters/.",
             filters.len()
         );
@@ -2482,12 +2545,7 @@ expected = "output line 1\noutput line 2"
         let combined = format!("{}\n\n{}", BUILTIN_TOML, new_filter);
         let filters = make_filters(&combined);
 
-        // All 62 existing filters still present + 1 new = 63
-        assert_eq!(
-            filters.len(),
-            63,
-            "Expected 63 filters after concat (62 built-in + 1 new)"
-        );
+        assert_eq!(filters.len(), make_filters(BUILTIN_TOML).len() + 1);
 
         // New filter is discoverable
         let found = find_filter_in("my-new-tool --verbose", &filters);

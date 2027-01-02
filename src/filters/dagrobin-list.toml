@@ -1,0 +1,11 @@
+[filters.dagrobin-list]
+description = "Preview long default dagRobin task lists with full-output recovery"
+# Leave ready and explicit list options alone: YAML/JSON and scoped queries
+# may be consumed by another tool. The two header lines count toward the cap.
+match_command = '^dagRobin[ \t]+list$'
+max_lines = 42
+
+[[tests.dagrobin-list]]
+name = "short default task table is unchanged"
+input = "ID           TITLE                          PRIORITY   STATUS          AGENT           \"DEPS\"\n-----------------------------------------------------------------------------------------------\ntask-000     Validate café ingestion 0      5          Pending         -               -\ntask-001     Validate café ingestion 1      5          Pending         worker          task-000\n"
+expected = "ID           TITLE                          PRIORITY   STATUS          AGENT           \"DEPS\"\n-----------------------------------------------------------------------------------------------\ntask-000     Validate café ingestion 0      5          Pending         -               -\ntask-001     Validate café ingestion 1      5          Pending         worker          task-000"
