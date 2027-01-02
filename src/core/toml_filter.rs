@@ -144,6 +144,7 @@ enum LineFilter {
 #[derive(Debug)]
 pub struct CompiledFilter {
     pub name: String,
+    pub is_builtin: bool,
     #[allow(dead_code)]
     pub description: Option<String>,
     match_regex: Regex,
@@ -205,7 +206,12 @@ impl TomlFilterRegistry {
         }
 
         match Self::parse_and_compile(BUILTIN_TOML, "builtin") {
-            Ok(f) => filters.extend(f),
+            Ok(mut builtins) => {
+                for filter in &mut builtins {
+                    filter.is_builtin = true;
+                }
+                filters.extend(builtins);
+            }
             Err(e) => eprintln!("[rtk] warning: builtin filters: {}", e),
         }
 
@@ -405,6 +411,7 @@ fn compile_filter(name: String, def: TomlFilterDef) -> Result<CompiledFilter, St
 
     Ok(CompiledFilter {
         name,
+        is_builtin: false,
         description: def.description,
         match_regex,
         exclude_regex,
@@ -672,6 +679,15 @@ pub enum Lossiness {
 }
 
 pub fn apply_filter_with_info(filter: &CompiledFilter, stdout: &str) -> (String, Lossiness) {
+    apply_filter_with_line_transform(filter, stdout, |_| {})
+}
+
+/// Apply a caller-provided line transform before the truncation and recovery stages.
+pub fn apply_filter_with_line_transform(
+    filter: &CompiledFilter,
+    stdout: &str,
+    transform: impl FnOnce(&mut [String]),
+) -> (String, Lossiness) {
     let mut lines: Vec<String> = stdout.lines().map(String::from).collect();
 
     // 1. strip_ansi
@@ -720,6 +736,7 @@ pub fn apply_filter_with_info(filter: &CompiledFilter, stdout: &str) -> (String,
         LineFilter::Keep(set) => lines.retain(|l| set.is_match(l)),
         LineFilter::None => {}
     }
+    transform(&mut lines);
 
     // 5. truncate_lines_at — uses utils::truncate (unicode-safe)
     let mut intra_line_loss = false;

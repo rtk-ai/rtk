@@ -1,3 +1,4 @@
+pub(crate) mod basedpyright;
 pub mod mypy_cmd;
 pub mod pip_cmd;
 pub mod pytest_cmd;
