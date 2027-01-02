@@ -1,6 +1,6 @@
 [filters.make]
 description = "Compact make output"
-match_command = "^make\\b"
+match_command = "^make(?:\\.(?i:exe|cmd|bat))?(?:\\s|$|[;|&()<>])"
 strip_lines_matching = [
   "^make\\[\\d+\\]:",
   "^\\s*$",
