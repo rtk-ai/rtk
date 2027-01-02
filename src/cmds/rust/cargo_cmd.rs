@@ -1405,6 +1405,9 @@ pub(crate) fn filter_cargo_test(output: &str) -> String {
 
 /// Filter cargo clippy output - show full error blocks, group warnings by lint rule
 fn filter_cargo_clippy(output: &str) -> String {
+    // CARGO_TERM_COLOR=always wraps each level in ANSI codes, which the
+    // `error:`/`warning:` prefix checks below would not see.
+    let output = crate::core::utils::strip_ansi(output);
     let mut by_rule: HashMap<String, Vec<String>> = HashMap::new();
     let mut error_count = 0;
     let mut warning_count = 0;
@@ -2139,6 +2142,34 @@ error: aborting due to 2 previous errors
         assert!(result.contains("2 errors"), "got: {}", result);
         assert!(result.contains("src/foo.rs:5:3"), "got: {}", result);
         assert!(result.contains("src/bar.rs:12:9"), "got: {}", result);
+    }
+
+    #[test]
+    fn test_filter_cargo_clippy_forced_color_reads_like_plain_output() {
+        // Real clippy 1.99 output under CARGO_TERM_COLOR=always: a run with a
+        // warning only (exit 0) and a failing one.
+        for (colored, expected) in [
+            (
+                include_str!("../../../tests/fixtures/cargo_clippy_color_warning_raw.txt"),
+                "cargo clippy: 0 errors, 1 warnings\n  \
+                 unneeded `return` statement (1x)\n    \
+                 src\\main.rs:2:5",
+            ),
+            (
+                include_str!("../../../tests/fixtures/cargo_clippy_color_error_raw.txt"),
+                "cargo clippy: 1 errors, 0 warnings\n\nErrors:\n  \
+                 error[E0308]: mismatched types\n   \
+                 --> src\\main.rs:6:18\n    |\n  \
+                 6 |     let s: i32 = \"x\";\n    \
+                 |            ---   ^^^ expected `i32`, found `&str`\n    \
+                 |            |\n    \
+                 |            expected due to this\n\n  \
+                 E0308 (1x)\n    \
+                 src\\main.rs:6:18",
+            ),
+        ] {
+            assert_eq!(filter_cargo_clippy(colored), expected);
+        }
     }
 
     #[test]
