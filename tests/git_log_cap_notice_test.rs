@@ -2154,7 +2154,7 @@ fn a_filtered_output_file_still_carries_the_notice() {
     assert!(out.status.success(), "rtk git log {redirect} failed");
     let written = std::fs::read_to_string(&target).expect("the output file");
     assert_eq!(
-        written.matches("---END---").count(),
+        written.matches('\u{1e}').count(),
         10,
         "the output file holds the capped walk: {written:?}"
     );
@@ -2395,7 +2395,7 @@ fn the_entry_fetched_to_measure_the_cap_is_not_counted_as_savings() {
             "log",
             n,
             "--no-merges",
-            "--pretty=format:%h %s (%ar) <%an>%n%b%n---END---",
+            "--pretty=format:%h %s (%ar) <%an>%n%b%n%x1e",
         ]);
         isolate(&mut cmd, &repo.home);
         let out = cmd.output().expect("run git log");
@@ -2435,7 +2435,7 @@ fn the_raw_fallback_shows_the_walk_the_notice_describes() {
         // The entry start opens each commit in the run and is stripped from all of it.
         assert!(!stdout.contains('\u{1}'), "{shape:?}: {stdout:?}");
         // The raw fallback keeps RTK's own markers; the filtered render strips them.
-        let shown = match stdout.matches("---END---").count() {
+        let shown = match stdout.matches('\u{1e}').count() {
             0 => filtered_entries(&stdout),
             markers => markers,
         };
@@ -2826,7 +2826,7 @@ fn a_log_size_run_reports_the_size_of_the_message_git_renders() {
             "-10",
             "--no-merges",
             "--log-size",
-            "--pretty=format:%h %s (%ar) <%an>%n%b%n---END---",
+            "--pretty=format:%h %s (%ar) <%an>%n%b%n%x1e",
         ],
     );
     let (shown, expected) = (log_sizes(&stdout), log_sizes(&native));
@@ -2902,7 +2902,7 @@ fn limit_alone(repo: &Repo, global: &[&str], args: &[&str], limit: usize) -> Str
         "log",
         limit.as_str(),
         "--no-merges",
-        "--pretty=format:%h %s (%ar) <%an>%n%b%n---END---",
+        "--pretty=format:%h %s (%ar) <%an>%n%b%n%x1e",
     ]);
     all.extend(args);
     git_stdout(repo, &all)
@@ -3055,7 +3055,7 @@ fn the_bar_ahead_of_the_commit_past_the_cap_is_not_part_of_the_walk() {
         // A bar this long makes the raw walk the cheaper of the two, so it is what is printed.
         if flag == long_bar {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(stdout.contains("---END---"), "{flag}: {stdout:?}");
+            assert!(stdout.contains('\u{1e}'), "{flag}: {stdout:?}");
             assert_eq!(
                 without_ages(&stdout),
                 without_ages(&limit_alone(&repo, &[], &[flag], 10)),
