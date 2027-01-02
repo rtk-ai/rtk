@@ -963,6 +963,27 @@ mod rewrite_host_scoping {
     }
 }
 
+/// The Cursor hook's dependency exits are covered by its own shell suite:
+/// missing jq, missing rtk, and an rtk below the version floor must all print
+/// Cursor's empty JSON object rather than exiting silently.
+#[cfg(unix)]
+#[test]
+fn cursor_hook_test_suite_covers_dependency_exits() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut command = std::process::Command::new("bash");
+    common::isolate_rtk(&mut command);
+    let output = command
+        .arg(root.join("hooks/cursor/test-rtk-rewrite.sh"))
+        .output()
+        .expect("run cursor hook test suite");
+    assert!(
+        output.status.success(),
+        "cursor hook test suite failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// The shell hooks' version floor, run rather than read: `rtk rewrite` first
 /// shipped in 0.25.0, and older binaries answer it with exit 2 and nothing on
 /// stdout, so a hook that lets them through gets no rewrite and says nothing.
@@ -1035,6 +1056,12 @@ mod version_floor {
                     !stdout.contains("rtk git status"),
                     "{hook} on {version} handed back a rewrite: {stdout:?}"
                 );
+                if hook == "hooks/cursor/rtk-rewrite.sh" {
+                    assert_eq!(
+                        stdout, "{}\n",
+                        "{hook} on {version} did not print Cursor's empty JSON object"
+                    );
+                }
             }
 
             for version in ["0.25.0", "1.2.0"] {

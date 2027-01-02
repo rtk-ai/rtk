@@ -11,11 +11,13 @@
 
 if ! command -v jq &>/dev/null; then
   echo "[rtk] WARNING: jq is not installed. Hook cannot rewrite commands. Install jq: https://jqlang.github.io/jq/download/" >&2
+  echo '{}'
   exit 0
 fi
 
 if ! command -v rtk &>/dev/null; then
   echo "[rtk] WARNING: rtk is not installed or not in PATH. Hook cannot rewrite commands. Install: https://github.com/rtk-ai/rtk#installation" >&2
+  echo '{}'
   exit 0
 fi
 
@@ -26,6 +28,7 @@ if [ -n "$RTK_VERSION" ]; then
   MINOR=$(echo "$RTK_VERSION" | cut -d. -f2)
   if [ "$MAJOR" -eq 0 ] && [ "$MINOR" -lt 25 ]; then
     echo "[rtk] WARNING: rtk $RTK_VERSION is too old (need >= 0.25.0). Upgrade: cargo install rtk" >&2
+    echo '{}'
     exit 0
   fi
 fi
