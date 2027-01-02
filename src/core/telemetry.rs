@@ -1586,7 +1586,7 @@ mod tests {
     }
 
     const PRIVATE_MARKERS: [&str; 4] = ["acme", "s3cr3t", "alice", "zzprivate"];
-    const HOOK_TYPES: [&str; 19] = [
+    const HOOK_TYPES: [&str; 20] = [
         "claude",
         "gemini",
         "codex",
@@ -1596,6 +1596,7 @@ mod tests {
         "antigravity",
         "droid",
         "trae",
+        "qoder",
         "hermes",
         "pi",
         "copilot",
