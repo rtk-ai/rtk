@@ -3775,6 +3775,31 @@ mod tests {
         );
     }
 
+    // --- global directory flags before the subcommand (#5490) ---
+
+    #[test]
+    fn test_rewrite_npm_prefix_before_subcommand() {
+        for cmd in [
+            "npm --prefix web run lint",
+            "npm --prefix=web run lint",
+            "npm -C web run lint",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(format!("rtk {cmd}")),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rewrite_terraform_chdir_before_subcommand() {
+        assert_eq!(
+            rewrite_command_no_prefixes("terraform -chdir=infra plan -out=tfplan", &[]),
+            Some("rtk terraform -chdir=infra plan -out=tfplan".into())
+        );
+    }
+
     // --- pnpm global option stripping (-r / --filter / -w) ---
 
     #[test]
