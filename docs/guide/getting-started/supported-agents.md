@@ -46,6 +46,7 @@ Agent runs "cargo test"
 | Kilo Code | Rules file (prompt-level) | N/A |
 | Google Antigravity | Rust binary (`PreToolUse` plugin) | Yes |
 | Mistral Vibe | Rust binary (`pre_tool`) | Yes |
+| Crumb | Host (calls `rtk rewrite` from its own shell tool) | Yes |
 
 Agents that rewrite transparently receive the awareness file selected by `awareness.level` in
 `config.toml` (`default` says nothing about RTK). Rules-file agents cannot rewrite, so the agent
@@ -342,6 +343,16 @@ rtk init -g --agent vibe --uninstall
 
 Strips only RTK's `[[hooks]]` block and the `~/.vibe/prompts/rtk.md` file. Any other user-declared hooks in `hooks.toml` are preserved byte-for-byte. `hooks.toml` is removed only when the RTK entry was the sole content.
 
+### Crumb
+
+Nothing to install. [Crumb](https://github.com/elixpo/crumb.elixpo) calls `rtk rewrite` from its own shell tool whenever `rtk` is on `PATH`, following [Embedding rtk in your own agent harness](embedding.md):
+
+- It runs `rtk rewrite -- "<command>"` before each agent shell command and uses the rewrite only on exit 0 or 3. On any other exit, an empty answer, or no answer within 2 seconds, it runs the original command.
+- `RTK_DISABLED` set to anything but empty or `0` turns rewriting off, as in RTK's own hooks.
+- Test, build and log output also goes through `rtk pipe --filter <kind>`, unless the user configures an `rtk` entry under `optimizers` in `.crumb/agent.json`, which then takes its place.
+
+Crumb's own approval policy decides whether the rewritten command runs; RTK's exit code only selects which command text to use.
+
 ## Integration tiers explained
 
 | Tier | Mechanism | How rewrites work |
@@ -349,6 +360,7 @@ Strips only RTK's `[[hooks]]` block and the `~/.vibe/prompts/rtk.md` file. Any o
 | **Full hook** | Rust binary command (or a thin wrapper around one), intercepts via agent API | Transparent — agent never sees the raw command |
 | **Plugin** | TypeScript, JavaScript, or Python in agent's plugin system | Transparent, in-place mutation when the agent allows it |
 | **Rules file** | Prompt-level instructions | Guidance only — agent is told to prefer `rtk <cmd>` |
+| **Host** | The agent calls `rtk rewrite` from its own shell tool | Transparent — nothing to install; see [Embedding](embedding.md) |
 
 Rules file integrations (Cline, Windsurf, Kilo Code) rely on the model following instructions. Full hook integrations (Claude Code, Trae, Cursor, Gemini, Codex, Factory Droid, Antigravity) apply rewrites before execution whenever RTK supports and can safely attest the command. Plugin integrations (OpenCode, Pi, Hermes) use in-place mutation via the agent's extension or plugin API.
 
