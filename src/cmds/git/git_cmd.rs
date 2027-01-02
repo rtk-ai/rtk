@@ -4538,17 +4538,15 @@ fn run_stash(
             }
         }
         // Default: "git stash [push] [--] [<pathspec>...]" or "git stash save [<message>]"
-        Some(_) | None => {
-            let (sub, arg) = match subcommand {
-                Some("save") => ("save", None),
-                Some("push") => ("push", None),
-                Some(s) => ("push", Some(s)),
-                None => ("push", None),
-            };
+        // Omit "push" when no subcommand was given so git itself decides whether leading
+        // flags imply push (e.g. `git stash -u`, `git stash -- a`) or reject a stray token
+        // (e.g. `git stash -u a`, `git stash -m msg a`).
+        None | Some("push") | Some("save") => {
+            let sub = subcommand.unwrap_or("push");
             let mut cmd = git_cmd(global_args);
-            cmd.args(["stash", sub]);
-            if let Some(arg) = arg {
-                cmd.arg(arg);
+            cmd.arg("stash");
+            if let Some(explicit) = subcommand {
+                cmd.arg(explicit);
             }
             for arg in args {
                 cmd.arg(arg);
@@ -4561,7 +4559,11 @@ fn run_stash(
                 println!("{}", msg);
                 msg
             } else {
-                eprintln!("FAILED: git stash {}", sub);
+                let display = match subcommand {
+                    Some(s) => format!("git stash {}", s),
+                    None => "git stash".to_string(),
+                };
+                eprintln!("FAILED: {}", display);
                 if !result.stderr.trim().is_empty() {
                     eprintln!("{}", result.stderr);
                 }
@@ -4578,6 +4580,15 @@ fn run_stash(
             if !result.success() {
                 return Ok(result.exit_code);
             }
+        }
+        // Unknown non-flag word: never rewrite to `git stash push <word>` — pass straight
+        // through so git preserves its own error (exit 128) or handles future subcommands.
+        Some(other) => {
+            let mut forwarded = Vec::with_capacity(args.len() + 2);
+            forwarded.push(OsString::from("stash"));
+            forwarded.push(OsString::from(other));
+            forwarded.extend(args.iter().map(OsString::from));
+            return run_passthrough(&forwarded, global_args, verbose);
         }
     }
 
@@ -6664,6 +6675,56 @@ mod tests {
         let global = vec!["-C".to_string(), dir.path().to_string_lossy().into_owned()];
         let code = run_stash(Some("show"), &[], 0, &global).expect("run_stash show");
         assert_ne!(code, 0, "git stash show failure must propagate");
+    }
+
+    #[test]
+    fn test_run_stash_unknown_subcommand_does_not_push() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path().to_string_lossy().into_owned();
+        let git_in_tmp = |args: &[&str]| {
+            let mut cmd = Command::new("git");
+            test_isolation::isolate_git(&mut cmd);
+            let out = cmd
+                .args(["-C", &p])
+                .args(args)
+                .output()
+                .expect("git command");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        git_in_tmp(&["init", "-q", "-b", "main"]);
+        git_in_tmp(&["config", "user.name", "Test"]);
+        git_in_tmp(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("a"), "one\n").expect("write a");
+        std::fs::write(dir.path().join("b"), "two\n").expect("write b");
+        git_in_tmp(&["add", "a", "b"]);
+        git_in_tmp(&["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.path().join("a"), "one-mod\n").expect("modify a");
+        std::fs::write(dir.path().join("b"), "two-mod\n").expect("modify b");
+
+        let global = vec!["-C".to_string(), p.clone()];
+        let owned = |a: &[&str]| -> Vec<String> { a.iter().map(|s| s.to_string()).collect() };
+
+        for (sub, args) in [
+            (Some("a"), owned(&[])),
+            (Some("foo"), owned(&[])),
+            (Some("-"), owned(&[])),
+            (None, owned(&["-u", "a"])),
+            (None, owned(&["-m", "msg", "a"])),
+        ] {
+            let code = run_stash(sub, &args, 0, &global).expect("run_stash");
+            assert_eq!(code, 128, "expected exit 128 for ({sub:?}, {args:?})");
+        }
+
+        assert_eq!(git_in_tmp(&["stash", "list"]).trim(), "");
+        let status = git_in_tmp(&["status", "--short"]);
+        assert!(status.contains(" M a"), "a must stay modified: {status:?}");
+        assert!(status.contains(" M b"), "b must stay modified: {status:?}");
     }
 
     #[test]
