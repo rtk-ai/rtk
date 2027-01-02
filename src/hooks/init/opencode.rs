@@ -199,6 +199,38 @@ pub fn is_configured() -> bool {
     opencode_plugin_path(&opencode_dir).is_file()
 }
 
+/// Shape of the OpenCode plugin file on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginShape {
+    Missing,
+    Current,
+    LegacyV1,
+    Custom,
+}
+
+fn classify_plugin(content: &str) -> PluginShape {
+    if content == OPENCODE_PLUGIN {
+        return PluginShape::Current;
+    }
+    let v1_markers = content.contains("@opencode-ai/plugin")
+        || content.contains("export const RtkOpenCodePlugin")
+        || content.contains("async ({ $ })");
+    let v2_shape =
+        content.contains("export default") && content.contains("id:") && content.contains("setup(");
+    if v1_markers && !v2_shape {
+        return PluginShape::LegacyV1;
+    }
+    PluginShape::Custom
+}
+
+/// Classify an installed plugin without changing it.
+pub fn plugin_shape(path: &Path) -> PluginShape {
+    let Ok(content) = fs::read_to_string(path) else {
+        return PluginShape::Missing;
+    };
+    classify_plugin(&content)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +251,25 @@ mod tests {
     }
 
     // The floor decides whether init writes the plugin at all.
+    #[test]
+    fn a_legacy_v1_plugin_is_detected() {
+        let v1_named = r#"import type { Plugin } from "@opencode-ai/plugin"
+export const RtkOpenCodePlugin: Plugin = async ({ $ }) => {
+  return { "tool.execute.before": async () => {} }
+}
+"#;
+        assert_eq!(classify_plugin(v1_named), PluginShape::LegacyV1);
+        assert_eq!(
+            classify_plugin("export default async ({ $ }) => ({})"),
+            PluginShape::LegacyV1
+        );
+        assert_eq!(classify_plugin(OPENCODE_PLUGIN), PluginShape::Current);
+        assert_eq!(
+            classify_plugin("// someone else's plugin"),
+            PluginShape::Custom
+        );
+    }
+
     #[test]
     fn version_floor_is_pinned() {
         for banner in ["1.18.28", "opencode 1.3.3", "1.1.4", "0.14.2"] {
