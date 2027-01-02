@@ -2576,7 +2576,9 @@ fn run_log(
     // Post-process: truncate long messages, cap lines only if RTK set the default
     let filtered = match &user_lines {
         Some(lines) => shown_user_log_lines(lines, limit, user_set_limit).join("\n"),
-        None => filter_log_output(shown_raw, limit, user_set_limit),
+        None => {
+            filter_log_output_with_graph(shown_raw, limit, user_set_limit, wants_graph(&tokens))
+        }
     };
     let filtered = never_worse(shown_raw, &filtered).to_string();
 
@@ -3231,11 +3233,63 @@ fn shown_user_log_lines(lines: &[String], limit: usize, user_set_limit: bool) ->
     }
 }
 
+/// Find a trailing colon-delimited metadata block, including folded values.
+fn log_trailers_start(lines: &[&str], graph: bool) -> usize {
+    fn without_graph(line: &str, graph: bool) -> &str {
+        if graph {
+            line.trim_start_matches([' ', '\t', '|', '/', '\\', '*'])
+        } else {
+            line
+        }
+    }
+    let is_trailer = |line: &str| {
+        without_graph(line, graph)
+            .split_once(':')
+            .is_some_and(|(key, _)| {
+                !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+    };
+    let mut start = lines.len();
+    let mut seen_trailer = false;
+    while start > 0 {
+        let line = lines[start - 1];
+        if is_trailer(line) {
+            seen_trailer = true;
+            start -= 1;
+        } else if (graph && without_graph(line, graph).is_empty() && !seen_trailer)
+            || (!without_graph(line, graph).is_empty()
+                && (line.starts_with([' ', '\t'])
+                    || graph && line.starts_with(['|', '/', '\\', '*'])))
+        {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    // An indented paragraph without a preceding trailer is ordinary body text.
+    while start < lines.len() && !is_trailer(lines[start]) {
+        start += 1;
+    }
+    start
+}
+
 /// When `user_set_limit` is true, the user explicitly passed `-N` to git log,
 /// so we skip line capping (git already returns exactly N commits) and use a
 /// wider truncation threshold (120 chars) to preserve commit context that LLMs
 /// need for rebase/squash operations.
 pub(crate) fn filter_log_output(output: &str, limit: usize, user_set_limit: bool) -> String {
+    filter_log_output_with_graph(output, limit, user_set_limit, false)
+}
+
+fn filter_log_output_with_graph(
+    output: &str,
+    limit: usize,
+    user_set_limit: bool,
+    graph: bool,
+) -> String {
     let truncate_width = log_line_width(user_set_limit);
 
     // RTK injected format: split output into commit blocks separated by ---END---
@@ -3254,19 +3308,18 @@ pub(crate) fn filter_log_output(output: &str, limit: usize, user_set_limit: bool
             Some(h) => truncate_line(h.trim(), truncate_width),
             None => continue,
         };
-        // Remaining lines are the body — keep up to 3 non-empty, non-trailer lines
-        let all_body_lines: Vec<&str> = lines
-            .map(|l| l.trim())
-            .filter(|l| {
-                !l.is_empty()
-                    && !l.starts_with("Signed-off-by:")
-                    && !l.starts_with("Co-authored-by:")
-            })
+        let remaining: Vec<&str> = lines.collect();
+        let trailer_start = log_trailers_start(&remaining, graph);
+        let (body, trailers) = remaining.split_at(trailer_start);
+        let all_body_lines: Vec<&str> = body
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
             .collect();
         let body_omitted = all_body_lines.len().saturating_sub(3);
         let body_lines = &all_body_lines[..all_body_lines.len().min(3)];
 
-        if body_lines.is_empty() {
+        if body_lines.is_empty() && trailers.is_empty() {
             result.push(header);
         } else {
             let mut entry = header;
@@ -3275,6 +3328,10 @@ pub(crate) fn filter_log_output(output: &str, limit: usize, user_set_limit: bool
             }
             if body_omitted > 0 {
                 entry.push_str(&format!("\n  [+{} lines omitted]", body_omitted));
+            }
+            for trailer in trailers {
+                entry.push_str("\n  ");
+                entry.push_str(trailer);
             }
             result.push(entry);
         }
@@ -6846,28 +6903,69 @@ A  added.rs
     }
 
     #[test]
+    fn test_filter_log_output_preserves_all_commit_trailers() {
+        let output = "abc1234 fix: preserve provenance (today) <author>\nFirst body line\nSecond body line\nThird body line\nFourth body line\n\nSigned-off-by: Author <author@example.invalid>\nReviewed-by: Reviewer <reviewer@example.invalid>\nCo-authored-by: Colleague <colleague@example.invalid>\n---END---\n";
+        let filtered = filter_log_output(output, 10, false);
+        assert!(
+            filtered.contains("Signed-off-by: Author <author@example.invalid>"),
+            "{filtered}"
+        );
+        assert!(
+            filtered.contains("Reviewed-by: Reviewer <reviewer@example.invalid>"),
+            "{filtered}"
+        );
+        assert!(
+            filtered.contains("Co-authored-by: Colleague <colleague@example.invalid>"),
+            "{filtered}"
+        );
+        assert!(filtered.contains("[+1 lines omitted]"), "{filtered}");
+    }
+
+    #[test]
     fn test_filter_log_output_with_body() {
         // Commit with body: first non-trailer body line should appear indented
         let output = "abc1234 feat: add feature (2 days ago) <author>\nBREAKING CHANGE: removed old API\nSigned-off-by: Author <a@b.com>\n---END---\ndef5678 fix: typo (1 day ago) <other>\n\n---END---\n";
         let result = filter_log_output(output, 10, false);
         assert!(result.contains("abc1234"));
         assert!(result.contains("BREAKING CHANGE: removed old API"));
-        assert!(!result.contains("Signed-off-by:"));
+        assert!(result.contains("Signed-off-by:"));
         // def5678 has no body — just header
         assert!(result.contains("def5678"));
-        // 3 lines: header1, body1 indented, header2
+        // Header, body, trailer, and the second header.
+        assert_eq!(result.lines().count(), 4);
+    }
+
+    #[test]
+    fn test_filter_log_output_preserves_trailer_only_body() {
+        let output = "abc1234 chore: bump (1 day ago) <bot>\nSigned-off-by: Bot <bot@ci>\nCo-authored-by: Human <h@b>\n---END---\n";
+        let result = filter_log_output(output, 10, false);
+        assert!(result.contains("abc1234"));
+        assert!(result.contains("Signed-off-by:"));
+        assert!(result.contains("Co-authored-by:"));
         assert_eq!(result.lines().count(), 3);
     }
 
     #[test]
-    fn test_filter_log_output_skips_trailers() {
-        // Body with only trailers should not produce a body line
-        let output = "abc1234 chore: bump (1 day ago) <bot>\nSigned-off-by: Bot <bot@ci>\nCo-authored-by: Human <h@b>\n---END---\n";
-        let result = filter_log_output(output, 10, false);
-        assert!(result.contains("abc1234"));
-        assert!(!result.contains("Signed-off-by:"));
-        assert!(!result.contains("Co-authored-by:"));
-        assert_eq!(result.lines().count(), 1);
+    fn test_filter_log_output_preserves_folded_trailers_without_clipping() {
+        let long_value = "x".repeat(150);
+        let input = format!(
+            "abc change (today) <author>\nBody\n\nLink: {long_value}\n continuation\n---END---\n"
+        );
+        let result = filter_log_output(&input, 10, false);
+        assert!(
+            result.contains(&format!("Link: {long_value}\n   continuation")),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn test_filter_log_output_preserves_graph_trailers() {
+        let input = "* abc fix: example (today) <author>\n| first\n| second\n| third\n| fourth\n| \n| Signed-off-by: Author <author@example.invalid>\n| Reviewed-by: Reviewer\n|  continuation\n| \n| ---END---\n";
+        let result = filter_log_output_with_graph(input, 10, false, true);
+        assert!(result.contains("Signed-off-by: Author"), "{result}");
+        assert!(result.contains("Reviewed-by: Reviewer"), "{result}");
+        assert!(result.contains("|  continuation"), "{result}");
+        assert!(result.contains("lines omitted]"), "{result}");
     }
 
     #[test]
