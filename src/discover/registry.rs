@@ -3280,6 +3280,7 @@ mod tests {
         assert_eq!(
             safe_rules,
             vec![
+                "rtk adb",
                 "rtk ast-grep",
                 "rtk brew",
                 "rtk bundle",
@@ -9338,6 +9339,18 @@ mod tests {
         assert_eq!(
             rewrite_command_no_prefixes("python3 -m pytest tests/", &[]),
             Some("rtk pytest tests/".into())
+        );
+    }
+
+    #[test]
+    fn test_adb_command_rewrite() {
+        assert_eq!(
+            rewrite_command_no_prefixes("adb shell getprop service.adb.tcp.port", &[]),
+            Some("rtk adb shell getprop service.adb.tcp.port".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("adb logcat -d", &[]),
+            Some("rtk adb logcat -d".into())
         );
     }
 

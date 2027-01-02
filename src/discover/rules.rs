@@ -1067,6 +1067,15 @@ pub const RULES: &[RtkRule] = &[
         ..RtkRule::DEFAULT
     },
     RtkRule {
+        pattern: r"^adb\b",
+        rtk_cmd: "rtk adb",
+        pipeline_safety: PipelineSafety::ProducerOnly,
+        rewrite_prefixes: &["adb"],
+        category: "System",
+        savings_pct: 60.0,
+        ..RtkRule::DEFAULT
+    },
+    RtkRule {
         pattern: r"^terraform\s+plan(?:\s|$|[;|&()<>])",
         rtk_cmd: "rtk terraform",
         pipeline_safety: PipelineSafety::ProducerOnly,
