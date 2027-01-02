@@ -1196,10 +1196,11 @@ fn cursor_allow(rewritten: &str) -> String {
     .to_string()
 }
 
+/// No `permission` field: Cursor refuses a `preToolUse` "ask" it cannot raise, so
+/// the rewrite is left to Cursor's own approval flow.
 fn cursor_ask(rewritten: &str) -> String {
     json!({
         "continue": true,
-        "permission": "ask",
         "updated_input": { "command": rewritten }
     })
     .to_string()
@@ -2654,7 +2655,7 @@ mod tests {
     fn test_cursor_default_verdict_rewrites() {
         let result = run_cursor_inner(&cursor_input("git status"));
         let v: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(v["permission"], "ask");
+        assert!(v.get("permission").is_none());
         assert_eq!(v["updated_input"]["command"], "rtk git status");
         // `continue: true` keeps the Cursor preToolUse panel from collapsing
         // to `Output: {}`; without it the rewrite is invisible to users.
@@ -2682,7 +2683,7 @@ mod tests {
             &["git *".to_string()],
         );
         let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["permission"], "ask");
+        assert!(v.get("permission").is_none());
     }
 
     #[test]
@@ -3665,7 +3666,7 @@ mod tests {
     fn test_cursor_shell_wrapper_rewrites_without_auto_allow() {
         let result = run_cursor_allowed(&cursor_input(r#"bash -c "git status && cargo test""#));
         let v: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(v["permission"], "ask");
+        assert!(v.get("permission").is_none());
         assert_eq!(
             v["updated_input"]["command"],
             r#"bash -c "rtk git status && rtk cargo test""#
