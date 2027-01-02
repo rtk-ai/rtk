@@ -61,10 +61,14 @@ fn read_windows_preserve_binary_boundaries_for_files_and_stdin() {
         for (flag, count, expected) in [
             ("--head-lines", "0", b"".as_slice()),
             ("--tail-lines", "0", b"".as_slice()),
+            ("--tail-bytes", "0", b"".as_slice()),
             ("--head-lines", "1", b"\xff\r\n".as_slice()),
             ("--tail-lines", "1", last),
+            ("--tail-bytes", "1", &input[input.len() - 1..]),
+            ("--tail-bytes", "3", &input[input.len() - 3..]),
             ("--head-lines", "99", input),
             ("--tail-lines", "99", input),
+            ("--tail-bytes", "99", input),
         ] {
             let from_file = common::rtk_command()
                 .arg("read")
@@ -191,6 +195,20 @@ fn read_windows_still_apply_text_filtering_and_line_numbers() {
         assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
         assert_eq!(output.stdout, expected.as_bytes(), "{args:?}");
     }
+}
+
+#[test]
+fn read_tail_bytes_rejects_text_filtering_and_line_numbers() {
+    let input = b"alpha\nbravo\n";
+    let filtered = read_stdin(input, &["--tail-bytes", "4", "--level", "minimal"]);
+    assert_eq!(filtered.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&filtered.stderr).contains("--tail-bytes"),
+        "{:?}",
+        filtered.stderr
+    );
+    let numbered = read_stdin(input, &["--tail-bytes", "4", "--line-numbers"]);
+    assert!(!numbered.status.success());
 }
 
 #[test]

@@ -10,22 +10,29 @@ use std::fs;
 use std::io::{self, Read as IoRead, Seek, SeekFrom, Write};
 use std::path::Path;
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     file: &Path,
     level: FilterLevel,
     max_lines: Option<usize>,
     head_lines: Option<usize>,
     tail_lines: Option<usize>,
+    tail_bytes: Option<usize>,
     line_numbers: bool,
     verbose: u8,
 ) -> Result<()> {
+    if tail_bytes.is_some() && (level != FilterLevel::None || line_numbers) {
+        anyhow::bail!("--tail-bytes requires --level none and cannot be used with --line-numbers");
+    }
+
     let timer = tracking::TimedExecution::start();
 
     // The one core touch: `rtk read` evaluates the pipeline's
     // `hook.before_tool.read` rules before printing. A deny/route rule prints
     // its message instead of the file — covering `cat big.java` too, since
     // the rewrite turns it into `rtk read big.java`.
-    let whole_file = max_lines.is_none() && head_lines.is_none() && tail_lines.is_none();
+    let whole_file =
+        max_lines.is_none() && head_lines.is_none() && tail_lines.is_none() && tail_bytes.is_none();
     if let Some(decision) = crate::core::pipeline_config::before_read_decision(file, whole_file) {
         println!("{}", decision.message);
         use std::io::Write;
@@ -85,6 +92,7 @@ pub fn run(
         max_lines,
         head_lines,
         tail_lines,
+        tail_bytes,
         line_numbers,
     ) {
         io::stdout()
@@ -168,9 +176,14 @@ pub fn run_stdin(
     max_lines: Option<usize>,
     head_lines: Option<usize>,
     tail_lines: Option<usize>,
+    tail_bytes: Option<usize>,
     line_numbers: bool,
     verbose: u8,
 ) -> Result<()> {
+    if tail_bytes.is_some() && (level != FilterLevel::None || line_numbers) {
+        anyhow::bail!("--tail-bytes requires --level none and cannot be used with --line-numbers");
+    }
+
     let timer = tracking::TimedExecution::start();
 
     if verbose > 0 {
@@ -189,6 +202,7 @@ pub fn run_stdin(
         max_lines,
         head_lines,
         tail_lines,
+        tail_bytes,
         line_numbers,
     ) {
         io::stdout()
@@ -501,21 +515,31 @@ fn tail_window(content: &[u8], n: usize) -> &[u8] {
     content
 }
 
+/// Last `n` bytes of `content`, preserving arbitrary binary bytes verbatim.
+fn tail_bytes_window(content: &[u8], n: usize) -> &[u8] {
+    &content[content.len().saturating_sub(n)..]
+}
+
 /// The slice to write out verbatim, or `None` when a later step needs a `&str`:
 /// a filter level, line numbers, or `--max-lines` (counted on filtered text).
-/// Head and tail windows slice on byte offsets, so they stay here, and so does a
-/// plain read — that is what lets `rtk read` handle a file or a stdin stream that
-/// is not valid UTF-8.
+/// Head, tail-line and tail-byte windows slice on byte offsets, so they stay
+/// here, and so does a plain read — that is what lets `rtk read` handle a file
+/// or a stdin stream that is not valid UTF-8.
+#[allow(clippy::too_many_arguments)]
 fn raw_byte_window(
     content: &[u8],
     level: FilterLevel,
     max_lines: Option<usize>,
     head_lines: Option<usize>,
     tail_lines: Option<usize>,
+    tail_bytes: Option<usize>,
     line_numbers: bool,
 ) -> Option<&[u8]> {
     if level != FilterLevel::None || line_numbers {
         return None;
+    }
+    if let Some(bytes) = tail_bytes {
+        return Some(tail_bytes_window(content, bytes));
     }
     byte_line_window(content, head_lines, tail_lines)
         .or_else(|| max_lines.is_none().then_some(content))
@@ -839,6 +863,7 @@ fn main() {{
             None,
             None,
             None,
+            None,
             false,
             0,
         )?;
@@ -1081,7 +1106,7 @@ fn main() {{
     fn test_raw_byte_window_passes_a_plain_read_through() {
         let input: &[u8] = b"alpha\nbravo\n";
         assert_eq!(
-            raw_byte_window(input, FilterLevel::None, None, None, None, false),
+            raw_byte_window(input, FilterLevel::None, None, None, None, None, false),
             Some(input)
         );
     }
@@ -1096,7 +1121,7 @@ fn main() {{
             (FilterLevel::None, Some(1), false),
         ] {
             assert_eq!(
-                raw_byte_window(input, level, max_lines, None, None, line_numbers),
+                raw_byte_window(input, level, max_lines, None, None, None, line_numbers),
                 None
             );
         }
@@ -1106,12 +1131,24 @@ fn main() {{
     fn test_raw_byte_window_keeps_line_windows() {
         let input: &[u8] = b"alpha\nbravo\ncharlie\n";
         assert_eq!(
-            raw_byte_window(input, FilterLevel::None, None, Some(1), None, false),
+            raw_byte_window(input, FilterLevel::None, None, Some(1), None, None, false),
             Some(&b"alpha\n"[..])
         );
         assert_eq!(
-            raw_byte_window(input, FilterLevel::None, None, None, Some(1), false),
+            raw_byte_window(input, FilterLevel::None, None, None, Some(1), None, false),
             Some(&b"charlie\n"[..])
+        );
+        assert_eq!(
+            raw_byte_window(input, FilterLevel::None, None, None, None, Some(4), false),
+            Some(&b"lie\n"[..])
+        );
+        assert_eq!(
+            raw_byte_window(input, FilterLevel::None, None, None, None, Some(0), false),
+            Some(&b""[..])
+        );
+        assert_eq!(
+            raw_byte_window(input, FilterLevel::None, None, None, None, Some(99), false),
+            Some(input)
         );
     }
 

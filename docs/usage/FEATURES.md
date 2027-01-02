@@ -131,6 +131,7 @@ rtk read - [options]          # Read from stdin
 | `--max-lines` | `-m` | unlimited | Structural preview capped at N lines (signatures and imports, not the first N) |
 | `--head-lines` | | unlimited | Keep only the first N lines, byte-exact |
 | `--tail-lines` | | unlimited | Keep only the last N lines, byte-exact |
+| `--tail-bytes` | | unlimited | Keep only the last N bytes, byte-exact (`--level none`, no `-n`) |
 | `--line-numbers` | `-n` | no | Show line numbers |
 
 **Filtering levels:**
@@ -1334,7 +1335,7 @@ rtk verify
 | `git status/diff/log/add/commit/push/pull` | `rtk git ...` |
 | `gh pr/issue/run` | `rtk gh ...` |
 | `cargo test/build/clippy/check` | `rtk cargo ...` |
-| `cat/head <file>`, `tail -n <N> <file>` | `rtk read <file>` |
+| `cat/head <file>`, `tail -n/-c <N> <file>` | `rtk read <file>` |
 | `rg/grep <pattern>` | `rtk grep <pattern>` |
 | `ast-grep run -p <pattern>` | `rtk ast-grep run -p <pattern>` |
 | `ls` | `rtk ls` |
