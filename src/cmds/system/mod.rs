@@ -13,6 +13,7 @@ pub mod nix_cmd;
 pub mod pipe_cmd;
 pub mod read;
 pub mod search;
+pub mod search_walk;
 pub mod summary;
 pub mod tree;
 pub mod wc_cmd;

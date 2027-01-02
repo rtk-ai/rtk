@@ -136,43 +136,64 @@ fn grep_and_rg_use_their_own_regex_dialect() {
     );
 }
 
-// --- ignore semantics: rg stays lean, grep -r descends (the node_modules flood fix) ---
+// --- ignore semantics: both rg and recursive grep honor ignore files (#2606, #4477) ---
 
-// Covers #2606 (rg must keep .gitignore/binary skipping) and #2064 (forced
-// --no-ignore-vcs made rg read node_modules and dump minified files).
+// Covers #2606 (rg must keep .gitignore/binary skipping), #2064 (no forced
+// --no-ignore-vcs flood), and #4477 (`rtk grep -r` honors `.ignore`/`.gitignore`
+// with disclosure, while `rtk bypass grep -r` remains the unfiltered escape hatch).
 #[test]
-fn rg_honors_ignore_files_grep_does_not() {
-    if !rg_available() {
-        return;
-    }
+fn rg_and_recursive_grep_honor_ignore_files() {
     let dir = tempfile::tempdir().expect("tempdir");
-    // `.ignore` is rg-native and applies without a surrounding git repo.
+    // `.ignore` applies without a surrounding git repo.
     std::fs::write(dir.path().join(".ignore"), "skip.txt\n").expect("write");
     std::fs::write(dir.path().join("skip.txt"), "NEEDLE here\n").expect("write");
     std::fs::write(dir.path().join("keep.txt"), "NEEDLE here\n").expect("write");
     let path = dir.path().to_str().unwrap();
 
     // rg respects the ignore file: skip.txt must not appear (no forced --no-ignore-vcs).
-    let r = rtk().args(["rg", "NEEDLE", path]).output().expect("rtk rg");
-    let r_out = String::from_utf8_lossy(&r.stdout);
-    assert!(
-        r_out.contains("keep.txt"),
-        "rg must match the non-ignored file:\n{r_out}"
-    );
-    assert!(
-        !r_out.contains("skip.txt"),
-        "rg must honor .ignore and skip skip.txt (no forced --no-ignore-vcs flood):\n{r_out}"
-    );
+    if rg_available() {
+        let r = rtk().args(["rg", "NEEDLE", path]).output().expect("rtk rg");
+        let r_out = String::from_utf8_lossy(&r.stdout);
+        assert!(
+            r_out.contains("keep.txt"),
+            "rg must match the non-ignored file:\n{r_out}"
+        );
+        assert!(
+            !r_out.contains("skip.txt"),
+            "rg must honor .ignore and skip skip.txt (no forced --no-ignore-vcs flood):\n{r_out}"
+        );
+    }
 
-    // grep knows nothing of ignore files: -r descends and matches both.
+    // Recursive grep also honors `.ignore` and discloses the skip + `rtk bypass grep`.
     let g = rtk()
         .args(["grep", "-rn", "NEEDLE", path])
         .output()
         .expect("rtk grep");
     let g_out = String::from_utf8_lossy(&g.stdout);
+    assert_eq!(g.status.code(), Some(0));
     assert!(
-        g_out.contains("keep.txt") && g_out.contains("skip.txt"),
-        "grep -r must descend into every file, ignoring .ignore:\n{g_out}"
+        g_out.contains("keep.txt"),
+        "grep -r must match the non-ignored file:\n{g_out}"
+    );
+    assert!(
+        !g_out.contains("skip.txt"),
+        "grep -r must honor .ignore and skip skip.txt:\n{g_out}"
+    );
+    assert!(
+        g_out.contains("skipped 1 ignored entry") && g_out.contains("rtk bypass grep"),
+        "grep -r must disclose skipped entries and the bypass command:\n{g_out}"
+    );
+
+    // `rtk bypass grep` runs raw grep unfiltered and matches both files.
+    let b = rtk()
+        .args(["bypass", "grep", "-rn", "NEEDLE", path])
+        .output()
+        .expect("rtk bypass grep");
+    let b_out = String::from_utf8_lossy(&b.stdout);
+    assert_eq!(b.status.code(), Some(0));
+    assert!(
+        b_out.contains("keep.txt") && b_out.contains("skip.txt"),
+        "rtk bypass grep -r must search all files unfiltered:\n{b_out}"
     );
 }
 

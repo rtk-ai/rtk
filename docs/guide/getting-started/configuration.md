@@ -36,7 +36,7 @@ pro_hint = true             # short RTK Pro message after init, gain, pipeline a
 [filters]
 # These apply to file-reading commands (ls, find, grep, cat/rtk read).
 # Paths matching these patterns are excluded from output, keeping noise low.
-ignore_dirs = [".git", "node_modules", "target", "__pycache__", ".venv", "vendor"]
+ignore_dirs = [".git", "node_modules", "target", "__pycache__", ".venv", "vendor", ".claude/worktrees"]
 ignore_files = ["*.lock", "*.min.js", "*.min.css"]
 
 [retriever]
