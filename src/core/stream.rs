@@ -649,7 +649,7 @@ pub fn run_streaming(
                             );
                         }
                     }
-                    filtered = raw_stdout.clone();
+                    // `filtered` stays empty: CaptureOnly callers filter `raw`/`raw_stdout` themselves.
                 }
             }
         }
@@ -1159,11 +1159,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_run_streaming_capture_only_filtered_equals_raw() {
+    fn test_run_streaming_capture_only_leaves_filtered_empty() {
+        // #3397: callers filter `raw`/`raw_stdout` themselves; a copy in `filtered` is waste.
         let mut cmd = Command::new("echo");
-        cmd.arg("check_equality");
+        cmd.arg("check_capture");
         let result = run_streaming(&mut cmd, StdinMode::Null, FilterMode::CaptureOnly).unwrap();
-        assert_eq!(result.filtered.trim(), result.raw_stdout.trim());
+        assert_eq!(result.raw_stdout.trim(), "check_capture");
+        assert!(result.filtered.is_empty());
     }
 
     #[test]
