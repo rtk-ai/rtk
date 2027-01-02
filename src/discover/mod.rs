@@ -10,6 +10,7 @@ pub(crate) mod shell_wrapper;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use provider::{ClaudeProvider, SessionProvider};
@@ -78,7 +79,7 @@ struct PermissionRules {
 /// elsewhere, left as a hot-loop cost in `estimate_hook_coverage_with_verdict`'s
 /// `registry::rewrite_command` call until now (code-review finding on rtk-ai/rtk#3206's
 /// second fixup round).
-struct CoverageContext {
+pub(crate) struct CoverageContext {
     hook_log: HashMap<String, HookDecisionRecord>,
     hook_installed: bool,
     rules: PermissionRules,
@@ -324,6 +325,146 @@ struct UnsupportedBucket {
     example: String,
 }
 
+pub(crate) enum SegmentOutcome<'a> {
+    Covered { estimated: bool },
+    Bypassed(&'a str),
+    Remaining(Cow<'a, str>, Classification),
+}
+
+/// Load hook evidence and the start of its retained window once per report.
+pub(crate) fn load_coverage_context(
+    since_days: u64,
+    verbose: u8,
+    tracker: Result<Option<Tracker>>,
+) -> (CoverageContext, Option<DateTime<Utc>>) {
+    // Transcripts record commands as the model emitted them, before the PreToolUse
+    // hook rewrites them. Prefer ground truth from the `hook_decisions` log (keyed by
+    // `tool_use_id`, populated at the moment the hook actually ran) over guessing from
+    // today's hook-install state; fall back to a heuristic only for history that
+    // predates logging (or isn't Claude Code).
+    let hook_installed = hook_status() != HookStatus::Missing;
+    let (excluded, transparent_prefixes) = crate::core::config::hook_rewrite_params();
+    // Compiled once here (see `CoverageContext`'s doc comment), not once per
+    // command inside `registry::rewrite_command`.
+    let exclude_patterns = registry::compile_exclude_patterns(&excluded);
+    let normalized_transparent_prefixes =
+        registry::normalize_transparent_prefixes(&transparent_prefixes);
+
+    // Loaded once up front (see `PermissionRules`), not once per command.
+    let (deny, ask, allow) = permissions::load_rules_for(permissions::Host::Claude);
+    let rules = PermissionRules { deny, ask, allow };
+
+    let cutoff = crate::core::utils::days_ago_cutoff(since_days);
+    // Every other hook_decisions-touching path (record()/record_parse_failure()/
+    // record_hook_decision() in tracking.rs) warns the user when a write fails
+    // because a table is missing, pointing them at `rtk init` to self-heal. This
+    // read path used to swallow the same class of error via unwrap_or_default()/
+    // ok().flatten(), silently reporting "no hook-decision log yet" for what could
+    // actually be a corrupted database — warn here too instead of going quiet.
+    let (hook_log, measured_since): (HashMap<String, HookDecisionRecord>, Option<DateTime<Utc>>) =
+        match tracker {
+            Ok(Some(t)) => {
+                let log = t.hook_decisions_since(cutoff).unwrap_or_else(|e| {
+                    // `rtk init` would fail the same step, and `rtk gain` reports it.
+                    if !crate::core::db::lacks_what_was_not_upgraded(&e) {
+                        eprintln!(
+                            "rtk: warning: failed to read hook_decisions log ({e}). \
+                         Coverage will fall back to the current-state estimate. \
+                         Run `rtk init` if the tracking database looks corrupted."
+                        );
+                    } else if verbose > 0 {
+                        eprintln!("rtk: warning: failed to read hook_decisions log ({e}).");
+                    }
+                    HashMap::new()
+                });
+                let measured_since = t.earliest_hook_decision_timestamp().unwrap_or_else(|e| {
+                    if !crate::core::db::lacks_what_was_not_upgraded(&e) || verbose > 0 {
+                        eprintln!(
+                            "rtk: warning: failed to read hook_decisions log timestamp ({e})."
+                        );
+                    }
+                    None
+                });
+                (log, measured_since)
+            }
+            Ok(None) => (HashMap::new(), None),
+            Err(e) => {
+                // A brand-new install with no tracking DB yet is the common,
+                // benign case here — only surface this under --verbose so a fresh
+                // `rtk discover` run doesn't alarm a first-time user.
+                if verbose > 0 {
+                    eprintln!(
+                        "rtk: warning: failed to open tracking database ({e:#}). \
+                     Coverage will fall back to the current-state estimate."
+                    );
+                }
+                (HashMap::new(), None)
+            }
+        };
+
+    let context = CoverageContext {
+        hook_log,
+        hook_installed,
+        rules,
+        exclude_patterns,
+        normalized_transparent_prefixes,
+    };
+    (context, measured_since)
+}
+
+impl CoverageContext {
+    /// Classify one segment using the decision for its entire tool call, as the hook recorded it.
+    pub(crate) fn classify_segment<'a>(
+        &self,
+        call: &provider::ExtractedCommand,
+        part: &'a str,
+    ) -> SegmentOutcome<'a> {
+        let (prefix, actual) = strip_disabled_prefix_for_analytics(part);
+        let command = if prefix_contains_rtk_disabled(prefix) {
+            match judge_disabled_segment(&call.command, prefix, actual, self) {
+                DisabledSegment::Bypass => return SegmentOutcome::Bypassed(actual),
+                DisabledSegment::Unhandled => {
+                    return SegmentOutcome::Remaining(Cow::Borrowed(part), Classification::Ignored);
+                }
+                DisabledSegment::Unbypassed(line) => Cow::Owned(line),
+            }
+        } else {
+            Cow::Borrowed(part)
+        };
+        let classification = classify_command(&command);
+        match &classification {
+            Classification::Supported { .. } => {
+                let coverage = hook_coverage(&call.command, &command, &call.tool_use_id, self);
+                if coverage.is_covered() {
+                    return SegmentOutcome::Covered {
+                        estimated: coverage.is_estimated(),
+                    };
+                }
+            }
+            Classification::Ignored if is_already_rtk(&command) => {
+                return SegmentOutcome::Covered { estimated: false };
+            }
+            _ => {}
+        }
+        SegmentOutcome::Remaining(command, classification)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_ctx(hook_installed: bool) -> CoverageContext {
+    CoverageContext {
+        hook_log: HashMap::new(),
+        hook_installed,
+        rules: PermissionRules {
+            deny: vec![],
+            ask: vec![],
+            allow: vec![],
+        },
+        exclude_patterns: vec![],
+        normalized_transparent_prefixes: vec![],
+    }
+}
+
 pub fn run(
     project: Option<&str>,
     all: bool,
@@ -361,77 +502,8 @@ pub fn run(
         }
     }
 
-    // Transcripts record commands as the model emitted them, before the PreToolUse
-    // hook rewrites them. Prefer ground truth from the `hook_decisions` log (keyed by
-    // `tool_use_id`, populated at the moment the hook actually ran) over guessing from
-    // today's hook-install state; fall back to a heuristic only for history that
-    // predates logging (or isn't Claude Code).
-    let hook_installed = hook_status() != HookStatus::Missing;
-    let (excluded, transparent_prefixes) = crate::core::config::hook_rewrite_params();
-    // Compiled once here (see `CoverageContext`'s doc comment), not once per
-    // command inside `registry::rewrite_command`.
-    let exclude_patterns = registry::compile_exclude_patterns(&excluded);
-    let normalized_transparent_prefixes =
-        registry::normalize_transparent_prefixes(&transparent_prefixes);
-
-    // Loaded once up front (see `PermissionRules`), not once per command.
-    let (deny, ask, allow) = permissions::load_rules_for(permissions::Host::Claude);
-    let rules = PermissionRules { deny, ask, allow };
-
-    let cutoff = crate::core::utils::days_ago_cutoff(since_days);
-    // Every other hook_decisions-touching path (record()/record_parse_failure()/
-    // record_hook_decision() in tracking.rs) warns the user when a write fails
-    // because a table is missing, pointing them at `rtk init` to self-heal. This
-    // read path used to swallow the same class of error via unwrap_or_default()/
-    // ok().flatten(), silently reporting "no hook-decision log yet" for what could
-    // actually be a corrupted database — warn here too instead of going quiet.
-    let (hook_log, measured_since): (HashMap<String, HookDecisionRecord>, Option<DateTime<Utc>>) =
-        match Tracker::new() {
-            Ok(t) => {
-                let log = t.hook_decisions_since(cutoff).unwrap_or_else(|e| {
-                    // `rtk init` would fail the same step, and `rtk gain` reports it.
-                    if !crate::core::db::lacks_what_was_not_upgraded(&e) {
-                        eprintln!(
-                            "rtk: warning: failed to read hook_decisions log ({e}). \
-                             Coverage will fall back to the current-state estimate. \
-                             Run `rtk init` if the tracking database looks corrupted."
-                        );
-                    } else if verbose > 0 {
-                        eprintln!("rtk: warning: failed to read hook_decisions log ({e}).");
-                    }
-                    HashMap::new()
-                });
-                let measured_since = t.earliest_hook_decision_timestamp().unwrap_or_else(|e| {
-                    if !crate::core::db::lacks_what_was_not_upgraded(&e) || verbose > 0 {
-                        eprintln!(
-                            "rtk: warning: failed to read hook_decisions log timestamp ({e})."
-                        );
-                    }
-                    None
-                });
-                (log, measured_since)
-            }
-            Err(e) => {
-                // A brand-new install with no tracking DB yet is the common,
-                // benign case here — only surface this under --verbose so a fresh
-                // `rtk discover` run doesn't alarm a first-time user.
-                if verbose > 0 {
-                    eprintln!(
-                        "rtk: warning: failed to open tracking database ({e:#}). \
-                         Coverage will fall back to the current-state estimate."
-                    );
-                }
-                (HashMap::new(), None)
-            }
-        };
-
-    let coverage_ctx = CoverageContext {
-        hook_log,
-        hook_installed,
-        rules,
-        exclude_patterns,
-        normalized_transparent_prefixes,
-    };
+    let (coverage_ctx, measured_since) =
+        load_coverage_context(since_days, verbose, Tracker::new().map(Some));
 
     let mut total_commands: usize = 0;
     let mut already_rtk: usize = 0;
@@ -460,66 +532,30 @@ pub fn run(
             for part in parts {
                 total_commands += 1;
 
-                // Detect RTK_DISABLED= bypass before classification
-                let (env_prefix, actual_cmd) = strip_disabled_prefix_for_analytics(part);
-                let unbypassed;
-                let part = if prefix_contains_rtk_disabled(env_prefix) {
-                    // A bypass counts only if the hook would have covered the line
-                    // without it — otherwise RTK_DISABLED= bypassed nothing (hook not
-                    // installed / excluded / would defer / would deny / the wrapper is
-                    // not rewritable), and flagging it would be false advice. See
-                    // `would_be_covered_without_bypass`'s doc comment for why this must
-                    // never go through `hook_coverage`'s measured-log path. A segment
-                    // that bypassed nothing falls through to the normal classification
-                    // as typed without the assignment, instead of vanishing from the
-                    // report (rtk-ai/rtk#3206 review).
-                    match judge_disabled_segment(
-                        &ext_cmd.command,
-                        env_prefix,
-                        actual_cmd,
-                        &coverage_ctx,
-                    ) {
-                        DisabledSegment::Bypass => {
-                            rtk_disabled_count += 1;
-                            rtk_disabled_estimated += 1;
-                            let display = truncate_command(actual_cmd);
-                            *rtk_disabled_cmds.entry(display).or_insert(0) += 1;
-                            continue;
-                        }
-                        DisabledSegment::Unbypassed(line) => {
-                            unbypassed = line;
-                            unbypassed.as_str()
-                        }
-                        DisabledSegment::Unhandled => continue,
+                let (command, classification) = match coverage_ctx.classify_segment(ext_cmd, part) {
+                    SegmentOutcome::Covered { estimated } => {
+                        already_rtk += 1;
+                        already_rtk_estimated += usize::from(estimated);
+                        continue;
                     }
-                } else {
-                    part
+                    SegmentOutcome::Bypassed(actual) => {
+                        rtk_disabled_count += 1;
+                        rtk_disabled_estimated += 1;
+                        *rtk_disabled_cmds
+                            .entry(truncate_command(actual))
+                            .or_insert(0) += 1;
+                        continue;
+                    }
+                    SegmentOutcome::Remaining(command, classification) => (command, classification),
                 };
-
-                match classify_command(part) {
+                let part = command.as_ref();
+                match classification {
                     Classification::Supported {
                         rtk_equivalent,
                         category,
                         estimated_savings_pct,
                         status,
                     } => {
-                        let coverage = hook_coverage(
-                            &ext_cmd.command,
-                            part,
-                            &ext_cmd.tool_use_id,
-                            &coverage_ctx,
-                        );
-
-                        if coverage.is_covered() {
-                            // Hook already routed this through RTK at runtime — it's
-                            // coverage, not a missed opportunity.
-                            already_rtk += 1;
-                            if coverage.is_estimated() {
-                                already_rtk_estimated += 1;
-                            }
-                            continue;
-                        }
-
                         let bucket = supported_map.entry(rtk_equivalent).or_insert_with(|| {
                             SupportedBucket {
                                 rtk_equivalent,
@@ -567,15 +603,7 @@ pub fn run(
                         });
                         bucket.count += 1;
                     }
-                    Classification::Ignored => {
-                        // Ground truth from the transcript itself — the model really
-                        // did invoke `rtk` directly (excluding the deliberate
-                        // unfiltered `rtk bypass` escape hatch).
-                        if is_already_rtk(part) {
-                            already_rtk += 1;
-                        }
-                        // Otherwise just skip
-                    }
+                    Classification::Ignored => {}
                 }
             }
         }
@@ -712,27 +740,6 @@ mod tests {
 
     fn record(decision: HookOutcome) -> HookDecisionRecord {
         HookDecisionRecord { decision }
-    }
-
-    fn empty_rules() -> PermissionRules {
-        PermissionRules {
-            deny: vec![],
-            ask: vec![],
-            allow: vec![],
-        }
-    }
-
-    /// Build a `CoverageContext` for tests, with an empty `hook_log` (so every
-    /// call falls through to the estimate) and no permission/exclusion rules
-    /// unless overridden by the caller after construction.
-    fn test_ctx(hook_installed: bool) -> CoverageContext {
-        CoverageContext {
-            hook_log: HashMap::new(),
-            hook_installed,
-            rules: empty_rules(),
-            exclude_patterns: vec![],
-            normalized_transparent_prefixes: vec![],
-        }
     }
 
     #[test]
