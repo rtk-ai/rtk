@@ -122,6 +122,15 @@ listing into `head`, `tail`, or `cat`.
 |---------|--------------|
 | `make` | Errors and warnings highlighted, noise stripped |
 
+## Nix
+
+| Command | Bash output reduction | What changes |
+|---------|----------------------|--------------|
+| `nix build` / `nix-build` | 90% | Download/copy progress batched into counts, store paths shortened, errors kept |
+| `nix develop` / `nix-shell` | varies | Same filter; a wrapped `-c`/`--run <cmd>` is delegated to that command's own rtk filter |
+| `nix flake` / `nix profile` / `nix-env` | varies | Progress, eval traces and store listings compressed; clean output passes through |
+| `nix search` | 90% | One line per package, the first 20 shown and the rest counted with a recall hint; stderr forwarded, and a search with `--json`, `-v` or the other pass-through flags stays as nix printed it |
+
 ## Files and Search
 
 | Command | What changes |
@@ -145,7 +154,6 @@ listing into `head`, `tail`, or `cat`.
 | `curl` | Response body only, headers stripped |
 | `helm list` | Release name, namespace, status, and chart columns |
 | `terraform plan` | Planned changes summary, resource diffs condensed |
-| `nix search` | One line per package; first 20 shown, the rest counted (a lower bound when nix fails or the output nears 10 MiB) with a recall hint; stderr forwarded (whole on failure or when short); a search with `--json`, `-v`/`--verbose`, `--debug`, `--debugger`, `--log-format` or `--trace-function-calls`, and other `nix` commands, pass through |
 
 ## Global flags
 
