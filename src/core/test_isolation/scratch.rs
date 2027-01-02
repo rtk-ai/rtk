@@ -84,6 +84,11 @@ pub fn isolate_rtk_in(cmd: &mut Command, root: &Path) {
     });
     cmd.current_dir(project);
     isolate_environment_in(cmd, root);
+    // Keep a spawned rtk from reading the host's managed Claude Code settings
+    // under `%ProgramFiles%\ClaudeCode`, while leaving `isolate_environment`
+    // (used for git/native tools) with `WINDOWS_KEPT`.
+    #[cfg(windows)]
+    cmd.env("PROGRAMFILES", root.join("ProgramFiles"));
 }
 
 /// [`isolate_environment`], with `root` standing in for the scratch directory.

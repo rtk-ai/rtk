@@ -157,10 +157,12 @@ pub struct HooksConfig {
     ///
     /// Off by default, because the wrap changes what the host's own permission
     /// check can see: the script arrives as one `rtk run` command, so a rule
-    /// RTK cannot read — `--settings`, `--disallowedTools`, managed settings,
-    /// or a project directory the agent has moved away from — no longer
-    /// matches the script's own commands. Every wrap is therefore emitted as
-    /// an explicit ask. See `src/hooks/README.md`.
+    /// RTK cannot read — `--settings`, `--disallowedTools`, a project
+    /// directory the agent has moved away from, or Claude Code's built-in
+    /// read-only classifier (OS managed settings in `managed-settings.json`
+    /// and `managed-settings.d/*.json` are read) — no longer matches the
+    /// script's own commands. Every wrap is therefore emitted as an explicit
+    /// ask. See `src/hooks/README.md`.
     #[serde(default)]
     pub wrap_fish_scripts: bool,
 }

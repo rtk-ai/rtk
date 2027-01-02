@@ -132,16 +132,18 @@ impl DenyRules {
 /// One Claude settings scan, shared by the verdict and lazy wrap attestation.
 ///
 /// The settings files [`load_permission_rules`] reads are the rules RTK can
-/// see, not all of Claude Code's: `--settings`, `--disallowedTools`, managed
-/// settings and the project the agent has `cd`'d away from never reach the
-/// hook, which is why every wrap is also an explicit ask. Within what RTK can
-/// see, an empty deny list is evidence only when RTK read and parsed every
-/// one of those files. A file it had to skip may name the rule that matters.
+/// see, not all of Claude Code's: `--settings`, `--disallowedTools`, the
+/// project the agent has `cd`'d away from, and Claude Code's built-in
+/// read-only classifier never reach the hook (OS managed settings in
+/// `managed-settings.json` and `managed-settings.d/*.json` are read), which is
+/// why every wrap is also an explicit ask. Within what RTK can see, an empty
+/// deny list is evidence only when RTK read and parsed every one of those
+/// files. A file it had to skip may name the rule that matters.
 ///
 /// "No deny rule" means no entry under `permissions.deny` at all, not "no
-/// entry this gate understands": `Bash` on its own denies every Bash call,
-/// and `append_bash_rules` keeps only the `Bash(…)` forms, so counting the
-/// extracted patterns would read a configured user as an unconfigured one.
+/// entry this gate understands": non-Bash deny rules (e.g. `Read(...)`) are
+/// skipped by `append_bash_rules`, so counting only the extracted patterns
+/// would read a configured user as an unconfigured one.
 ///
 /// No other caller gets this answer, and the reasons differ per host rather
 /// than being one oversight:
@@ -180,8 +182,11 @@ impl ClaudeHookPermissions {
 /// status needed if the decision later considers a fish wrap.
 pub(crate) fn check_claude_hook_command(cmd: &str) -> ClaudeHookPermissions {
     let mut scan = SettingsScan::default();
-    let (deny_rules, ask_rules, allow_rules) =
-        load_permission_rules_tracking(&get_settings_paths(), &mut scan);
+    let (deny_rules, ask_rules, allow_rules) = load_permission_rules_with_managed(
+        &get_settings_paths(),
+        managed_settings_dir().as_deref(),
+        &mut scan,
+    );
     let (_, transparent_prefixes) = crate::core::config::hook_rewrite_params();
     let verdict = check_command_with_rules_and_prefixes(
         cmd,
@@ -448,21 +453,37 @@ fn check_shell_wrapper_permissions(
     contains_shell_wrapper.then_some(PermissionVerdict::Ask)
 }
 
+const MANAGED_SETTINGS_JSON: &str = "managed-settings.json";
+const MANAGED_SETTINGS_D: &str = "managed-settings.d";
+
 /// Load deny, ask, and allow Bash rules from all Claude Code settings files.
 ///
-/// Files read (in order, later files do not override earlier ones — all are merged):
+/// Files read (in order, merged — deny > ask > allow):
 /// 1. `$PROJECT_ROOT/.claude/settings.json`
 /// 2. `$PROJECT_ROOT/.claude/settings.local.json`
 /// 3. `~/.claude/settings.json`
 /// 4. `~/.claude/settings.local.json`
+/// 5. OS managed settings: `managed-settings.json` and `managed-settings.d/*.json`
+///    (sorted alphabetically)
 ///
-/// Missing and empty files are skipped. A file that exists but cannot be read
-/// or parsed may hold deny rules that can no longer be applied, so it fails
-/// closed: a warning is printed and every command gets at least `Ask`.
+/// When the merged managed settings set `"allowManagedPermissionRulesOnly": true`
+/// (with later `managed-settings.d/*.json` drop-ins overriding earlier boolean values),
+/// user and project `allow`, `ask`, and `deny` rules are ignored and only managed
+/// rules apply.
+///
+/// Missing and empty files are skipped. A file or drop-in directory that exists
+/// but cannot be read or parsed may hold deny rules that can no longer be
+/// applied, so it fails closed: a warning is printed and every command gets at
+/// least `Ask`.
 fn load_permission_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
-    load_permission_rules_from(&get_settings_paths())
+    load_permission_rules_with_managed(
+        &get_settings_paths(),
+        managed_settings_dir().as_deref(),
+        &mut SettingsScan::default(),
+    )
 }
 
+#[cfg(test)]
 fn load_permission_rules_from(paths: &[PathBuf]) -> (Vec<String>, Vec<String>, Vec<String>) {
     load_permission_rules_tracking(paths, &mut SettingsScan::default())
 }
@@ -475,13 +496,64 @@ fn load_permission_rules_from(paths: &[PathBuf]) -> (Vec<String>, Vec<String>, V
 /// "RTK saw none" — see [`ClaudeHookPermissions::deny_rules`]. The rules
 /// themselves are unaffected: the fail-closed `ask *` a skipped file
 /// contributes is the same either way.
+#[cfg(test)]
 fn load_permission_rules_tracking(
     paths: &[PathBuf],
     scan: &mut SettingsScan,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let (deny_rules, ask_rules, allow_rules, _) = read_rules_from_files(paths, scan);
+    (deny_rules, ask_rules, allow_rules)
+}
+
+/// Load user/project and OS managed Claude Code rules, honoring
+/// `allowManagedPermissionRulesOnly` from managed files only.
+fn load_permission_rules_with_managed(
+    user_paths: &[PathBuf],
+    managed_dir: Option<&std::path::Path>,
+    scan: &mut SettingsScan,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut user_scan = SettingsScan::default();
+    let (mut deny_rules, mut ask_rules, mut allow_rules, _) =
+        read_rules_from_files(user_paths, &mut user_scan);
+
+    let mut managed_scan = SettingsScan::default();
+    let (managed_deny, mut managed_ask, managed_allow, allow_managed_only) = if let Some(dir) =
+        managed_dir
+    {
+        let mut dir_ask = Vec::new();
+        let managed_paths = collect_managed_settings_paths(dir, &mut dir_ask, &mut managed_scan);
+        let (m_deny, mut m_ask, m_allow, m_only) =
+            read_rules_from_files(&managed_paths, &mut managed_scan);
+        m_ask.extend(dir_ask);
+        (m_deny, m_ask, m_allow, m_only)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), false)
+    };
+
+    if allow_managed_only {
+        deny_rules = managed_deny;
+        ask_rules = managed_ask;
+        allow_rules = managed_allow;
+        scan.any_deny_entry |= managed_scan.any_deny_entry;
+    } else {
+        deny_rules.extend(managed_deny);
+        ask_rules.append(&mut managed_ask);
+        allow_rules.extend(managed_allow);
+        scan.any_deny_entry |= user_scan.any_deny_entry || managed_scan.any_deny_entry;
+    }
+    scan.every_file_read &= user_scan.every_file_read && managed_scan.every_file_read;
+
+    (deny_rules, ask_rules, allow_rules)
+}
+
+fn read_rules_from_files(
+    paths: &[PathBuf],
+    scan: &mut SettingsScan,
+) -> (Vec<String>, Vec<String>, Vec<String>, bool) {
     let mut deny_rules = Vec::new();
     let mut ask_rules = Vec::new();
     let mut allow_rules = Vec::new();
+    let mut allow_managed_only = false;
 
     for path in paths {
         let content = match std::fs::read_to_string(path) {
@@ -521,6 +593,12 @@ fn load_permission_rules_tracking(
             scan.every_file_read = false;
             continue;
         };
+        if let Some(only) = json
+            .get("allowManagedPermissionRulesOnly")
+            .and_then(Value::as_bool)
+        {
+            allow_managed_only = only;
+        }
         let Some(permissions) = json.get("permissions") else {
             continue;
         };
@@ -534,21 +612,139 @@ fn load_permission_rules_tracking(
         append_bash_rules(permissions.get("allow"), &mut allow_rules);
     }
 
-    (deny_rules, ask_rules, allow_rules)
+    (deny_rules, ask_rules, allow_rules, allow_managed_only)
+}
+
+/// Collect `managed-settings.json` followed by alphabetically sorted `*.json`
+/// drop-ins from `managed-settings.d/`. Hidden dotfiles (`.*`), non-`.json`
+/// files, and subdirectories are ignored. Missing or non-directory paths are
+/// skipped; other read errors fail closed.
+fn collect_managed_settings_paths(
+    managed_dir: &std::path::Path,
+    ask_rules: &mut Vec<String>,
+    scan: &mut SettingsScan,
+) -> Vec<PathBuf> {
+    let mut paths = vec![managed_dir.join(MANAGED_SETTINGS_JSON)];
+
+    let drop_in_dir = managed_dir.join(MANAGED_SETTINGS_D);
+    let entries = match std::fs::read_dir(&drop_in_dir) {
+        Ok(entries) => entries,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return paths;
+        }
+        Err(e) => {
+            eprintln!(
+                "[rtk] warning: failed to read managed settings directory {}: {}",
+                drop_in_dir.display(),
+                e
+            );
+            ask_rules.push("*".to_string());
+            scan.every_file_read = false;
+            return paths;
+        }
+    };
+
+    let mut drop_ins = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                eprintln!(
+                    "[rtk] warning: failed to read entry in {}: {}",
+                    drop_in_dir.display(),
+                    e
+                );
+                ask_rules.push("*".to_string());
+                scan.every_file_read = false;
+                continue;
+            }
+        };
+        let path = entry.path();
+        if path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+            || path.extension().and_then(|ext| ext.to_str()) != Some("json")
+        {
+            continue;
+        }
+        let is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_dir() => true,
+            Ok(ft) if ft.is_symlink() => std::fs::metadata(&path).is_ok_and(|m| m.is_dir()),
+            Ok(_) => false,
+            Err(e) => {
+                eprintln!(
+                    "[rtk] warning: failed to inspect managed settings entry {}: {}",
+                    path.display(),
+                    e
+                );
+                ask_rules.push("*".to_string());
+                scan.every_file_read = false;
+                continue;
+            }
+        };
+        if is_dir {
+            continue;
+        }
+        drop_ins.push(path);
+    }
+    drop_ins.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    paths.extend(drop_ins);
+    paths
+}
+
+/// Official OS directory containing Claude Code's `managed-settings.json` and
+/// `managed-settings.d/`. Returns `None` in test builds so tests stay isolated
+/// from the host machine's managed settings.
+fn managed_settings_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        #[cfg(target_os = "macos")]
+        {
+            Some(PathBuf::from("/Library/Application Support/ClaudeCode"))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let program_files = user_dirs::env_path("ProgramFiles")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+            Some(program_files.join("ClaudeCode"))
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            Some(PathBuf::from("/etc/claude-code"))
+        }
+        #[cfg(not(any(unix, target_os = "windows")))]
+        {
+            None
+        }
+    }
 }
 
 /// Extract Bash-scoped patterns from a JSON array and append them to `target`.
 ///
-/// Only rules with a `Bash(...)` prefix are kept. Non-Bash rules (e.g. `Read(...)`) are ignored.
+/// Bare `"Bash"` maps to `"*"`. Rules with a `Bash(...)` prefix extract their
+/// inner pattern. Non-Bash rules (e.g. `Read(...)`) are ignored.
 fn append_bash_rules(rules_value: Option<&Value>, target: &mut Vec<String>) {
     let Some(arr) = rules_value.and_then(|v| v.as_array()) else {
         return;
     };
     for rule in arr {
-        if let Some(s) = rule.as_str()
-            && s.starts_with("Bash(")
-        {
-            target.push(extract_bash_pattern(s).to_string());
+        if let Some(s) = rule.as_str() {
+            if s == "Bash" {
+                target.push("*".to_string());
+            } else if s.starts_with("Bash(") {
+                target.push(extract_bash_pattern(s).to_string());
+            }
         }
     }
 }
@@ -1177,6 +1373,414 @@ mod tests {
         assert_eq!(extract_bash_pattern("Bash(*)"), "*");
         assert_eq!(extract_bash_pattern("Bash(sudo:*)"), "sudo:*");
         assert_eq!(extract_bash_pattern("Read(**/.env*)"), "Read(**/.env*)"); // unchanged
+    }
+
+    #[test]
+    fn test_bare_bash_rule_matches_wildcard() {
+        let (deny, ask, allow) = rules_from_files(&[(
+            "settings.json",
+            Some(r#"{"permissions":{"deny":["Bash","Bashful"],"ask":["Bash"],"allow":["Bash"]}}"#),
+        )]);
+        assert_eq!(deny, vec!["*"]);
+        assert_eq!(ask, vec!["*"]);
+        assert_eq!(allow, vec!["*"]);
+
+        assert_eq!(
+            check_command_with_rules("git status", &deny, &[], &allow),
+            PermissionVerdict::Deny
+        );
+        assert_eq!(
+            check_command_with_rules("git status", &[], &ask, &allow),
+            PermissionVerdict::Ask
+        );
+        assert_eq!(
+            check_command_with_rules("git status", &[], &[], &allow),
+            PermissionVerdict::Allow
+        );
+        assert_eq!(
+            check_command_with_rules("bash -c 'rm -rf /'", &deny, &[], &allow),
+            PermissionVerdict::Deny
+        );
+        assert_eq!(
+            check_command_with_rules("bash -c 'rm -rf /'", &[], &[], &allow),
+            PermissionVerdict::Ask
+        );
+    }
+
+    #[test]
+    fn test_managed_deny_blocks_user_allow() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user_path = tmp.path().join("settings.json");
+        std::fs::write(&user_path, r#"{"permissions":{"allow":["Bash(git *)"]}}"#)
+            .expect("write user settings");
+
+        let managed_dir = tmp.path().join("managed");
+        std::fs::create_dir(&managed_dir).expect("mkdir managed");
+        std::fs::write(
+            managed_dir.join(MANAGED_SETTINGS_JSON),
+            r#"{"permissions":{"deny":["Bash(git push *)"]}}"#,
+        )
+        .expect("write managed settings");
+
+        let mut scan = SettingsScan::default();
+        let (deny, ask, allow) =
+            load_permission_rules_with_managed(&[user_path], Some(&managed_dir), &mut scan);
+        assert!(scan.every_file_read);
+        assert!(scan.any_deny_entry);
+        assert_eq!(
+            check_command_with_rules("git push origin main", &deny, &ask, &allow),
+            PermissionVerdict::Deny
+        );
+        assert_eq!(
+            check_command_with_rules("git status", &deny, &ask, &allow),
+            PermissionVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn test_managed_ask_overrides_user_allow() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user_path = tmp.path().join("settings.json");
+        std::fs::write(&user_path, r#"{"permissions":{"allow":["Bash(git *)"]}}"#)
+            .expect("write user settings");
+
+        let managed_dir = tmp.path().join("managed");
+        std::fs::create_dir(&managed_dir).expect("mkdir managed");
+        std::fs::write(
+            managed_dir.join(MANAGED_SETTINGS_JSON),
+            r#"{"permissions":{"ask":["Bash(git push *)"]}}"#,
+        )
+        .expect("write managed settings");
+
+        let mut scan = SettingsScan::default();
+        let (deny, ask, allow) =
+            load_permission_rules_with_managed(&[user_path], Some(&managed_dir), &mut scan);
+        assert!(scan.every_file_read);
+        assert!(!scan.any_deny_entry);
+        assert_eq!(
+            check_command_with_rules("git push origin main", &deny, &ask, &allow),
+            PermissionVerdict::Ask
+        );
+    }
+
+    #[test]
+    fn test_managed_drop_ins_loaded_sorted_and_filtered() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let managed_dir = tmp.path().join("managed");
+        let drop_in_dir = managed_dir.join(MANAGED_SETTINGS_D);
+        std::fs::create_dir_all(&drop_in_dir).expect("mkdir drop-in");
+
+        std::fs::write(
+            managed_dir.join(MANAGED_SETTINGS_JSON),
+            r#"{"permissions":{"deny":["Bash(sudo *)"]}}"#,
+        )
+        .expect("write base");
+        std::fs::write(
+            drop_in_dir.join("20-second.json"),
+            r#"{"permissions":{"deny":["Bash(rm *)"]}}"#,
+        )
+        .expect("write 20");
+        std::fs::write(
+            drop_in_dir.join("10-first.json"),
+            r#"{"permissions":{"deny":["Bash(curl *)"]}}"#,
+        )
+        .expect("write 10");
+        // Non-.json file, hidden dotfiles (incl. macOS AppleDouble), and subdirectory named *.json must be ignored.
+        std::fs::write(
+            drop_in_dir.join("99-ignored.txt"),
+            r#"{"permissions":{"deny":["Bash(echo *)"]}}"#,
+        )
+        .expect("write txt");
+        std::fs::write(drop_in_dir.join(".hidden.json"), "{not valid json")
+            .expect("write hidden dotfile");
+        std::fs::write(
+            drop_in_dir.join("._10-policy.json"),
+            [0x00, 0x05, 0x16, 0x07],
+        )
+        .expect("write appledouble dotfile");
+        std::fs::create_dir(drop_in_dir.join("30-subdir.json")).expect("mkdir subdir.json");
+
+        let mut scan = SettingsScan::default();
+        let (deny, ask, allow) =
+            load_permission_rules_with_managed(&[], Some(&managed_dir), &mut scan);
+        assert!(scan.every_file_read);
+        assert!(scan.any_deny_entry);
+        assert_eq!(deny, vec!["sudo *", "curl *", "rm *"]);
+        assert!(ask.is_empty());
+        assert!(allow.is_empty());
+    }
+
+    #[test]
+    fn test_managed_corrupt_or_unreadable_fails_closed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user_path = tmp.path().join("settings.json");
+        std::fs::write(&user_path, r#"{"permissions":{"allow":["Bash(git *)"]}}"#)
+            .expect("write user settings");
+
+        // Invalid JSON in managed-settings.json
+        let bad_base = tmp.path().join("bad-base");
+        std::fs::create_dir(&bad_base).expect("mkdir");
+        std::fs::write(bad_base.join(MANAGED_SETTINGS_JSON), "{not valid json")
+            .expect("write corrupt");
+        let mut scan = SettingsScan::default();
+        let (deny, ask, allow) = load_permission_rules_with_managed(
+            std::slice::from_ref(&user_path),
+            Some(&bad_base),
+            &mut scan,
+        );
+        assert!(!scan.every_file_read);
+        assert_eq!(
+            check_command_with_rules("git status", &deny, &ask, &allow),
+            PermissionVerdict::Ask
+        );
+
+        // Unreadable managed-settings.json (directory in place of file)
+        let unreadable_base = tmp.path().join("unreadable-base");
+        std::fs::create_dir_all(unreadable_base.join(MANAGED_SETTINGS_JSON)).expect("mkdir");
+        let mut scan = SettingsScan::default();
+        let (deny, ask, allow) = load_permission_rules_with_managed(
+            std::slice::from_ref(&user_path),
+            Some(&unreadable_base),
+            &mut scan,
+        );
+        assert!(!scan.every_file_read);
+        assert_eq!(
+            check_command_with_rules("git status", &deny, &ask, &allow),
+            PermissionVerdict::Ask
+        );
+
+        // Invalid JSON in drop-in keeps other managed deny rules and fails closed
+        let bad_drop_in = tmp.path().join("bad-drop-in");
+        let drop_in_dir = bad_drop_in.join(MANAGED_SETTINGS_D);
+        std::fs::create_dir_all(&drop_in_dir).expect("mkdir");
+        std::fs::write(
+            drop_in_dir.join("10-deny.json"),
+            r#"{"permissions":{"deny":["Bash(rm *)"]}}"#,
+        )
+        .expect("write deny");
+        std::fs::write(drop_in_dir.join("20-corrupt.json"), "{broken").expect("write corrupt");
+        let mut scan = SettingsScan::default();
+        let (deny, ask, allow) = load_permission_rules_with_managed(
+            std::slice::from_ref(&user_path),
+            Some(&bad_drop_in),
+            &mut scan,
+        );
+        assert!(!scan.every_file_read);
+        assert!(scan.any_deny_entry);
+        assert_eq!(
+            check_command_with_rules("rm -rf tmp", &deny, &ask, &allow),
+            PermissionVerdict::Deny
+        );
+        assert_eq!(
+            check_command_with_rules("git status", &deny, &ask, &allow),
+            PermissionVerdict::Ask
+        );
+    }
+
+    #[test]
+    fn test_allow_managed_permission_rules_only_discards_user_rules() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user_path = tmp.path().join("settings.json");
+        std::fs::write(
+            &user_path,
+            r#"{"permissions":{"allow":["Bash(git *)"],"ask":["Bash(cargo *)"],"deny":["Bash(rm *)"]}}"#,
+        )
+        .expect("write user settings");
+
+        // Case 1: allowManagedPermissionRulesOnly with NO permissions key at all
+        let only_flag = tmp.path().join("only-flag");
+        std::fs::create_dir(&only_flag).expect("mkdir");
+        std::fs::write(
+            only_flag.join(MANAGED_SETTINGS_JSON),
+            r#"{"allowManagedPermissionRulesOnly":true}"#,
+        )
+        .expect("write managed");
+        let mut scan = SettingsScan::default();
+        let (deny, ask, allow) = load_permission_rules_with_managed(
+            std::slice::from_ref(&user_path),
+            Some(&only_flag),
+            &mut scan,
+        );
+        assert!(scan.every_file_read);
+        assert!(!scan.any_deny_entry);
+        assert!(deny.is_empty() && ask.is_empty() && allow.is_empty());
+        assert_eq!(
+            check_command_with_rules("git status", &deny, &ask, &allow),
+            PermissionVerdict::Default
+        );
+
+        // Case 2: set in a drop-in, preserves managed base rules and ignores user rules
+        let with_rules = tmp.path().join("with-rules");
+        let drop_in_dir = with_rules.join(MANAGED_SETTINGS_D);
+        std::fs::create_dir_all(&drop_in_dir).expect("mkdir");
+        std::fs::write(
+            with_rules.join(MANAGED_SETTINGS_JSON),
+            r#"{"permissions":{"allow":["Bash(cargo test)"],"deny":["Bash(sudo *)"]}}"#,
+        )
+        .expect("write managed base");
+        std::fs::write(
+            drop_in_dir.join("10-lockdown.json"),
+            r#"{"allowManagedPermissionRulesOnly":true}"#,
+        )
+        .expect("write drop-in");
+        let mut scan = SettingsScan::default();
+        let (deny, ask, allow) = load_permission_rules_with_managed(
+            std::slice::from_ref(&user_path),
+            Some(&with_rules),
+            &mut scan,
+        );
+        assert!(scan.every_file_read);
+        assert!(scan.any_deny_entry);
+        assert_eq!(
+            check_command_with_rules("git status", &deny, &ask, &allow),
+            PermissionVerdict::Default
+        );
+        assert_eq!(
+            check_command_with_rules("cargo test", &deny, &ask, &allow),
+            PermissionVerdict::Allow
+        );
+        assert_eq!(
+            check_command_with_rules("sudo ls", &deny, &ask, &allow),
+            PermissionVerdict::Deny
+        );
+        assert_eq!(
+            check_command_with_rules("rm -rf tmp", &deny, &ask, &allow),
+            PermissionVerdict::Default
+        );
+
+        // Case 3: later drop-in setting allowManagedPermissionRulesOnly: false overrides base true
+        let overridden = tmp.path().join("overridden");
+        let override_drop_in_dir = overridden.join(MANAGED_SETTINGS_D);
+        std::fs::create_dir_all(&override_drop_in_dir).expect("mkdir");
+        std::fs::write(
+            overridden.join(MANAGED_SETTINGS_JSON),
+            r#"{"allowManagedPermissionRulesOnly":true,"permissions":{"allow":["Bash(rm *)"]}}"#,
+        )
+        .expect("write managed base");
+        std::fs::write(
+            override_drop_in_dir.join("99-override.json"),
+            r#"{"allowManagedPermissionRulesOnly":false}"#,
+        )
+        .expect("write override drop-in");
+        let mut scan = SettingsScan::default();
+        let (deny, ask, allow) = load_permission_rules_with_managed(
+            std::slice::from_ref(&user_path),
+            Some(&overridden),
+            &mut scan,
+        );
+        assert!(scan.every_file_read);
+        assert!(scan.any_deny_entry);
+        assert_eq!(
+            check_command_with_rules("rm -rf tmp", &deny, &ask, &allow),
+            PermissionVerdict::Deny
+        );
+        assert_eq!(
+            check_command_with_rules("cargo test", &deny, &ask, &allow),
+            PermissionVerdict::Ask
+        );
+        assert_eq!(
+            check_command_with_rules("git status", &deny, &ask, &allow),
+            PermissionVerdict::Allow
+        );
+
+        // Case 4: user file cannot spoof allowManagedPermissionRulesOnly
+        let spoof_user = tmp.path().join("spoof.json");
+        std::fs::write(&spoof_user, r#"{"allowManagedPermissionRulesOnly":true}"#)
+            .expect("write spoof");
+        let mut scan = SettingsScan::default();
+        let (deny, ask, allow) =
+            load_permission_rules_with_managed(&[user_path, spoof_user], None, &mut scan);
+        assert!(scan.every_file_read);
+        assert!(scan.any_deny_entry);
+        assert_eq!(
+            check_command_with_rules("rm -rf tmp", &deny, &ask, &allow),
+            PermissionVerdict::Deny
+        );
+    }
+
+    #[test]
+    fn test_missing_managed_dir_preserves_existing_behavior() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user_path = tmp.path().join("settings.json");
+        std::fs::write(
+            &user_path,
+            r#"{"permissions":{"allow":["Bash(git status)"]}}"#,
+        )
+        .expect("write user settings");
+
+        let missing_managed = tmp.path().join("does-not-exist");
+        let mut scan = SettingsScan::default();
+        let (deny, ask, allow) =
+            load_permission_rules_with_managed(&[user_path], Some(&missing_managed), &mut scan);
+        assert!(scan.every_file_read);
+        assert!(!scan.any_deny_entry);
+        assert!(deny.is_empty() && ask.is_empty());
+        assert_eq!(allow, vec!["git status"]);
+
+        // Regular file in place of managed-settings.d is skipped cleanly (NotADirectory).
+        let not_a_dir = tmp.path().join("not-a-dir");
+        std::fs::create_dir(&not_a_dir).expect("mkdir");
+        std::fs::write(not_a_dir.join(MANAGED_SETTINGS_D), "file").expect("write file");
+        let mut scan = SettingsScan::default();
+        let (deny, ask, allow) =
+            load_permission_rules_with_managed(&[], Some(&not_a_dir), &mut scan);
+        assert!(scan.every_file_read);
+        assert!(deny.is_empty() && ask.is_empty() && allow.is_empty());
+    }
+
+    #[test]
+    fn test_allow_managed_only_with_corrupt_managed_drop_in_fails_closed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user_path = tmp.path().join("settings.json");
+        std::fs::write(&user_path, r#"{"permissions":{"allow":["Bash(git *)"]}}"#)
+            .expect("write user settings");
+
+        let managed_dir = tmp.path().join("managed");
+        let drop_in_dir = managed_dir.join(MANAGED_SETTINGS_D);
+        std::fs::create_dir_all(&drop_in_dir).expect("mkdir");
+        std::fs::write(
+            managed_dir.join(MANAGED_SETTINGS_JSON),
+            r#"{"allowManagedPermissionRulesOnly":true,"permissions":{"allow":["Bash(cargo *)"]}}"#,
+        )
+        .expect("write managed");
+        std::fs::write(drop_in_dir.join("10-bad.json"), "{not json").expect("write bad");
+
+        let mut scan = SettingsScan::default();
+        let (deny, ask, allow) =
+            load_permission_rules_with_managed(&[user_path], Some(&managed_dir), &mut scan);
+        assert!(!scan.every_file_read);
+        assert_eq!(
+            check_command_with_rules("cargo test", &deny, &ask, &allow),
+            PermissionVerdict::Ask
+        );
+        assert_eq!(
+            check_command_with_rules("git status", &deny, &ask, &allow),
+            PermissionVerdict::Ask
+        );
+    }
+
+    #[test]
+    fn test_allow_managed_only_with_corrupt_user_file_marks_scan_unread() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user_path = tmp.path().join("settings.json");
+        std::fs::write(&user_path, "{corrupt").expect("write corrupt user");
+
+        let managed_dir = tmp.path().join("managed");
+        std::fs::create_dir(&managed_dir).expect("mkdir");
+        std::fs::write(
+            managed_dir.join(MANAGED_SETTINGS_JSON),
+            r#"{"allowManagedPermissionRulesOnly":true,"permissions":{"allow":["Bash(git status)"]}}"#,
+        )
+        .expect("write managed");
+
+        let mut scan = SettingsScan::default();
+        let (deny, ask, allow) =
+            load_permission_rules_with_managed(&[user_path], Some(&managed_dir), &mut scan);
+        assert!(!scan.every_file_read);
+        assert_eq!(
+            check_command_with_rules("git status", &deny, &ask, &allow),
+            PermissionVerdict::Allow
+        );
     }
 
     #[test]
