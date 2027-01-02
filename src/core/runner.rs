@@ -737,6 +737,9 @@ static ERROR_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         Regex::new(r"(?i)^.*failure.*$").unwrap(),
         Regex::new(r"(?i)^.*exception.*$").unwrap(),
         Regex::new(r"(?i)^.*panic.*$").unwrap(),
+        // Test runners: "FAIL: name", TAP's "not ok 1 - name"
+        Regex::new(r"\bFAIL\b").unwrap(),
+        Regex::new(r"^\s*not ok\b").unwrap(),
         // Rust specific
         Regex::new(r"^error\[E\d+\]:.*$").unwrap(),
         Regex::new(r"^\s*--> .*:\d+:\d+$").unwrap(),
@@ -745,10 +748,15 @@ static ERROR_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         Regex::new(r#"^\s*File ".*", line \d+.*$"#).unwrap(),
         // JavaScript/TypeScript
         Regex::new(r"^\s*at .*:\d+:\d+.*$").unwrap(),
+        Regex::new(r"^\s*❯ .*:\d+:\d+$").unwrap(),
         // Go
         Regex::new(r"^.*\.go:\d+:.*$").unwrap(),
     ]
 });
+
+/// A passing test's own line. Its name may well contain "error" or "failure".
+static PASSED_TEST_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:--- )?(?:[✓✔√]|(?:ok|PASS|PASSED)\b)").unwrap());
 
 struct ErrorStreamFilter {
     in_error_block: bool,
@@ -962,17 +970,52 @@ pub fn run_test_cmd(
     if verbose > 0 {
         eprintln!("Running tests: {}", display);
     }
-    run_filtered(
+    run_filtered_with_exit(
         cmd,
         tool,
         display,
-        move |raw| extract_test_summary(raw, eco),
+        move |raw, exit_code| {
+            if eco == TestEcosystem::Unknown && exit_code != 0 {
+                summarize_unknown_failure(raw)
+            } else {
+                extract_test_summary(raw, eco)
+            }
+        },
         if caller_named_command {
             RunOptions::with_tee(tee_label).unguarded_help()
         } else {
             RunOptions::with_tee(tee_label)
         },
     )
+}
+
+/// Failing lines of a runner RTK has no parser for, above the usual output tail.
+/// Only for a non-zero exit: on a green run a matching line is the test's own log.
+fn summarize_unknown_failure(output: &str) -> String {
+    let cleaned = crate::core::utils::strip_ansi(output);
+    let mut filter = ErrorStreamFilter::new();
+    let failures: Vec<String> = cleaned
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !PASSED_TEST_LINE.is_match(line))
+        .filter_map(|line| filter.feed_line(line))
+        .collect();
+
+    let mut summary = String::new();
+    if !failures.is_empty() {
+        summary.push_str("[FAIL] FAILURES:\n");
+        for line in failures.iter().take(MAX_RUNNER_LINES) {
+            summary.push_str(&format!("  {}", line));
+        }
+        if failures.len() > MAX_RUNNER_LINES {
+            summary.push_str(&format!(
+                "  ... +{} more\n",
+                failures.len() - MAX_RUNNER_LINES
+            ));
+        }
+        summary.push('\n');
+    }
+    summary.push_str(&extract_test_summary(output, TestEcosystem::Unknown));
+    summary
 }
 
 #[cfg(test)]
@@ -1965,6 +2008,57 @@ mod err_test_runner_tests {
         let filtered = filter_errors(output);
         assert!(filtered.contains("error"));
         assert!(!filtered.contains("info"));
+    }
+
+    #[test]
+    fn test_unknown_runner_surfaces_failures_outside_the_tail() {
+        let passes: String = (1..=50)
+            .map(|i| format!("PASS: error case_{i}\n"))
+            .collect();
+        let out = summarize_unknown_failure(&format!("FAIL: test_login broke\n{passes}"));
+        assert!(
+            out.starts_with("[FAIL] FAILURES:\n  FAIL: test_login broke\n\nOUTPUT"),
+            "{out}"
+        );
+        assert!(!out.contains("case_45\n"), "{out}");
+
+        let tap = summarize_unknown_failure(&format!("not ok 1 - login\n{passes}"));
+        assert!(tap.contains("not ok 1 - login"), "{tap}");
+
+        let many = "FAIL: x\n".repeat(MAX_RUNNER_LINES + 3);
+        assert!(summarize_unknown_failure(&many).contains("... +3 more\n"));
+    }
+
+    #[test]
+    fn test_unknown_runner_keeps_vitest_name_assertion_and_location() {
+        let passes: String = (0..30)
+            .map(|i| format!("   ✓ WEB_CASE_{i} 1ms\n"))
+            .collect();
+        let raw = format!(
+            " ❯ example.test.ts (31 tests | 1 failed) 5ms\n{passes}   × WEB_ASSERTION 4ms\n\n\
+             \u{1b}[31m FAIL \u{1b}[39m example.test.ts > WEB_ASSERTION\n\
+             AssertionError: expected 42 to be 84\n\n- Expected\n+ Received\n\n- 84\n+ 42\n\n \
+             ❯ example.test.ts:4:27\n\n Test Files  1 failed (1)\n      Tests  1 failed | 30 passed (31)\n\
+             \n   Start at  10:00:00\n   Duration  300ms\n\n"
+        );
+        let out = summarize_unknown_failure(&raw);
+        for wanted in [
+            "example.test.ts > WEB_ASSERTION",
+            "AssertionError: expected 42 to be 84",
+            "example.test.ts:4:27",
+        ] {
+            assert!(out.contains(wanted), "missing {wanted}: {out}");
+        }
+        assert!(!out.contains("WEB_CASE_"), "{out}");
+    }
+
+    #[test]
+    fn test_unknown_runner_without_a_failing_line_keeps_the_tail() {
+        let raw = "one\ntwo\nthree\nfour\nfive\nsix\n";
+        assert_eq!(
+            summarize_unknown_failure(raw),
+            extract_test_summary(raw, TestEcosystem::Unknown)
+        );
     }
 
     #[test]
