@@ -388,6 +388,42 @@ pub(crate) fn in_claude_worktree(cwd: &str) -> bool {
         .any(|w| w[0] == super::constants::CLAUDE_DIR && w[1] == "worktrees")
 }
 
+/// Whether rewriting `cmd` would hide one of the user's ask rules from Claude Code (#4644).
+///
+/// Claude Code matches its permission rules against the command a hook hands
+/// back, not the one it sent, so a `Bash(git push *)` ask rule never sees
+/// `rtk git push`. Under a broad allow the rewritten push then runs without the
+/// prompt the user asked for, so the Claude Code hooks leave such a command
+/// alone and the host prompts on the original. Only an ask a rule decided
+/// counts ([`ask_rule_applies`](super::permissions::ask_rule_applies)): a
+/// `Default` verdict or an `Ask` RTK raised itself for a shell wrapper names no
+/// rule, so the rewrite stands. Deny needs nothing here: Claude Code checks deny
+/// against both forms, and [`decide`] never rewrites a denied command.
+pub(crate) fn hides_ask_rule(
+    cmd: &str,
+    decision: &HookDecision,
+    verdict: PermissionVerdict,
+) -> bool {
+    verdict == PermissionVerdict::Ask
+        && matches!(decision, HookDecision::AskRewrite(..))
+        && super::permissions::ask_rule_applies(
+            cmd,
+            Host::Claude,
+            &crate::core::config::hook_rewrite_params().1,
+        )
+}
+
+/// Whether the `rtk rewrite` caller named itself `claude` through
+/// [`REWRITE_HOST_ENV`], asking for [`hides_ask_rule`] to be applied.
+///
+/// This only ever withholds a rewrite, never relaxes a gate, so an inherited
+/// value costs token savings at most. An rtk that predates it ignores the
+/// variable and rewrites as before.
+pub(crate) fn host_is_claude_code_from_env() -> bool {
+    user_env::var(REWRITE_HOST_ENV)
+        .is_some_and(|name| matches!(AgentPath::lookup(&name), Some(AgentPath::ClaudeHook)))
+}
+
 /// Turn a rewrite that changed nothing into a [`HookDecision::Defer`].
 ///
 /// A command that is already RTK-prefixed rewrites to itself, and a hook that
@@ -440,9 +476,10 @@ pub(crate) fn suppress_identity(cmd: &str, decision: HookDecision) -> HookDecisi
 pub(crate) enum AgentPath {
     /// `rtk hook claude` — the one host whose rules RTK reads and whose hook
     /// asks explicitly for every wrap it builds, which is what the fish wrap needs
-    /// (`permissions::ClaudeHookPermissions`). Copilot reads the same
-    /// settings but judges the returned command itself, so it is
-    /// [`AgentPath::InProcess`] like every other host.
+    /// (`permissions::ClaudeHookPermissions`). An explicit ask rule is left for
+    /// Claude Code to match on the original command (see [`hides_ask_rule`]).
+    /// Copilot reads the same settings but judges the returned command itself,
+    /// so it is [`AgentPath::InProcess`] like every other host.
     ClaudeHook,
     /// `rtk hook <agent>` — decides in this process, against the host's own
     /// permission rules.
@@ -567,7 +604,11 @@ impl AgentPath {
     pub(crate) fn decide(&self, cmd: &str) -> HookDecision {
         if matches!(self, Self::ClaudeHook) {
             let permissions = super::permissions::check_claude_hook_command(cmd);
-            return decide_for_claude_hook_at(cmd, &permissions, None);
+            let decision = decide_for_claude_hook_at(cmd, &permissions, None);
+            if permissions.ask_rule && matches!(decision, HookDecision::AskRewrite(..)) {
+                return HookDecision::Defer;
+            }
+            return decision;
         }
         let verdict = self.verdict(cmd);
         self.approval_owner().apply(
@@ -581,6 +622,59 @@ impl AgentPath {
 mod tests {
     use super::*;
     use crate::hooks::permissions::DenyRules;
+
+    // --- #4644: an explicit ask rule stays visible to Claude Code ---
+
+    fn rules(rules: &[&str]) -> Vec<String> {
+        rules.iter().map(|r| r.to_string()).collect()
+    }
+
+    #[test]
+    fn an_ask_rule_decides_when_it_names_a_segment() {
+        use crate::hooks::permissions::ask_rule_decides;
+        let asks = rules(&["git push *"]);
+        let allows = rules(&["git *"]);
+        for cmd in ["git push origin main", "git status && git push origin main"] {
+            assert!(ask_rule_decides(cmd, &[], &asks, &allows, &[]), "{cmd}");
+        }
+        assert!(!ask_rule_decides("git status", &[], &asks, &allows, &[]));
+        assert!(!ask_rule_decides(
+            "git push origin main",
+            &[],
+            &[],
+            &allows,
+            &[]
+        ));
+    }
+
+    /// RTK raises `Ask` for a shell wrapper itself; with no rule behind it,
+    /// that ask must not withhold the wrapper's rewrite.
+    #[test]
+    fn a_wrapper_ask_is_not_an_ask_rule() {
+        use crate::hooks::permissions::ask_rule_decides;
+        let cmd = r#"bash -c "head foo && grep -R bar .""#;
+        assert!(!ask_rule_decides(
+            cmd,
+            &[],
+            &rules(&["git push *"]),
+            &rules(&["*"]),
+            &[]
+        ));
+    }
+
+    /// `rtk hook check --agent claude` must describe `rtk hook claude`, while
+    /// Copilot, which shares Claude Code's rules but not its hook, is unchanged.
+    #[test]
+    fn only_the_claude_agent_resolves_to_the_claude_code_path() {
+        assert!(matches!(
+            AgentPath::lookup("claude"),
+            Some(AgentPath::ClaudeHook)
+        ));
+        assert!(matches!(
+            AgentPath::lookup("copilot"),
+            Some(AgentPath::InProcess(Host::Claude))
+        ));
+    }
 
     // --- #3864: Claude Code worktree isolation ---
 

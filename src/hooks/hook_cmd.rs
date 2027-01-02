@@ -265,13 +265,14 @@ fn decide_hook_action(cmd: &str, host: permissions::Host, cwd: Option<&str>) -> 
 /// settings RTK reads and whose hook asks explicitly for a wrap. Copilot
 /// shares `Host::Claude` for its verdict but judges the returned command
 /// itself, so it keeps [`decide_hook_action`].
-fn decide_claude_hook_action(cmd: &str, cwd: Option<&str>) -> HookDecision {
+fn decide_claude_hook_action(cmd: &str, cwd: Option<&str>) -> (HookDecision, bool) {
     let permissions = permissions::check_claude_hook_command(cmd);
     if permissions.verdict == PermissionVerdict::Deny {
-        return HookDecision::Deny;
+        return (HookDecision::Deny, false);
     }
     crate::hooks::rewrite_cmd::track_tee_read(cmd);
-    decision::decide_for_claude_hook_at(cmd, &permissions, cwd)
+    let decision = decision::decide_for_claude_hook_at(cmd, &permissions, cwd);
+    (decision, permissions.ask_rule)
 }
 
 fn handle_vscode(cmd: &str, input: &Value) -> Result<()> {
@@ -715,7 +716,15 @@ fn process_claude_payload(v: &Value) -> PayloadAction {
     };
 
     let cwd = v.get("cwd").and_then(Value::as_str);
-    process_claude_payload_from_decision(v, cmd, decide_claude_hook_action(cmd, cwd))
+    let (decision, ask_rule) = decide_claude_hook_action(cmd, cwd);
+    if ask_rule && matches!(decision, HookDecision::AskRewrite(..)) {
+        return PayloadAction::Skip {
+            decision: HookOutcome::Defer,
+            reason: "skip:ask_rule",
+            cmd: cmd.to_string(),
+        };
+    }
+    process_claude_payload_from_decision(v, cmd, decision)
 }
 
 /// Pure core of `process_claude_payload`, taking the hook decision directly so the

@@ -88,6 +88,11 @@ pub(crate) fn track_tee_read(cmd: &str) {
 /// here at all. [`decision::ApprovalOwner::apply`] cannot transform a
 /// [`HookDecision::Deny`]: an explicit deny still reaches this function as
 /// `Deny` and still renders as exit 2, for every delegate, named or not.
+///
+/// `RTK_REWRITE_HOST=claude`, set by the Claude Code shell hooks, renders an
+/// ask that one of the user's ask rules decided as exit 1 instead of 3: Claude
+/// Code matches its rules against the rewritten command, so the rewrite would
+/// hide that rule (#4644, see [`decision::hides_ask_rule`]).
 pub fn run(cmd: &str) -> anyhow::Result<()> {
     // `rtk rewrite` has one rule source for every delegate that shells out to
     // it -- hermes, omp, opencode, openclaw, pi -- and that is `~/.claude`'s
@@ -101,10 +106,14 @@ pub fn run(cmd: &str) -> anyhow::Result<()> {
     // its own exec checks against the returned string — so a wrap would put
     // the script's commands past a gate RTK does not own.
     let verdict = permissions::check_command(cmd);
-    let decided = decision::ApprovalOwner::from_env().apply(
+    let mut decided = decision::ApprovalOwner::from_env().apply(
         decision::decide(cmd, verdict, permissions::DenyRules::Unattested),
         verdict,
     );
+    if decision::host_is_claude_code_from_env() && decision::hides_ask_rule(cmd, &decided, verdict)
+    {
+        decided = HookDecision::Defer;
+    }
     if !matches!(decided, HookDecision::Deny) {
         track_tee_read(cmd);
     }
