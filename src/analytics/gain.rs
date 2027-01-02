@@ -1868,13 +1868,15 @@ fn export_csv(
 /// Returns a warning string if bypass rate exceeds 10%, None otherwise.
 /// Silently returns None on any error (missing dirs, permission issues, etc.).
 fn check_rtk_disabled_bypass() -> Option<String> {
-    use crate::discover::provider::{ClaudeProvider, SessionProvider};
+    use crate::discover::provider::{ClaudeProvider, ScanScope, SessionProvider};
     use crate::discover::registry::cmd_has_rtk_disabled_prefix;
 
     let provider = ClaudeProvider;
 
     // Quick scan: last 7 days only
-    let sessions = provider.discover_sessions(None, Some(7)).ok()?;
+    let sessions = provider
+        .discover_sessions(&ScanScope::AllProjects, Some(7))
+        .ok()?;
 
     // Early bail if no sessions or too many (avoid slow scan)
     if sessions.is_empty() || sessions.len() > 200 {

@@ -1,5 +1,6 @@
 //! Data types for reporting which commands RTK can and cannot optimize.
 
+use super::provider::ScanScope;
 use crate::core::user_dirs;
 use crate::hooks::constants::{
     COPILOT_HOOK_FILE, CURSOR_DIR, GITHUB_DIR, HERMES_DIR, HERMES_PLUGIN_MANIFEST_FILE,
@@ -91,17 +92,6 @@ impl AgentIntegrationStatus {
             .join(COPILOT_HOOK_FILE)
             .exists()
     }
-}
-
-/// What `rtk discover` matched session directories against.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ScanScope {
-    /// `--all`: every project under `~/.claude/projects`.
-    AllProjects,
-    /// `-p <filter>`: substring match on the encoded project directory name.
-    ProjectFilter(String),
-    /// Default: the encoded name of the current working directory.
-    CurrentProject(String),
 }
 
 /// Full discover report.
