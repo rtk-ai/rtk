@@ -1137,6 +1137,17 @@ fn is_format_flag_token(engine: Engine, token: &Token<'_>) -> bool {
     token.is_one_of(engine.file_lists()) || token.is_one_of(engine.shapes())
 }
 
+/// Whether `args` keep the engine's default match lines: no shape flag, file list, help or
+/// version request before `--`. The exec-boundary runner asks this before it groups the stdout
+/// of a grep or rg that ran in a container or on a host.
+pub(crate) fn prints_match_lines<T: AsRef<str>>(engine: Engine, args: &[T]) -> bool {
+    let tokens = tokenize_search_args(args, engine);
+    !asks_for_help(engine, &tokens)
+        && !arg_tokenizer::before_dashdash(&tokens)
+            .iter()
+            .any(|t| is_format_flag_token(engine, t))
+}
+
 /// True when the command's only shape flag is a file list -- `-l`/`--files-with-matches`,
 /// `--files-without-match` (with grep's `-L`), or rg's `--files` -- so every stdout line is one
 /// plain path and [`fold_path_prefix`] applies. Any other shape flag changes the line

@@ -116,6 +116,20 @@ listing into `head`, `tail`, or `cat`.
 | `kubectl get pods` | Name + status + restarts only |
 | `kubectl logs` | Deduplicated entries |
 
+## Exec boundaries
+
+A command run through a second shell is filtered by what it runs inside, when that is `find`/`fd` or `grep`/`rg` in their default output shape. The outer command runs unchanged, so RTK need not be installed in the container or on the host. TTY or detached sessions, a remote string with shell syntax, an unrecognized flag, and inner flags that change the output's shape (`find -printf`, `grep -c`) pass through.
+
+| Command | What changes |
+|---------|--------------|
+| `docker exec box find /app` | Inner `find` grouped by directory, with a recall hint when capped |
+| `docker compose exec web grep -rn TODO src` | Inner `grep -n` matches grouped by file |
+| `podman exec web find /app` | Same as `docker exec` |
+| `kubectl exec pod -- find /app` | Inner command after `--`; `oc exec` alike |
+| `ssh host find /var/log` | Remote words read as the remote shell would; shell syntax passes through |
+| `nix shell nixpkgs#findutils -c find .` | `nix shell` and `nix develop` with `-c`/`--command` |
+| `ansible all -m raw -a "find /etc"` | Each `host \| STATUS \|` block filtered on its own (`command`, `shell`, `raw` modules) |
+
 ## Build Tools
 
 | Command | What changes |

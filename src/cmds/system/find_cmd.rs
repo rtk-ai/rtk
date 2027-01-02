@@ -60,6 +60,13 @@ const VERBATIM_ACTIONS: &[&str] = &[
     "-fprint0", "-fprintf", "-ls", "-fls",
 ];
 
+/// Whether `find args` prints one path per line and nothing else: no action
+/// of [`VERBATIM_ACTIONS`]. The exec-boundary runner asks this before it groups
+/// the stdout of a `find` that ran in a container or on a host.
+pub(crate) fn prints_paths(args: &[String]) -> bool {
+    !args.iter().any(|t| VERBATIM_ACTIONS.contains(&t.as_str()))
+}
+
 enum Dispatch {
     Native {
         parsed: FindArgs,

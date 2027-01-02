@@ -193,18 +193,27 @@ fn find_wrapper(input: &str) -> String {
     let mut dirs: Vec<_> = by_dir.iter().collect();
     dirs.sort_by_key(|(d, _)| *d);
 
+    let mut truncated = dirs.len() > MAX_PIPE_DIRS;
     for (dir, files) in dirs.iter().take(MAX_PIPE_DIRS) {
         out.push_str(&format!("{}/  ({})\n", dir, files.len()));
         for f in files.iter().take(MAX_PIPE_FILES) {
             out.push_str(&format!("  {}\n", f));
         }
         if files.len() > MAX_PIPE_FILES {
+            truncated = true;
             out.push_str(&format!("  +{}\n", files.len() - MAX_PIPE_FILES));
         }
     }
 
     if dirs.len() > MAX_PIPE_DIRS {
         out.push_str(&format!("\n+{} more dirs\n", dirs.len() - MAX_PIPE_DIRS));
+    }
+
+    // The capped paths are only recoverable from the store: the command that
+    // printed them may have run in a container or on another host.
+    if truncated && let Some(hint) = crate::core::tee::force_tee_hint(input, "pipe_find") {
+        out.push_str(&hint);
+        out.push('\n');
     }
 
     out
@@ -746,6 +755,22 @@ Total Test time (real) =   0.01 sec\n";
             count_tokens(&input),
             count_tokens(&output)
         );
+    }
+
+    #[test]
+    fn test_find_wrapper_hints_at_capped_paths() {
+        let input: String = (1..=MAX_PIPE_FILES + 3)
+            .map(|file| format!("./src/file_{file}.rs\n"))
+            .collect();
+        let output = find_wrapper(&input);
+        assert!(output.contains("  +3\n"), "{output}");
+        assert!(output.contains("rtk recall"), "{output}");
+    }
+
+    #[test]
+    fn test_find_wrapper_no_hint_when_nothing_is_capped() {
+        let output = find_wrapper("./a.rs\n./b.rs\n");
+        assert!(!output.contains("rtk recall"), "{output}");
     }
 
     #[test]

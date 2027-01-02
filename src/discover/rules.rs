@@ -29,6 +29,10 @@ pub struct RtkRule {
     pub savings_pct: f64,
     pub subcmd_savings: &'static [(&'static str, f64)],
     pub subcmd_status: &'static [(&'static str, RtkStatus)],
+    /// The command crosses an exec boundary (`kubectl exec`, `ssh`, `nix shell -c`, …): it is
+    /// rewritten only when `cmds::system::exec_boundary` reads the inner command and has a
+    /// filter for it. Anything else would be an `rtk` prefix that changes nothing.
+    pub exec_boundary: bool,
 }
 
 impl RtkRule {
@@ -45,6 +49,7 @@ impl RtkRule {
         savings_pct: 60.0,
         subcmd_savings: &[],
         subcmd_status: &[],
+        exec_boundary: false,
     };
 }
 
@@ -100,6 +105,7 @@ pub const RULES: &[RtkRule] = &[
         savings_pct: 80.0,
         subcmd_savings: &[("test", 90.0), ("check", 80.0)],
         subcmd_status: &[("fmt", RtkStatus::Passthrough)],
+        ..RtkRule::DEFAULT
     },
     RtkRule {
         pattern: r"^pnpm\s+(exec|i|install|list|ls|outdated|run|run-script)",
@@ -472,6 +478,60 @@ pub const RULES: &[RtkRule] = &[
         rewrite_prefixes: &["oc"],
         category: "Infra",
         savings_pct: 85.0,
+        ..RtkRule::DEFAULT
+    },
+    RtkRule {
+        pattern: r"^docker\s+compose\s+(?:\S+\s+)*?exec(?:\s|$)",
+        rtk_cmd: "rtk docker",
+        rewrite_prefixes: &["docker"],
+        category: "Infra",
+        savings_pct: 70.0,
+        exec_boundary: true,
+        ..RtkRule::DEFAULT
+    },
+    RtkRule {
+        pattern: r"^kubectl\s+(?:\S+\s+)*?exec\s.*\s--\s",
+        rtk_cmd: "rtk kubectl",
+        rewrite_prefixes: &["kubectl"],
+        category: "Infra",
+        savings_pct: 70.0,
+        exec_boundary: true,
+        ..RtkRule::DEFAULT
+    },
+    RtkRule {
+        pattern: r"^oc\s+(?:\S+\s+)*?exec\s.*\s--\s",
+        rtk_cmd: "rtk oc",
+        rewrite_prefixes: &["oc"],
+        category: "Infra",
+        savings_pct: 70.0,
+        exec_boundary: true,
+        ..RtkRule::DEFAULT
+    },
+    RtkRule {
+        pattern: r"^podman\s+(?:\S+\s+)*?exec(?:\s|$)",
+        rtk_cmd: "rtk podman",
+        rewrite_prefixes: &["podman"],
+        category: "Infra",
+        savings_pct: 70.0,
+        exec_boundary: true,
+        ..RtkRule::DEFAULT
+    },
+    RtkRule {
+        pattern: r"^nix\s+(?:--?\S+\s+)*(?:shell|develop)\b.*\s(?:-c|--command)(?:\s|$)",
+        rtk_cmd: "rtk nix",
+        rewrite_prefixes: &["nix"],
+        category: "Infra",
+        savings_pct: 70.0,
+        exec_boundary: true,
+        ..RtkRule::DEFAULT
+    },
+    RtkRule {
+        pattern: r"^ansible\s(?:.*\s)?(?:-a|--args)(?:[\s=]|$)",
+        rtk_cmd: "rtk ansible",
+        rewrite_prefixes: &["ansible"],
+        category: "Infra",
+        savings_pct: 70.0,
+        exec_boundary: true,
         ..RtkRule::DEFAULT
     },
     RtkRule {
