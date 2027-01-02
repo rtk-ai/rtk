@@ -1,4 +1,6 @@
-#![cfg(unix)]
+//! Runs on every platform: each test that shells out to `grep` or `rg`
+//! skips itself when that engine is not installed, so Windows CI exercises
+//! the filters instead of compiling an empty test binary.
 //! Error/exit faithfulness: rtk surfaces the engine's own stderr and propagates
 //! its exit code, adding nothing (no synthetic "search failed" line). An engine
 //! error (exit >=2) must never look like a silent no-match (#2465 / #1436).
