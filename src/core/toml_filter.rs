@@ -1566,6 +1566,21 @@ strip_ansi = true
     }
 
     #[test]
+    fn test_builtin_terraform_filter_accepts_chdir() {
+        let filters = make_filters(BUILTIN_TOML);
+        for cmd in [
+            "terraform -chdir=infra plan",
+            "terraform -chdir='my infra' plan",
+        ] {
+            assert_eq!(
+                find_filter_in(cmd, &filters).map(|f| f.name.as_str()),
+                Some("terraform-plan")
+            );
+        }
+        assert!(find_filter_in("terraform -chdir=infra apply", &filters).is_none());
+    }
+
+    #[test]
     fn test_find_filter_no_match_returns_none() {
         let filters = make_filters(
             r#"
