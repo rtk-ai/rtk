@@ -1048,6 +1048,15 @@ pub const RULES: &[RtkRule] = &[
         ..RtkRule::DEFAULT
     },
     RtkRule {
+        // The TOML filter matches the same arguments. Discovery also sees shell 2>&1.
+        pattern: r"^v4l2-ctl[ \t]+(?:(?:-d[ \t]*|--device(?:[ \t]+|=))\S+[ \t]+--list-formats-ext|--list-formats-ext(?:[ \t]+(?:-d[ \t]*|--device(?:[ \t]+|=))\S+)?)(?:[ \t]*2>&1)?$",
+        rtk_cmd: "rtk v4l2-ctl",
+        rewrite_prefixes: &["v4l2-ctl"],
+        category: "System",
+        savings_pct: 22.0,
+        ..RtkRule::DEFAULT
+    },
+    RtkRule {
         pattern: r"^swift\s+(build|test)\b",
         rtk_cmd: "rtk swift",
         pipeline_safety: PipelineSafety::ProducerOnly,
