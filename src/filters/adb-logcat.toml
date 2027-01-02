@@ -1,0 +1,68 @@
+[filters.adb-logcat]
+description = "adb logcat dumps — keep only warnings/errors/fatals and compact the per-line prefix (drop date, pid-tid, package column and tag padding)"
+# Dump mode (-d) only: without -d logcat streams until killed, and proxying it
+# through a buffering .output() would hang with zero output. A streaming logcat
+# intentionally does not match and passes through unfiltered.
+match_command = "^adb(\\s+-s\\s+\\S+)?\\s+logcat\\b.*\\s-d\\b"
+strip_ansi = true
+# Normalize every known logcat line format to "HH:MM:SS.mmm L Tag: msg" first
+# (stage 2 runs before line filtering), then keep only W/E/F lines. The raw
+# formats stay in the keep list as a safety net: a line a replace rule missed
+# is kept verbatim rather than lost.
+replace = [
+  # threadtime (adb default): "12-21 15:51:03.220  3939  3980 W Tag     : msg"
+  { pattern = "^\\d{2}-\\d{2} (\\d{2}:\\d{2}:\\d{2}\\.\\d+) +\\d+ +\\d+ ([VDIWEF]) (\\S+) *: (.*)$", replacement = "${1} ${2} ${3}: ${4}" },
+  # Android Studio logcat export: "2026-12-21 15:51:03.220  3939-3980  Tag  com.pkg  I  msg"
+  { pattern = "^\\d{4}-\\d{2}-\\d{2} (\\d{2}:\\d{2}:\\d{2}\\.\\d+) +\\d+-\\d+ +(\\S+) +\\S+ +([VDIWEF]) +(.*)$", replacement = "${1} ${3} ${2}: ${4}" },
+  # -v time: "12-21 15:51:03.220 W/Tag( 3939): msg"
+  { pattern = "^\\d{2}-\\d{2} (\\d{2}:\\d{2}:\\d{2}\\.\\d+) ([VDIWEF])/([^(]+)\\( *\\d+\\): (.*)$", replacement = "${1} ${2} ${3}: ${4}" },
+  # -v brief: "W/Tag( 3939): msg" (no timestamp available)
+  { pattern = "^([VDIWEF])/([^(]+)\\( *\\d+\\): (.*)$", replacement = "${1} ${2}: ${3}" },
+]
+keep_lines_matching = [
+  # compacted forms
+  "^\\d{2}:\\d{2}:\\d{2}\\.\\d+ [WEF] ",
+  "^[WEF] ",
+  # raw-format safety nets (only reachable when a replace rule did not match)
+  "^\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d+ +\\d+ +\\d+ [WEF] ",
+  "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d+ +\\d+-\\d+ .* [WEF] ",
+]
+truncate_lines_at = 200
+on_empty = "[rtk] no warnings or errors in logcat output"
+
+[[tests.adb-logcat]]
+name = "threadtime compacts prefix and keeps W/E only"
+input = """
+--------- beginning of system
+12-21 15:47:18.863   232   232 I vold    : Vold 3.0 (the awakening) firing up
+12-21 15:47:18.983   244   244 E keystore2: error loading key
+12-21 15:47:19.001   232   232 V vold    : trace detail
+12-21 15:47:19.120   512   540 W ActivityManager: Slow operation: 120ms
+"""
+expected = """15:47:18.983 E keystore2: error loading key
+15:47:19.120 W ActivityManager: Slow operation: 120ms"""
+
+[[tests.adb-logcat]]
+name = "android studio export compacts prefix, drops package column"
+input = """
+2026-12-21 15:51:03.220  3939-3980  System.out              com.sample.androidtv.app       I  benign info line
+2026-12-21 15:51:04.100  3939-3939  PlayerViewModel         com.sample.androidtv.app       E  playback failed: HTTP 403
+"""
+expected = "15:51:04.100 E PlayerViewModel: playback failed: HTTP 403"
+
+[[tests.adb-logcat]]
+name = "brief format keeps W/E only"
+input = """
+I/vold( 232): Vold 3.0 firing up
+E/keystore2( 244): error loading key
+W/ActivityManager( 512): Slow operation
+"""
+expected = """E keystore2: error loading key
+W ActivityManager: Slow operation"""
+
+[[tests.adb-logcat]]
+name = "no warnings or errors yields placeholder"
+input = """
+12-21 15:47:18.863   232   232 I vold    : all quiet
+"""
+expected = "[rtk] no warnings or errors in logcat output"
