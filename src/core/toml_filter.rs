@@ -28,8 +28,9 @@ use crate::core::user_dirs;
 use crate::core::user_env;
 use regex::{Regex, RegexSet};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 // Built-in filters: concatenated from src/filters/*.toml by build.rs at compile time.
 const BUILTIN_TOML: &str = include_str!(concat!(env!("OUT_DIR"), "/builtin_filters.toml"));
@@ -448,13 +449,54 @@ pub fn filter_parse_error(content: &str) -> Option<String> {
         .map(|e| e.to_string())
 }
 
-static MATCH_RULES: LazyLock<(RegexSet, Vec<Option<Regex>>)> = LazyLock::new(build_match_rules);
+/// A built-in filter's patterns, read from its TOML by build.rs.
+struct BuiltinMatchRule {
+    match_command: &'static str,
+    exclude_command: Option<&'static str>,
+    /// Every command `match_command` matches starts with one of these; `None` when
+    /// the pattern does not pin its start down.
+    starts: Option<&'static [&'static str]>,
+}
+
+const BUILTIN_MATCH_RULES: &[BuiltinMatchRule] =
+    include!(concat!(env!("OUT_DIR"), "/builtin_match_rules.rs"));
+
+/// The patterns that say whether a filter covers a command. The hook asks in a fresh
+/// process for every command an agent runs, so a rule's regexes are compiled only
+/// for a command that starts like one it matches.
+struct MatchRule {
+    match_command: Cow<'static, str>,
+    exclude_command: Option<Cow<'static, str>>,
+    starts: Option<&'static [&'static str]>,
+    /// `None` when a pattern does not compile: the rule then matches nothing.
+    compiled: OnceLock<Option<(Regex, Option<Regex>)>>,
+}
+
+impl MatchRule {
+    fn matches(&self, command: &str) -> bool {
+        if self
+            .starts
+            .is_some_and(|starts| !starts.iter().any(|start| command.starts_with(start)))
+        {
+            return false;
+        }
+        let compiled = self.compiled.get_or_init(|| {
+            let exclude = self.exclude_command.as_deref().map(Regex::new).transpose();
+            Some((Regex::new(&self.match_command).ok()?, exclude.ok()?))
+        });
+        compiled.as_ref().is_some_and(|(matches, exclude)| {
+            matches.is_match(command) && !exclude.as_ref().is_some_and(|re| re.is_match(command))
+        })
+    }
+}
+
+static MATCH_RULES: LazyLock<Vec<MatchRule>> = LazyLock::new(collect_match_rules);
 
 #[cfg(feature = "engine")]
 static LEADING_WORDS: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
-    collect_match_rules()
+    MATCH_RULES
         .iter()
-        .flat_map(|(pattern, _)| leading_words(pattern))
+        .flat_map(|rule| leading_words(&rule.match_command))
         .collect()
 });
 
@@ -489,39 +531,11 @@ pub fn is_filtered_command_word(word: &str) -> bool {
 }
 
 pub fn command_matches_filter(command: &str) -> bool {
-    let (set, excludes) = &*MATCH_RULES;
-    set.matches(command).into_iter().any(|idx| {
-        !excludes[idx]
-            .as_ref()
-            .is_some_and(|re| re.is_match(command))
-    })
+    MATCH_RULES.iter().any(|rule| rule.matches(command))
 }
 
-fn build_match_rules() -> (RegexSet, Vec<Option<Regex>>) {
-    let mut valid_patterns = Vec::new();
-    let mut valid_excludes = Vec::new();
-    for (pattern, exclude) in collect_match_rules() {
-        if Regex::new(&pattern).is_err() {
-            continue;
-        }
-        let compiled_exclude = match exclude {
-            Some(ref pat) => match Regex::new(pat) {
-                Ok(re) => Some(re),
-                Err(_) => continue,
-            },
-            None => None,
-        };
-        valid_patterns.push(pattern);
-        valid_excludes.push(compiled_exclude);
-    }
-    match RegexSet::new(&valid_patterns) {
-        Ok(set) => (set, valid_excludes),
-        Err(_) => (RegexSet::empty(), Vec::new()),
-    }
-}
-
-fn collect_match_rules() -> Vec<(String, Option<String>)> {
-    let mut rules: Vec<(String, Option<String>)> = Vec::new();
+fn collect_match_rules() -> Vec<MatchRule> {
+    let mut rules: Vec<MatchRule> = Vec::new();
     #[cfg(not(test))]
     for path in crate::hooks::trust::gated_filter_paths() {
         if !path.exists() {
@@ -538,8 +552,20 @@ fn collect_match_rules() -> Vec<(String, Option<String>)> {
             rules.extend(match_rules_in(&content));
         }
     }
-    rules.extend(match_rules_in(BUILTIN_TOML));
+    rules.extend(builtin_match_rules());
     rules
+}
+
+fn builtin_match_rules() -> impl Iterator<Item = MatchRule> {
+    BUILTIN_MATCH_RULES
+        .iter()
+        .filter(|rule| is_fully_anchored(rule.match_command))
+        .map(|rule| MatchRule {
+            match_command: Cow::Borrowed(rule.match_command),
+            exclude_command: rule.exclude_command.map(Cow::Borrowed),
+            starts: rule.starts,
+            compiled: OnceLock::new(),
+        })
 }
 
 /// Strip a leading inline-flag group such as `(?i)` so the anchor check sees the
@@ -599,13 +625,18 @@ fn is_fully_anchored(pattern: &str) -> bool {
         .all(|branch| strip_inline_flags(branch).starts_with('^'))
 }
 
-fn match_rules_in(content: &str) -> Vec<(String, Option<String>)> {
+fn match_rules_in(content: &str) -> Vec<MatchRule> {
     match toml::from_str::<TomlFilterFile>(content) {
         Ok(file) if file.schema_version == 1 => file
             .filters
             .into_values()
             .filter(|def| is_fully_anchored(&def.match_command))
-            .map(|def| (def.match_command, def.exclude_command))
+            .map(|def| MatchRule {
+                match_command: Cow::Owned(def.match_command),
+                exclude_command: def.exclude_command.map(Cow::Owned),
+                starts: None,
+                compiled: OnceLock::new(),
+            })
             .collect(),
         _ => Vec::new(),
     }
@@ -615,7 +646,7 @@ fn match_rules_in(content: &str) -> Vec<(String, Option<String>)> {
 fn match_patterns_in(content: &str) -> Vec<String> {
     match_rules_in(content)
         .into_iter()
-        .map(|(pattern, _)| pattern)
+        .map(|rule| rule.match_command.into_owned())
         .collect()
 }
 
@@ -1035,6 +1066,97 @@ mod tests {
                 "match-set disagreed with registry for {cmd:?}"
             );
         }
+    }
+
+    /// build.rs reads the built-in patterns a second time, for the hook: they must be
+    /// the ones the filters are loaded with.
+    #[test]
+    fn builtin_match_rules_are_those_of_the_builtin_toml() {
+        let pairs = |rules: Vec<MatchRule>| -> std::collections::BTreeSet<_> {
+            rules
+                .into_iter()
+                .map(|rule| (rule.match_command, rule.exclude_command))
+                .collect()
+        };
+        assert_eq!(
+            pairs(builtin_match_rules().collect()),
+            pairs(match_rules_in(BUILTIN_TOML))
+        );
+    }
+
+    /// `starts` only saves compiling a regex: it never rules a matching command out.
+    #[test]
+    fn match_rule_starts_never_change_the_answer() {
+        let rules: Vec<MatchRule> = builtin_match_rules().collect();
+        let mut commands: Vec<String> = ["", " ", "make", "m", "cd /tmp", "Make all"]
+            .map(str::to_string)
+            .to_vec();
+        for word in rules
+            .iter()
+            .flat_map(|rule| rule.starts.unwrap_or_default())
+        {
+            for rest in [
+                "",
+                " ",
+                "x",
+                " build",
+                " install x",
+                " run y",
+                "\tlog -p",
+                "/z",
+            ] {
+                commands.push(format!("{word}{rest}"));
+                commands.push(format!("{}{rest}", word.trim_end()));
+            }
+        }
+        for rule in &rules {
+            let regex = Regex::new(&rule.match_command).expect("valid regex");
+            let exclude = rule
+                .exclude_command
+                .as_deref()
+                .map(|pattern| Regex::new(pattern).expect("valid regex"));
+            for command in &commands {
+                let expected = regex.is_match(command)
+                    && !exclude.as_ref().is_some_and(|re| re.is_match(command));
+                assert_eq!(
+                    rule.matches(command),
+                    expected,
+                    "{:?} on {command:?}",
+                    rule.match_command
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_no_filter_covers_compiles_no_pattern() {
+        let rules: Vec<MatchRule> = builtin_match_rules().collect();
+        for command in ["python3 x.py", "cd /tmp", "sed -n 1p f", "node a.js"] {
+            assert!(!rules.iter().any(|rule| rule.matches(command)), "{command}");
+        }
+        assert!(rules.iter().all(|rule| rule.compiled.get().is_none()));
+    }
+
+    #[test]
+    fn a_rule_with_an_invalid_pattern_matches_nothing() {
+        let toml = r#"
+schema_version = 1
+[filters.bad]
+match_command = "^broken["
+[filters.bad_exclude]
+match_command = "^tool\\b"
+exclude_command = "[unclosed"
+[filters.good]
+match_command = "^good\\b"
+exclude_command = "\\s-p$"
+"#;
+        let rules = match_rules_in(toml);
+        assert_eq!(rules.len(), 3);
+        let matches = |command: &str| rules.iter().any(|rule| rule.matches(command));
+        assert!(!matches("broken["));
+        assert!(!matches("tool x"));
+        assert!(matches("good x"));
+        assert!(!matches("good -p"));
     }
 
     /// #5132: the jj filter is tuned for `jj log`; its 30-line cap hid the
