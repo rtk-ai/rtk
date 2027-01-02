@@ -99,7 +99,7 @@ The daemon is only set up once it can actually run: the `rtk-proxy` binary is in
 
 #### What the SessionStart hook actually does
 
-It does **not** do the redirection — that is the `settings.json` entry above. The hook is a *keep-alive*: when a session whose `ANTHROPIC_BASE_URL` points at a loopback address finds nothing listening there, it runs `rtk llm-proxy start`. For a `localhost` URL it checks both `127.0.0.1` and `[::1]`.
+It does **not** do the redirection — that is the `settings.json` entry above. The hook is a *keep-alive*: when a session whose `ANTHROPIC_BASE_URL` points at a loopback address RTK was set up for finds nothing listening there, it runs `rtk llm-proxy start`. RTK was set up for an address when `env.ANTHROPIC_BASE_URL` in `settings.json` or `RTK_PROXY_BIND` names it; `rtk claude` and `rtk llm-proxy start --env` set `RTK_PROXY_BIND` for the session. Any other address belongs to your own gateway, and the hook leaves it alone. For a `localhost` URL it checks both `127.0.0.1` and `[::1]`.
 
 If a listener at that address does not identify as RTK at `/health`, the hook never starts a daemon over it. It warns when `env.ANTHROPIC_BASE_URL` in `settings.json` or `RTK_PROXY_BIND` names that address, because the listener could be another service taking the requests or a hung RTK daemon, and the hook cannot tell which. With neither set, the hook treats the listener as your own gateway and stays silent. After starting a daemon, the hook still verifies the RTK identity before reporting that it started successfully.
 
