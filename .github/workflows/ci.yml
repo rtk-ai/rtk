@@ -4,9 +4,7 @@ on:
   pull_request:
     branches: [develop, master]
 
-permissions:
-  contents: read
-  pull-requests: read
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,20 +15,29 @@ jobs:
   check-test-presence:
     name: test presence
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 50
+          persist-credentials: false
       - name: Check filter modules have tests
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          git fetch origin "${{ github.base_ref }}" --depth=1 || true
-          bash scripts/check-test-presence.sh "origin/${{ github.base_ref }}"
+          git fetch origin "$BASE_REF" --depth=1 || true
+          bash scripts/check-test-presence.sh "origin/$BASE_REF"
 
   fmt:
     name: fmt
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: &rust_toolchain dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           components: rustfmt
@@ -40,12 +47,16 @@ jobs:
     name: clippy
     needs: fmt
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: *rust_toolchain
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         # `proxy/` is not a workspace member (it would break
         # `cargo install --git`), so it gets its own job below. Here
         # --workspace covers `rtk` + `engine`; a bare `cargo clippy` would
@@ -56,10 +67,14 @@ jobs:
     name: rustdoc
     needs: fmt
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: *rust_toolchain
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo doc --no-deps
 
   # ─── Parallel gates (all need code to compile) ───
@@ -72,12 +87,16 @@ jobs:
     name: proxy (lint + test)
     runs-on: ubuntu-latest
     needs: clippy
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: *rust_toolchain
         with:
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --manifest-path proxy/Cargo.toml --all --check
       - run: cargo clippy --manifest-path proxy/Cargo.toml --all-targets
       - run: cargo test --manifest-path proxy/Cargo.toml
@@ -90,12 +109,16 @@ jobs:
     name: oss edition (build + purity)
     runs-on: ubuntu-latest
     needs: clippy
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: *rust_toolchain
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --no-default-features --all-targets
       - run: cargo test --no-default-features
       # Match the crate-name column, not the whole line: the checkout path
@@ -115,6 +138,8 @@ jobs:
     name: test (${{ matrix.os }}${{ matrix.target && format(', {0}', matrix.target) || '' }})
     needs: clippy
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     env:
       # An explicit target on every leg keeps the run command the same. It also puts
       # each leg in cross mode, where RUSTFLAGS no longer reach build scripts or proc-macros.
@@ -131,13 +156,14 @@ jobs:
             target: x86_64-pc-windows-gnu
           - os: macos-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: *rust_toolchain
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # The fish-script wrap is skipped without a resolvable `fish`, so without
       # this step `tests/fish_wrap_test.rs` asserts only the disabled path and
       # the feature's own code never runs on any runner. Windows has no wrap to
@@ -174,14 +200,17 @@ jobs:
     name: Security Scan
     needs: clippy
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: *rust_toolchain
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install cargo-audit
         run: cargo install cargo-audit
@@ -295,28 +324,39 @@ jobs:
     name: semgrep security scan
     needs: clippy
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     container:
       image: semgrep/semgrep
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       # `--error` alone fails on any finding at any severity, so the rules
       # below .semgrep.yml's "non-blocking, flag for review" divider would block too.
       # Gate on ERROR; report WARNING without failing, as that divider promises.
-      - run: semgrep scan --config .semgrep.yml --baseline-commit ${{ github.event.pull_request.base.sha }} --severity ERROR --error
-      - run: semgrep scan --config .semgrep.yml --baseline-commit ${{ github.event.pull_request.base.sha }} --severity WARNING || true
+      - env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: semgrep scan --config .semgrep.yml --baseline-commit "$BASE_SHA" --severity ERROR --error
+      - env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: semgrep scan --config .semgrep.yml --baseline-commit "$BASE_SHA" --severity WARNING || true
 
   benchmark:
     name: benchmark
     needs: clippy
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: *rust_toolchain
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # Only output tokens are measured, so a release build would only add time.
       - name: Build rtk
@@ -329,12 +369,12 @@ jobs:
         run: pip install ruff pytest mypy
 
       - name: Install Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "stable"
 
       - name: Install golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
           install-only: true
           skip-cache: true
@@ -349,12 +389,16 @@ jobs:
     name: release (build)
     needs: clippy
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: *rust_toolchain
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - run: cargo build --release
 
@@ -364,10 +408,14 @@ jobs:
     name: doc review
     if: github.base_ref == 'develop'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       # `gh pr diff` uses the diff media type, which GitHub refuses with HTTP
       # 406 above 20,000 lines -- and this job is advisory, so a large PR must
@@ -376,8 +424,8 @@ jobs:
       - name: Gather PR context
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUM: ${{ github.event.pull_request.number }}
         run: |
-          PR_NUM=${{ github.event.pull_request.number }}
           gh pr view "$PR_NUM" --json title,body \
             --jq '"PR Title: \(.title)\nPR Description: \(.body)"' > pr_info.txt
 
