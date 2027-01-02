@@ -222,7 +222,7 @@ fn swappable(
         HookDecision::AllowRewrite(_) | HookDecision::AskRewrite(..) => {
             !registry::chain_mentions_excluded(cmd, excluded) && !runs_rtk(cmd)
         }
-        HookDecision::Deny => false,
+        HookDecision::Deny(_) => false,
         HookDecision::Defer => {
             matches!(
                 verdict,

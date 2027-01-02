@@ -4,7 +4,7 @@
 //! corrupts the JSON protocol (Claude Code bug #4669 silently disables the hook).
 
 use super::constants::PRE_TOOL_USE_KEY;
-use super::decision::{self, AskOwner, HookDecision};
+use super::decision::{self, AskOwner, DenyOwner, HookDecision};
 use super::permissions::{self, PermissionVerdict};
 use super::permissions_opencode;
 use anyhow::{Context, Result};
@@ -245,10 +245,9 @@ fn decide_from_verdict(
     deny_rules: permissions::DenyRules,
     cwd: Option<&str>,
 ) -> HookDecision {
-    if verdict == PermissionVerdict::Deny {
-        return HookDecision::Deny;
+    if verdict != PermissionVerdict::Deny {
+        crate::hooks::rewrite_cmd::track_tee_read(cmd);
     }
-    crate::hooks::rewrite_cmd::track_tee_read(cmd);
     decision::decide_for_agent_at(cmd, verdict, deny_rules, cwd)
 }
 
@@ -267,10 +266,9 @@ fn decide_hook_action(cmd: &str, host: permissions::Host, cwd: Option<&str>) -> 
 /// itself, so it keeps [`decide_hook_action`].
 fn decide_claude_hook_action(cmd: &str, cwd: Option<&str>) -> HookDecision {
     let permissions = permissions::check_claude_hook_command(cmd);
-    if permissions.verdict == PermissionVerdict::Deny {
-        return HookDecision::Deny;
+    if permissions.verdict != PermissionVerdict::Deny {
+        crate::hooks::rewrite_cmd::track_tee_read(cmd);
     }
-    crate::hooks::rewrite_cmd::track_tee_read(cmd);
     decision::decide_for_claude_hook_at(cmd, &permissions, cwd)
 }
 
@@ -296,20 +294,25 @@ fn vscode_response(cmd: &str, input: &Value) -> Option<Value> {
 /// (Default verdict or an explicit Ask rule) omits the field entirely, leaving
 /// the host's own native prompt/allowlist flow in control — see #3037, where
 /// asserting `"ask"` here made Copilot CLI 1.0.66+ force a blocking dialog with
-/// no "remember" option on every rewritten command.
+/// no "remember" option on every rewritten command. A deny or ask the hook owns
+/// is asserted, because the host's rules cannot see the command behind `rtk`.
 fn vscode_response_from_decision(
     decision: HookDecision,
     cmd: &str,
     input: &Value,
 ) -> Option<Value> {
     let (rewritten, allow) = match decision {
-        HookDecision::Deny => {
+        HookDecision::Deny(owner) => {
             audit_log("deny", cmd, "");
-            return None;
+            return (owner == DenyOwner::Hook).then(pre_tool_use_deny_output);
         }
         HookDecision::Defer => return None,
         HookDecision::AllowRewrite(r) => (r, true),
-        HookDecision::AskRewrite(r, _) => (r, false),
+        HookDecision::AskRewrite(r, AskOwner::Host) => (r, false),
+        HookDecision::AskRewrite(r, AskOwner::Hook) => {
+            audit_log("ask", cmd, &r);
+            return Some(pre_tool_use_ask_output(input, &r));
+        }
     };
 
     audit_log("rewrite", cmd, &rewritten);
@@ -341,10 +344,11 @@ fn handle_copilot_ide(cmd: &str) -> Result<()> {
 fn copilot_ide_response_from_decision(decision: HookDecision, cmd: &str) -> Option<Value> {
     let reason = match decision {
         HookDecision::Defer => return None,
-        HookDecision::Deny => {
+        HookDecision::Deny(_) => {
             audit_log("deny", cmd, "");
-            "Blocked by RTK permission rule".to_string()
+            HOOK_DENY_REASON.to_string()
         }
+        HookDecision::AskRewrite(rewritten, _) if rewritten == cmd => return None,
         HookDecision::AllowRewrite(rewritten) | HookDecision::AskRewrite(rewritten, _) => {
             audit_log("rewrite", cmd, &rewritten);
             format!("RTK token optimization: re-run this command as `{rewritten}` instead.")
@@ -370,14 +374,20 @@ fn copilot_cli_response_from_decision(
     decision: HookDecision,
     cmd: &str,
 ) -> Option<Value> {
-    let (rewritten, allow) = match decision {
-        HookDecision::Deny => {
+    let (rewritten, permission_decision, reason) = match decision {
+        HookDecision::Deny(owner) => {
             audit_log("deny", cmd, "");
-            return None;
+            return (owner == DenyOwner::Hook).then(|| {
+                json!({
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": HOOK_DENY_REASON,
+                })
+            });
         }
         HookDecision::Defer => return None,
-        HookDecision::AllowRewrite(r) => (r, true),
-        HookDecision::AskRewrite(r, _) => (r, false),
+        HookDecision::AllowRewrite(r) => (r, Some("allow"), RTK_AUTO_REWRITE_REASON),
+        HookDecision::AskRewrite(r, AskOwner::Host) => (r, None, RTK_AUTO_REWRITE_REASON),
+        HookDecision::AskRewrite(r, AskOwner::Hook) => (r, Some("ask"), HOOK_ASK_REASON),
     };
 
     audit_log("rewrite", cmd, &rewritten);
@@ -388,11 +398,11 @@ fn copilot_cli_response_from_decision(
     }
 
     let mut response = json!({
-        "permissionDecisionReason": "RTK auto-rewrite",
+        "permissionDecisionReason": reason,
         "modifiedArgs": modified,
     });
-    if allow {
-        response["permissionDecision"] = json!("allow");
+    if let Some(permission_decision) = permission_decision {
+        response["permissionDecision"] = json!(permission_decision);
     }
     Some(response)
 }
@@ -460,7 +470,7 @@ fn run_gemini_inner_impl(
     }
 
     Ok(match decide(cmd) {
-        HookDecision::Deny => {
+        HookDecision::Deny(_) => {
             r#"{"decision":"deny","reason":"Blocked by RTK permission rule"}"#.to_string()
         }
         HookDecision::AllowRewrite(ref rewritten) => {
@@ -526,7 +536,7 @@ fn run_antigravity_inner(input: &str) -> Value {
     }
 
     match decide_hook_action(cmd, permissions::Host::Antigravity, None) {
-        HookDecision::Deny => json!({
+        HookDecision::Deny(_) => json!({
             "decision": "deny",
             "reason": "Blocked by RTK permission rule"
         }),
@@ -586,7 +596,7 @@ fn run_vibe_inner(input: &str) -> Option<String> {
     }
 
     match decide_hook_action(cmd, permissions::Host::Vibe, None) {
-        HookDecision::Deny => {
+        HookDecision::Deny(_) => {
             audit_log("deny", cmd, "");
             Some(r#"{"decision":"deny","reason":"Blocked by RTK permission rule"}"#.to_string())
         }
@@ -666,6 +676,11 @@ enum PayloadAction {
         decision: HookOutcome,
         output: Value,
     },
+    /// A deny the hook owns ([`DenyOwner::Hook`]).
+    Deny {
+        cmd: String,
+        output: Value,
+    },
     Skip {
         decision: HookOutcome,
         reason: &'static str,
@@ -673,6 +688,19 @@ enum PayloadAction {
     },
     Ignore,
 }
+
+impl PayloadAction {
+    /// What the hook prints, `None` when it stays silent.
+    fn output(&self) -> Option<&Value> {
+        match self {
+            Self::Rewrite { output, .. } | Self::Deny { output, .. } => Some(output),
+            Self::Skip { .. } | Self::Ignore => None,
+        }
+    }
+}
+
+/// The `permissionDecisionReason` for a deny the hook owns.
+const HOOK_DENY_REASON: &str = "Blocked by RTK permission rule";
 
 /// The `permissionDecisionReason` for a plain rewrite RTK auto-applies.
 const RTK_AUTO_REWRITE_REASON: &str = "RTK auto-rewrite";
@@ -704,6 +732,23 @@ fn pre_tool_use_rewrite_output(
     json!({ "hookSpecificOutput": hook_output })
 }
 
+/// [`pre_tool_use_rewrite_output`] for an ask the hook owns.
+fn pre_tool_use_ask_output(v: &Value, rewritten: &str) -> Value {
+    let mut output = pre_tool_use_rewrite_output(v, rewritten, Some("ask"));
+    output["hookSpecificOutput"]["permissionDecisionReason"] = json!(HOOK_ASK_REASON);
+    output
+}
+
+fn pre_tool_use_deny_output() -> Value {
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": PRE_TOOL_USE_KEY,
+            "permissionDecision": "deny",
+            "permissionDecisionReason": HOOK_DENY_REASON,
+        }
+    })
+}
+
 fn process_claude_payload(v: &Value) -> PayloadAction {
     let cmd = match v
         .pointer("/tool_input/command")
@@ -728,7 +773,13 @@ fn process_claude_payload_from_decision(
     decision: HookDecision,
 ) -> PayloadAction {
     let (rewritten, permission_decision, outcome) = match decision {
-        HookDecision::Deny => {
+        HookDecision::Deny(DenyOwner::Hook) => {
+            return PayloadAction::Deny {
+                cmd: cmd.to_string(),
+                output: pre_tool_use_deny_output(),
+            };
+        }
+        HookDecision::Deny(DenyOwner::Host) => {
             return PayloadAction::Skip {
                 decision: HookOutcome::Deny,
                 reason: "skip:deny_rule",
@@ -744,17 +795,15 @@ fn process_claude_payload_from_decision(
         }
         HookDecision::AllowRewrite(r) => (r, Some("allow"), HookOutcome::Allow),
         HookDecision::AskRewrite(r, AskOwner::Host) => (r, None, HookOutcome::Ask),
-        // The host would judge the command RTK built, not the parts inside it
-        // (a fish wrap is one `rtk run` command), so the hook asks itself, with
+        // The host would judge the `rtk` command, not the parts inside it (a
+        // fish wrap is one `rtk run` command), so the hook asks itself, with
         // the review reason.
         HookDecision::AskRewrite(r, AskOwner::Hook) => {
-            let mut output = pre_tool_use_rewrite_output(v, &r, Some("ask"));
-            output["hookSpecificOutput"]["permissionDecisionReason"] = json!(HOOK_ASK_REASON);
             return PayloadAction::Rewrite {
                 cmd: cmd.to_string(),
+                output: pre_tool_use_ask_output(v, &r),
                 rewritten: r,
                 decision: HookOutcome::Ask,
-                output,
             };
         }
     };
@@ -838,25 +887,32 @@ pub fn run_claude() -> Result<()> {
         return Ok(());
     }
 
-    match process_claude_payload(&v) {
+    let action = process_claude_payload(&v);
+    // Write the response Claude Code is synchronously blocked on FIRST.
+    // `log_hook_decision` is a best-effort side channel (see its own doc
+    // comment: "a tracking failure must never affect the hook's real
+    // output") that opens a SQLite connection with a 5s busy_timeout — on
+    // lock contention (concurrent hook invocations sharing the default
+    // history.db) that write can block for real seconds. Since this fires
+    // on every single Bash tool call now (not just RTK-covered ones), that
+    // latency must never sit in front of the response, or it directly
+    // stalls the tool call it's supposedly just logging.
+    if let Some(output) = action.output() {
+        let _ = writeln!(io::stdout(), "{output}");
+    }
+    match action {
         PayloadAction::Rewrite {
             cmd,
             rewritten,
             decision,
-            output,
+            ..
         } => {
-            // Write the response Claude Code is synchronously blocked on FIRST.
-            // `log_hook_decision` is a best-effort side channel (see its own doc
-            // comment: "a tracking failure must never affect the hook's real
-            // output") that opens a SQLite connection with a 5s busy_timeout — on
-            // lock contention (concurrent hook invocations sharing the default
-            // history.db) that write can block for real seconds. Since this fires
-            // on every single Bash tool call now (not just RTK-covered ones), that
-            // latency must never sit in front of the response, or it directly
-            // stalls the tool call it's supposedly just logging.
-            let _ = writeln!(io::stdout(), "{output}");
             audit_log("rewrite", &cmd, &rewritten);
             log_hook_decision(&v, &cmd, decision, Some(&rewritten));
+        }
+        PayloadAction::Deny { cmd, .. } => {
+            audit_log("deny", &cmd, "");
+            log_hook_decision(&v, &cmd, HookOutcome::Deny, None);
         }
         PayloadAction::Skip {
             decision,
@@ -884,10 +940,9 @@ pub fn run_claude() -> Result<()> {
 fn run_claude_inner(input: &str) -> Option<String> {
     let input = strip_leading_bom(input);
     let v: Value = serde_json::from_str(input).ok()?;
-    match process_claude_payload(&v) {
-        PayloadAction::Rewrite { output, .. } => Some(output.to_string()),
-        _ => None,
-    }
+    process_claude_payload(&v)
+        .output()
+        .map(|output| output.to_string())
 }
 
 // ── Trae native hook ───────────────────────────────────────────
@@ -909,7 +964,7 @@ fn process_trae_payload(v: &Value) -> Option<TraeRewrite> {
         .filter(|command| !command.is_empty())?;
     let rewritten = match decide_hook_action(command, permissions::Host::Trae, None) {
         HookDecision::AllowRewrite(rewritten) | HookDecision::AskRewrite(rewritten, _) => rewritten,
-        HookDecision::Deny | HookDecision::Defer => return None,
+        HookDecision::Deny(_) | HookDecision::Defer => return None,
     };
 
     let mut updated_input = v.get("tool_input")?.clone();
@@ -1043,7 +1098,8 @@ fn process_codex_payload_from_decision(
     let (rewritten, outcome) = match decision {
         HookDecision::AllowRewrite(rewritten) => (rewritten, HookOutcome::Allow),
         HookDecision::AskRewrite(rewritten, _) => (rewritten, HookOutcome::Ask),
-        HookDecision::Deny => {
+        // RTK reads no Codex rules, so no verdict for it is a deny.
+        HookDecision::Deny(_) => {
             return PayloadAction::Skip {
                 decision: HookOutcome::Deny,
                 reason: "skip:deny_rule",
@@ -1119,7 +1175,7 @@ pub fn run_codex() -> Result<()> {
             let _ = writeln!(io::stdout(), "{output}");
         }
         PayloadAction::Skip { cmd, reason, .. } => audit_log(reason, &cmd, ""),
-        PayloadAction::Ignore => {}
+        PayloadAction::Deny { .. } | PayloadAction::Ignore => {}
     }
 
     Ok(())
@@ -1176,12 +1232,11 @@ pub fn run_cursor() -> Result<()> {
             audit_log("ask", &cmd, &rewritten);
             cursor_ask(&rewritten)
         }
-        other => {
-            if matches!(other, HookDecision::Deny) {
-                audit_log("deny", &cmd, "");
-            }
-            "{}".to_string()
+        HookDecision::Deny(owner) => {
+            audit_log("deny", &cmd, "");
+            cursor_deny(owner)
         }
+        HookDecision::Defer => "{}".to_string(),
     };
     let _ = writeln!(io::stdout(), "{output}");
     Ok(())
@@ -1194,6 +1249,14 @@ fn cursor_allow(rewritten: &str) -> String {
         "updated_input": { "command": rewritten }
     })
     .to_string()
+}
+
+/// A deny Cursor's own rules apply needs no answer; one behind `rtk` does.
+fn cursor_deny(owner: DenyOwner) -> String {
+    match owner {
+        DenyOwner::Host => "{}".to_string(),
+        DenyOwner::Hook => json!({ "continue": true, "permission": "deny" }).to_string(),
+    }
 }
 
 fn cursor_ask(rewritten: &str) -> String {
@@ -1236,7 +1299,8 @@ fn run_cursor_inner_with_rules(
     match decide_from_verdict(&cmd, verdict, permissions::DenyRules::Unattested, None) {
         HookDecision::AllowRewrite(rewritten) => cursor_allow(&rewritten),
         HookDecision::AskRewrite(rewritten, _) => cursor_ask(&rewritten),
-        _ => "{}".to_string(),
+        HookDecision::Deny(owner) => cursor_deny(owner),
+        HookDecision::Defer => "{}".to_string(),
     }
 }
 
@@ -1274,18 +1338,23 @@ fn droid_execute_command(v: &Value) -> Option<&str> {
 
 /// Build the Droid hook response for a decision from the shared flow.
 ///
-/// On `Deny` and `Defer`, stay silent so Droid handles the original command.
-/// Rewrites land via `updatedInput` alone — never a `permissionDecision`:
+/// On `Defer` and a `Deny` Droid's own lists apply, stay silent so Droid
+/// handles the original command. Rewrites land via `updatedInput` alone, with
+/// no `permissionDecision` unless the hook owns the deny or the ask:
 /// RTK can't reproduce the verdict Droid would emit for a command it renames
 /// to `rtk …` (updatedInput-without-decision verified on Droid v0.140–0.164).
 fn droid_response_from_decision(v: &Value, cmd: &str, decision: HookDecision) -> Option<Value> {
     let rewritten = match decision {
-        HookDecision::Deny => {
+        HookDecision::Deny(owner) => {
             audit_log("deny", cmd, "");
-            return None;
+            return (owner == DenyOwner::Hook).then(pre_tool_use_deny_output);
         }
         HookDecision::Defer => return None,
-        HookDecision::AllowRewrite(r) | HookDecision::AskRewrite(r, _) => r,
+        HookDecision::AskRewrite(r, AskOwner::Hook) => {
+            audit_log("ask", cmd, &r);
+            return Some(pre_tool_use_ask_output(v, &r));
+        }
+        HookDecision::AllowRewrite(r) | HookDecision::AskRewrite(r, AskOwner::Host) => r,
     };
 
     audit_log("rewrite", cmd, &rewritten);
@@ -1338,7 +1407,7 @@ fn opencode_answer(cmd: &str, rules: &[permissions_opencode::Rule]) -> Value {
     {
         // OpenCode denies the typed command itself; a rewrite could only
         // un-match the deny rule.
-        HookDecision::Deny => {
+        HookDecision::Deny(_) => {
             audit_log("deny", cmd, "");
             return json!({});
         }
@@ -1603,7 +1672,7 @@ mod tests {
     fn test_vscode_deny_returns_none() {
         assert!(
             vscode_response_from_decision(
-                HookDecision::Deny,
+                HookDecision::Deny(DenyOwner::Host),
                 "cargo test",
                 &vscode_input("Bash", "cargo test")
             )
@@ -1621,6 +1690,31 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// A deny behind `rtk` is the hook's to state: VS Code's own rules only
+    /// see the `rtk` form, so the hook must answer.
+    #[test]
+    fn test_vscode_deny_behind_rtk_outputs_deny() {
+        let r = vscode_response_from_decision(
+            HookDecision::Deny(DenyOwner::Hook),
+            "rtk rm -rf /tmp/x",
+            &vscode_input("Bash", "rtk rm -rf /tmp/x"),
+        )
+        .expect("a hook-owned deny must be answered");
+        assert_eq!(r["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
+
+    /// An ask behind `rtk` is the hook's to raise, for the same reason.
+    #[test]
+    fn test_vscode_ask_behind_rtk_outputs_ask() {
+        let r = vscode_response_from_decision(
+            HookDecision::AskRewrite("rtk git push origin main".into(), AskOwner::Hook),
+            "rtk git push origin main",
+            &vscode_input("Bash", "rtk git push origin main"),
+        )
+        .expect("a hook-owned ask must be answered");
+        assert_eq!(r["hookSpecificOutput"]["permissionDecision"], "ask");
     }
 
     // --- Copilot CLI handler: transparent rewrite via modifiedArgs ---
@@ -1665,7 +1759,7 @@ mod tests {
         assert!(
             copilot_cli_response_from_decision(
                 &cli_args("cargo test"),
-                HookDecision::Deny,
+                HookDecision::Deny(DenyOwner::Host),
                 "cargo test",
             )
             .is_none()
@@ -1684,6 +1778,31 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// A deny behind `rtk` must be the hook's to state — Copilot CLI's own
+    /// rules only match the `rtk` form, so the hook answers.
+    #[test]
+    fn test_copilot_cli_deny_behind_rtk_outputs_deny() {
+        let r = copilot_cli_response_from_decision(
+            &cli_args("rtk rm -rf /tmp/x"),
+            HookDecision::Deny(DenyOwner::Hook),
+            "rtk rm -rf /tmp/x",
+        )
+        .expect("a hook-owned deny must be answered");
+        assert_eq!(r["permissionDecision"], "deny");
+    }
+
+    /// An ask behind `rtk` must be the hook's to raise.
+    #[test]
+    fn test_copilot_cli_ask_behind_rtk_outputs_ask() {
+        let r = copilot_cli_response_from_decision(
+            &cli_args("rtk git push origin main"),
+            HookDecision::AskRewrite("rtk git push origin main".into(), AskOwner::Hook),
+            "rtk git push origin main",
+        )
+        .expect("a hook-owned ask must be answered");
+        assert_eq!(r["permissionDecision"], "ask");
     }
 
     #[test]
@@ -1724,8 +1843,11 @@ mod tests {
 
     #[test]
     fn test_copilot_ide_permission_deny_is_enforced() {
-        let response =
-            copilot_ide_response_from_decision(HookDecision::Deny, "rm -rf /protected").unwrap();
+        let response = copilot_ide_response_from_decision(
+            HookDecision::Deny(DenyOwner::Host),
+            "rm -rf /protected",
+        )
+        .unwrap();
         assert_eq!(response["permissionDecision"], "deny");
         assert_eq!(
             response["permissionDecisionReason"],
@@ -2183,12 +2305,34 @@ mod tests {
     #[test]
     fn test_process_claude_payload_decision_deny() {
         let v = claude_input_value("rm -rf /");
-        match process_claude_payload_from_decision(&v, "rm -rf /", HookDecision::Deny) {
+        match process_claude_payload_from_decision(
+            &v,
+            "rm -rf /",
+            HookDecision::Deny(DenyOwner::Host),
+        ) {
             PayloadAction::Skip { decision, .. } => assert_eq!(decision, HookOutcome::Deny),
             other => {
                 panic!("expected Skip, got a different PayloadAction variant instead: {other:?}")
             }
         }
+    }
+
+    #[test]
+    fn test_process_claude_payload_decision_deny_owned_by_the_hook_is_printed() {
+        let v = claude_input_value("rtk rm -rf /");
+        let action = process_claude_payload_from_decision(
+            &v,
+            "rtk rm -rf /",
+            HookDecision::Deny(DenyOwner::Hook),
+        );
+        assert!(matches!(action, PayloadAction::Deny { .. }), "{action:?}");
+        assert_eq!(
+            action
+                .output()
+                .and_then(|o| o.pointer("/hookSpecificOutput/permissionDecision"))
+                .and_then(Value::as_str),
+            Some("deny")
+        );
     }
 
     #[test]
@@ -3019,6 +3163,19 @@ mod tests {
         );
     }
 
+    /// Cursor deny behind `rtk` — `cursor_deny(DenyOwner::Hook)` must state
+    /// deny, while Host deny leaves Cursor's own rules in control.
+    #[test]
+    fn test_cursor_deny_behind_rtk_states_deny() {
+        let hook_deny: Value =
+            serde_json::from_str(&super::cursor_deny(super::DenyOwner::Hook)).unwrap();
+        assert_eq!(hook_deny["permission"], "deny");
+        assert_eq!(hook_deny["continue"], true);
+        let host_deny: Value =
+            serde_json::from_str(&super::cursor_deny(super::DenyOwner::Host)).unwrap();
+        assert_eq!(host_deny, json!({}));
+    }
+
     #[test]
     fn test_gemini_deny_blocks_rewrite() {
         use super::permissions::check_command_with_rules;
@@ -3070,7 +3227,7 @@ mod tests {
                 &[],
                 &all_allowed()
             ),
-            HookDecision::Deny
+            HookDecision::Deny(DenyOwner::Host)
         ));
     }
 
@@ -3134,7 +3291,7 @@ mod tests {
 
     fn gemini_render(cmd: &str, deny: &[String], ask: &[String], allow: &[String]) -> String {
         match decide_with_rules(cmd, deny, ask, allow) {
-            HookDecision::Deny => {
+            HookDecision::Deny(_) => {
                 r#"{"decision":"deny","reason":"Blocked by RTK permission rule"}"#.to_string()
             }
             HookDecision::AllowRewrite(r) => gemini_json("allow", Some(&r)),
@@ -3333,6 +3490,34 @@ mod tests {
         );
     }
 
+    /// Droid's settings that do not parse fall back to deny `*` to step aside
+    /// (#3970). Before the DenyBehindRtk fix, every `rtk` command was blocked by
+    /// RTK itself (DenyOwner::Hook). After the fix, RTK steps aside on a rule
+    /// that matches the typed command, not something behind `rtk`.
+    #[test]
+    fn test_droid_deny_star_steps_aside_for_rtk_command() {
+        let settings = json!({ "commandDenylist": ["*"] });
+        let (deny, ask, allow) = permissions::droid_rules_from_settings(&[settings]);
+        let input = droid_input("Execute", "rtk git status");
+        assert!(
+            run_droid_inner_with_rules(&input, &deny, &ask, &allow).is_none(),
+            "rtk command with deny * must step aside, not be blocked by RTK"
+        );
+    }
+
+    /// Droid ask behind `rtk` output — `droid_response_from_decision` with
+    /// AskRewrite(..., AskOwner::Hook) must state ask.
+    #[test]
+    fn test_droid_ask_behind_rtk_outputs_ask() {
+        let response = super::droid_response_from_decision(
+            &serde_json::json!({}),
+            "rtk git push",
+            super::HookDecision::AskRewrite("rtk git push".into(), super::AskOwner::Hook),
+        )
+        .expect("droid must answer hook-owned ask");
+        assert_eq!(response["hookSpecificOutput"]["permissionDecision"], "ask");
+    }
+
     #[test]
     fn test_droid_allowlist_never_auto_allows() {
         // Even an allowlisted command gets no decision — RTK can't reproduce
@@ -3395,7 +3580,12 @@ mod tests {
         // in the test environment.
         let v: Value = serde_json::from_str(&droid_input("Execute", "git push --force")).unwrap();
         assert!(
-            droid_response_from_decision(&v, "git push --force", HookDecision::Deny).is_none(),
+            droid_response_from_decision(
+                &v,
+                "git push --force",
+                HookDecision::Deny(DenyOwner::Host)
+            )
+            .is_none(),
             "deny must step aside (no output), not emit an RTK block"
         );
     }

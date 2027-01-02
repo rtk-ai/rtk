@@ -737,8 +737,9 @@ mode = "swap"
     /// Only a wrap RTK built asks explicitly. An `rtk run --shell fish -c …` the
     /// agent typed itself, which the rules only rewrote around, keeps the
     /// decision it gets without the feature: an allow where the rules allow
-    /// every part, and no `permissionDecision` at all where they leave it to
-    /// the host, including when the rules normalize a leading continuation.
+    /// every part, the script's commands included, an ask where only `rtk:*`
+    /// covers the script, and no `permissionDecision` at all where they leave it
+    /// to the host, including when the rules normalize a leading continuation.
     #[test]
     fn a_typed_wrap_form_keeps_its_decision() {
         for (enabled, command) in [
@@ -761,8 +762,12 @@ mode = "swap"
             ),
         ] {
             for (allow, expected) in [
-                (r#"["Bash(rtk:*)","Bash(git:*)"]"#, Some("allow")),
-                (r#"["Bash(rtk:*)"]"#, None),
+                (
+                    r#"["Bash(rtk:*)","Bash(git:*)","Bash(echo:*)"]"#,
+                    Some("allow"),
+                ),
+                (r#"["Bash(rtk:*)","Bash(git:*)"]"#, Some("ask")),
+                (r#"["Bash(git:*)"]"#, None),
             ] {
                 let settings = format!(r#"{{"permissions":{{"allow":{allow}}}}}"#);
                 let home = home_with_wrap(&[(".claude/settings.json", settings.as_str())], enabled);

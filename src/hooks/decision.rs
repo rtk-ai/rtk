@@ -44,25 +44,36 @@ pub(crate) enum HookDecision {
     AskRewrite(String, AskOwner),
     /// Say nothing; let the host handle the command untouched.
     Defer,
-    /// A deny rule matched — stay out of the way of the host's native deny.
-    Deny,
+    /// A deny rule matched; [`DenyOwner`] says who has to refuse the command.
+    Deny(DenyOwner),
+}
+
+/// Whether a [`HookDecision::Deny`] may be left to the host's own deny rules,
+/// or the hook has to refuse the command itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DenyOwner {
+    /// The host's rules read the command as typed, so stay out of the way of
+    /// its native deny.
+    Host,
+    /// The command sits behind a leading `rtk`, which the host's rule for it
+    /// does not match, so a silent hook would let it run.
+    Hook,
 }
 
 /// Whether an [`HookDecision::AskRewrite`] may be left to the host's own
 /// permission rules, or the hook has to ask itself.
 ///
-/// Each host renders an ask its own way. Only the Claude hook's path can be
-/// handed a [`AskOwner::Hook`] ask today (`rtk hook check --agent claude`
-/// prints it like any rewrite), and `rtk hook claude` is the host response that
-/// tells the two apart: no `permissionDecision` for [`AskOwner::Host`], `"ask"`
-/// for [`AskOwner::Hook`].
+/// Each host renders an ask its own way. Those that leave a
+/// [`AskOwner::Host`] ask to their own rules, with no `permissionDecision`,
+/// say `"ask"` for [`AskOwner::Hook`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AskOwner {
     /// The host's rules may judge the rewritten command as they would any
     /// other: it says what runs.
     Host,
     /// The rewritten command hides its parts from the host's rules (the fish
-    /// wrap is one `rtk run` command), so no rule of the host may allow it
+    /// wrap is one `rtk run` command, and `rtk git push` is not `git push` to
+    /// an ask rule), so no rule of the host may allow it
     /// unprompted, no delegate relaxes it, and a rewrite that changed nothing
     /// keeps its ask.
     Hook,
@@ -139,8 +150,7 @@ impl ApprovalOwner {
     /// other decision passes through by construction.
     ///
     /// Only an ask the host owns relaxes. An [`AskOwner::Hook`] ask is never
-    /// promoted, though none reaches a delegate today: the delegate paths are
-    /// [`DenyRules::Unattested`], so they never wrap.
+    /// promoted.
     pub(crate) fn apply(self, decision: HookDecision, verdict: PermissionVerdict) -> HookDecision {
         match (self, verdict, decision) {
             (
@@ -159,7 +169,8 @@ impl ApprovalOwner {
 ///
 /// 1. **Deny wins outright.** Checked before anything else so a denied command
 ///    is never even considered for rewriting. A [`PermissionVerdict::Defer`]
-///    yields `Defer` instead: no rewrite, no decision.
+///    yields `Defer` instead: no rewrite, no decision. An ask the host cannot
+///    see behind a leading `rtk` comes next, so gate 3 cannot drop it.
 /// 2. **A provably-fish script is wrapped, where no deny rule can be in play.**
 ///    A host that evaluates the command string with a POSIX layer fails to
 ///    parse it before RTK is consulted at all, so it is handed back as
@@ -250,12 +261,27 @@ fn decide_with_attestation(
     attest: Option<impl FnOnce() -> DenyRules>,
     wrap_fish: fn(&str) -> Option<String>,
 ) -> HookDecision {
+    if verdict == PermissionVerdict::DenyBehindRtk {
+        return HookDecision::Deny(DenyOwner::Hook);
+    }
+
     if verdict == PermissionVerdict::Deny {
-        return HookDecision::Deny;
+        return HookDecision::Deny(DenyOwner::Host);
     }
 
     if verdict == PermissionVerdict::Defer {
         return HookDecision::Defer;
+    }
+
+    let unattestable = crate::discover::lexer::contains_unattestable_construct(cmd);
+    if verdict == PermissionVerdict::AskBehindRtk {
+        let rewritten = (!unattestable)
+            .then(|| rewrite_command(cmd, excluded, transparent_prefixes))
+            .flatten();
+        return HookDecision::AskRewrite(
+            rewritten.unwrap_or_else(|| cmd.to_string()),
+            AskOwner::Hook,
+        );
     }
 
     // A provably-fish script fails to parse in a POSIX host layer before RTK is
@@ -286,7 +312,7 @@ fn decide_with_attestation(
         );
     }
 
-    if crate::discover::lexer::contains_unattestable_construct(cmd) {
+    if unattestable {
         return HookDecision::Defer;
     }
 
@@ -720,7 +746,7 @@ mod tests {
                 &[],
                 DenyRules::NoneConfigured
             ),
-            HookDecision::Deny
+            HookDecision::Deny(DenyOwner::Host)
         );
     }
 
@@ -837,7 +863,9 @@ mod tests {
     }
 
     mod fish_wrap {
-        use super::super::{AskOwner, HookDecision, decide_with_attestation, decide_with_wrap};
+        use super::super::{
+            AskOwner, DenyOwner, HookDecision, decide_with_attestation, decide_with_wrap,
+        };
         use crate::hooks::permissions::{DenyRules, PermissionVerdict};
 
         /// Real classification and assembly, with the environment gates pinned
@@ -1000,7 +1028,7 @@ mod tests {
                     Some(|| panic!("denied commands must not be attested")),
                     |_| panic!("denied commands must not probe fish")
                 ),
-                HookDecision::Deny
+                HookDecision::Deny(DenyOwner::Host)
             );
         }
 
@@ -1058,8 +1086,8 @@ mod tests {
     #[test]
     fn suppress_identity_passes_deny_and_defer_through() {
         assert_eq!(
-            suppress_identity("x", HookDecision::Deny),
-            HookDecision::Deny
+            suppress_identity("x", HookDecision::Deny(DenyOwner::Host)),
+            HookDecision::Deny(DenyOwner::Host)
         );
         assert_eq!(
             suppress_identity("x", HookDecision::Defer),
@@ -1223,8 +1251,11 @@ mod tests {
             HookDecision::AskRewrite(rewritten(), AskOwner::Host)
         );
         assert_eq!(
-            ApprovalOwner::Delegate.apply(HookDecision::Deny, PermissionVerdict::Default),
-            HookDecision::Deny
+            ApprovalOwner::Delegate.apply(
+                HookDecision::Deny(DenyOwner::Host),
+                PermissionVerdict::Default
+            ),
+            HookDecision::Deny(DenyOwner::Host)
         );
         assert_eq!(
             ApprovalOwner::Delegate.apply(HookDecision::Defer, PermissionVerdict::Default),
@@ -1252,13 +1283,13 @@ mod tests {
                 PermissionVerdict::Allow,
                 HookDecision::AllowRewrite("rtk git status".to_string()),
             ),
-            (PermissionVerdict::Deny, HookDecision::Deny),
+            (PermissionVerdict::Deny, HookDecision::Deny(DenyOwner::Host)),
             (PermissionVerdict::Default, HookDecision::Defer),
         ] {
             let expected = match &decision {
                 HookDecision::AskRewrite(r, owner) => HookDecision::AskRewrite(r.clone(), *owner),
                 HookDecision::AllowRewrite(r) => HookDecision::AllowRewrite(r.clone()),
-                HookDecision::Deny => HookDecision::Deny,
+                HookDecision::Deny(owner) => HookDecision::Deny(*owner),
                 HookDecision::Defer => HookDecision::Defer,
             };
             assert_eq!(ApprovalOwner::Rtk.apply(decision, verdict), expected);

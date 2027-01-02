@@ -12,7 +12,7 @@ use crate::discover::lexer::{
 use crate::discover::registry;
 #[cfg(test)]
 use crate::discover::registry::MAX_MATCHING_PEELS;
-use crate::discover::registry::{MatchingReadings, matching_readings};
+use crate::discover::registry::{MatchingReadings, RtkInner, matching_readings};
 use crate::discover::shell_wrapper::{is_shell_wrapper_candidate, parse_shell_wrapper};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -26,6 +26,11 @@ pub enum PermissionVerdict {
     Deny,
     /// An ask rule matched — rewrite the command but let Claude Code prompt the user.
     Ask,
+    /// An ask the host cannot raise because it only sees the `rtk` form: an ask
+    /// rule matched the command behind a leading `rtk`, or an allow rule for
+    /// `rtk` covers a command RTK merely passes on. The hook asks itself.
+    AskBehindRtk,
+    DenyBehindRtk,
     /// No rule matched — default to ask (matches Claude Code's least-privilege default).
     Default,
     /// A deny rule matched inside a shell wrapper's script, or an ask seen
@@ -36,7 +41,7 @@ pub enum PermissionVerdict {
 
 /// Check `cmd` against Claude Code's deny/ask/allow permission rules.
 ///
-/// Precedence: Deny > Defer > Ask > Allow > Default (ask).
+/// Precedence: Deny > Defer > AskBehindRtk > Ask > Allow > Default (ask).
 /// Returns `Default` when no rules match — callers should treat this as ask
 /// to match Claude Code's least-privilege default.
 pub fn check_command(cmd: &str) -> PermissionVerdict {
@@ -275,8 +280,10 @@ pub(crate) fn check_command_with_rules_and_prefixes(
         .filter(|joined| *joined != cmd)
         .map(|joined| verdict_with_rules(joined, deny_rules, ask_rules, &[], transparent_prefixes))
         .collect();
-    if joined_verdicts.contains(&PermissionVerdict::Deny) {
-        return PermissionVerdict::Deny;
+    for stricter in [PermissionVerdict::Deny, PermissionVerdict::AskBehindRtk] {
+        if joined_verdicts.contains(&stricter) {
+            return stricter;
+        }
     }
     let ruled_once_joined = joined_verdicts
         .iter()
@@ -319,30 +326,55 @@ fn verdict_with_rules(
             (segment, peeled)
         })
         .collect();
-    let matches_any = |segment: &str, peeled: &Option<MatchingReadings<'_>>, pattern: &str| {
-        let readings = peeled.iter().flat_map(|peeled| peeled.readings.iter());
-        command_matches_pattern(segment, pattern)
-            || readings
-                .filter(|reading| **reading != segment)
-                .any(|reading| command_matches_pattern(reading, pattern))
-    };
-
     // Deny takes highest priority and pre-empts every other construct.
-    for (segment, peeled) in &readings {
-        if deny_rules
-            .iter()
-            .any(|pattern| matches_any(segment, peeled, pattern))
-        {
-            return PermissionVerdict::Deny;
-        }
+    let denied = readings.iter().any(|(segment, peeled)| {
+        peeled
+            .as_ref()
+            .is_some_and(|peeled| rules_name(segment, peeled, deny_rules))
+    });
+    if denied {
+        let deny_behind_rtk = readings.iter().any(|(segment, peeled)| {
+            peeled.as_ref().is_some_and(|peeled| {
+                let (host_reads, behind_rtk) = peeled.split_at_rtk();
+                !any_rule_matches(segment, deny_rules)
+                    && !host_reads.iter().any(|r| any_rule_matches(r, deny_rules))
+                    && (behind_rtk.iter().any(|r| any_rule_matches(r, deny_rules))
+                        || script_names(peeled, deny_rules))
+            })
+        });
+        return if deny_behind_rtk {
+            PermissionVerdict::DenyBehindRtk
+        } else {
+            PermissionVerdict::Deny
+        };
     }
 
     let transparent_prefixes = registry::normalize_transparent_prefixes(transparent_prefixes);
     let joined = registry::collapse_line_continuations(cmd);
     let wrapper_segments = split_for_wrappers(&joined);
-    if let Some(verdict) =
-        check_shell_wrapper_permissions(&wrapper_segments, deny_rules, &transparent_prefixes)
-    {
+    let wrapper_verdict =
+        check_shell_wrapper_permissions(&wrapper_segments, deny_rules, &transparent_prefixes);
+    if wrapper_verdict == Some(PermissionVerdict::Defer) {
+        return PermissionVerdict::Defer;
+    }
+
+    // An ask the host cannot raise itself, so it comes before every `Ask` the
+    // host is left to handle.
+    let asks_behind_rtk = readings.iter().any(|(segment, peeled)| {
+        let hidden_ask = peeled.as_ref().is_some_and(|peeled| {
+            let (host_reads, behind_rtk) = peeled.split_at_rtk();
+            !any_rule_matches(segment, ask_rules)
+                && !host_reads.iter().any(|r| any_rule_matches(r, ask_rules))
+                && (behind_rtk.iter().any(|r| any_rule_matches(r, ask_rules))
+                    || script_names(peeled, ask_rules))
+        });
+        hidden_ask || allowed_only_as_rtk(segment, allow_rules)
+    });
+    if asks_behind_rtk {
+        return PermissionVerdict::AskBehindRtk;
+    }
+
+    if let Some(verdict) = wrapper_verdict {
         return verdict;
     }
 
@@ -368,10 +400,9 @@ fn verdict_with_rules(
         // A segment whose prefixes ran past the peel's cap hides a command
         // no deny or ask rule was matched against, so it asks too.
         if !any_ask {
-            any_ask = peeled.as_ref().is_some_and(|peeled| !peeled.complete)
-                || ask_rules
-                    .iter()
-                    .any(|pattern| matches_any(segment, peeled, pattern));
+            any_ask = peeled
+                .as_ref()
+                .is_some_and(|peeled| !peeled.complete || rules_name(segment, peeled, ask_rules));
         }
 
         // Allow — every non-empty segment must match an allow rule independently.
@@ -386,7 +417,7 @@ fn verdict_with_rules(
         }
     }
 
-    // Precedence: Deny > Defer > Ask > Allow > Default (ask).
+    // Precedence: Deny > Defer > AskBehindRtk > Ask > Allow > Default (ask).
     // Allow requires (1) at least one segment seen, (2) all segments matched, (3) non-empty rules.
     if any_ask {
         PermissionVerdict::Ask
@@ -395,6 +426,80 @@ fn verdict_with_rules(
     } else {
         PermissionVerdict::Default
     }
+}
+
+fn any_rule_matches(reading: &str, rules: &[String]) -> bool {
+    rules
+        .iter()
+        .any(|pattern| command_matches_pattern(reading, pattern))
+}
+
+/// Whether a deny or ask rule names `segment` in any of its readings, or names
+/// a command of the script it hands to `rtk run -c`.
+fn rules_name(segment: &str, peeled: &MatchingReadings<'_>, rules: &[String]) -> bool {
+    any_rule_matches(segment, rules)
+        || peeled
+            .readings
+            .iter()
+            .filter(|reading| **reading != segment)
+            .any(|reading| any_rule_matches(reading, rules))
+        || script_names(peeled, rules)
+}
+
+fn script_names(peeled: &MatchingReadings<'_>, rules: &[String]) -> bool {
+    peeled.rtk_script.as_deref().is_some_and(|script| {
+        split_for_permissions(script).iter().any(|segment| {
+            let segment = segment.trim();
+            rules_name(
+                segment,
+                &matching_readings(strip_grammar_residue(segment)),
+                rules,
+            )
+        })
+    })
+}
+
+/// Whether the only allow rule covering `segment` is one for `rtk` as a whole
+/// (`rtk:*`) while `rtk` merely passes the command on or runs it on request.
+/// That rule grants RTK's own commands and filters; the command behind the
+/// prefix needs an allow rule of its own, as it does without the prefix.
+fn allowed_only_as_rtk(segment: &str, allow_rules: &[String]) -> bool {
+    if allow_rules.is_empty() || !segment.contains("rtk") {
+        return false;
+    }
+    // Bash deletes a continuation, so it cannot hide the word after `rtk`.
+    let segment = segment.replace("\\\n", "");
+    let peeled = matching_readings(strip_grammar_residue(&segment));
+    peeled.readings.iter().any(|reading| {
+        let Some(rtk) = registry::read_past_rtk(reading) else {
+            return false;
+        };
+        if rtk.own {
+            return false;
+        }
+        let granted: Vec<&String> = allow_rules
+            .iter()
+            .filter(|pattern| command_matches_pattern(reading, pattern))
+            .collect();
+        !granted.is_empty()
+            // `rtk proxy:*` names the runner itself; `rtk:*` also matches `rtk`.
+            && granted
+                .iter()
+                .all(|pattern| command_matches_pattern("rtk", pattern))
+            && !match rtk.inner {
+                RtkInner::Command(inner) => allow_covers(inner, allow_rules),
+                RtkInner::Script(script) => {
+                    !crate::discover::lexer::contains_unattestable_construct(&script)
+                        && split_for_permissions(&script)
+                            .iter()
+                            .all(|inner| allow_covers(inner.trim(), allow_rules))
+                }
+            }
+    })
+}
+
+fn allow_covers(command: &str, allow_rules: &[String]) -> bool {
+    any_rule_matches(command, allow_rules) && !allowed_only_as_rtk(command, allow_rules)
 }
 
 fn check_shell_wrapper_permissions(
@@ -2978,6 +3083,153 @@ mod tests {
         assert_eq!(
             check_command_with_rules(r#"bash -c "$SCRIPT""#, &deny, &[], &allow),
             PermissionVerdict::Ask
+        );
+    }
+
+    #[test]
+    fn test_rtk_prefix_read_past_for_deny() {
+        let deny = vec!["rm:*".to_string()];
+        let allow = vec!["rtk:*".to_string()];
+        for cmd in [
+            "rtk rm -rf /tmp/x",
+            "rtk bypass rm -rf /tmp/x",
+            "rtk proxy rm -rf /tmp/x",
+            "rtk run -c 'rm -rf /tmp/x'",
+            "rtk  rm -rf /tmp/x",
+            "rtk -v rm -rf /tmp/x",
+            "git status && rtk rm -rf /tmp/x",
+            "timeout 30 rtk rm -rf /tmp/x",
+            "rtk run -c 'git status && rm -rf /tmp/x'",
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::DenyBehindRtk,
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rtk_prefix_read_past_for_ask() {
+        let ask = vec!["git push:*".to_string()];
+        let allow = vec!["rtk:*".to_string()];
+        assert_eq!(
+            check_command_with_rules("rtk git push origin main", &[], &ask, &allow),
+            PermissionVerdict::AskBehindRtk
+        );
+    }
+
+    /// The host sees `rtk git push`, so an ask rule written for that form is the
+    /// host's own to raise.
+    #[test]
+    fn test_ask_rule_for_the_rtk_form_stays_with_the_host() {
+        let ask = vec!["rtk git push:*".to_string()];
+        assert_eq!(
+            check_command_with_rules("rtk git push origin main", &[], &ask, &[]),
+            PermissionVerdict::Ask
+        );
+    }
+
+    #[test]
+    fn test_rtk_allow_does_not_grant_what_rtk_only_passes_on() {
+        let verdict = |cmd: &str, allow: &[&str]| {
+            let allow: Vec<String> = allow.iter().map(|rule| rule.to_string()).collect();
+            check_command_with_rules(cmd, &[], &[], &allow)
+        };
+        for cmd in [
+            "rtk rm x",
+            "rtk curl http://x",
+            "rtk proxy curl http://x",
+            "rtk bypass curl http://x",
+            "rtk run curl http://x",
+            "rtk run -c 'curl http://x'",
+            "rtk run -c 'git status && curl http://x'",
+            "rtk run -c 'git log $(curl http://x)'",
+            "rtk proxy rtk proxy curl http://x",
+            "timeout 30 rtk proxy curl http://x && rtk curl http://x",
+            "rtk curl http://x > out.html",
+            "ls && rtk curl http://x",
+            "rtk \\\ncurl http://x",
+        ] {
+            assert_eq!(
+                verdict(cmd, &["rtk:*", "git:*"]),
+                PermissionVerdict::AskBehindRtk,
+                "{cmd}"
+            );
+        }
+        for (cmd, allow) in [
+            ("rtk curl http://x", &["rtk:*", "curl:*"][..]),
+            ("rtk proxy curl http://x", &["rtk:*", "curl:*"]),
+            (
+                "rtk run -c 'git status && curl http://x'",
+                &["rtk:*", "curl:*", "git:*"],
+            ),
+            ("rtk proxy curl http://x", &["rtk:*", "rtk proxy:*"]),
+            ("rtk curl http://x", &["rtk curl:*"]),
+            ("rtk proxy curl http://x", &["*"]),
+            ("rtk \\\ngit status", &["rtk:*"]),
+        ] {
+            assert_eq!(verdict(cmd, allow), PermissionVerdict::Allow, "{cmd}");
+        }
+        // Nothing grants the `rtk` form, so the host prompts for it anyway.
+        assert_eq!(
+            verdict("rtk curl http://x", &[]),
+            PermissionVerdict::Default
+        );
+    }
+
+    #[test]
+    fn test_rtk_proxy_rule_still_denies() {
+        let deny = vec!["rtk proxy:*".to_string()];
+        let allow = vec!["*".to_string()];
+        assert_eq!(
+            check_command_with_rules("rtk proxy rm -rf /tmp/x", &deny, &[], &allow),
+            PermissionVerdict::Deny
+        );
+    }
+
+    #[test]
+    fn test_rtk_readings_do_not_grant_allow() {
+        assert_ne!(
+            check_command_with_rules("rtk test rm -rf /tmp/x", &[], &[], &["test:*".to_string()]),
+            PermissionVerdict::Allow
+        );
+        assert_ne!(
+            check_command_with_rules("rtk grep foo", &[], &[], &["grep *".to_string()]),
+            PermissionVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn test_rtk_allow_rule_still_allows_rtk_commands() {
+        let allow = vec!["rtk:*".to_string()];
+        for cmd in ["rtk gain", "rtk git status", "rtk grep foo"] {
+            assert_eq!(
+                check_command_with_rules(cmd, &[], &[], &allow),
+                PermissionVerdict::Allow,
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_deny_rule_reaches_a_command_after_a_heredoc_marker() {
+        let deny = vec!["blockedtool:*".to_string()];
+        // `cat <<'M' && blockedtool x`: the deny rule must catch `blockedtool x`
+        // even though the segmenter truncates at the `<<` redirect.
+        let cmd = "cat <<'M' && blockedtool x\nbody\nM";
+        assert_eq!(
+            check_command_with_rules(cmd, &deny, &[], &[]),
+            PermissionVerdict::Deny,
+            "deny on blockedtool must catch the command after the heredoc marker line"
+        );
+        // `bash <<EOF / blockedtool x / EOF`: the body is executable shell
+        // code; the deny rule must catch `blockedtool x` inside it.
+        let cmd2 = "bash <<EOF\nblockedtool x\nEOF";
+        assert_eq!(
+            check_command_with_rules(cmd2, &deny, &[], &[]),
+            PermissionVerdict::Deny,
+            "deny on blockedtool must catch the body of a bash heredoc"
         );
     }
 }

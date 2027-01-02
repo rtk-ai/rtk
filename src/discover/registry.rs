@@ -2480,7 +2480,9 @@ fn strip_wrapper_prefix_from_any<'a>(
 /// the rewrite already applies — its env peel, its keyword prefixes, its
 /// wrapper table — so where both look through a prefix they read the same
 /// command behind it, plus the two wrappers RTK looks through without
-/// rewriting through. The rewrite also looks through `uv run` and a user's
+/// rewriting through, and a leading `rtk` ([`read_past_rtk`]), which hides the
+/// command it runs from the host's own rules. The rewrite also looks through
+/// `uv run` and a user's
 /// `transparent_prefixes`, which the host does not strip and neither does
 /// this.
 ///
@@ -2500,23 +2502,40 @@ fn strip_wrapper_prefix_from_any<'a>(
 pub(crate) fn matching_readings(cmd: &str) -> MatchingReadings<'_> {
     let mut readings = vec![cmd.trim()];
     let mut rest = cmd.trim();
+    let mut behind_rtk = None;
     loop {
         let before = rest;
-        for step in [PeelStep::Assignments, PeelStep::Keyword, PeelStep::Wrapper] {
+        for step in [
+            PeelStep::Assignments,
+            PeelStep::Keyword,
+            PeelStep::Wrapper,
+            PeelStep::Rtk,
+        ] {
             if let Some(inner) = step.peel(rest) {
                 if readings.len() > MAX_MATCHING_PEELS {
                     return MatchingReadings {
                         readings,
+                        behind_rtk,
+                        rtk_script: None,
                         complete: false,
                     };
+                }
+                if matches!(step, PeelStep::Rtk) {
+                    behind_rtk.get_or_insert(readings.len());
                 }
                 rest = inner;
                 readings.push(rest);
             }
         }
         if rest == before {
+            let rtk_script = match read_past_rtk(rest).map(|rtk| rtk.inner) {
+                Some(RtkInner::Script(script)) => Some(script),
+                _ => None,
+            };
             return MatchingReadings {
                 readings,
+                behind_rtk,
+                rtk_script,
                 complete: true,
             };
         }
@@ -2524,12 +2543,14 @@ pub(crate) fn matching_readings(cmd: &str) -> MatchingReadings<'_> {
 }
 
 /// One kind of prefix [`matching_readings`] peels: the rewrite's env peel,
-/// its keyword prefixes, and its wrapper table plus the match-only wrappers.
+/// its keyword prefixes, its wrapper table plus the match-only wrappers, and
+/// a leading `rtk`.
 #[derive(Clone, Copy)]
 enum PeelStep {
     Assignments,
     Keyword,
     Wrapper,
+    Rtk,
 }
 
 impl PeelStep {
@@ -2545,8 +2566,116 @@ impl PeelStep {
                 strip_wrapper_prefix_from_any(&[PROCESS_WRAPPERS, MATCH_ONLY_WRAPPERS], cmd)
                     .map(|(_, inner)| inner)
             }
+            PeelStep::Rtk => match read_past_rtk(cmd)?.inner {
+                RtkInner::Command(inner) => Some(inner),
+                RtkInner::Script(_) => None,
+            },
         }
     }
+}
+
+/// What a leading `rtk` runs, and whether that is RTK's own work.
+pub(crate) struct RtkCommand<'a> {
+    pub(crate) inner: RtkInner<'a>,
+    /// One of RTK's own commands or filters, which an allow rule naming `rtk`
+    /// grants. False for a command RTK only passes through (`rtk rm`), one that
+    /// reaches the network (`rtk curl`), and one it runs on request (`rtk
+    /// bypass`, `proxy`, `run`): those need an allow rule of their own.
+    pub(crate) own: bool,
+}
+
+pub(crate) enum RtkInner<'a> {
+    /// A command, as a slice of the line so rules match it as written.
+    Command(&'a str),
+    /// A shell script handed over as one argument (`rtk run -c '…'`), with its
+    /// quotes resolved. It can hold several commands.
+    Script(String),
+}
+
+/// Read past a leading `rtk` and its global flags. `None` when `cmd` does not
+/// start with `rtk`, or when no command follows (`rtk`, `rtk --version`).
+pub(crate) fn read_past_rtk(cmd: &str) -> Option<RtkCommand<'_>> {
+    let (words, spans) = super::lexer::words_and_spans(cmd);
+    let words: Vec<String> = words
+        .into_iter()
+        .map(super::lexer::resolve_word_text)
+        .collect();
+    let program = command_basename(words.first()?);
+    if program.strip_suffix(".exe").unwrap_or(program) != "rtk" {
+        return None;
+    }
+    let idx = 1 + crate::leading_root_flags(&words[1..]);
+    let name = words.get(idx)?.as_str();
+    if name.starts_with('-') || name == "help" {
+        return None;
+    }
+    let command_at = |idx: usize| Some(RtkInner::Command(cmd.get(*spans.get(idx)?..)?));
+    let (inner, own) = match name {
+        "bypass" | "proxy" | "run" => (rtk_runner_inner(&words, idx + 1, command_at)?, false),
+        // These run their arguments too, but filter the output, so they stay
+        // among the filters an `rtk` allow rule grants.
+        "err" | "test" | "summary" => (rtk_runner_inner(&words, idx + 1, command_at)?, true),
+        _ => (command_at(idx)?, is_rtk_own_command(name, &words[idx..])),
+    };
+    Some(RtkCommand { inner, own })
+}
+
+/// The command or script behind one of RTK's runner commands, whose arguments
+/// start at `idx`.
+fn rtk_runner_inner<'a>(
+    words: &[String],
+    mut idx: usize,
+    command_at: impl Fn(usize) -> Option<RtkInner<'a>>,
+) -> Option<RtkInner<'a>> {
+    let mut shell = false;
+    loop {
+        let word = words.get(idx)?.as_str();
+        if word == "--" {
+            idx += 1;
+            break;
+        } else if word == "--shell" {
+            shell = true;
+            idx += 2;
+        } else if word == "-c" || word == "--command" {
+            return words.get(idx + 1).cloned().map(RtkInner::Script);
+        } else if let Some(script) = word.strip_prefix("--command=") {
+            return Some(RtkInner::Script(script.to_string()));
+        } else if let Some(script) = word.strip_prefix("-c") {
+            let script = script.strip_prefix('=').unwrap_or(script);
+            return Some(RtkInner::Script(script.to_string()));
+        } else if word.starts_with('-') {
+            shell |= word.starts_with("--shell=");
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    if shell {
+        return Some(RtkInner::Script(words.get(idx..)?.join(" ")));
+    }
+    // A single remaining word that might contain a space is a script
+    // passed to `sh -c` by `direct_command` — let the hook check it.
+    if words.get(idx..)?.len() == 1 {
+        return Some(RtkInner::Script(words.get(idx).cloned()?));
+    }
+    command_at(idx)
+}
+
+/// Whether `rtk <name>` is RTK's own command or filter rather than a
+/// passthrough to the program called `name`.
+fn is_rtk_own_command(name: &str, words: &[String]) -> bool {
+    let reaches_the_network = RULES
+        .iter()
+        .any(|rule| rule.category == "Network" && rule.rewrite_prefixes.contains(&name));
+    if reaches_the_network {
+        return false;
+    }
+    #[cfg(feature = "engine")]
+    if crate::core::task_cmd::resolve_task(name).is_some() {
+        return true;
+    }
+    crate::cli_subcommand_names().iter().any(|own| own == name)
+        || crate::core::toml_filter::command_matches_filter(&words.join(" "))
 }
 
 /// How many prefixes [`matching_readings`] peels before it stops. Each
@@ -2565,9 +2694,22 @@ pub(crate) const MAX_MATCHING_PEELS: usize = 32;
 /// make the verdict stricter.
 pub(crate) struct MatchingReadings<'a> {
     pub(crate) readings: Vec<&'a str>,
+    /// Where the readings behind a leading `rtk` start: the ones the host's own
+    /// rules do not get to see.
+    behind_rtk: Option<usize>,
+    /// The script the innermost reading hands to `rtk run -c`, if it does.
+    pub(crate) rtk_script: Option<String>,
     /// False when the peel stopped at [`MAX_MATCHING_PEELS`] with prefixes
     /// left: the innermost command was not read.
     pub(crate) complete: bool,
+}
+
+impl<'a> MatchingReadings<'a> {
+    /// The readings in front of a leading `rtk`, then the ones behind it.
+    pub(crate) fn split_at_rtk(&self) -> (&[&'a str], &[&'a str]) {
+        self.readings
+            .split_at(self.behind_rtk.unwrap_or(self.readings.len()))
+    }
 }
 
 fn inner_index(tokens: &[ParsedToken], inner: &ParsedToken) -> usize {
@@ -9962,5 +10104,122 @@ mod tests {
             rewrite_command_no_prefixes("bash -c 'git status && bash -c \"cargo test\"'", &[]),
             Some("bash -c 'rtk git status && bash -c \"cargo test\"'".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod rtk_prefix_tests {
+    use super::*;
+
+    fn command(cmd: &str) -> Option<&str> {
+        match read_past_rtk(cmd)?.inner {
+            RtkInner::Command(inner) => Some(inner),
+            RtkInner::Script(_) => None,
+        }
+    }
+
+    fn script(cmd: &str) -> Option<String> {
+        match read_past_rtk(cmd)?.inner {
+            RtkInner::Command(_) => None,
+            RtkInner::Script(script) => Some(script),
+        }
+    }
+
+    #[test]
+    fn reads_the_command_behind_rtk() {
+        for cmd in [
+            "rtk rm x",
+            "rtk  rm x",
+            "rtk -v rm x",
+            "rtk -vv --skip-env rm x",
+            "/usr/local/bin/rtk rm x",
+            "rtk.exe rm x",
+            "rtk bypass rm x",
+            "rtk proxy rm x",
+            "rtk proxy -- rm x",
+            "rtk run rm x",
+            "rtk run -- rm x",
+            "rtk -v run --skip-env rm x",
+            "rtk err rm x",
+            "rtk test rm x",
+            "rtk summary rm x",
+        ] {
+            assert_eq!(command(cmd), Some("rm x"), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn reads_the_script_behind_a_runner() {
+        for cmd in [
+            "rtk run -c 'rm x'",
+            "rtk run -c \"rm x\"",
+            "rtk run -c'rm x'",
+            "rtk run --command 'rm x'",
+            "rtk run --command='rm x'",
+            "rtk run --shell bash -c 'rm x'",
+            "rtk run --shell=bash -c 'rm x'",
+            "rtk test --shell bash 'rm x'",
+            "rtk err --shell=bash 'rm x'",
+        ] {
+            assert_eq!(script(cmd).as_deref(), Some("rm x"), "{cmd}");
+        }
+    }
+
+    /// A lone quoted word after a runner is a script handed to `sh -c` by
+    /// `direct_command`, not a command name — the hook must check it.
+    #[test]
+    fn a_lone_quoted_word_is_a_script() {
+        for (cmd, expected) in [
+            ("rtk err \"rm victim.txt\"", "rm victim.txt"),
+            ("rtk test \"rm victim.txt\"", "rm victim.txt"),
+            ("rtk summary \"rm victim.txt\"", "rm victim.txt"),
+            ("rtk run \"rm victim.txt\"", "rm victim.txt"),
+        ] {
+            assert_eq!(script(cmd).as_deref(), Some(expected), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn has_nothing_to_read_without_a_command() {
+        for cmd in [
+            "rtk",
+            "rtk -v",
+            "rtk --version",
+            "rtk --help",
+            "rtk help git",
+            "rtk run",
+            "rtk run -c",
+            "rtk --unknown rm x",
+            "rtkinit --help",
+            "rm x",
+            "",
+        ] {
+            assert!(read_past_rtk(cmd).is_none(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn tells_rtks_own_commands_from_passthroughs() {
+        let own = |cmd: &str| read_past_rtk(cmd).expect(cmd).own;
+        for cmd in [
+            "rtk gain",
+            "rtk git status",
+            "rtk grep foo",
+            "rtk test cargo test",
+            "rtk jq .",
+        ] {
+            assert!(own(cmd), "{cmd}");
+        }
+        for cmd in [
+            "rtk rm x",
+            "rtk curl http://x",
+            "rtk wget http://x",
+            "rtk bypass git status",
+            "rtk proxy git status",
+            "rtk run git status",
+            "rtk run -c 'git status'",
+        ] {
+            assert!(!own(cmd), "{cmd}");
+        }
     }
 }

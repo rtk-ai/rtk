@@ -105,7 +105,7 @@ pub fn run(cmd: &str) -> anyhow::Result<()> {
         decision::decide(cmd, verdict, permissions::DenyRules::Unattested),
         verdict,
     );
-    if !matches!(decided, HookDecision::Deny) {
+    if !matches!(decided, HookDecision::Deny(_)) {
         track_tee_read(cmd);
     }
     match decided {
@@ -119,7 +119,7 @@ pub fn run(cmd: &str) -> anyhow::Result<()> {
             let _ = std::io::stdout().flush();
             std::process::exit(3);
         }
-        HookDecision::Deny => std::process::exit(2),
+        HookDecision::Deny(_) => std::process::exit(2),
         HookDecision::Defer => std::process::exit(1),
     }
 }
@@ -237,8 +237,8 @@ mod tests {
         fn expected_exit_code(verdict: &PermissionVerdict) -> i32 {
             match verdict {
                 PermissionVerdict::Allow => 0,
-                PermissionVerdict::Deny => 2,
-                PermissionVerdict::Ask => 3,
+                PermissionVerdict::Deny | PermissionVerdict::DenyBehindRtk => 2,
+                PermissionVerdict::Ask | PermissionVerdict::AskBehindRtk => 3,
                 PermissionVerdict::Default => 3, // MUST be 3, not 0!
                 PermissionVerdict::Defer => 1,
             }
