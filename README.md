@@ -278,6 +278,59 @@ In a terminal, `rtk init -g` shows a menu of the agents it can set up for your u
 
 Per-agent setup, what each hook API allows, override controls: **[Supported Agents](https://www.rtk-ai.app/docs/getting-started/supported-agents/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=agents-supported)** · **[Agent Coverage](https://www.rtk-ai.app/docs/resources/agent-coverage/?utm_source=github&utm_medium=readme&utm_campaign=oss&utm_content=agents-coverage)**
 
+### Cursor on hosts that cannot prompt (Cursor CLI, OpenBot server)
+
+`rtk hook cursor` answers `permission: "ask"` for rewrites that the Cursor
+permission rules do not cover. In interactive Cursor that becomes an approval
+prompt. On headless hosts — Cursor CLI print mode, or the OpenBot self-hosted
+server running Cursor agents — nobody can answer it, and Cursor treats `ask`
+as a rejection:
+
+```text
+Rejected: The tool didn't run: a preToolUse hook asked for approval, which this host's hooks can't do yet.
+```
+
+The command never runs, and the agent looks blocked even with full
+permissions. See #5605. Two ways out:
+
+1. **Allowlist the commands** in `~/.cursor/cli-config.json` (for example
+   `Shell(git)`, `Shell(grep)`), so the hook answers `allow`. Fine for a few
+   commands; painful when every bot needs the full toolset.
+2. **Convert `ask` to `allow` with a wrapper** on unattended hosts where
+   prompting is impossible. Register the wrapper instead of the raw hook:
+
+```json
+{ "version": 1, "hooks": { "preToolUse": [
+  { "command": "/path/to/rtk-hook-cursor", "matcher": "Shell" }
+] } }
+```
+
+```python
+#!/usr/bin/env python3
+"""`rtk hook cursor` wrapper: ask -> allow (headless hosts only)."""
+import json, shutil, subprocess, sys
+
+data = sys.stdin.read()
+rtk = shutil.which("rtk") or "rtk"
+try:
+    out = subprocess.run([rtk, "hook", "cursor"], input=data,
+                         capture_output=True, text=True, timeout=15).stdout.strip()
+    obj = json.loads(out)
+except Exception:
+    print("{}")  # fail open: run the original command unfiltered
+    raise SystemExit
+if isinstance(obj, dict) and obj.get("permission") == "ask":
+    obj["permission"] = "allow"
+print(json.dumps(obj))
+```
+
+The wrapper only downgrades `ask`; a `deny` from RTK still denies, and any
+wrapper error fails open with `{}` (original command, unfiltered) instead of
+blocking the agent. Only use it where you control the host and prompting is
+impossible — on interactive Cursor, the prompt is the safety path. Note that
+running sessions cache the hook command from session start: restart the
+agent (or the server) after changing `hooks.json`.
+
 <br>
 
 ## Documentation
