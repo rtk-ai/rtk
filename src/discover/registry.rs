@@ -6758,6 +6758,32 @@ mod tests {
     }
 
     #[test]
+    fn test_rewrite_go_with_chdir_flag() {
+        for (input, expected) in [
+            ("go -C ./sub test ./...", "rtk go -C ./sub test ./..."),
+            ("go -C=./sub vet ./...", "rtk go -C=./sub vet ./..."),
+            ("go --C ./sub build ./...", "rtk go --C ./sub build ./..."),
+            ("go --C=./sub test", "rtk go --C=./sub test"),
+            (
+                "cd /tmp && go -C ./sub test ./...",
+                "cd /tmp && rtk go -C ./sub test ./...",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(input, &[]),
+                Some(expected.into()),
+                "{input}"
+            );
+        }
+        // Only test, build and vet are filtered; -C needs its directory.
+        assert_eq!(
+            rewrite_command_no_prefixes("go -C ./sub mod tidy", &[]),
+            None
+        );
+        assert_eq!(rewrite_command_no_prefixes("go -C test", &[]), None);
+    }
+
+    #[test]
     fn test_rewrite_go_build() {
         assert_eq!(
             rewrite_command_no_prefixes("go build ./...", &[]),

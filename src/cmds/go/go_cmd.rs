@@ -47,17 +47,26 @@ struct PackageResult {
     fuzz_summary: Option<String>,
 }
 
-fn forwarded_help(subcommand: &str, args: &[String], verbose: u8) -> Result<i32> {
-    let mut forwarded = vec![OsString::from(subcommand)];
+fn forwarded_help(
+    chdir: &[OsString],
+    subcommand: &str,
+    args: &[String],
+    verbose: u8,
+) -> Result<i32> {
+    let mut forwarded = chdir.to_vec();
+    forwarded.push(OsString::from(subcommand));
     forwarded.extend(args.iter().map(OsString::from));
     crate::core::runner::run_passthrough("go", &forwarded, verbose)
 }
 
-pub fn run_test(args: &[String], verbose: u8) -> Result<i32> {
+/// `go [-C DIR] test`: `chdir` is the `-C DIR` prefix, which Go only accepts
+/// before the subcommand.
+pub fn run_test(chdir: &[OsString], args: &[String], verbose: u8) -> Result<i32> {
     if crate::core::runner::requests_help_args("go", args) {
-        return forwarded_help("test", args, verbose);
+        return forwarded_help(chdir, "test", args, verbose);
     }
     let mut cmd = resolved_command("go");
+    cmd.args(chdir);
     cmd.arg("test");
 
     let skip_json = args.iter().any(|a| a == "-json" || a.starts_with("-bench"));
@@ -93,11 +102,14 @@ pub fn run_test(args: &[String], verbose: u8) -> Result<i32> {
     )
 }
 
-pub fn run_build(args: &[String], verbose: u8) -> Result<i32> {
+/// `go [-C DIR] build`: `chdir` is the `-C DIR` prefix, which Go only accepts
+/// before the subcommand.
+pub fn run_build(chdir: &[OsString], args: &[String], verbose: u8) -> Result<i32> {
     if crate::core::runner::requests_help_args("go", args) {
-        return forwarded_help("build", args, verbose);
+        return forwarded_help(chdir, "build", args, verbose);
     }
     let mut cmd = resolved_command("go");
+    cmd.args(chdir);
     cmd.arg("build");
 
     for arg in args {
@@ -117,11 +129,14 @@ pub fn run_build(args: &[String], verbose: u8) -> Result<i32> {
     )
 }
 
-pub fn run_vet(args: &[String], verbose: u8) -> Result<i32> {
+/// `go [-C DIR] vet`: `chdir` is the `-C DIR` prefix, which Go only accepts
+/// before the subcommand.
+pub fn run_vet(chdir: &[OsString], args: &[String], verbose: u8) -> Result<i32> {
     if crate::core::runner::requests_help_args("go", args) {
-        return forwarded_help("vet", args, verbose);
+        return forwarded_help(chdir, "vet", args, verbose);
     }
     let mut cmd = resolved_command("go");
+    cmd.args(chdir);
     cmd.arg("vet");
 
     for arg in args {
