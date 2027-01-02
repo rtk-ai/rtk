@@ -1,6 +1,7 @@
 //! Scans AI coding sessions to find commands that could benefit from RTK filtering.
 
 pub mod fish_script;
+mod history;
 pub mod lexer;
 pub mod provider;
 pub mod registry;
@@ -14,7 +15,7 @@ use std::collections::HashMap;
 
 use provider::{ClaudeProvider, SessionProvider};
 use registry::{
-    Classification, ExcludePattern, category_avg_tokens, classify_command, split_command_chain,
+    Classification, ExcludePattern, category_avg_tokens, classify_command,
     strip_disabled_prefix_for_analytics,
 };
 use report::{DiscoverReport, SupportedEntry, UnsupportedEntry};
@@ -456,7 +457,7 @@ pub fn run(
         };
 
         for ext_cmd in &extracted {
-            let parts = split_command_chain(&ext_cmd.command);
+            let parts = history::history_parts(&ext_cmd.command);
             for part in parts {
                 total_commands += 1;
 
