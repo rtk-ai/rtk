@@ -7,18 +7,38 @@ use crate::core::arg_tokenizer::{self, Dialect, Flag, Grammar, Token, TokenKind,
 use crate::core::guard::never_worse;
 use crate::core::shell::{display_args, with_args};
 use crate::core::stream::{
-    self, CaptureResult, FilterMode, StdinMode, StreamFilter, exec_capture_stdin,
-    exec_capture_unguarded,
+    self, CappedCapture, FilterMode, RAW_CAP, StdinMode, StreamFilter,
+    exec_capture_or_stream_stdin, exec_capture_unguarded, exec_stream_lines_stdin,
 };
 use crate::core::tracking;
 use crate::core::utils::{ChildArgExt, resolved_command, strip_ansi};
 use crate::core::{args_utils, config};
 use anyhow::{Context, Result};
 use regex::Regex;
-use std::collections::HashMap;
-use std::io::IsTerminal;
+use std::collections::BTreeMap;
+use std::fmt::Write as FmtWrite;
+use std::io::{self, IsTerminal, Write};
+use std::ops::ControlFlow;
 use std::process::Command;
-use std::sync::LazyLock;
+
+/// Maximum bytes buffered for a single child stdout line before draining to `\n`.
+/// Prevents multi-hundred-MiB minified single-line files from causing OOM.
+const MAX_SEARCH_LINE_BYTES: usize = 256 * 1024;
+
+/// Maximum bytes captured from child stderr (excess is drained to avoid pipe deadlock).
+const SEARCH_STDERR_CAP: usize = 1024 * 1024;
+
+/// Per-file overflow buffer cap for tee/recall hints.
+const PER_FILE_TEE_CAP: usize = 64 * 1024;
+
+/// Total overflow buffer cap across all tracked files' per-file tee buffers.
+const TOTAL_PER_FILE_TEE_CAP: usize = 512 * 1024;
+
+/// Total overflow buffer cap for skipped files' combined tee block.
+const SKIPPED_TEE_CAP: usize = 512 * 1024;
+
+const TEE_TRUNCATED_FOOTER: &str =
+    "--- truncated: more matches omitted (run `rtk bypass ...` or narrow pattern) ---\n";
 
 /// True if stdin is something the engine actually reads: a regular file, FIFO or socket --
 /// ripgrep's own `is_readable_stdin` rule, and confirmed for both engines (`rg foo < file`
@@ -262,13 +282,28 @@ fn grep_slug(idx: usize, path: &str) -> String {
     format!("grep_{}_{}", idx, tail)
 }
 
+fn push_match_block_line(
+    out: &mut String,
+    path: &str,
+    line_num: usize,
+    is_match: bool,
+    content: &str,
+) {
+    let sep = if is_match { ':' } else { '-' };
+    out.push_str(path);
+    out.push(sep);
+    let _ = write!(out, "{line_num}");
+    out.push(sep);
+    out.push_str(content);
+    out.push('\n');
+}
+
 /// Format a file's matches as `path<sep>line<sep>content`. Tee blocks use the
 /// real (un-compacted) `path` so recovered lines stay openable.
 fn match_block(path: &str, entries: &[(usize, bool, String)]) -> String {
     let mut s = String::new();
     for (line_num, is_match, content) in entries {
-        let sep = if *is_match { ':' } else { '-' };
-        s.push_str(&format!("{}{}{}{}{}\n", path, sep, line_num, sep, content));
+        push_match_block_line(&mut s, path, *line_num, *is_match, content);
     }
     s
 }
@@ -452,14 +487,14 @@ fn extract_pattern_path(
     (patterns, paths, flags, has_format_flag, detected)
 }
 
+fn is_unparsed_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty() && trimmed != "--" && parse_match_line(line).is_none()
+}
+
+#[cfg(test)]
 fn unparsed_signal(stdout: &str) -> usize {
-    stdout
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            !trimmed.is_empty() && trimmed != "--" && parse_match_line(line).is_none()
-        })
-        .count()
+    stdout.lines().filter(|line| is_unparsed_line(line)).count()
 }
 
 fn is_unsupported_parse_flag_stderr(stderr: &str) -> bool {
@@ -567,18 +602,6 @@ impl Engine {
     }
 }
 
-/// Runs the agent's exact engine + flags for the grouping path, appending only the
-/// parse aids (see `Engine::parse_flags`).
-fn engine_capture<T: AsRef<str>>(
-    engine: Engine,
-    extra_args: &[T],
-    patterns: &[String],
-    paths: &[String],
-) -> Result<CaptureResult> {
-    let mut cmd = engine_command(engine, extra_args, patterns, paths, false);
-    exec_capture_stdin(&mut cmd).context("search failed")
-}
-
 fn engine_command<T: AsRef<str>>(
     engine: Engine,
     extra_args: &[T],
@@ -603,21 +626,51 @@ fn engine_command<T: AsRef<str>>(
     cmd
 }
 
-fn format_match_line(line: &str, show_file: bool, show_line: bool) -> Option<String> {
-    let (file, line_num, is_match, content) = parse_match_line(line)?;
+fn write_match_line(
+    output: &mut String,
+    file: &str,
+    line_num: usize,
+    is_match: bool,
+    content: &str,
+    show_file: bool,
+    show_line: bool,
+) {
     let sep = if is_match { ':' } else { '-' };
-    let mut output = String::new();
     if show_file {
-        output.push_str(&file);
+        output.push_str(file);
         output.push(sep);
     }
     if show_line {
-        output.push_str(&line_num.to_string());
+        let _ = write!(output, "{line_num}");
         output.push(sep);
     }
     output.push_str(content);
     output.push('\n');
+}
+
+fn format_match_line(line: &str, show_file: bool, show_line: bool) -> Option<String> {
+    let (file, line_num, is_match, content) = parse_match_line(line)?;
+    let mut output = String::new();
+    write_match_line(
+        &mut output,
+        file,
+        line_num,
+        is_match,
+        content,
+        show_file,
+        show_line,
+    );
     Some(output)
+}
+
+fn write_stdout_ignoring_broken_pipe(s: &str) -> Result<()> {
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    match out.write_all(s.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Emits each piped match as it arrives. Buffered search waits for EOF, so
@@ -731,7 +784,7 @@ fn passthrough<T: AsRef<str>>(
         cmd.child_arg(a.as_ref());
     }
 
-    if stream_stdin {
+    if stream_stdin || !fold_file_list {
         let exit_code =
             stream::run_streaming(&mut cmd, StdinMode::Inherit, FilterMode::Passthrough)
                 .context("search failed")?
@@ -740,33 +793,52 @@ fn passthrough<T: AsRef<str>>(
         return Ok(exit_code);
     }
 
-    let result = exec_capture_stdin(&mut cmd).context("search failed")?;
-    let cleaned = strip_ansi(&result.stdout);
-    let folded = if fold_file_list {
-        fold_path_prefix(&cleaned).filter(|f| never_worse(&cleaned, f) == f)
-    } else {
-        None
-    };
-    match &folded {
-        Some(folded) => print!("{}", folded),
-        None => print!("{}", cleaned),
+    match exec_capture_or_stream_stdin(&mut cmd, RAW_CAP, SEARCH_STDERR_CAP)
+        .context("search failed")?
+    {
+        CappedCapture::Captured {
+            result,
+            stderr_truncated,
+        } => {
+            let cleaned = strip_ansi(&result.stdout);
+            let folded = fold_path_prefix(&cleaned).filter(|f| never_worse(&cleaned, f) == f);
+            match &folded {
+                Some(folded) => write_stdout_ignoring_broken_pipe(folded)?,
+                None => write_stdout_ignoring_broken_pipe(&cleaned)?,
+            }
+            emit_stderr(&result.stderr, stderr_truncated);
+            match &folded {
+                // Real sizes, so the fold shows up in `rtk gain`.
+                Some(folded) => timer.track(
+                    real_cmd,
+                    &format!("rtk {}", engine.label()),
+                    &cleaned,
+                    folded,
+                ),
+                // 0/0 keeps an unchanged passthrough from diluting the savings statistics.
+                None => timer.track_passthrough(real_cmd, &tracking::passthrough_label(real_cmd)),
+            }
+            Ok(result.exit_code)
+        }
+        CappedCapture::Streamed {
+            exit_code,
+            stderr,
+            stderr_truncated,
+        } => {
+            emit_stderr(&stderr, stderr_truncated);
+            timer.track_passthrough(real_cmd, &tracking::passthrough_label(real_cmd));
+            Ok(exit_code)
+        }
     }
-    if !result.stderr.is_empty() {
-        eprint!("{}", result.stderr);
-    }
+}
 
-    match &folded {
-        // Real sizes, so the fold shows up in `rtk gain`.
-        Some(folded) => timer.track(
-            real_cmd,
-            &format!("rtk {}", engine.label()),
-            &cleaned,
-            folded,
-        ),
-        // 0/0 keeps an unchanged passthrough from diluting the savings statistics.
-        None => timer.track_passthrough(real_cmd, &tracking::passthrough_label(real_cmd)),
+fn emit_stderr(stderr: &str, truncated: bool) {
+    if !stderr.is_empty() {
+        eprint!("{}", stderr);
     }
-    Ok(result.exit_code)
+    if truncated {
+        eprintln!("[rtk] warning: stderr exceeds 1 MiB — truncated");
+    }
 }
 
 /// Folds the directory prefix every line of a file list shares into a one-line header, then
@@ -919,36 +991,6 @@ pub fn run(
         );
     }
 
-    let result = engine_capture(engine, &extra_args, &patterns, &paths)?;
-
-    let exit_code = result.exit_code;
-    let raw_output = result.stdout.clone();
-
-    // Unparseable shape re-runs verbatim below (with its own stderr), so handle it
-    // before surfacing this run's stderr (#2333).
-    if unparsed_signal(&raw_output) > 0 {
-        return passthrough(&timer, engine, args, &real_cmd, false, false);
-    }
-
-    // BusyBox/non-GNU grep rejects RTK's injected parse aids (BusyBox: `--null`) with
-    // exit 2 and no stdout; fall back to the agent's original command verbatim (#5192).
-    if engine == Engine::Grep
-        && exit_code == 2
-        && raw_output.trim().is_empty()
-        && is_unsupported_parse_flag_stderr(&result.stderr)
-    {
-        return passthrough(&timer, engine, args, &real_cmd, false, false);
-    }
-
-    if !result.stderr.is_empty() {
-        eprint!("{}", result.stderr);
-    }
-
-    if result.stdout.trim().is_empty() {
-        timer.track(&real_cmd, &rtk_label, &raw_output, "");
-        return Ok(exit_code);
-    }
-
     let context_re = if context_only {
         Regex::new(&format!(
             "(?i).{{0,20}}{}.*",
@@ -959,23 +1001,50 @@ pub fn run(
         None
     };
 
-    let mut by_file: HashMap<String, Vec<(usize, bool, String)>> = HashMap::new();
-    for line in raw_output.lines() {
-        let Some((file, line_num, is_match, content)) = parse_match_line(line) else {
-            continue;
-        };
-        let cleaned = clean_line(content, max_line_len, context_re.as_ref(), &pattern_display);
-        by_file
-            .entry(file)
-            .or_default()
-            .push((line_num, is_match, cleaned));
+    let per_file = config::limits().grep_max_per_file;
+    let mut collector = SearchCollector::new(
+        max_line_len,
+        max_results,
+        per_file,
+        detected_flags.context,
+        context_re,
+        pattern_display,
+        CollectorCaps::default(),
+    );
+
+    let mut cmd = engine_command(engine, &extra_args, &patterns, &paths, false);
+    let stream_res = exec_stream_lines_stdin(
+        &mut cmd,
+        SEARCH_STDERR_CAP,
+        MAX_SEARCH_LINE_BYTES,
+        |line, line_truncated| collector.feed_line(line, line_truncated),
+    )
+    .context("search failed")?;
+
+    let exit_code = stream_res.exit_code;
+
+    // Unparseable shape re-runs verbatim below (with its own stderr), so handle it
+    // before surfacing this run's stderr (#2333).
+    if stream_res.broken_early || collector.unparsed {
+        return passthrough(&timer, engine, args, &real_cmd, false, false);
     }
 
-    let total_matches: usize = by_file
-        .values()
-        .flat_map(|v| v.iter())
-        .filter(|(_, is_match, _)| *is_match)
-        .count();
+    // BusyBox/non-GNU grep rejects RTK's injected parse aids (BusyBox: `--null`) with
+    // exit 2 and no stdout; fall back to the agent's original command verbatim (#5192).
+    if engine == Engine::Grep
+        && exit_code == 2
+        && !collector.has_non_whitespace
+        && is_unsupported_parse_flag_stderr(&stream_res.stderr)
+    {
+        return passthrough(&timer, engine, args, &real_cmd, false, false);
+    }
+
+    emit_stderr(&stream_res.stderr, stream_res.stderr_truncated);
+
+    if !collector.has_non_whitespace {
+        timer.track_bytes(&real_cmd, &rtk_label, stream_res.stdout_bytes, "");
+        return Ok(exit_code);
+    }
 
     // Mirror what the real command prints: the filename only when grep/rg would
     // show one (multiple files, a directory, any recursion, or -H), the
@@ -987,134 +1056,554 @@ pub fn run(
     // so the same reasoning does not carry over.
     let walks_cwd = engine == Engine::Rg && paths.is_empty();
     let show_file = detected_flags.show_file.unwrap_or_else(|| {
-        by_file.len() > 1 || walks_cwd || wants_show_file(&paths, detected_flags.recursive)
+        collector.total_files() > 1
+            || walks_cwd
+            || wants_show_file(&paths, detected_flags.recursive)
     });
     let show_line = detected_flags.show_line;
 
-    // Faithful baseline: exactly what the real command prints, full content.
-    let mut plain = String::new();
-    for line in raw_output.lines() {
-        let Some(output) = format_match_line(line, show_file, show_line) else {
-            if line == "--" {
-                plain.push_str("--\n");
-            }
-            continue;
-        };
-        plain.push_str(&output);
-    }
+    let output = collector.finish(show_file, show_line);
 
-    let has_context = detected_flags.context;
-
-    let per_file = config::limits().grep_max_per_file;
-    let mut files: Vec<_> = by_file.iter().collect();
-    files.sort_by_key(|(f, _)| *f);
-
-    let mut body = String::new();
-    let mut shown = 0;
-    let mut skipped_files = 0;
-    let mut skipped_block = String::new();
-    for (idx, (file, entries)) in files.into_iter().enumerate() {
-        if shown >= max_results {
-            skipped_files += 1;
-            skipped_block.push_str(&match_block(file, entries));
-            continue;
-        }
-
-        let file_display = compact_path(file);
-        let mut file_shown = 0;
-        let mut prev_line: usize = 0;
-        for (line_num, is_match, content) in entries.iter().take(per_file) {
-            if shown >= max_results {
-                break;
-            }
-            if has_context && prev_line > 0 && *line_num > prev_line + 1 {
-                body.push_str("--\n");
-            }
-            prev_line = *line_num;
-            let sep = if *is_match { ':' } else { '-' };
-            if show_file {
-                body.push_str(&file_display);
-                body.push(sep);
-            }
-            if show_line {
-                body.push_str(&line_num.to_string());
-                body.push(sep);
-            }
-            body.push_str(content);
-            body.push('\n');
-            shown += 1;
-            file_shown += 1;
-        }
-
-        let remaining = entries.len() - file_shown;
-        if remaining == 0 {
-            continue;
-        }
-        // Tee the file's full matches (real path) so the tail hint recovers them
-        // openably, skipping the lines already shown.
-        let full_block = match_block(file, entries);
-        match crate::core::tee::force_tee_tail_hint(
-            &full_block,
-            &grep_slug(idx, file),
-            file_shown + 1,
-        ) {
-            Some(hint) => body.push_str(&format!(
-                "  +{} more in {} {}\n",
-                remaining, file_display, hint
-            )),
-            None => body.push_str(&format!("  +{} more in {}\n", remaining, file_display)),
-        }
-    }
-
-    if skipped_files > 0 {
-        let hint = crate::core::tee::force_tee_tail_hint(&skipped_block, "grep_skipped", 1)
-            .map(|h| format!(" {}", h))
-            .unwrap_or_default();
-        body.push_str(&format!("+{} more files{}\n", skipped_files, hint));
-    }
-
-    // Switch to the grouped form only when capping actually shrank the output;
-    // otherwise emit the faithful baseline, so RTK never exceeds the real command.
-    let capped = shown < total_matches || skipped_files > 0;
-    let rtk_output = if capped {
-        format!(
-            "{} matches in {} files:\n\n{}",
-            total_matches,
-            by_file.len(),
-            body
-        )
-    } else {
-        body
-    };
-
-    let output = if capped && rtk_output.len() < plain.len() {
-        rtk_output
-    } else {
-        plain
-    };
-
-    print!("{}", output);
-    timer.track(&real_cmd, &rtk_label, &raw_output, &output);
+    write_stdout_ignoring_broken_pipe(&output)?;
+    timer.track_bytes(&real_cmd, &rtk_label, stream_res.stdout_bytes, &output);
 
     Ok(exit_code)
+}
+
+#[derive(Clone, Copy)]
+struct CollectorCaps {
+    raw_cap: usize,
+    per_file_tee_cap: usize,
+    total_per_file_tee_cap: usize,
+    skipped_tee_cap: usize,
+}
+
+impl Default for CollectorCaps {
+    fn default() -> Self {
+        Self {
+            raw_cap: RAW_CAP,
+            per_file_tee_cap: PER_FILE_TEE_CAP,
+            total_per_file_tee_cap: TOTAL_PER_FILE_TEE_CAP,
+            skipped_tee_cap: SKIPPED_TEE_CAP,
+        }
+    }
+}
+
+#[derive(Default)]
+struct FileBucket {
+    shown_entries: Vec<(usize, bool, String)>,
+    shown_entry_bytes: usize,
+    total_entries: usize,
+    total_matches: usize,
+    overflow_tee: String,
+    overflow_tee_truncated: bool,
+}
+
+/// Single-pass bounded aggregator for `rtk grep` / `rtk rg` output.
+///
+/// Keeps exact match/file/byte totals across the full engine stream while bounding
+/// retained display entries (`by_file`), per-file overflow tee text, skipped-file
+/// tee text, and the raw fallback buffer (`plain_raw`).
+struct SearchCollector {
+    max_line_len: usize,
+    max_results: usize,
+    per_file: usize,
+    has_context: bool,
+    context_re: Option<Regex>,
+    pattern_display: String,
+    caps: CollectorCaps,
+
+    by_file: BTreeMap<String, FileBucket>,
+    stored_entry_bytes: usize,
+    total_per_file_tee_bytes: usize,
+    entries_capped: bool,
+
+    extra_files: usize,
+    last_untracked_file: String,
+    skipped_tee: String,
+    skipped_tee_truncated: bool,
+
+    plain_raw: Option<String>,
+    plain_content_bytes: usize,
+    rtk_output_upper_bound: usize,
+    any_file_match_overflow: bool,
+    capture_capped: bool,
+
+    total_matches: usize,
+    has_non_whitespace: bool,
+    unparsed: bool,
+}
+
+impl SearchCollector {
+    fn new(
+        max_line_len: usize,
+        max_results: usize,
+        per_file: usize,
+        has_context: bool,
+        context_re: Option<Regex>,
+        pattern_display: String,
+        caps: CollectorCaps,
+    ) -> Self {
+        // Conservative upper bound on `rtk_output.len()` when capped: each displayed
+        // slot carries at most `max_line_len` UTF-8 chars + compacted path + trailer.
+        let rtk_output_upper_bound = max_results
+            .saturating_mul(max_line_len.saturating_mul(4).saturating_add(512))
+            .saturating_add(4096);
+        Self {
+            max_line_len,
+            max_results,
+            per_file,
+            has_context,
+            context_re,
+            pattern_display,
+            caps,
+            by_file: BTreeMap::new(),
+            stored_entry_bytes: 0,
+            total_per_file_tee_bytes: 0,
+            entries_capped: false,
+            extra_files: 0,
+            last_untracked_file: String::new(),
+            skipped_tee: String::new(),
+            skipped_tee_truncated: false,
+            plain_raw: Some(String::new()),
+            plain_content_bytes: 0,
+            rtk_output_upper_bound,
+            any_file_match_overflow: false,
+            capture_capped: false,
+            total_matches: 0,
+            has_non_whitespace: false,
+            unparsed: false,
+        }
+    }
+
+    fn total_files(&self) -> usize {
+        self.by_file.len() + self.extra_files
+    }
+
+    fn is_known_capped(&self) -> bool {
+        self.total_matches > self.max_results
+            || self.total_files() > self.max_results
+            || self.any_file_match_overflow
+            || self.entries_capped
+    }
+
+    fn drop_plain_raw(&mut self) {
+        self.plain_raw = None;
+    }
+
+    fn push_plain_raw(&mut self, line: &str, min_rendered_bytes: usize) {
+        if self.plain_raw.is_none() {
+            return;
+        }
+        self.plain_content_bytes = self.plain_content_bytes.saturating_add(min_rendered_bytes);
+        let known_capped = self.is_known_capped();
+        if known_capped && self.plain_content_bytes > self.rtk_output_upper_bound {
+            self.drop_plain_raw();
+            return;
+        }
+        let next_len = self
+            .plain_raw
+            .as_ref()
+            .map_or(0, String::len)
+            .saturating_add(line.len())
+            .saturating_add(1);
+        if next_len > self.caps.raw_cap {
+            if !known_capped {
+                self.capture_capped = true;
+            }
+            self.drop_plain_raw();
+            return;
+        }
+        if let Some(buf) = self.plain_raw.as_mut() {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+
+    fn feed_line(&mut self, line: &str, line_truncated: bool) -> ControlFlow<()> {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            self.has_non_whitespace = true;
+        }
+
+        let Some((file, line_num, is_match, content)) = parse_match_line(line) else {
+            if is_unparsed_line(line) {
+                self.unparsed = true;
+                return ControlFlow::Break(());
+            }
+            if line == "--" {
+                self.push_plain_raw("--", 3);
+            }
+            return ControlFlow::Continue(());
+        };
+
+        if line_truncated {
+            self.capture_capped = true;
+            self.drop_plain_raw();
+        }
+
+        if is_match {
+            self.total_matches += 1;
+        }
+
+        self.route_match(file, line_num, is_match, content);
+        if !line_truncated {
+            self.push_plain_raw(line, content.len().saturating_add(1));
+        }
+
+        ControlFlow::Continue(())
+    }
+
+    fn route_match(&mut self, file: &str, line_num: usize, is_match: bool, content: &str) {
+        if self.by_file.contains_key(file) {
+            self.record_in_existing_bucket(file, line_num, is_match, content);
+            return;
+        }
+
+        if self.max_results == 0 {
+            self.record_untracked(file, line_num, is_match, content);
+            return;
+        }
+
+        if self.by_file.len() < self.max_results {
+            self.by_file.insert(file.to_string(), FileBucket::default());
+            self.record_in_existing_bucket(file, line_num, is_match, content);
+            return;
+        }
+
+        let should_evict_last = self
+            .by_file
+            .last_key_value()
+            .is_some_and(|(last, _)| file < last.as_str());
+        if should_evict_last {
+            if let Some((evicted_file, evicted_bucket)) = self.by_file.pop_last() {
+                self.reclaim_and_archive_evicted(&evicted_file, evicted_bucket);
+            }
+            self.by_file.insert(file.to_string(), FileBucket::default());
+            self.record_in_existing_bucket(file, line_num, is_match, content);
+        } else {
+            self.record_untracked(file, line_num, is_match, content);
+        }
+    }
+
+    fn record_in_existing_bucket(
+        &mut self,
+        file: &str,
+        line_num: usize,
+        is_match: bool,
+        content: &str,
+    ) {
+        let Some(bucket) = self.by_file.get_mut(file) else {
+            return;
+        };
+        bucket.total_entries += 1;
+        if is_match {
+            bucket.total_matches += 1;
+            if !self.has_context && bucket.total_matches > self.per_file {
+                self.any_file_match_overflow = true;
+            }
+        }
+
+        let per_file_limit = self.per_file.min(self.max_results);
+        if bucket.shown_entries.len() < per_file_limit {
+            if self.stored_entry_bytes < self.caps.raw_cap {
+                let cleaned = clean_line(
+                    content,
+                    self.max_line_len,
+                    self.context_re.as_ref(),
+                    &self.pattern_display,
+                );
+                let cost = cleaned.len().saturating_add(32);
+                bucket.shown_entry_bytes = bucket.shown_entry_bytes.saturating_add(cost);
+                self.stored_entry_bytes = self.stored_entry_bytes.saturating_add(cost);
+                bucket.shown_entries.push((line_num, is_match, cleaned));
+                return;
+            }
+            self.entries_capped = true;
+        }
+
+        if bucket.overflow_tee_truncated
+            || self.total_per_file_tee_bytes >= self.caps.total_per_file_tee_cap
+            || bucket.overflow_tee.len() >= self.caps.per_file_tee_cap
+        {
+            bucket.overflow_tee_truncated = true;
+            return;
+        }
+
+        let cleaned = clean_line(
+            content,
+            self.max_line_len,
+            self.context_re.as_ref(),
+            &self.pattern_display,
+        );
+        let prev_len = bucket.overflow_tee.len();
+        push_match_block_line(&mut bucket.overflow_tee, file, line_num, is_match, &cleaned);
+        let added = bucket.overflow_tee.len().saturating_sub(prev_len);
+        if bucket.overflow_tee.len() > self.caps.per_file_tee_cap
+            || self.total_per_file_tee_bytes.saturating_add(added)
+                > self.caps.total_per_file_tee_cap
+        {
+            bucket.overflow_tee.truncate(prev_len);
+            bucket.overflow_tee_truncated = true;
+        } else {
+            self.total_per_file_tee_bytes = self.total_per_file_tee_bytes.saturating_add(added);
+        }
+    }
+
+    fn reclaim_and_archive_evicted(&mut self, file: &str, bucket: FileBucket) {
+        self.stored_entry_bytes = self
+            .stored_entry_bytes
+            .saturating_sub(bucket.shown_entry_bytes);
+        self.total_per_file_tee_bytes = self
+            .total_per_file_tee_bytes
+            .saturating_sub(bucket.overflow_tee.len());
+        self.extra_files += 1;
+        append_bucket_to_skipped(
+            &mut self.skipped_tee,
+            &mut self.skipped_tee_truncated,
+            self.caps.skipped_tee_cap,
+            file,
+            &bucket,
+        );
+    }
+
+    fn record_untracked(&mut self, file: &str, line_num: usize, is_match: bool, content: &str) {
+        if self.last_untracked_file != file {
+            self.extra_files += 1;
+            self.last_untracked_file.clear();
+            self.last_untracked_file.push_str(file);
+        }
+        if self.skipped_tee_truncated || self.skipped_tee.len() >= self.caps.skipped_tee_cap {
+            self.skipped_tee_truncated = true;
+            return;
+        }
+        let cleaned = clean_line(
+            content,
+            self.max_line_len,
+            self.context_re.as_ref(),
+            &self.pattern_display,
+        );
+        let prev_len = self.skipped_tee.len();
+        push_match_block_line(&mut self.skipped_tee, file, line_num, is_match, &cleaned);
+        if self.skipped_tee.len() > self.caps.skipped_tee_cap {
+            self.skipped_tee.truncate(prev_len);
+            self.skipped_tee_truncated = true;
+        }
+    }
+
+    fn finish(self, show_file: bool, show_line: bool) -> String {
+        let total_files = self.total_files();
+        let mut body = String::new();
+        let mut shown = 0usize;
+        let mut skipped_files = 0usize;
+        let mut final_skipped_tee = String::new();
+        let mut final_skipped_truncated = false;
+
+        for (idx, (file, bucket)) in self.by_file.into_iter().enumerate() {
+            if shown >= self.max_results {
+                skipped_files += 1;
+                append_bucket_to_skipped(
+                    &mut final_skipped_tee,
+                    &mut final_skipped_truncated,
+                    self.caps.skipped_tee_cap,
+                    &file,
+                    &bucket,
+                );
+                continue;
+            }
+
+            let file_display = compact_path(&file);
+            let mut file_shown = 0usize;
+            let mut prev_line: usize = 0;
+            for (line_num, is_match, content) in bucket.shown_entries.iter().take(self.per_file) {
+                if shown >= self.max_results {
+                    break;
+                }
+                if self.has_context && prev_line > 0 && *line_num > prev_line + 1 {
+                    body.push_str("--\n");
+                }
+                prev_line = *line_num;
+                write_match_line(
+                    &mut body,
+                    &file_display,
+                    *line_num,
+                    *is_match,
+                    content,
+                    show_file,
+                    show_line,
+                );
+                shown += 1;
+                file_shown += 1;
+            }
+
+            let remaining = bucket.total_entries.saturating_sub(file_shown);
+            if remaining == 0 {
+                continue;
+            }
+            let has_buffered_hidden =
+                bucket.shown_entries.len() > file_shown || !bucket.overflow_tee.is_empty();
+            if !has_buffered_hidden {
+                let _ = writeln!(body, "  +{} more in {}", remaining, file_display);
+                continue;
+            }
+            // Tee the file's buffered matches (real path) so the tail hint recovers them
+            // openably, skipping the lines already shown.
+            let mut full_block = match_block(&file, &bucket.shown_entries);
+            full_block.push_str(&bucket.overflow_tee);
+            if bucket.overflow_tee_truncated {
+                full_block.push_str(TEE_TRUNCATED_FOOTER);
+            }
+            match crate::core::tee::force_tee_tail_hint(
+                &full_block,
+                &grep_slug(idx, &file),
+                file_shown + 1,
+            ) {
+                Some(hint) => {
+                    let _ = writeln!(body, "  +{} more in {} {}", remaining, file_display, hint);
+                }
+                None => {
+                    let _ = writeln!(body, "  +{} more in {}", remaining, file_display);
+                }
+            }
+        }
+
+        skipped_files += self.extra_files;
+        if skipped_files > 0 {
+            append_capped_text(
+                &mut final_skipped_tee,
+                &mut final_skipped_truncated,
+                self.caps.skipped_tee_cap,
+                &self.skipped_tee,
+            );
+            if self.skipped_tee_truncated {
+                final_skipped_truncated = true;
+            }
+            if final_skipped_truncated && !final_skipped_tee.is_empty() {
+                final_skipped_tee.push_str(TEE_TRUNCATED_FOOTER);
+            }
+            let hint = crate::core::tee::force_tee_tail_hint(&final_skipped_tee, "grep_skipped", 1)
+                .map(|h| format!(" {}", h))
+                .unwrap_or_default();
+            let _ = writeln!(body, "+{} more files{}", skipped_files, hint);
+        }
+
+        // Switch to the grouped form only when capping actually shrank the output;
+        // otherwise emit the faithful baseline, so RTK never exceeds the real command.
+        let capped = shown < self.total_matches
+            || skipped_files > 0
+            || self.entries_capped
+            || self.capture_capped;
+        let rtk_output = if capped {
+            format!(
+                "{} matches in {} files:\n\n{}",
+                self.total_matches, total_files, body
+            )
+        } else {
+            body
+        };
+
+        if let Some(plain_raw) = self.plain_raw {
+            let plain = render_plain(&plain_raw, show_file, show_line);
+            if capped && rtk_output.len() < plain.len() {
+                rtk_output
+            } else {
+                plain
+            }
+        } else {
+            rtk_output
+        }
+    }
+}
+
+fn append_capped_text(dest: &mut String, truncated: &mut bool, cap: usize, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if *truncated || dest.len() >= cap {
+        *truncated = true;
+        return;
+    }
+    let room = cap - dest.len();
+    if text.len() <= room {
+        dest.push_str(text);
+    } else {
+        let cut = text.as_bytes()[..room]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        if cut > 0 {
+            dest.push_str(&text[..cut]);
+        }
+        *truncated = true;
+    }
+}
+
+fn append_bucket_to_skipped(
+    dest: &mut String,
+    truncated: &mut bool,
+    cap: usize,
+    file: &str,
+    bucket: &FileBucket,
+) {
+    if *truncated || dest.len() >= cap {
+        *truncated = true;
+        return;
+    }
+    for (line_num, is_match, content) in &bucket.shown_entries {
+        let prev_len = dest.len();
+        push_match_block_line(dest, file, *line_num, *is_match, content);
+        if dest.len() > cap {
+            dest.truncate(prev_len);
+            *truncated = true;
+            return;
+        }
+    }
+    append_capped_text(dest, truncated, cap, &bucket.overflow_tee);
+    if bucket.overflow_tee_truncated {
+        *truncated = true;
+    }
+}
+
+fn render_plain(plain_raw: &str, show_file: bool, show_line: bool) -> String {
+    let mut plain = String::with_capacity(plain_raw.len());
+    for line in plain_raw.lines() {
+        if let Some((file, line_num, is_match, content)) = parse_match_line(line) {
+            write_match_line(
+                &mut plain, file, line_num, is_match, content, show_file, show_line,
+            );
+        } else if line == "--" {
+            plain.push_str("--\n");
+        }
+    }
+    plain
 }
 
 /// Parses a single rg/grep match or context line of the form `file\0line_number[:-]content`.
 /// Requires `-0`/`--null` so the filename is NUL-separated -- NUL can't appear in file paths,
 /// so this stays unambiguous even with `:` in the content or path. The `bool` is `true` for a
 /// match line (`:` separator), `false` for context (`-`, from `-A`/`-B`/`-C`).
-fn parse_match_line(line: &str) -> Option<(String, usize, bool, &str)> {
-    static MATCH_LINE_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^([^\x00]+)\x00(\d+)([:-])(.*)$").unwrap());
-
-    MATCH_LINE_RE.captures(line).and_then(|caps| {
-        let file = caps.get(1)?.as_str().to_string();
-        let line_num: usize = caps.get(2)?.as_str().parse().ok()?;
-        let sep = caps.get(3)?.as_str();
-        let content = caps.get(4)?.as_str();
-        let is_match = sep == ":";
-        Some((file, line_num, is_match, content))
-    })
+fn parse_match_line(line: &str) -> Option<(&str, usize, bool, &str)> {
+    let (file, rest) = line.split_once('\0')?;
+    if file.is_empty() {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut digit_end = 0;
+    while digit_end < bytes.len() && bytes[digit_end].is_ascii_digit() {
+        digit_end += 1;
+    }
+    if digit_end == 0 {
+        return None;
+    }
+    let is_match = match *bytes.get(digit_end)? {
+        b':' => true,
+        b'-' => false,
+        _ => return None,
+    };
+    let line_num: usize = rest[..digit_end].parse().ok()?;
+    let content = &rest[digit_end + 1..];
+    Some((file, line_num, is_match, content))
 }
 
 /// True for `--version` and the engine's help flag before the boundary: those pass through to
@@ -2760,5 +3249,438 @@ mod tests {
                 ),
             ],
         );
+    }
+
+    // --- #3392: bounded streaming SearchCollector tests ---
+
+    fn feed_lines(collector: &mut SearchCollector, lines: &[String]) {
+        for line in lines {
+            if collector.feed_line(line, false).is_break() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn collector_small_uncapped_search_matches_plain_format() {
+        let mut collector = SearchCollector::new(
+            80,
+            200,
+            25,
+            true,
+            None,
+            "hit".to_string(),
+            CollectorCaps::default(),
+        );
+        let lines = vec![
+            "a.rs\x001:first hit".to_string(),
+            "a.rs\x002-context after".to_string(),
+            "--".to_string(),
+            "a.rs\x0010:second hit".to_string(),
+        ];
+        feed_lines(&mut collector, &lines);
+        assert!(!collector.unparsed);
+        assert_eq!(collector.total_matches, 2);
+        assert_eq!(collector.total_files(), 1);
+        assert!(collector.plain_raw.is_some());
+
+        let out = collector.finish(false, true);
+        assert_eq!(out, "1:first hit\n2-context after\n--\n10:second hit\n");
+    }
+
+    #[test]
+    fn collector_bounds_memory_and_preserves_exact_counts_on_high_output() {
+        let caps = CollectorCaps {
+            raw_cap: 16 * 1024,
+            per_file_tee_cap: 512,
+            total_per_file_tee_cap: 2048,
+            skipped_tee_cap: 1024,
+        };
+        let mut collector = SearchCollector::new(
+            80,
+            10, // max_results
+            3,  // per_file
+            false,
+            None,
+            "NEEDLE".to_string(),
+            caps,
+        );
+
+        // 50 files * 200 matches = 10,000 matches (well above caps & display limits).
+        let payload = "x".repeat(90);
+        for f in 0..50 {
+            let file = format!("dir/file_{f:03}.rs");
+            for line_num in 1..=200 {
+                let line = format!("{file}\x00{line_num}:NEEDLE {payload}");
+                let flow = collector.feed_line(&line, false);
+                assert!(flow.is_continue());
+            }
+        }
+
+        assert_eq!(collector.total_matches, 10_000);
+        assert_eq!(collector.total_files(), 50);
+        assert!(
+            collector.by_file.len() <= 10,
+            "by_file must stay bounded by max_results"
+        );
+        assert!(
+            collector.plain_raw.is_none(),
+            "plain_raw must be dropped once capped & larger than rtk_output"
+        );
+        assert!(
+            collector.total_per_file_tee_bytes <= caps.total_per_file_tee_cap,
+            "per-file tee bytes must stay within cap"
+        );
+        assert!(
+            collector.skipped_tee.len() <= caps.skipped_tee_cap,
+            "skipped tee bytes must stay within cap"
+        );
+
+        let out = crate::core::user_env::with_vars(&[("RTK_RECALL", Some("0"))], || {
+            collector.finish(true, true)
+        });
+        assert!(
+            out.starts_with("10000 matches in 50 files:\n\n"),
+            "header must keep exact counts:\n{out}"
+        );
+        // 10 max_results with 3 per_file => files 0,1,2 show 3 each (9), file 3 shows 1 (total 10),
+        // leaving 46 skipped files.
+        assert!(out.contains("  +197 more in dir/file_000.rs\n"), "{out}");
+        assert!(out.contains("  +199 more in dir/file_003.rs\n"), "{out}");
+        assert!(out.contains("+46 more files\n"), "{out}");
+    }
+
+    #[test]
+    fn collector_evicts_larger_filenames_when_files_arrive_out_of_order() {
+        let caps = CollectorCaps {
+            raw_cap: 16 * 1024,
+            per_file_tee_cap: 512,
+            total_per_file_tee_cap: 2048,
+            skipped_tee_cap: 1024,
+        };
+        let mut collector = SearchCollector::new(
+            80,
+            2, // max_results => only 2 alphabetically first files can display
+            2,
+            false,
+            None,
+            "hit".to_string(),
+            caps,
+        );
+
+        let filler = "y".repeat(60);
+        // Reverse alphabetical arrival (simulating parallel `rg` worker order).
+        for name in ["z.rs", "m.rs", "b.rs", "a.rs"] {
+            let line = format!("{name}\x001:hit {filler}");
+            assert!(collector.feed_line(&line, false).is_continue());
+        }
+
+        assert_eq!(collector.total_matches, 4);
+        assert_eq!(collector.total_files(), 4);
+        assert_eq!(collector.by_file.len(), 2);
+
+        let out = crate::core::user_env::with_vars(&[("RTK_RECALL", Some("0"))], || {
+            collector.finish(true, false)
+        });
+        assert!(out.contains("a.rs:hit"), "expected a.rs in output:\n{out}");
+        assert!(out.contains("b.rs:hit"), "expected b.rs in output:\n{out}");
+        assert!(!out.contains("z.rs:hit"), "z.rs should be skipped:\n{out}");
+        assert!(out.contains("+2 more files\n"), "{out}");
+    }
+
+    #[test]
+    fn collector_handles_zero_max_results_without_panicking() {
+        let mut collector = SearchCollector::new(
+            80,
+            0,
+            25,
+            false,
+            None,
+            "hit".to_string(),
+            CollectorCaps::default(),
+        );
+        let line = "a.rs\x001:hit something long enough to trigger cap";
+        assert!(collector.feed_line(line, false).is_continue());
+        assert_eq!(collector.total_matches, 1);
+        assert_eq!(collector.total_files(), 1);
+        assert!(collector.by_file.is_empty());
+
+        let out = crate::core::user_env::with_vars(&[("RTK_RECALL", Some("0"))], || {
+            collector.finish(true, true)
+        });
+        assert!(out.contains("1 matches in 1 files:") || out.contains("hit"));
+    }
+
+    #[test]
+    fn collector_breaks_immediately_on_first_unparsed_line() {
+        let mut collector = SearchCollector::new(
+            80,
+            200,
+            25,
+            false,
+            None,
+            "hit".to_string(),
+            CollectorCaps::default(),
+        );
+        assert!(collector.feed_line("a.rs\x001:hit", false).is_continue());
+        assert!(
+            collector
+                .feed_line("Binary file blob.bin matches", false)
+                .is_break()
+        );
+        assert!(collector.unparsed);
+    }
+
+    #[test]
+    fn collector_handles_truncated_oversized_single_line() {
+        let mut collector = SearchCollector::new(
+            40,
+            200,
+            25,
+            false,
+            None,
+            "NEEDLE".to_string(),
+            CollectorCaps::default(),
+        );
+        let line = format!("bundle.min.js\x001:prefix NEEDLE {}", "z".repeat(200));
+        assert!(collector.feed_line(&line, true).is_continue());
+        assert!(collector.capture_capped);
+        assert!(collector.plain_raw.is_none());
+
+        let out = crate::core::user_env::with_vars(&[("RTK_RECALL", Some("0"))], || {
+            collector.finish(true, true)
+        });
+        assert!(out.starts_with("1 matches in 1 files:\n\n"), "{out}");
+        assert!(out.contains("bundle.min.js:1:"), "{out}");
+        assert!(out.len() < 512, "output must stay compact:\n{out}");
+    }
+
+    #[test]
+    fn collector_caps_stored_entries_at_raw_cap_even_with_huge_max_results() {
+        let caps = CollectorCaps {
+            raw_cap: 512,
+            per_file_tee_cap: 128,
+            total_per_file_tee_cap: 256,
+            skipped_tee_cap: 128,
+        };
+        let mut collector =
+            SearchCollector::new(80, 100_000, 100_000, false, None, "hit".to_string(), caps);
+        for i in 1..=200 {
+            let line = format!("f.rs\x00{i}:hit {}", "a".repeat(60));
+            assert!(collector.feed_line(&line, false).is_continue());
+        }
+        assert!(collector.entries_capped);
+        assert!(
+            collector.stored_entry_bytes <= caps.raw_cap + 128,
+            "stored_entry_bytes={} exceeded raw_cap={}",
+            collector.stored_entry_bytes,
+            caps.raw_cap
+        );
+        assert_eq!(collector.total_matches, 200);
+        let bucket = collector.by_file.get("f.rs").expect("f.rs bucket");
+        assert!(
+            !bucket.overflow_tee.is_empty(),
+            "matches past entries_capped must fall through into overflow_tee"
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = tmp.path().join("recall.db");
+        let out = crate::core::user_env::with_vars(
+            &[
+                ("RTK_RECALL", None),
+                ("RTK_TEE", None),
+                ("RTK_RECALL_DB", Some(db.to_str().expect("utf8 db path"))),
+            ],
+            || collector.finish(true, true),
+        );
+        assert!(
+            out.contains("rtk recall ") || out.contains("see remaining:"),
+            "entries_capped overflow must emit a valid recovery hint:\n{out}"
+        );
+    }
+
+    #[test]
+    fn collector_exhausted_total_per_file_tee_cap_does_not_emit_banner_only_hint() {
+        let caps = CollectorCaps {
+            raw_cap: 16 * 1024,
+            per_file_tee_cap: 256,
+            total_per_file_tee_cap: 256,
+            skipped_tee_cap: 256,
+        };
+        let mut collector = SearchCollector::new(
+            80,
+            20,
+            2, // per_file
+            false,
+            None,
+            "hit".to_string(),
+            caps,
+        );
+
+        // File A fills the entire `total_per_file_tee_cap` (256 bytes).
+        for i in 1..=20 {
+            let line = format!("a.rs\x00{i}:hit {}", "x".repeat(40));
+            assert!(collector.feed_line(&line, false).is_continue());
+        }
+        // File B has overflow entries past `per_file`, but zero `total_per_file_tee_cap` remains.
+        for i in 1..=10 {
+            let line = format!("b.rs\x00{i}:hit {}", "y".repeat(40));
+            assert!(collector.feed_line(&line, false).is_continue());
+        }
+
+        let b_bucket = collector.by_file.get("b.rs").expect("b.rs bucket");
+        assert!(b_bucket.overflow_tee.is_empty());
+        assert!(b_bucket.overflow_tee_truncated);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = tmp.path().join("recall.db");
+        let out = crate::core::user_env::with_vars(
+            &[
+                ("RTK_RECALL", None),
+                ("RTK_TEE", None),
+                ("RTK_RECALL_DB", Some(db.to_str().expect("utf8 db path"))),
+            ],
+            || collector.finish(true, true),
+        );
+        // File A has real buffered overflow -> gets a recovery hint.
+        let a_more = out
+            .lines()
+            .find(|l| l.contains("+18 more in a.rs"))
+            .expect("a.rs overflow line");
+        assert!(
+            a_more.contains("rtk recall ") || a_more.contains("see remaining:"),
+            "a.rs should still have a recovery hint: {a_more}"
+        );
+        // File B has no buffered hidden lines -> must NOT emit a banner-only `[+1 hidden: ...]`.
+        let b_more = out
+            .lines()
+            .find(|l| l.contains("+8 more in b.rs"))
+            .expect("b.rs overflow line");
+        assert_eq!(
+            b_more, "  +8 more in b.rs",
+            "exhausted tee budget must not emit a banner-only hint: {b_more}"
+        );
+    }
+
+    #[test]
+    fn append_capped_text_respects_multibyte_utf8_boundaries() {
+        let mut dest = String::new();
+        let mut truncated = false;
+        let line1 = "line1: สวัสดี\n";
+        let text = format!("{line1}line2: สวัสดี\n");
+        // Cap right in the middle of a 3-byte UTF-8 char on line 2.
+        let mid_line2 = line1.len() + "line2: ".len() + 1;
+        assert!(!text.is_char_boundary(mid_line2));
+        append_capped_text(&mut dest, &mut truncated, mid_line2, &text);
+        assert!(truncated);
+        assert_eq!(dest, line1);
+    }
+
+    #[test]
+    fn bounded_stream_handles_both_engines_high_output_empty_and_non_utf8() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let many_path = dir.path().join("many.txt");
+        let mut body = String::new();
+        for i in 0..80 {
+            let _ = writeln!(body, "NEEDLE_TEST row {i} {}", "w".repeat(80));
+        }
+        std::fs::write(&many_path, &body).expect("write many.txt");
+
+        let bin_utf8_path = dir.path().join("mixed.txt");
+        let mut mixed = b"NEEDLE_TEST valid\n".to_vec();
+        mixed.extend_from_slice(b"NEEDLE_TEST bad_utf8 \xff\xfe end\n");
+        std::fs::write(&bin_utf8_path, &mixed).expect("write mixed.txt");
+
+        for engine in [Engine::Rg, Engine::Grep] {
+            let available = resolved_command(engine.bin())
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !available {
+                continue;
+            }
+
+            // 1. High-output search with small caps exercises bounded streaming for both engines.
+            let caps = CollectorCaps {
+                raw_cap: 4096,
+                per_file_tee_cap: 512,
+                total_per_file_tee_cap: 1024,
+                skipped_tee_cap: 512,
+            };
+            let mut collector =
+                SearchCollector::new(80, 20, 5, false, None, "NEEDLE_TEST".to_string(), caps);
+            let paths = vec![many_path.to_string_lossy().into_owned()];
+            let patterns = vec!["NEEDLE_TEST".to_string()];
+            let mut cmd = engine_command(engine, &[] as &[&str], &patterns, &paths, false);
+            let res = exec_stream_lines_stdin(
+                &mut cmd,
+                SEARCH_STDERR_CAP,
+                MAX_SEARCH_LINE_BYTES,
+                |line, trunc| collector.feed_line(line, trunc),
+            )
+            .expect("stream search");
+
+            assert_eq!(res.exit_code, 0, "engine={}", engine.label());
+            assert!(res.stdout_bytes > 0);
+            assert!(!collector.unparsed);
+            assert_eq!(collector.total_matches, 80);
+            assert!(collector.plain_raw.is_none());
+
+            let out = crate::core::user_env::with_vars(&[("RTK_RECALL", Some("0"))], || {
+                collector.finish(false, false)
+            });
+            assert!(
+                out.starts_with("80 matches in 1 files:\n\n"),
+                "engine={} out={out}",
+                engine.label()
+            );
+            assert!(out.contains("  +75 more in"), "out={out}");
+
+            // 2. Zero-match exits 1 with empty collector.
+            let mut zero_collector = SearchCollector::new(
+                80,
+                20,
+                5,
+                false,
+                None,
+                "NO_SUCH_NEEDLE_XYZ".to_string(),
+                CollectorCaps::default(),
+            );
+            let zero_patterns = vec!["NO_SUCH_NEEDLE_XYZ".to_string()];
+            let mut zero_cmd =
+                engine_command(engine, &[] as &[&str], &zero_patterns, &paths, false);
+            let zero_res = exec_stream_lines_stdin(
+                &mut zero_cmd,
+                SEARCH_STDERR_CAP,
+                MAX_SEARCH_LINE_BYTES,
+                |line, trunc| zero_collector.feed_line(line, trunc),
+            )
+            .expect("zero search");
+            assert_eq!(zero_res.exit_code, 1, "engine={}", engine.label());
+            assert!(!zero_collector.has_non_whitespace);
+
+            // 3. Non-UTF-8 bytes in a line do not abort or drop subsequent lines.
+            let mut mixed_collector = SearchCollector::new(
+                80,
+                20,
+                25,
+                false,
+                None,
+                "NEEDLE_TEST".to_string(),
+                CollectorCaps::default(),
+            );
+            let mixed_paths = vec![bin_utf8_path.to_string_lossy().into_owned()];
+            let mut mixed_cmd = engine_command(engine, &["-a"], &patterns, &mixed_paths, false);
+            let mixed_res = exec_stream_lines_stdin(
+                &mut mixed_cmd,
+                SEARCH_STDERR_CAP,
+                MAX_SEARCH_LINE_BYTES,
+                |line, trunc| mixed_collector.feed_line(line, trunc),
+            )
+            .expect("mixed utf8 search");
+            assert_eq!(mixed_res.exit_code, 0, "engine={}", engine.label());
+            assert_eq!(mixed_collector.total_matches, 2);
+        }
     }
 }
