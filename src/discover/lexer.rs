@@ -592,6 +592,30 @@ fn contains_fish_only_construct(tokens: &[ParsedToken]) -> bool {
     false
 }
 
+/// The names `cmd` may define as a shell function (`name()`, `function name`) or
+/// an alias (`alias name=…`). Each takes the place of the program with that name
+/// for the rest of the command (#5433). It over-reads (`grep alias . && x=1`
+/// yields `x`), which only ever leaves a command as typed.
+pub(crate) fn defined_names(cmd: &str) -> Vec<String> {
+    let tokens = tokenize_inner(cmd, NewlineMode::Conservative);
+    let is = |i: usize, value: &str| tokens.get(i).is_some_and(|t| t.value == value);
+    let mut names = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        match token.value.as_str() {
+            "alias" => names.extend(
+                tokens[i + 1..]
+                    .iter()
+                    .filter_map(|t| Some(t.value.split_once('=')?.0.to_string())),
+            ),
+            "function" => names.extend(tokens.get(i + 1).map(|t| t.value.clone())),
+            // `)` too: fish's `ls (pwd)` substitutes, it does not define.
+            name if is(i + 1, "(") && is(i + 2, ")") => names.push(name.to_string()),
+            _ => {}
+        }
+    }
+    names
+}
+
 /// True for the pair `&` opens when the next token is glued to it: `&|` in
 /// fish and zsh, `&!` in zsh. Each is one operator to the shell that named
 /// itself and two tokens to this lexer, so a rewrite that re-emits them
