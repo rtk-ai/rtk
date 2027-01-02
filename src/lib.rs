@@ -3066,7 +3066,15 @@ fn run_cli() -> Result<i32> {
             dry_run,
             pipeline,
         } => {
+            let patch_mode = if auto_patch {
+                hooks::init::PatchMode::Auto
+            } else if no_patch {
+                hooks::init::PatchMode::Skip
+            } else {
+                hooks::init::PatchMode::Ask
+            };
             let ctx = hooks::init::InitContext {
+                patch_mode,
                 verbose: cli.verbose,
                 dry_run,
                 awareness: if show || uninstall {
@@ -3074,13 +3082,6 @@ fn run_cli() -> Result<i32> {
                 } else {
                     configured_awareness_level()
                 },
-            };
-            let patch_mode = if auto_patch {
-                hooks::init::PatchMode::Auto
-            } else if no_patch {
-                hooks::init::PatchMode::Skip
-            } else {
-                hooks::init::PatchMode::Ask
             };
             let filter_trust = if trust_filters {
                 hooks::init::FilterTrust::Trust

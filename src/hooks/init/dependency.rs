@@ -1,4 +1,4 @@
-use super::{InitContext, Written, read_json_file, update_json_file};
+use super::{InitContext, Report, read_json_file, update_json_file};
 use crate::core::deps;
 use anyhow::Result;
 use colored::Colorize;
@@ -224,13 +224,12 @@ pub(super) fn set_key_envs(settings: &Path, keys: &[String], ctx: InitContext) -
         &root,
         ctx,
         &file,
-        &format!(
+        Report::new(format!(
             "[dry-run] would set {} in {}",
             added.join(", "),
             settings.display()
-        ),
-        false,
-        Written::Line(format!("Set {} in {file}", added.join(", "))),
+        ))
+        .done_verbose(format!("Set {} in {file}", added.join(", "))),
     )?;
     if !ctx.dry_run {
         println!("  Set {} in {}", added.join(", "), settings.display());
@@ -285,13 +284,11 @@ pub(super) fn remove_key_envs(
         &root,
         ctx,
         &file,
-        &format!(
+        Report::new(format!(
             "[dry-run] would remove {} from {}",
             removed.join(", "),
             settings.display()
-        ),
-        false,
-        Written::Backup,
+        )),
     )?;
     Ok(removed)
 }

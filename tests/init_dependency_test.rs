@@ -983,7 +983,7 @@ fn a_daemon_route_set_in_a_project_goes_with_the_global_uninstall() {
     let left = std::fs::read_to_string(&settings).unwrap_or_default();
     assert!(
         !left.contains("ANTHROPIC_BASE_URL"),
-        "{}\n{left}",
+        "{}\n{left}\ninit output:\n{text}",
         String::from_utf8_lossy(&out.stdout)
     );
     assert!(settings.is_file(), "{left}");
