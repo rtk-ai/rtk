@@ -235,6 +235,17 @@ argument instead of reconstructing it by joining parsed argv.
 
 Consumers must call `timer.track()` on **all** code paths — success, failure, and fallback. Calling `std::process::exit()` before `track()` loses metrics. The raw string passed to `track()` should include both stdout and stderr to produce accurate savings percentages.
 
+### Recovery data erasure
+
+`rtk telemetry forget` attempts both backends even when recovery is disabled.
+It uses the configured paths read before recording consent. If those paths cannot
+be resolved, it reports incomplete cleanup and leaves the default stores alone.
+
+Recall cleanup checks ownership without running migrations. It checks untagged
+legacy tables read-only and removes only the recall database and its sidecars.
+Tee cleanup removes RTK-shaped logs at the top level and directly inside
+`posthook`. It refuses symlinks and preserves unrelated files and directories.
+
 ### Output recovery (`tee_and_hint` + recall store)
 
 Consumers that parse structured output (JSON, NDJSON, state machines) should call `tee::tee_and_hint()` to persist raw output for LLM recovery on failure. It must be called before `std::process::exit()`.
