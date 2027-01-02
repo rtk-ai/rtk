@@ -247,6 +247,25 @@ pub(super) fn remove_settings_entries_at(
     })
 }
 
+pub(crate) fn preview_hook_setup(apply: bool, yes: bool) -> Result<()> {
+    let patch = |mode, dry_run| {
+        patch_settings_json_command(
+            CLAUDE_HOOK_COMMAND,
+            mode,
+            false,
+            InitContext {
+                dry_run,
+                ..InitContext::default()
+            },
+            HookInstallScope::UserGlobal,
+        )
+    };
+    if matches!(patch(PatchMode::Auto, true)?, PatchResult::WouldPatch) && apply {
+        patch(if yes { PatchMode::Auto } else { PatchMode::Ask }, false)?;
+    }
+    Ok(())
+}
+
 /// Orchestrator: patch settings.json with RTK hook (binary command variant)
 /// Handles reading, checking, prompting, merging, backing up, and atomic writing
 fn patch_settings_json_command(

@@ -324,6 +324,43 @@ struct UnsupportedBucket {
     example: String,
 }
 
+#[derive(Debug, clap::Args)]
+pub struct HookSetup {
+    /// Preview Claude Code hook setup without changing hook config (text mode only)
+    #[arg(long, conflicts_with = "apply")]
+    plan: bool,
+    /// Preview and apply Claude Code hook setup with confirmation (text mode only)
+    #[arg(long)]
+    apply: bool,
+    /// Grant explicit non-interactive consent for --apply without prompting
+    #[arg(long, requires = "apply")]
+    yes: bool,
+}
+
+impl HookSetup {
+    fn execute(&self, report: &DiscoverReport) -> Result<()> {
+        use crate::hooks::init::claude;
+        if !report.unsupported.is_empty() {
+            println!("No automatic rewrite rules for the unhandled commands below");
+            for entry in &report.unsupported {
+                println!("  {:?}", entry.base_command);
+            }
+        }
+        let missed = report
+            .supported
+            .iter()
+            .any(|entry| matches!(entry.rtk_status, report::RtkStatus::Existing));
+        if !missed || claude::hook_status() != HookStatus::Missing {
+            println!("No action needed (Claude hook already active or no supported misses).");
+            return Ok(());
+        }
+        println!(
+            "+ Add user-level Claude Code hook command 'rtk hook claude' (backs up settings if they already exist)"
+        );
+        claude::preview_hook_setup(self.apply, self.yes)
+    }
+}
+
 pub fn run(
     project: Option<&str>,
     all: bool,
@@ -331,7 +368,12 @@ pub fn run(
     limit: usize,
     format: &str,
     verbose: u8,
+    setup: HookSetup,
 ) -> Result<()> {
+    let requested = setup.plan || setup.apply;
+    if requested {
+        anyhow::ensure!(format == "text", "--plan and --apply require text format");
+    }
     let provider = ClaudeProvider;
 
     // Determine project filter
@@ -676,6 +718,9 @@ pub fn run(
         _ => print!("{}", report::format_text(&report, limit, verbose > 0)),
     }
 
+    if requested {
+        setup.execute(&report)?;
+    }
     Ok(())
 }
 

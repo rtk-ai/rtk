@@ -1191,6 +1191,8 @@ rtk discover --limit 20               # Max commands per section
 rtk discover --format json            # JSON export
 ```
 
+In text mode only, run rtk discover --plan to preview installing the user-level Claude Code hook without changing hook config. Run rtk discover --apply to preview and confirm before running the existing Claude settings patcher with backup, or add --yes for explicit non-interactive consent. Setup applies only when Claude Code history shows supported misses and no active Claude hook. Unknown commands remain for review, and no rewrite rules are generated.
+
 **Options:**
 
 | Option | Short | Description |
