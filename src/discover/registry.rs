@@ -4496,10 +4496,20 @@ mod tests {
         for cmd in [
             "env --unset \"FOO git status",
             "env --unset=\"FOO git status",
+            "env -u\"FOO git status",
             "env -u FOO=\"a git status",
         ] {
             assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "{cmd}");
         }
+    }
+
+    #[test]
+    fn test_env_unset_followed_by_a_one_letter_command() {
+        assert_eq!(
+            split_env_prefix("env -u FOO w"),
+            ("env -u FOO ", "w"),
+            "the command word is not an unset option to slice a name out of"
+        );
     }
 
     #[test]
