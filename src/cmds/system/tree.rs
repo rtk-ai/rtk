@@ -9,21 +9,24 @@
 use super::constants::NOISE_DIRS;
 use crate::core::runner::{self, RunOptions};
 use crate::core::shell::display_args;
-use crate::core::utils::{ChildArgExt, resolved_command, tool_exists};
+use crate::core::tracking::TimedExecution;
+use crate::core::utils::{ChildArgExt, resolve_binary};
 use anyhow::Result;
+use std::path::Path;
 
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
-    if !tool_exists("tree") {
-        anyhow::bail!(
-            "tree command not found. Install it first:\n\
-             - macOS: brew install tree\n\
-             - Ubuntu/Debian: sudo apt install tree\n\
-             - Fedora/RHEL: sudo dnf install tree\n\
-             - Arch: sudo pacman -S tree"
-        );
+    let args = &crate::core::args_utils::restore_double_dash(args);
+    let Ok(binary) = resolve_binary("tree") else {
+        return run_native(args, verbose);
+    };
+    if cfg!(windows)
+        && binary
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("tree.com"))
+    {
+        return run_native(args, verbose);
     }
-
-    let mut cmd = resolved_command("tree");
+    let mut cmd = std::process::Command::new(binary);
 
     let show_all = args.iter().any(|a| a == "-a" || a == "--all");
     let has_ignore = args.iter().any(|a| a == "-I" || a.starts_with("--ignore="));
@@ -59,6 +62,173 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
             .early_exit_on_failure()
             .no_trailing_newline(),
     )
+}
+
+/// Options parsed from native `tree` args.
+struct TreeOpts {
+    show_all: bool,
+    dirs_only: bool,
+    max_depth: Option<usize>,
+    root: String,
+}
+
+fn parse_tree_args(args: &[String]) -> Result<TreeOpts> {
+    let mut opts = TreeOpts {
+        show_all: false,
+        dirs_only: false,
+        max_depth: None,
+        root: ".".into(),
+    };
+    let mut operands_only = false;
+    let mut root_seen = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if !operands_only && arg == "--" {
+            operands_only = true;
+        } else if !operands_only && arg.starts_with('-') {
+            match arg.as_str() {
+                "-a" | "--all" => opts.show_all = true,
+                "-d" => opts.dirs_only = true,
+                level if level.starts_with("-L") => {
+                    let value = if level == "-L" {
+                        args.next().map(String::as_str)
+                    } else {
+                        Some(&level[2..])
+                    };
+                    opts.max_depth = Some(
+                        value
+                            .and_then(|v| v.parse().ok())
+                            .filter(|n| *n > 0)
+                            .ok_or_else(|| anyhow::anyhow!("-L requires a positive depth"))?,
+                    );
+                }
+                _ => anyhow::bail!("unsupported native option: {arg}"),
+            }
+        } else {
+            anyhow::ensure!(!root_seen, "native tree supports one directory");
+            opts.root.clone_from(arg);
+            root_seen = true;
+        }
+    }
+    Ok(opts)
+}
+
+/// Native `tree` implementation (cross-platform) used on Windows or when the
+/// Unix `tree` binary is unavailable. Prunes [`NOISE_DIRS`] unless `-a`.
+fn run_native(args: &[String], verbose: u8) -> Result<i32> {
+    let timer = TimedExecution::start();
+    let opts = match parse_tree_args(args) {
+        Ok(opts) => opts,
+        Err(e) => {
+            eprintln!("tree: {e}");
+            return Ok(2);
+        }
+    };
+
+    let mut out = String::new();
+    out.push_str(&opts.root);
+    out.push('\n');
+
+    let mut dirs = 0usize;
+    let mut files = 0usize;
+    if let Err(e) = render_dir(
+        Path::new(&opts.root),
+        "",
+        &opts,
+        1,
+        &mut out,
+        &mut dirs,
+        &mut files,
+    ) {
+        eprintln!("tree: {}: {e}", opts.root);
+        return Ok(2);
+    }
+
+    out.push('\n');
+    out.push_str(&format!("{dirs} directories, {files} files\n"));
+
+    let filtered = filter_tree_output(&out);
+
+    if verbose > 0 {
+        eprintln!("tree (native): {dirs} dirs, {files} files");
+    }
+
+    print!("{filtered}");
+    timer.track(
+        &format!("tree {}", display_args(args)),
+        "rtk tree",
+        &out,
+        &filtered,
+    );
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_dir(
+    dir: &Path,
+    prefix: &str,
+    opts: &TreeOpts,
+    depth: usize,
+    out: &mut String,
+    dirs: &mut usize,
+    files: &mut usize,
+) -> std::io::Result<()> {
+    if opts.max_depth.is_some_and(|max| depth > max) {
+        return Ok(());
+    }
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| std::io::Error::other("non-UTF-8 filename"))?;
+        let kind = entry.file_type()?;
+        let is_dir = kind.is_dir();
+        if !opts.show_all
+            && (super::ls::is_hidden_entry(&entry, &name)
+                || (is_dir && NOISE_DIRS.contains(&name.as_str())))
+        {
+            continue;
+        }
+        if opts.dirs_only && !is_dir {
+            continue;
+        }
+        let label = if kind.is_symlink() {
+            format!("{name} -> {}", std::fs::read_link(entry.path())?.display())
+        } else {
+            name
+        };
+        entries.push((label, is_dir));
+    }
+    entries.sort();
+    let last_idx = entries.len().saturating_sub(1);
+
+    for (idx, (name, is_dir)) in entries.iter().enumerate() {
+        let is_last = idx == last_idx;
+        let connector = if is_last { "└── " } else { "├── " };
+        out.push_str(prefix);
+        out.push_str(connector);
+        out.push_str(name);
+        out.push('\n');
+
+        if *is_dir {
+            *dirs += 1;
+            let child_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
+            render_dir(
+                &dir.join(name),
+                &child_prefix,
+                opts,
+                depth + 1,
+                out,
+                dirs,
+                files,
+            )?;
+        } else {
+            *files += 1;
+        }
+    }
+    Ok(())
 }
 
 fn filter_tree_output(raw: &str) -> String {
@@ -164,5 +334,37 @@ mod tests {
         assert!(NOISE_DIRS.contains(&".next"));
         assert!(NOISE_DIRS.contains(&"dist"));
         assert!(NOISE_DIRS.contains(&"build"));
+    }
+
+    #[test]
+    fn test_parse_tree_args_defaults() {
+        let opts = parse_tree_args(&[]).unwrap();
+        assert!(!opts.show_all);
+        assert!(!opts.dirs_only);
+        assert_eq!(opts.max_depth, None);
+        assert_eq!(opts.root, ".");
+    }
+
+    #[test]
+    fn test_parse_tree_args_flags_and_path() {
+        let args: Vec<String> = vec!["-a".into(), "-L".into(), "2".into(), "src".into()];
+        let opts = parse_tree_args(&args).unwrap();
+        assert!(opts.show_all);
+        assert_eq!(opts.max_depth, Some(2));
+        assert_eq!(opts.root, "src");
+    }
+
+    #[test]
+    fn test_parse_tree_args_dirs_only_and_inline_depth() {
+        let args: Vec<String> = vec!["-d".into(), "-L3".into()];
+        let opts = parse_tree_args(&args).unwrap();
+        assert!(opts.dirs_only);
+        assert_eq!(opts.max_depth, Some(3));
+    }
+
+    #[test]
+    fn test_parse_tree_args_rejects_ignore_pattern() {
+        let args = vec!["-I".into(), "noise".into()];
+        assert!(parse_tree_args(&args).is_err());
     }
 }
