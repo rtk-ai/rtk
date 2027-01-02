@@ -507,6 +507,7 @@ impl AgentPath {
             "opencode" => Some(Self::InProcess(Host::OpenCode)),
             "hermes" | "omp" | "pi" => Some(Self::ViaRewrite(ApprovalOwner::Rtk)),
             "vibe" => Some(Self::InProcess(Host::Vibe)),
+            "zcode" => Some(Self::InProcess(Host::Zcode)),
             _ => None,
         }
     }
@@ -531,6 +532,7 @@ impl AgentPath {
         "trae",
         "vibe",
         "windsurf",
+        "zcode",
     ];
 
     /// The verdict this agent's hook judges `cmd` against.

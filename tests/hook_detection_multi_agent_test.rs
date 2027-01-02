@@ -166,6 +166,11 @@ fn test_init_and_uninstall_cycle_for_all_global_agents() {
             &["-g", "--agent", "droid", "--uninstall"],
         ),
         (
+            "zcode-global",
+            &["-g", "--agent", "zcode"],
+            &["-g", "--agent", "zcode", "--uninstall"],
+        ),
+        (
             "trae-global",
             &["-g", "--agent", "trae"],
             &["-g", "--agent", "trae", "--uninstall"],
@@ -222,6 +227,11 @@ fn test_init_and_uninstall_cycle_for_all_project_scope_agents() {
             "antigravity-project",
             &["--agent", "antigravity"],
             &["--agent", "antigravity", "--uninstall"],
+        ),
+        (
+            "zcode-project",
+            &["--agent", "zcode"],
+            &["--agent", "zcode", "--uninstall"],
         ),
         (
             "trae-project",

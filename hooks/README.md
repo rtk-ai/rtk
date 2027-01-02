@@ -64,6 +64,7 @@ Each agent subdirectory has its own README with hook-specific details:
 | Cline / Roo Code | Custom instructions (rules file) | Prompt-level guidance | N/A |
 | Windsurf | Custom instructions (rules file) | Prompt-level guidance | N/A |
 | Codex CLI | Rust binary (`rtk hook codex`) | Transparent rewrite | Yes (`updatedInput`) |
+| ZCode | Rust binary (`rtk hook zcode`) | Transparent rewrite | Yes (`hookSpecificOutput.updatedInput`) |
 | OpenCode | TypeScript plugin (`execute.before` in 2.0, `tool.execute.before` in 1.x >= 1.18.29) | In-place mutation | Yes |
 | Pi | TypeScript extension (`tool_call` event) | In-place mutation | Yes |
 | Oh My Pi (OMP) | TypeScript extension (`tool_call` event, shared with Pi) | In-place mutation | Yes |
@@ -221,6 +222,12 @@ The `allow` value is required by Codex to accept `updatedInput`; Codex still run
 ```
 
 **No rewrite**: `{"decision": "allow"}`
+
+### ZCode (Rust Binary)
+
+RTK handles synchronous `PreToolUse` events for `Bash`. It reads `toolInput.command` (or `tool_input.command`) and returns `hookSpecificOutput.updatedInput` with the rewritten command and the other input fields intact. ZCode applies its own approval rules. Skipped rewrites and unreadable input produce no stdout and exit 0.
+
+For user and project installation, see the [supported agents guide](../docs/guide/getting-started/supported-agents.md#zcode).
 
 ### Mistral Vibe (Rust Binary)
 

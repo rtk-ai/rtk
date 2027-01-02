@@ -33,6 +33,7 @@ Rows are grouped by what works — output compression first, then command rewrit
 | **OpenClaw** | yes | yes | — | — | yes | yes |
 | **Trae** | yes | yes | — | yes | yes | — |
 | **Windsurf / Devin** ⁸ | yes ⁶ | yes | — | yes | yes | — |
+| **ZCode** | yes | yes | — | yes | yes | — |
 | **Antigravity** ⁸ | — | yes | — | — | — | — |
 | **Cline** ⁸ | — ⁷ | yes | — | yes | — | yes |
 | **Kimi Code** ⁸ | — | yes | — | — | yes | yes |

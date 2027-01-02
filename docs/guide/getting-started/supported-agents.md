@@ -40,6 +40,7 @@ Agent runs "cargo test"
 | Oh My Pi (OMP) | TypeScript extension (`tool_call` event, shared with Pi) | Yes |
 | Hermes | Python plugin (`terminal` command mutation) | Yes |
 | Factory Droid | Rust binary (`PreToolUse`, matcher `Execute`) | Yes |
+| ZCode | Rust binary (`PreToolUse`, matcher `Bash`) | Yes |
 | Cline | Rules file (prompt-level) | N/A |
 | Windsurf | Rules file (prompt-level) | N/A |
 | Codex CLI | Rust binary (`PreToolUse`) | Yes |
@@ -248,6 +249,28 @@ rtk init --uninstall --agent droid
 ```
 
 Removes only RTK's hook entry; other hooks and settings are untouched.
+
+### ZCode
+
+Choose one scope. ZCode loads both user and project hooks.
+
+```bash
+rtk init -g --agent zcode     # ~/.zcode/cli/config.json
+rtk init --agent zcode        # .zcode/config.json in the project root
+```
+
+RTK registers `rtk hook zcode` as a synchronous process under `hooks.events.PreToolUse`. It rewrites the `command` in Bash inputs and leaves approval to ZCode. Make sure `rtk` is on ZCode’s `PATH`. If hooks are disabled, review the existing entries before setting `hooks.enabled` to `true` and running init again.
+
+**Project installs require trust.** From the project root, review the declaration and grant only the digest for the RTK process:
+
+```bash
+zcode hooks trust review --workspace . --json
+zcode hooks trust grant --workspace . --hook-digest SHA256_FROM_REVIEW
+```
+
+Restart ZCode and ask it to run `git status`. To check the rewrite independently, run `rtk hook check --agent zcode "git status"` and expect `rtk git status`.
+
+To uninstall, run `rtk init -g --agent zcode --uninstall` or omit `-g` for the project hook. RTK leaves other hooks and settings in place.
 
 ### Cline
 

@@ -37,6 +37,8 @@ fn each_agent_uninstall_exits_0() {
         (&["--agent", "trae"], &[]),
         (&["--agent", "antigravity"], &[]),
         (&["--agent", "droid"], &[]),
+        (&["--agent", "zcode"], &[]),
+        (&["-g", "--agent", "zcode"], &[]),
         (&["--agent", "hermes"], &[]),
     ];
     let mut failures = Vec::new();

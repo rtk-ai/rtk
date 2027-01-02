@@ -585,6 +585,7 @@ mod hook_check {
             "cursor",
             "gemini",
             "droid",
+            "zcode",
             "vibe",
             "opencode",
             "openclaw",
