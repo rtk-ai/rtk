@@ -77,12 +77,25 @@ icm-store = { git = "https://github.com/rtk-ai/icm", rev = "831e915b", default-f
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { version = "0.1", features = ["no_thp"] }
 
+[[bench]]
+name = "ingest_filter"
+harness = false
+
+[[bench]]
+name = "ingest_alloc"
+harness = false
+
 [dev-dependencies]
 wiremock = "0.6"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tempfile = "3"
 temp-env = "0.3"
+# Counting/peak heap profiler for benches/ingest_alloc.rs (testing mode only).
+dhat = "0.3"
+# Timing benches (benches/). Stats-only features: no plotters/rayon. Same version
+# as [workspace.dependencies] in the root Cargo.toml, which this workspace cannot inherit.
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 # `proxy/` is its own workspace root, so the root crate's `[profile.release]`, same as root
 # does not reach it: without this the daemon shipped with 16 codegen units, no

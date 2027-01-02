@@ -1,0 +1,110 @@
+//! Shared workload builders and heap measurement for the proxy benches.
+//! Each bench binary uses a different subset, hence the allow.
+#![allow(dead_code)]
+
+use rtk_proxy::model::{InterceptedRequest, Provider};
+use rtk_proxy::pipeline::ingest_filter::ContextGuard;
+use rtk_proxy::pipeline::ingest_filter::IngestFilterTransform;
+use rtk_proxy::pipeline::level::CompressionLevel;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, RwLock};
+
+/// A number never handed out before in this process, for tags that must not
+/// share text (and so token-count cache entries) with an earlier iteration.
+pub fn unique() -> usize {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    N.fetch_add(1, Relaxed)
+}
+
+/// `n` lines of code-ish text, unique per `(seed, i)` so nothing dedups and
+/// each workload starts with a cold token cache.
+pub fn code(seed: &str, n: usize) -> String {
+    (0..n)
+        .map(|i| format!("    let value_{i} = compute(&ctx, {i}, \"{seed}-{i}\"); // step {i}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One user/assistant exchange: a `Read` call and its `tool_result`.
+pub fn exchange(tag: &str, turn: usize, lines: usize) -> [serde_json::Value; 2] {
+    let id = format!("toolu_{tag}_{turn}");
+    [
+        serde_json::json!({ "role": "assistant", "content": [
+            { "type": "tool_use", "id": id, "name": "Read",
+              "input": { "file_path": format!("/src/{tag}/{turn}.rs") } } ] }),
+        serde_json::json!({ "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": id,
+              "content": code(&format!("{tag}-{turn}"), lines) } ] }),
+    ]
+}
+
+/// `turns` exchanges; every `big_every`-th one is oversize (0 = none).
+pub fn history(tag: &str, turns: usize, big_every: usize) -> Vec<serde_json::Value> {
+    (0..turns)
+        .flat_map(|t| {
+            let big = big_every != 0 && t % big_every == 0;
+            exchange(tag, t, if big { 400 } else { 30 })
+        })
+        .collect()
+}
+
+pub fn body(messages: &[serde_json::Value]) -> serde_json::Value {
+    serde_json::json!({ "model": "claude-sonnet-4-5", "messages": messages })
+}
+
+/// The Balanced level filter, with the context guard explicitly off so an
+/// exported `RTK_PROXY_CONTEXT_GUARD_*` cannot change what is measured.
+pub fn filter() -> IngestFilterTransform {
+    IngestFilterTransform::with_guard(
+        Arc::new(RwLock::new(CompressionLevel::Balanced)),
+        Arc::new(RwLock::new(false)),
+        ContextGuard {
+            limit: 0,
+            ratio: 0.95,
+        },
+    )
+}
+
+/// Heap totals for one profiled call (see [`measure`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Heap {
+    pub allocs: u64,
+    pub bytes: u64,
+    pub peak: usize,
+}
+
+/// Run `f` under a fresh dhat profiler (testing mode). Only meaningful in a
+/// bench binary that installs `dhat::Alloc` as its global allocator. Anything
+/// built before the call is outside the window.
+pub fn measure<R>(f: impl FnOnce() -> R) -> (R, Heap) {
+    let _profiler = dhat::Profiler::builder().testing().build();
+    let out = f();
+    let s = dhat::HeapStats::get();
+    (
+        out,
+        Heap {
+            allocs: s.total_blocks,
+            bytes: s.total_bytes,
+            peak: s.max_bytes,
+        },
+    )
+}
+
+pub fn show(label: &str, h: Heap) {
+    println!(
+        "{label:<28} {:>9} allocs {:>10.1} KiB allocated {:>9.1} KiB peak",
+        h.allocs,
+        h.bytes as f64 / 1024.0,
+        h.peak as f64 / 1024.0,
+    );
+}
+
+pub fn request(body: serde_json::Value) -> InterceptedRequest {
+    InterceptedRequest::for_pipeline(Provider::Anthropic, "/v1/messages".into(), body)
+}
+
+pub fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime")
+}

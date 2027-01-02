@@ -581,10 +581,8 @@ pub(super) fn compress_text_floor(text: &str, session: &str, floor: usize) -> Op
     {
         return None;
     }
-    let original_tokens = crate::tokenizer::count(text);
-    if original_tokens < floor {
-        return None;
-    }
+    // Length gate + one count (cached across turns): see `tokenizer::count_at_least`.
+    let original_tokens = crate::tokenizer::count_at_least(text, floor)?;
     let id = content_id(text);
     // The model has asked for this block back repeatedly; compressing it again
     // just buys another retrieve round-trip next turn. See
@@ -640,10 +638,7 @@ pub(super) fn retire_to_pointer(text: &str, session: &str, path: &str) -> Option
     {
         return None;
     }
-    let original_tokens = crate::tokenizer::count(text);
-    if original_tokens < retire_min_tokens() {
-        return None;
-    }
+    let original_tokens = crate::tokenizer::count_at_least(text, retire_min_tokens())?;
     let id = content_id(text);
     // Same rule as [`compress_text_floor`]. A retrieved pointer means the
     // agent could not recover the body from the file, so re-pointing it is

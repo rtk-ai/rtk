@@ -171,6 +171,25 @@ Fixtures go in `tests/fixtures/` and should be captured from real command output
 
 ---
 
+## Benchmarks
+
+Benches live in `proxy/benches/` (`cargo bench --manifest-path proxy/Cargo.toml`), using `criterion` for time and `dhat` for allocations.
+
+**Expected** when a PR claims a long-running, in-process path (the daemon's request pipeline) got faster or lighter. Quote the bench numbers in the PR.
+
+**Not expected** for CLI filters in `src/cmds/`. Their budget is startup time, measured with `hyperfine`, and their bar is the ≥20% savings test (see [Testing](#testing)). Keeping `criterion` out of the CLI crate also keeps it out of `cargo test --all`.
+
+**Guidelines**
+- Assert the bench took the path you mean to measure (for example that CCR compressed the request). A bench that silently takes a cheap branch flatters the result.
+- Time cold and warm separately, on a realistic input from `benches/common/`.
+- Count allocations in a separate `dhat` target, since the two disturb each other.
+- If storage is touched, also run with `BENCH_DB_DIR=<empty dir>`; `:memory:` hides commit cost.
+- Compare against the base branch on a quiet machine, back to back, over repeated rounds. Report the range.
+- Keep figures in the PR, not in comments.
+- `criterion` is declared in the root `[workspace.dependencies]`; `proxy/` is a separate workspace and repeats the version. Change both together.
+
+---
+
 ## Security
 
 RTK executes shell commands on behalf of the user, so security is a first-class concern.
