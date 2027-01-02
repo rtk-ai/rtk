@@ -36,11 +36,18 @@ pub enum Launch {
 }
 
 /// What a shell prints, and exits with, for a program it cannot run.
+#[derive(Debug)]
 pub struct Unrunnable {
     /// The line a shell writes to stderr, in RTK's voice.
     pub message: String,
     /// [`EXIT_COMMAND_NOT_FOUND`] or [`EXIT_COMMAND_NOT_EXECUTABLE`].
     pub code: i32,
+}
+
+impl std::fmt::Display for Unrunnable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message.trim_start_matches("rtk: ").trim_end())
+    }
 }
 
 impl Unrunnable {
@@ -125,6 +132,28 @@ pub fn spawn_failure(program: &str, error: &anyhow::Error) -> Option<Unrunnable>
             Some(Unrunnable::not_executable(program, "Is a directory"))
         }
         _ => None,
+    }
+}
+
+/// The error for a `cmd` that failed to spawn. It carries an [`Unrunnable`] when
+/// the program is the reason, which `entry` turns into the shell's message and
+/// exit code.
+///
+/// The errno alone cannot tell: with an unreadable directory on `PATH`, `execvp`
+/// answers EACCES for a program that is not installed, so `which` is asked first.
+pub fn spawn_error(cmd: &Command, error: std::io::Error) -> anyhow::Error {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let error = anyhow::Error::new(error);
+    let outcome = spawn_failure(&program, &error).map(|outcome| {
+        if resolve_binary(&program).is_err() {
+            classify_unrunnable(&program)
+        } else {
+            outcome
+        }
+    });
+    match outcome {
+        Some(outcome) => error.context(outcome),
+        None => error.context(format!("Failed to execute {program}")),
     }
 }
 

@@ -6,9 +6,9 @@
 
 use super::utils::php_tool_command;
 use crate::core::runner;
-use crate::core::shell::display_args;
+use crate::core::shell::{display_args, spawn_error};
 use crate::core::utils::exit_code_from_status;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -62,7 +62,7 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
             eprintln!("Running: phpstan {} (passthrough)", args.join(" "));
         }
         cmd.args(args);
-        let status = cmd.status().context("Failed to run phpstan")?;
+        let status = cmd.status().map_err(|e| spawn_error(&cmd, e))?;
         return Ok(exit_code_from_status(&status, "phpstan"));
     }
 

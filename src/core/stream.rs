@@ -1,3 +1,4 @@
+use crate::core::shell::spawn_error;
 use anyhow::{Context, Result};
 use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -439,7 +440,7 @@ pub fn run_streaming(
         };
         cmd.stdout(Stdio::inherit());
         cmd.stderr(Stdio::inherit());
-        let status = cmd.status().context("Failed to spawn process")?;
+        let status = cmd.status().map_err(|e| spawn_error(cmd, e))?;
         return Ok(StreamResult {
             exit_code: status_to_exit_code(status),
             raw: String::new(),
@@ -469,7 +470,7 @@ pub fn run_streaming(
 
     let is_streaming = matches!(stdout_mode, FilterMode::Streaming(_));
 
-    let mut child = ChildGuard(cmd.spawn().context("Failed to spawn process")?);
+    let mut child = ChildGuard(cmd.spawn().map_err(|e| spawn_error(cmd, e))?);
     let _signal_relay = signal_relay::Relay::install(child.0.id());
 
     let stdin_thread: Option<std::thread::JoinHandle<()>> = match stdin_mode {
@@ -731,7 +732,7 @@ pub fn exec_capture_stdin_with_relay(cmd: &mut Command) -> Result<CaptureResult>
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = cmd.spawn().context("Failed to spawn process")?;
+    let child = cmd.spawn().map_err(|e| spawn_error(cmd, e))?;
     let _relay = signal_relay::Relay::install(child.id());
     let output = child
         .wait_with_output()
@@ -766,7 +767,7 @@ fn show_usage_if_asked(cmd: &mut Command) -> Result<()> {
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status()
-        .with_context(|| format!("Failed to execute {program}"))?;
+        .map_err(|e| spawn_error(cmd, e))?;
     std::process::exit(crate::core::utils::exit_code_from_status(&status, &program));
 }
 
@@ -794,7 +795,7 @@ fn capture(cmd: &mut Command) -> Result<CaptureResult> {
 /// instead of the raw path silently dropping it.
 fn capture_raw(cmd: &mut Command) -> Result<CaptureBytes> {
     let program = cmd.get_program().to_string_lossy().into_owned();
-    let output = cmd.output().context("Failed to execute command")?;
+    let output = cmd.output().map_err(|e| spawn_error(cmd, e))?;
     let exit_code = super::utils::exit_code_from_output(&output, &program);
     Ok(CaptureBytes {
         stdout: output.stdout,
