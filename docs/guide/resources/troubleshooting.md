@@ -110,7 +110,7 @@ rtk --version
 
 **Cause:** Before v0.37.2, `rtk init -g` registered no hook on native Windows: it fell back to injecting the full RTK instructions into `~/.claude/CLAUDE.md`. A setup made then still has no hook.
 
-**Fix:** Upgrade to v0.37.2 or later, where `rtk init -g` registers the auto-rewrite hook on Windows as a native binary command (`rtk hook claude`). No Unix shell, bash, or jq is required. Re-run `rtk init -g`: it replaces the CLAUDE.md block with an `@RTK.md` reference and, once you confirm, adds `rtk hook claude` to `settings.json`. A legacy `~/.claude/hooks/rtk-rewrite.sh` hook, if one exists, is deleted along with its `.rtk-hook.sha256` and its `settings.json` entry.
+**Fix:** Upgrade to v0.37.2 or later, where `rtk init -g` registers the auto-rewrite hook on Windows as a native binary command (`rtk hook claude`). No Unix shell, bash, or jq is required. Re-run `rtk init -g` to replace the CLAUDE.md block with an `@RTK.md` reference. When you confirm the settings patch, RTK replaces the legacy entry with `rtk hook claude` in `settings.json` and then removes the old `rtk-rewrite.sh` script and its `.rtk-hook.sha256` file.
 
 In a terminal, the `settings.json` question has Yes pre-selected, so Enter patches it. Outside a terminal it cannot ask and defaults to `N`, so use `--auto-patch` there:
 
@@ -121,7 +121,7 @@ rtk init -g --agent claude --auto-patch   # or: patch settings.json without aski
 
 A plain `rtk init -g` in a terminal works too: tick Claude Code in the agent menu, which counts as the yes.
 
-Answering `N` leaves no hook registered: any legacy `rtk-rewrite.sh` entry is removed and `rtk hook claude` is not added, and init ends with `RTK hook NOT registered (global)` instead of `RTK hook registered (global).`. Restart Claude Code, then confirm:
+Answering `N` leaves `settings.json` and any legacy hook files unchanged. `rtk hook claude` is not added, and init ends with `RTK hook NOT registered (global)` instead of `RTK hook registered (global).`. Once the hook is registered, restart Claude Code, then confirm:
 
 ```powershell
 rtk init --show
