@@ -89,6 +89,13 @@ pub(super) fn offer(pipeline: &str, file: &Path, offer: Offer) -> Result<()> {
                 )),
             }
         }
+        let held_back = deps::agent_key_envs(def, &parsed.upstreams);
+        if !held_back.is_empty() {
+            lines.push(format!(
+                "  does not set: {}, your agent's credentials; rtk never replaces them",
+                crate::core::utils::sanitize_for_terminal(&held_back.join(", "))
+            ));
+        }
         lines.push(String::new());
         lines.push(match offer.reviewed_sha {
             Some(sha) => format!(
