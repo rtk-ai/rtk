@@ -266,3 +266,27 @@ fn vitest_parsed_run_is_still_savings() {
     assert_eq!(run.out.status.code(), Some(1));
     assert_booked_as_savings(&run, "vitest run");
 }
+
+#[test]
+fn jest_explicit_json_keeps_report_and_diagnostics_separate() {
+    let bin = common::tempdir();
+    let report = "vitest_run_reporter_json_raw.json";
+    let diagnostics = "vitest_run_missing_config_stderr.txt";
+    fake_tool(bin.path(), "jest", Some(report), Some(diagnostics), 1);
+
+    let run = rtk_with(bin.path(), &["jest", "--json"]);
+    assert_eq!(run.out.status.code(), Some(1));
+    assert_eq!(
+        run.out.stdout,
+        fs::read(Path::new(FIXTURES).join(report)).unwrap()
+    );
+    assert_eq!(
+        run.out.stderr,
+        fs::read(Path::new(FIXTURES).join(diagnostics)).unwrap()
+    );
+    assert!(run.failures.is_empty());
+    assert_eq!(
+        run.commands,
+        vec![("rtk:passthrough jest --json".into(), 0, 0)]
+    );
+}

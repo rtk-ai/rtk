@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use crate::core::arg_tokenizer;
+use crate::core::runner::{self, RunMode, RunOptions};
 use crate::core::stream::exec_capture;
 use crate::core::tracking;
 use crate::core::utils::{package_manager_exec, strip_ansi};
@@ -257,7 +258,21 @@ pub fn run_vitest(args: &[String], verbose: u8) -> Result<i32> {
 }
 
 pub fn run_jest(args: &[String], verbose: u8) -> Result<i32> {
-    run_framework_test(jest_invocation(args), verbose)
+    let invocation = jest_invocation(args);
+    if invocation.passthrough {
+        // Jest writes diagnostics to stderr. Combining or truncating the streams
+        // would corrupt the JSON that the caller requested on stdout.
+        let mut cmd = package_manager_exec("jest");
+        cmd.args(&invocation.args);
+        return runner::run(
+            cmd,
+            "jest",
+            &crate::core::shell::display_args(&invocation.args),
+            RunMode::Passthrough,
+            RunOptions::default(),
+        );
+    }
+    run_framework_test(invocation, verbose)
 }
 
 /// What `rtk vitest` or `rtk jest` spawns: the tool, the arguments it gets,
@@ -298,6 +313,17 @@ fn jest_invocation(args: &[String]) -> TestInvocation {
         Some((first, rest)) if first == "run" => rest,
         _ => args,
     };
+    let tokens = arg_tokenizer::tokenize(args);
+    if arg_tokenizer::before_dashdash(&tokens)
+        .iter()
+        .any(|token| token.kind == arg_tokenizer::TokenKind::Long && token.text == "json")
+    {
+        return TestInvocation {
+            framework: "jest",
+            args: args.to_vec(),
+            passthrough: true,
+        };
+    }
     let mut effective = vec![
         // Force non-watch mode
         "--no-watch".to_string(),
@@ -317,7 +343,7 @@ fn jest_invocation(args: &[String]) -> TestInvocation {
 }
 
 fn should_skip_jest_arg(arg: &str) -> bool {
-    arg.starts_with("--json") || arg.starts_with("--reporter") || arg.starts_with("--watch")
+    arg.starts_with("--reporter") || arg.starts_with("--watch")
 }
 
 fn run_framework_test(invocation: TestInvocation, verbose: u8) -> Result<i32> {
@@ -601,10 +627,23 @@ mod tests {
     }
 
     #[test]
-    fn test_jest_invocation_drops_run_json_reporter_and_watch_args() {
+    fn test_jest_invocation_preserves_explicit_json() {
+        let invocation = jest_invocation(&args(&["run", "--json=true", "--outputFile=out.json"]));
+        assert!(invocation.passthrough);
+        assert_eq!(
+            invocation.args,
+            args(&["--json=true", "--outputFile=out.json"])
+        );
+
+        let filter = jest_invocation(&args(&["--", "--json"]));
+        assert!(!filter.passthrough);
+        assert_eq!(filter.args, args(&["--no-watch", "--json", "--", "--json"]));
+    }
+
+    #[test]
+    fn test_jest_invocation_drops_run_reporter_and_watch_args() {
         let invocation = jest_invocation(&args(&[
             "run",
-            "--json",
             "--reporters=default",
             "--watch",
             "-t",
