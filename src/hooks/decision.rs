@@ -566,7 +566,7 @@ impl AgentPath {
     /// relaxing the default ask the agent would only ask about twice.
     pub(crate) fn decide(&self, cmd: &str) -> HookDecision {
         if matches!(self, Self::ClaudeHook) {
-            let permissions = super::permissions::check_claude_hook_command(cmd);
+            let permissions = super::permissions::check_claude_hook_command(cmd, None);
             return decide_for_claude_hook_at(cmd, &permissions, None);
         }
         let verdict = self.verdict(cmd);
