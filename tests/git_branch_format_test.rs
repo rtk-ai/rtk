@@ -113,3 +113,33 @@ fn an_empty_formatted_listing_prints_nothing() {
     assert!(native.is_empty(), "git lists nothing: {native:?}");
     assert_eq!(rtk, native);
 }
+
+#[test]
+fn local_branches_keep_gits_order_names_and_worktree_markers() {
+    let repo = common::temp_git_repo();
+    let worktree = common::tempdir();
+    for name in ["remotes/fork/feat", "remotes/x"] {
+        run(
+            git(repo.path()).args(["branch", name]),
+            "create local branch",
+        );
+    }
+    run(
+        git(repo.path())
+            .args(["worktree", "add", "-qb", "linked"])
+            .arg(worktree.path()),
+        "add linked worktree",
+    );
+    for args in [
+        &[][..],
+        &["--sort", "-refname"][..],
+        &["-v"][..],
+        &["--sort=-refname", "-vv"][..],
+    ] {
+        let (native, rtk) = both(repo.path(), args);
+        let native = String::from_utf8(native).unwrap();
+        assert!(native.contains("remotes/fork/feat"), "{native}");
+        assert!(native.contains("+ linked"), "{native}");
+        assert_eq!(String::from_utf8(rtk).unwrap(), native, "{args:?}");
+    }
+}
