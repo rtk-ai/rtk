@@ -476,6 +476,49 @@ fn run_outdated(args: &[String], verbose: u8) -> Result<i32> {
     }
 
     let result = exec_capture(&mut cmd).context("Failed to run pnpm outdated")?;
+
+    let Some((shown, tier, exit_code)) = format_outdated(&result, verbose) else {
+        // A real pnpm failure reports its reason on stderr, even when stdout
+        // happens to carry JSON. Surface it and propagate its exit code; an
+        // exit 1 with empty stderr only means outdated packages were found.
+        print_failure(&result, None);
+        return Ok(result.exit_code);
+    };
+
+    let combined = result.combined();
+    println!("{}", shown);
+
+    if tier == 3 {
+        // Tier 3 is a genuine parse failure, not token savings — record it
+        // as such instead of feeding it into the savings timer.
+        tracking::record_parse_failure_silent(
+            "pnpm outdated",
+            "All parsing tiers failed",
+            !shown.trim().is_empty(),
+        );
+        timer.track_passthrough(
+            "pnpm outdated",
+            &tracking::passthrough_label("pnpm outdated"),
+        );
+    } else {
+        timer.track("pnpm outdated", "rtk pnpm outdated", &combined, &shown);
+    }
+
+    Ok(exit_code)
+}
+
+/// Format a captured `pnpm outdated` run for display.
+///
+/// `pnpm outdated` exits 1 both when outdated packages were found (data on
+/// stdout, empty stderr) and when pnpm itself failed (reason on stderr). Only
+/// the latter is a real error and returns `None` so the caller can surface it;
+/// any other run keeps being filtered/formatted and keeps pnpm's exit code so
+/// the outdated signal reaches callers instead of being masked as success.
+fn format_outdated(result: &CaptureResult, verbose: u8) -> Option<(String, u8, i32)> {
+    if !result.success() && !result.stderr.trim().is_empty() {
+        return None;
+    }
+
     let combined = result.combined();
 
     // Parse output using PnpmOutdatedParser
@@ -511,25 +554,8 @@ fn run_outdated(args: &[String], verbose: u8) -> Result<i32> {
         filtered.clone()
     };
     let shown = never_worse(&combined, &display);
-    println!("{}", shown);
 
-    if tier == 3 {
-        // Tier 3 is a genuine parse failure, not token savings — record it
-        // as such instead of feeding it into the savings timer.
-        tracking::record_parse_failure_silent(
-            "pnpm outdated",
-            "All parsing tiers failed",
-            !shown.trim().is_empty(),
-        );
-        timer.track_passthrough(
-            "pnpm outdated",
-            &tracking::passthrough_label("pnpm outdated"),
-        );
-    } else {
-        timer.track("pnpm outdated", "rtk pnpm outdated", &combined, shown);
-    }
-
-    Ok(0)
+    Some((shown.to_string(), tier, result.exit_code))
 }
 
 fn run_install(args: &[String], verbose: u8) -> Result<i32> {
@@ -1109,5 +1135,70 @@ mod tests {
         };
 
         assert_eq!(display, "All packages up-to-date");
+    }
+
+    #[test]
+    fn test_pnpm_outdated_success_propagates_zero() {
+        let result = CaptureResult {
+            stdout: "{}".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        };
+
+        let (shown, tier, exit_code) =
+            format_outdated(&result, 0).expect("success is not an error");
+
+        assert_eq!(tier, 1);
+        assert_eq!(exit_code, 0);
+        assert!(!shown.is_empty());
+    }
+
+    #[test]
+    fn test_pnpm_outdated_keeps_listing_and_propagates_exit_one() {
+        // `pnpm -r outdated` exits 1 when outdated packages are found: stdout
+        // carries the JSON listing and stderr is empty. RTK must still format
+        // the listing and propagate exit code 1 instead of reporting success.
+        let result = CaptureResult {
+            stdout: r#"{
+                "is-number": {
+                    "current": "6.0.0",
+                    "latest": "7.0.0",
+                    "wanted": "7.0.0",
+                    "dependencyType": "dependencies"
+                }
+            }"#
+            .to_string(),
+            stderr: String::new(),
+            exit_code: 1,
+        };
+
+        let (shown, tier, exit_code) =
+            format_outdated(&result, 0).expect("outdated packages are not an error");
+
+        assert_eq!(tier, 1);
+        assert_eq!(exit_code, 1);
+        assert!(shown.contains("is-number"), "listing lost: got {shown}");
+        assert!(
+            shown.contains("6.0.0") && shown.contains("7.0.0"),
+            "versions lost: got {shown}"
+        );
+    }
+
+    #[test]
+    fn test_pnpm_outdated_real_error_bails_out() {
+        // A real pnpm failure reports its reason on stderr. Even if stdout
+        // happens to contain parseable JSON, this must not be formatted as an
+        // outdated-package listing: the caller prints the error and propagates
+        // pnpm's exit code.
+        let result = CaptureResult {
+            stdout: "{}".to_string(),
+            stderr: "ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND No package.json was found\n".to_string(),
+            exit_code: 1,
+        };
+
+        assert!(
+            format_outdated(&result, 0).is_none(),
+            "real pnpm failure must not be formatted as an outdated listing"
+        );
     }
 }
