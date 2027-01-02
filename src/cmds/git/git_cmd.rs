@@ -4537,19 +4537,13 @@ fn run_stash(
                 return Ok(result.exit_code);
             }
         }
-        // Default: "git stash [push] [--] [<pathspec>...]" or "git stash save [<message>]"
+        // Default: "git stash [push] [--] [<pathspec>...]" or "git stash save [<message>]".
+        // Any other word goes to git as-is: git rejects `git stash <word>` rather than treating
+        // it as a pathspec for `push`.
         Some(_) | None => {
-            let (sub, arg) = match subcommand {
-                Some("save") => ("save", None),
-                Some("push") => ("push", None),
-                Some(s) => ("push", Some(s)),
-                None => ("push", None),
-            };
+            let sub = subcommand.unwrap_or("push");
             let mut cmd = git_cmd(global_args);
             cmd.args(["stash", sub]);
-            if let Some(arg) = arg {
-                cmd.arg(arg);
-            }
             for arg in args {
                 cmd.arg(arg);
             }
@@ -6664,6 +6658,34 @@ mod tests {
         let global = vec!["-C".to_string(), dir.path().to_string_lossy().into_owned()];
         let code = run_stash(Some("show"), &[], 0, &global).expect("run_stash show");
         assert_ne!(code, 0, "git stash show failure must propagate");
+    }
+
+    /// `git stash <word>` is an error in git; RTK must not turn it into `stash push <word>`.
+    #[test]
+    fn test_run_stash_unknown_word_is_not_a_pathspec() {
+        let repo = test_isolation::temp_git_repo();
+        std::fs::write(repo.path().join("a"), "a\n").expect("write a");
+        let mut add = std::process::Command::new("git");
+        test_isolation::isolate_git(&mut add);
+        let added = add
+            .args(["add", "a"])
+            .current_dir(repo.path())
+            .status()
+            .expect("git add");
+        assert!(added.success());
+
+        let global = vec!["-C".to_string(), repo.path().to_string_lossy().into_owned()];
+        let code = run_stash(Some("a"), &[], 0, &global).expect("run_stash a");
+        assert_ne!(code, 0, "`git stash a` must fail like plain git");
+
+        let mut list = std::process::Command::new("git");
+        test_isolation::isolate_git(&mut list);
+        let out = list
+            .args(["stash", "list"])
+            .current_dir(repo.path())
+            .output()
+            .expect("git stash list");
+        assert!(out.stdout.is_empty(), "nothing may be stashed");
     }
 
     #[test]
