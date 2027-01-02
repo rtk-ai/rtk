@@ -11,6 +11,7 @@ pub mod cmdline;
 pub mod config;
 pub mod constants;
 pub mod db;
+pub mod deferred;
 #[cfg(feature = "engine")]
 pub mod deps;
 pub mod display_helpers;
