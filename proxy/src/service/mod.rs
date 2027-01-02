@@ -71,6 +71,7 @@ fn state_dir() -> Result<PathBuf> {
         .context("could not resolve a user config directory")?
         .join("rtk-proxy");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    crate::ensure_private_dir(&dir);
     Ok(dir)
 }
 
@@ -94,10 +95,13 @@ pub fn install(config: &Config) -> Result<PathBuf> {
     let config_path = config_file_path()?;
     let toml_text = toml::to_string_pretty(&config.to_file_config())
         .context("serializing the resolved config")?;
+    crate::ensure_private_file(&config_path);
     std::fs::write(&config_path, toml_text)
         .with_context(|| format!("writing {}", config_path.display()))?;
+    crate::ensure_private_file(&config_path);
 
     let log_path = log_file_path()?;
+    crate::ensure_private_file(&log_path);
     let bin = std::env::current_exe().context("resolving rtk-proxy's own binary path")?;
     platform::install(&bin, &config_path, &log_path)
 }

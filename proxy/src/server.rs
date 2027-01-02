@@ -19,7 +19,8 @@ use crate::model::Provider;
 use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -53,6 +54,10 @@ pub fn build_router(state: AppState) -> Router {
         // /v1/models, …) is relayed untouched rather than 404'd — a client
         // aims its whole base URL here, not just the completion endpoints.
         .fallback(passthrough)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            guard_local_http,
+        ))
         .layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES))
         // A handler that panics would otherwise drop the connection with no
         // response at all, which a client reports as a network failure rather
@@ -557,6 +562,207 @@ fn declared_routed_from(headers: &HeaderMap) -> Option<String> {
         .filter(|v| !v.is_empty() && v.len() <= 128)
         .map(|v| v.to_string())
 }
+/// Reject DNS-rebinding (`Host`), cross-origin browser requests (`Origin` /
+/// `Sec-Fetch-Site`), and CORS-simple non-JSON POST/PUT requests to JSON API
+/// endpoints before any handler runs.
+async fn guard_local_http(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
+    let bind = state.config.bind.as_str();
+
+    // 1. Host / authority validation (DNS rebinding defense).
+    let mut host_values = headers.get_all(axum::http::header::HOST).iter();
+    let request_host = match (host_values.next(), host_values.next()) {
+        (Some(_), Some(_)) => {
+            return (
+                StatusCode::FORBIDDEN,
+                "multiple Host headers are rejected\n",
+            )
+                .into_response();
+        }
+        (Some(val), None) => {
+            let Ok(raw) = val.to_str() else {
+                return (StatusCode::FORBIDDEN, "invalid Host header\n").into_response();
+            };
+            let Some((host, port)) = parse_host_port(raw.trim()) else {
+                return (StatusCode::FORBIDDEN, "invalid Host header\n").into_response();
+            };
+            if !is_allowed_host(host, bind) {
+                return (StatusCode::FORBIDDEN, "Host header is not allowed\n").into_response();
+            }
+            Some((host.to_string(), port))
+        }
+        (None, _) => None,
+    };
+
+    if let Some(authority) = req.uri().authority() {
+        let Some((host, _)) = parse_host_port(authority.as_str()) else {
+            return (StatusCode::FORBIDDEN, "invalid request authority\n").into_response();
+        };
+        if !is_allowed_host(host, bind) {
+            return (StatusCode::FORBIDDEN, "request authority is not allowed\n").into_response();
+        }
+    }
+
+    // 2. Reject cross-site fetch metadata headers.
+    for val in headers.get_all("sec-fetch-site") {
+        let Ok(raw) = val.to_str() else {
+            return (StatusCode::FORBIDDEN, "invalid Sec-Fetch-Site header\n").into_response();
+        };
+        if raw.trim().eq_ignore_ascii_case("cross-site") {
+            return (StatusCode::FORBIDDEN, "cross-site requests are rejected\n").into_response();
+        }
+    }
+
+    // 3. Reject cross-origin requests when an Origin header is present.
+    let mut origin_values = headers.get_all(axum::http::header::ORIGIN).iter();
+    match (origin_values.next(), origin_values.next()) {
+        (Some(_), Some(_)) => {
+            return (
+                StatusCode::FORBIDDEN,
+                "multiple Origin headers are rejected\n",
+            )
+                .into_response();
+        }
+        (Some(val), None) => {
+            let Ok(raw) = val.to_str() else {
+                return (StatusCode::FORBIDDEN, "invalid Origin header\n").into_response();
+            };
+            if !is_allowed_origin(raw.trim(), request_host.as_ref(), bind) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "cross-origin requests are rejected\n",
+                )
+                    .into_response();
+            }
+        }
+        (None, _) => {}
+    }
+
+    // 4. Require `application/json` on JSON POST/PUT/PATCH endpoints so a
+    // browser cannot send a CORS-simple POST (e.g. `text/plain`) without a
+    // preflight.
+    if requires_json_content_type(req.method(), req.uri().path()) && !has_json_content_type(headers)
+    {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json\n",
+        )
+            .into_response();
+    }
+
+    next.run(req).await
+}
+
+fn parse_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    if authority.is_empty()
+        || authority.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#')
+        })
+    {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        if after.is_empty() {
+            return Some((host, None));
+        }
+        let port_str = after.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host, Some(port)));
+    }
+    if let Some((host, port_str)) = authority.split_once(':') {
+        if host.is_empty() || port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host, Some(port)));
+    }
+    Some((authority, None))
+}
+
+fn is_allowed_host(host: &str, configured_bind: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() {
+            return true;
+        }
+    }
+    if let Some((bind_host, _)) = parse_host_port(configured_bind.trim()) {
+        if host.eq_ignore_ascii_case(bind_host) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_allowed_origin(
+    origin: &str,
+    request_host: Option<&(String, Option<u16>)>,
+    configured_bind: &str,
+) -> bool {
+    let (default_port, authority) = if let Some(rest) = origin.strip_prefix("http://") {
+        (80u16, rest)
+    } else if let Some(rest) = origin.strip_prefix("https://") {
+        (443u16, rest)
+    } else {
+        return false;
+    };
+    let Some((origin_host, origin_port)) = parse_host_port(authority) else {
+        return false;
+    };
+    if !is_allowed_host(origin_host, configured_bind) {
+        return false;
+    }
+    let effective_origin_port = origin_port.unwrap_or(default_port);
+    if let Some((req_host, req_port)) = request_host {
+        let effective_req_port = req_port.unwrap_or(80);
+        return origin_host.eq_ignore_ascii_case(req_host)
+            && effective_origin_port == effective_req_port;
+    }
+    if let Some((_, Some(bind_port))) = parse_host_port(configured_bind.trim()) {
+        if bind_port != 0 {
+            return effective_origin_port == bind_port;
+        }
+    }
+    true
+}
+
+fn requires_json_content_type(method: &Method, path: &str) -> bool {
+    match *method {
+        Method::POST => {
+            path == "/v1/messages"
+                || path == "/v1/chat/completions"
+                || path.starts_with("/v1/messages/")
+        }
+        Method::PUT => path == "/admin/settings" || path.starts_with("/v1/messages/"),
+        Method::PATCH => path.starts_with("/v1/messages/"),
+        _ => false,
+    }
+}
+
+fn has_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(value) = headers.get(axum::http::header::CONTENT_TYPE) else {
+        return false;
+    };
+    let Ok(raw) = value.to_str() else {
+        return false;
+    };
+    let media_type = raw.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
 async fn health() -> Response {
     Json(serde_json::json!({
         "status": "ok",

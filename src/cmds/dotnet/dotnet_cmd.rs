@@ -17,12 +17,10 @@ use quick_xml::events::Event;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 const DOTNET_CLI_UI_LANGUAGE: &str = "DOTNET_CLI_UI_LANGUAGE";
 const DOTNET_CLI_UI_LANGUAGE_VALUE: &str = "en-US";
-static TEMP_PATH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn run_build(args: &[String], verbose: u8) -> Result<i32> {
     run_dotnet_with_binlog("build", args, verbose)
@@ -43,7 +41,7 @@ pub fn run_format(args: &[String], verbose: u8) -> Result<i32> {
     }
     let tokens = tokenize_dotnet_args(args);
     let timer = tracking::TimedExecution::start();
-    let (report_path, cleanup_report_path) = resolve_format_report_path(&tokens);
+    let (report_path, _report_temp_dir) = resolve_format_report_path(&tokens)?;
     let mut cmd = resolved_command("dotnet");
     cmd.env(DOTNET_CLI_UI_LANGUAGE, DOTNET_CLI_UI_LANGUAGE_VALUE);
     cmd.arg("format");
@@ -68,10 +66,6 @@ pub fn run_format(args: &[String], verbose: u8) -> Result<i32> {
 
     let tracked = with_args("dotnet format", &display_args(args));
     timer.track(&tracked, &format!("rtk {tracked}"), &raw, shown);
-
-    if cleanup_report_path && let Some(path) = report_path.as_deref() {
-        cleanup_temp_file(path);
-    }
 
     Ok(result.exit_code)
 }
@@ -135,7 +129,7 @@ fn run_dotnet_with_binlog(subcommand: &str, args: &[String], verbose: u8) -> Res
         return run_passthrough(&forwarded_dotnet_args(subcommand, args), verbose);
     }
     let timer = tracking::TimedExecution::start();
-    let binlog_path = build_binlog_path(subcommand);
+    let (binlog_path, _binlog_temp_dir) = build_binlog_path(subcommand)?;
     let should_expect_binlog = subcommand != "test" || has_binlog_arg(&tokens);
 
     // Once, not once per consumer: it walks the filesystem, and both the results-directory
@@ -147,8 +141,8 @@ fn run_dotnet_with_binlog(subcommand: &str, args: &[String], verbose: u8) -> Res
     };
 
     // For test commands, prefer user-provided results directory; otherwise create isolated one.
-    let (trx_results_dir, cleanup_trx_results_dir) =
-        resolve_trx_results_dir(subcommand, &tokens, runner_mode);
+    let (trx_results_dir, _trx_temp_dir) =
+        resolve_trx_results_dir(subcommand, &tokens, runner_mode)?;
 
     let mut cmd = resolved_command("dotnet");
     cmd.env(DOTNET_CLI_UI_LANGUAGE, DOTNET_CLI_UI_LANGUAGE_VALUE);
@@ -272,10 +266,8 @@ fn run_dotnet_with_binlog(subcommand: &str, args: &[String], verbose: u8) -> Res
     let tracked = format!("dotnet {} {}", subcommand, display_args(args));
     timer.track(&tracked, &format!("rtk {tracked}"), &raw, shown);
 
-    cleanup_temp_file(&binlog_path);
-    if cleanup_trx_results_dir && let Some(dir) = trx_results_dir.as_deref() {
-        cleanup_temp_dir(dir);
-    }
+    drop(_binlog_temp_dir);
+    drop(_trx_temp_dir);
 
     if verbose > 0 {
         eprintln!("Binlog cleaned up: {}", binlog_path.display());
@@ -284,60 +276,54 @@ fn run_dotnet_with_binlog(subcommand: &str, args: &[String], verbose: u8) -> Res
     Ok(result.exit_code)
 }
 
-fn build_binlog_path(subcommand: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "rtk_dotnet_{}_{}.binlog",
-        subcommand,
-        unique_temp_suffix()
-    ))
+fn create_private_dotnet_tempdir(prefix: &str) -> Result<tempfile::TempDir> {
+    let dir = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .context("Failed to create private temporary directory for dotnet")?;
+    crate::core::utils::create_private_dir(dir.path())
+        .context("Failed to set permissions on dotnet temporary directory")?;
+    Ok(dir)
 }
 
-fn build_trx_results_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("rtk_dotnet_testresults_{}", unique_temp_suffix()))
-}
-
-fn unique_temp_suffix() -> String {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let seq = TEMP_PATH_COUNTER.fetch_add(1, Ordering::Relaxed);
-
-    // Keep suffix compact to avoid long temp paths while preserving practical uniqueness.
-    format!("{:x}{:x}{:x}", ts, pid, seq)
+fn build_binlog_path(subcommand: &str) -> Result<(PathBuf, tempfile::TempDir)> {
+    let dir = create_private_dotnet_tempdir("rtk-dotnet-binlog-")?;
+    let path = dir.path().join(format!("{subcommand}.binlog"));
+    Ok((path, dir))
 }
 
 fn resolve_trx_results_dir(
     subcommand: &str,
     tokens: &[Token<'_>],
     runner_mode: TestRunnerMode,
-) -> (Option<PathBuf>, bool) {
+) -> Result<(Option<PathBuf>, Option<tempfile::TempDir>)> {
     if subcommand != "test" {
-        return (None, false);
+        return Ok((None, None));
     }
 
     if let Some(user_dir) = extract_results_directory_arg(tokens, runner_mode) {
-        return (Some(user_dir), false);
+        return Ok((Some(user_dir), None));
     }
 
     if runner_mode == TestRunnerMode::Classic && has_trx_logger_arg(tokens) {
-        return (None, false);
+        return Ok((None, None));
     }
 
-    (Some(build_trx_results_dir()), true)
+    let dir = create_private_dotnet_tempdir("rtk-dotnet-testresults-")?;
+    let path = dir.path().to_path_buf();
+    Ok((Some(path), Some(dir)))
 }
 
-fn build_format_report_path() -> PathBuf {
-    std::env::temp_dir().join(format!("rtk_dotnet_format_{}.json", unique_temp_suffix()))
-}
-
-fn resolve_format_report_path(tokens: &[Token<'_>]) -> (Option<PathBuf>, bool) {
+fn resolve_format_report_path(
+    tokens: &[Token<'_>],
+) -> Result<(Option<PathBuf>, Option<tempfile::TempDir>)> {
     if let Some(user_report_path) = extract_report_arg(tokens) {
-        return (Some(user_report_path), false);
+        return Ok((Some(user_report_path), None));
     }
 
-    (Some(build_format_report_path()), true)
+    let dir = create_private_dotnet_tempdir("rtk-dotnet-format-")?;
+    let path = dir.path().join("format-report.json");
+    Ok((Some(path), Some(dir)))
 }
 
 fn build_effective_dotnet_format_args(
@@ -480,18 +466,6 @@ fn format_dotnet_format_output(
         summary.files_unchanged
     ));
     output
-}
-
-fn cleanup_temp_file(path: &Path) {
-    if path.exists() {
-        std::fs::remove_file(path).ok();
-    }
-}
-
-fn cleanup_temp_dir(path: &Path) {
-    if path.exists() {
-        std::fs::remove_dir_all(path).ok();
-    }
 }
 
 fn merge_test_summary_from_trx(
@@ -1630,7 +1604,7 @@ mod tests {
     use crate::core::test_isolation;
     use crate::dotnet_format_report;
     use std::fs;
-    use std::time::Duration;
+    use std::time::{Duration, UNIX_EPOCH};
 
     fn build_dotnet_args_for_test(
         subcommand: &str,
@@ -2458,14 +2432,14 @@ mod tests {
             "trx;LogFileName=rtk-user-report.trx".to_string(),
         ];
 
-        assert_eq!(
-            resolve_trx_results_dir(
-                "test",
-                &tokenize_dotnet_args(&args),
-                TestRunnerMode::Classic
-            ),
-            (None, false)
-        );
+        let (dir, guard) = resolve_trx_results_dir(
+            "test",
+            &tokenize_dotnet_args(&args),
+            TestRunnerMode::Classic,
+        )
+        .expect("resolve trx results dir");
+        assert!(dir.is_none());
+        assert!(guard.is_none());
     }
 
     #[test]
@@ -3445,13 +3419,14 @@ mod tests {
                 "trx".to_string(),
             ],
         ] {
-            let (dir, cleanup) = resolve_trx_results_dir(
+            let (dir, guard) = resolve_trx_results_dir(
                 "test",
                 &tokenize_dotnet_args(&args),
                 TestRunnerMode::Classic,
-            );
+            )
+            .expect("resolve trx results dir");
             assert_eq!(dir, Some(PathBuf::from("/custom/results")), "{args:?}");
-            assert!(!cleanup, "{args:?}");
+            assert!(guard.is_none(), "{args:?}");
         }
     }
 
@@ -3473,8 +3448,9 @@ mod tests {
             extract_results_directory_arg(&tokens, TestRunnerMode::Classic),
             None
         );
-        let (dir, cleanup) = resolve_trx_results_dir("test", &tokens, TestRunnerMode::Classic);
-        assert!(cleanup, "RTK's own temp dir, so RTK cleans it up");
+        let (dir, guard) = resolve_trx_results_dir("test", &tokens, TestRunnerMode::Classic)
+            .expect("resolve trx results dir");
+        assert!(guard.is_some(), "RTK's own temp dir, so RTK cleans it up");
         assert_ne!(dir, Some(PathBuf::from("/tmp/rd2")));
 
         // The bridge runner really does read its own copy from past the `--`.
@@ -3499,13 +3475,17 @@ mod tests {
     fn test_resolve_trx_results_dir_generated_directory_is_marked_for_cleanup() {
         let args = Vec::<String>::new();
 
-        let (dir, cleanup) = resolve_trx_results_dir(
+        let (dir, guard) = resolve_trx_results_dir(
             "test",
             &tokenize_dotnet_args(&args),
             TestRunnerMode::Classic,
-        );
-        assert!(dir.is_some());
-        assert!(cleanup);
+        )
+        .expect("resolve trx results dir");
+        let dir = dir.expect("generated results dir");
+        assert!(guard.is_some());
+        assert!(dir.exists());
+        drop(guard);
+        assert!(!dir.exists(), "temp results dir must clean up on drop");
     }
 
     #[test]
@@ -3533,13 +3513,18 @@ mod tests {
     #[test]
     fn test_format_temp_file_cleanup() {
         let args = Vec::<String>::new();
-        let (report_path, cleanup) = resolve_format_report_path(&tokenize_dotnet_args(&args));
+        let (report_path, guard) = resolve_format_report_path(&tokenize_dotnet_args(&args))
+            .expect("resolve format report");
         let report_path = report_path.expect("report path");
 
-        assert!(cleanup);
+        assert!(guard.is_some());
         fs::write(&report_path, "[]").expect("write temp report");
-        cleanup_temp_file(&report_path);
-        assert!(!report_path.exists());
+        assert!(report_path.exists());
+        drop(guard);
+        assert!(
+            !report_path.exists(),
+            "temp format report must clean up on drop"
+        );
     }
 
     #[test]
@@ -3549,12 +3534,13 @@ mod tests {
             "/tmp/user-format-report.json".to_string(),
         ];
 
-        let (report_path, cleanup) = resolve_format_report_path(&tokenize_dotnet_args(&args));
+        let (report_path, guard) = resolve_format_report_path(&tokenize_dotnet_args(&args))
+            .expect("resolve format report");
         assert_eq!(
             report_path,
             Some(PathBuf::from("/tmp/user-format-report.json"))
         );
-        assert!(!cleanup);
+        assert!(guard.is_none());
     }
 
     #[test]
@@ -3682,24 +3668,27 @@ mod tests {
     }
 
     #[test]
-    fn test_cleanup_temp_file_removes_existing_file() {
-        let temp_dir = test_isolation::tempdir();
-        let temp_file = temp_dir.path().join("temp.binlog");
-        fs::write(&temp_file, "content").expect("write temp file");
+    fn test_binlog_temp_dir_is_unique_private_and_cleans_up_on_drop() {
+        let (path_a, dir_a) = build_binlog_path("build").expect("binlog temp dir A");
+        let (path_b, dir_b) = build_binlog_path("build").expect("binlog temp dir B");
+        assert_ne!(path_a, path_b, "binlog paths must be unique per invocation");
+        assert_ne!(dir_a.path(), dir_b.path());
+        fs::write(&path_a, b"binlog").expect("write temp binlog");
+        assert!(path_a.exists());
 
-        cleanup_temp_file(&temp_file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir_a.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "dotnet temp dir must be 0700");
+        }
 
-        assert!(!temp_file.exists());
-    }
-
-    #[test]
-    fn test_cleanup_temp_file_ignores_missing_file() {
-        let temp_dir = test_isolation::tempdir();
-        let missing_file = temp_dir.path().join("missing.binlog");
-
-        cleanup_temp_file(&missing_file);
-
-        assert!(!missing_file.exists());
+        drop(dir_a);
+        assert!(
+            !path_a.exists(),
+            "binlog file and dir must clean up on drop"
+        );
+        drop(dir_b);
     }
 
     #[test]

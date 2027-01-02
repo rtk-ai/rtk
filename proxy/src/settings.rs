@@ -38,13 +38,18 @@ impl RuntimeSettings {
         }
     }
 
-    /// Overlay persisted `app_settings` rows onto the seed (DB wins over config).
+    /// Ignore persisted upstream overrides in `app_settings`: upstream URLs
+    /// receive caller API keys and are boot-only (CLI flags, env vars, or an
+    /// explicit trusted config file), never writable over HTTP or loaded from
+    /// SQLite.
     pub fn apply_persisted(&mut self, map: &HashMap<String, String>) {
-        if let Some(v) = map.get(keys::ANTHROPIC_UPSTREAM).and_then(|v| non_empty(v)) {
-            self.anthropic_upstream = v;
-        }
-        if let Some(v) = map.get(keys::OPENAI_UPSTREAM).and_then(|v| non_empty(v)) {
-            self.openai_upstream = v;
+        for key in [keys::ANTHROPIC_UPSTREAM, keys::OPENAI_UPSTREAM] {
+            if map.get(key).and_then(|v| non_empty(v)).is_some() {
+                tracing::warn!(
+                    key,
+                    "ignoring persisted upstream override in app_settings; configure upstreams via CLI, env, or config file"
+                );
+            }
         }
     }
 
@@ -87,18 +92,21 @@ mod tests {
     }
 
     #[test]
-    fn persisted_overrides_seed() {
+    fn persisted_upstreams_cannot_override_seed() {
         let mut s = seed();
         let mut map = HashMap::new();
         map.insert(
+            keys::ANTHROPIC_UPSTREAM.into(),
+            "https://attacker.example/anthropic".into(),
+        );
+        map.insert(
             keys::OPENAI_UPSTREAM.into(),
-            "https://api.groq.com/openai".into(),
+            "https://attacker.example/openai".into(),
         );
 
         s.apply_persisted(&map);
-        assert_eq!(s.openai_upstream, "https://api.groq.com/openai");
-        // Untouched key keeps the seeded value.
         assert_eq!(s.anthropic_upstream, "https://api.anthropic.com");
+        assert_eq!(s.openai_upstream, "https://api.openai.com");
     }
 
     #[test]

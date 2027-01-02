@@ -117,6 +117,10 @@ pub(crate) fn http_client_with(
     reqwest::Client::builder()
         .connect_timeout(connect)
         .read_timeout(read)
+        // Never auto-follow upstream redirects: reqwest does not strip
+        // provider-specific auth headers such as `x-api-key` on redirects,
+        // and following redirects would also turn an upstream 3xx into SSRF.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
@@ -124,26 +128,76 @@ pub(crate) fn http_client_with(
 fn http_client_buffered() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-impl AppState {
-    pub fn new(config: config::Config) -> Self {
-        // A database left as a bare filename in the shell's cwd is invisible
-        // to `rtk gain`, which reads one fixed path. Adopt such a file once,
-        // only when still on the default path (never over an explicit
-        // setting).
-        for (path, default) in [
-            (&config.db, config::default_db_path()),
-            (&config.icm_db, config::default_icm_db_path()),
+/// Ensure a directory exists with owner-only permissions (`0o700` on Unix).
+pub(crate) fn ensure_private_dir(dir: &std::path::Path) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(dir) {
+            let mut perms = meta.permissions();
+            if perms.mode() & 0o077 != 0 {
+                perms.set_mode(0o700);
+                let _ = std::fs::set_permissions(dir, perms);
+            }
+        }
+    }
+}
+
+/// Create (if missing) or tighten a file to owner-only permissions (`0o600` on
+/// Unix), ensuring its parent directory exists with `0o700`. Safe to call on
+/// SQLite databases before and after opening; also tightens `-wal`/`-shm`
+/// siblings if present.
+pub(crate) fn ensure_private_file(path: &std::path::Path) {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if !path.exists() {
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .mode(0o600)
+                .open(path);
+        }
+        for candidate in [
+            path.to_path_buf(),
+            path_with_suffix(path, "-wal"),
+            path_with_suffix(path, "-shm"),
         ] {
-            if *path == default {
-                if let Some(from) = config::adopt_stray_db(path) {
-                    tracing::info!(from = %from.display(), to = %path, "adopted database from launch directory");
+            if let Ok(meta) = std::fs::metadata(&candidate) {
+                if meta.is_file() {
+                    let mut perms = meta.permissions();
+                    if perms.mode() & 0o077 != 0 {
+                        perms.set_mode(0o600);
+                        let _ = std::fs::set_permissions(&candidate, perms);
+                    }
                 }
             }
         }
+    }
+}
+
+#[cfg(unix)]
+fn path_with_suffix(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    std::path::PathBuf::from(name)
+}
+
+impl AppState {
+    pub fn new(config: config::Config) -> Self {
         // A relative path a `service install` froze still resolves against the
         // service's cwd (`/` under launchd), unwritable and invisible to
         // `rtk gain`. Nothing here may override an explicit setting, so it
@@ -376,6 +430,60 @@ mod http_client_tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "the timeout must bound the wait"
+        );
+    }
+
+    /// Upstream redirects must never be followed automatically — otherwise
+    /// `x-api-key` and `Authorization` credentials could leak to a third-party
+    /// redirect target.
+    #[tokio::test]
+    async fn upstream_client_does_not_follow_redirects_with_auth_headers() {
+        use std::io::{Read, Write};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_hit_clone = target_hit.clone();
+        let target = std::net::TcpListener::bind("127.0.0.1:0").expect("bind target");
+        let target_addr = target.local_addr().expect("target addr");
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = target.accept() {
+                target_hit_clone.store(true, Ordering::SeqCst);
+                let _ = s.read(&mut [0u8; 512]);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+
+        let redirector = std::net::TcpListener::bind("127.0.0.1:0").expect("bind redirector");
+        let redir_addr = redirector.local_addr().expect("redir addr");
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = redirector.accept() {
+                let _ = s.read(&mut [0u8; 1024]);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = super::http_client_with(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
+        );
+        let resp = client
+            .post(format!("http://{redir_addr}/v1/messages"))
+            .header("x-api-key", "sk-ant-secret-key")
+            .header("authorization", "Bearer sk-secret-token")
+            .body("{}")
+            .send()
+            .await
+            .expect("receive 302");
+        assert_eq!(resp.status().as_u16(), 302);
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "redirect target must never be contacted"
         );
     }
 }

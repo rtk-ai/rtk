@@ -45,6 +45,109 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Instant;
 
+// ── Credential redaction for persisted CLI commands & URLs ──
+
+static URL_USERINFO_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s@'\x22]+)@").unwrap());
+static URL_QUERY_SECRET_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)([?&](?:api_?key|access_?token|auth_?token|token|password|passwd|pwd|secret|client_?secret|sig|signature|key)=)([^&\s'\x22]+)",
+    )
+    .unwrap()
+});
+static HEADER_SINGLE_QUOTED_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)('(?:Authorization|Proxy-Authorization|X-Api-Key|Api-Key|X-Auth-Token|Cookie|Set-Cookie)\s*:\s*(?:(?:Bearer|Basic|Token|Digest|ApiKey)\s+)?)([^'\r\n]+)(')",
+    )
+    .unwrap()
+});
+static HEADER_DOUBLE_QUOTED_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)("(?:Authorization|Proxy-Authorization|X-Api-Key|Api-Key|X-Auth-Token|Cookie|Set-Cookie)\s*:\s*(?:(?:Bearer|Basic|Token|Digest|ApiKey)\s+)?)([^"\r\n]+)(")"#,
+    )
+    .unwrap()
+});
+static HEADER_UNQUOTED_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)(\b(?:Authorization|Proxy-Authorization|X-Api-Key|Api-Key|X-Auth-Token)\s*:\s*(?:(?:Bearer|Basic|Token|Digest|ApiKey)\s+)?)([^\s'\x22\\]+)",
+    )
+    .unwrap()
+});
+static SECRET_FLAG_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)((?:^|\s)--(?:password|passwd|http-password|ftp-password|proxy-password|pass|api-key|apikey|token|access-token|auth-token|oauth2-bearer|bearer|secret|client-secret)(=|\s+))('[^']*'|"[^"]*"|[^\s]+)"#,
+    )
+    .unwrap()
+});
+static USER_PASS_FLAG_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"((?:^|\s)(?:-u|-U|--user|--proxy-user|--http-user|--ftp-user)(=|\s+))('[^']*?:[^']*'|"[^"]*?:[^"]*"|[^\s]*?:[^\s]*)"#,
+    )
+    .unwrap()
+});
+static ATTACHED_U_PASS_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"((?:^|\s)-u)([^\s'\x22:]*:[^\s'\x22]+)").unwrap());
+static HTTP_TOOL_USER_FLAG_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"((?:^|\s)(?:-u|-U|--user|--proxy-user|--http-user|--ftp-user)(=|\s+))('[^']*'|"[^"]*"|[^\s]+)"#,
+    )
+    .unwrap()
+});
+static KV_SECRET_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)((?:^|[\s'"])(?:password|pgpassword|aws_secret_access_key|aws_session_token|anthropic_api_key|openai_api_key|github_token|gh_token|api_key|auth_token|access_token|secret_key|client_secret|bearer_token)=)('[^']*'|"[^"]*"|[^\s'"]+)"#,
+    )
+    .unwrap()
+});
+static KNOWN_TOKEN_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}",
+    )
+    .unwrap()
+});
+static BEARER_TOKEN_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)(\bBearer\s+)([A-Za-z0-9._~+/=-]{8,})").unwrap());
+
+/// Redact userinfo (`user:pass@host`) and sensitive query parameters from a URL.
+pub(crate) fn redact_url(url: &str) -> String {
+    let s = URL_USERINFO_RE.replace_all(url, "${1}[REDACTED]@");
+    URL_QUERY_SECRET_RE
+        .replace_all(&s, "${1}[REDACTED]")
+        .into_owned()
+}
+
+fn is_http_cred_tool(cmd: &str) -> bool {
+    let mut words = cmd.split_whitespace();
+    match words.next() {
+        Some("curl" | "wget") => true,
+        Some("rtk") => matches!(words.next(), Some("curl" | "wget")),
+        _ => false,
+    }
+}
+
+/// Redact credentials, auth headers, userinfo URLs, password/API-key flags,
+/// inline secret assignments, and well-known API tokens from a CLI command
+/// string before persisting or displaying it.
+pub(crate) fn redact_command(cmd: &str) -> String {
+    let s = redact_url(cmd);
+    let s = HEADER_SINGLE_QUOTED_RE.replace_all(&s, "${1}[REDACTED]${3}");
+    let s = HEADER_DOUBLE_QUOTED_RE.replace_all(&s, "${1}[REDACTED]${3}");
+    let s = HEADER_UNQUOTED_RE.replace_all(&s, "${1}[REDACTED]");
+    let s = SECRET_FLAG_RE.replace_all(&s, "${1}[REDACTED]");
+    let s = USER_PASS_FLAG_RE.replace_all(&s, "${1}[REDACTED]");
+    let s = ATTACHED_U_PASS_RE.replace_all(&s, "${1}[REDACTED]");
+    let s = if is_http_cred_tool(&s) {
+        HTTP_TOOL_USER_FLAG_RE.replace_all(&s, "${1}[REDACTED]")
+    } else {
+        s
+    };
+    let s = KV_SECRET_RE.replace_all(&s, "${1}[REDACTED]");
+    let s = KNOWN_TOKEN_RE.replace_all(&s, "[REDACTED]");
+    BEARER_TOKEN_RE
+        .replace_all(&s, "${1}[REDACTED]")
+        .into_owned()
+}
+
 // ── Project path helpers ── // added: project-scoped tracking support
 
 /// Get the canonical project path string for the current working directory.
@@ -1050,6 +1153,8 @@ impl Tracker {
         };
 
         let project_path = current_project_path_string(); // added: record cwd
+        let original_cmd = redact_command(original_cmd);
+        let rtk_cmd = redact_command(rtk_cmd);
 
         self.conn.execute(
             "INSERT INTO commands (timestamp, original_cmd, rtk_cmd, project_path, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, invocation_id)
@@ -1416,6 +1521,7 @@ impl Tracker {
         error_message: &str,
         fallback_succeeded: bool,
     ) -> Result<()> {
+        let raw_command = redact_command(raw_command);
         self.conn.execute(
             "INSERT INTO parse_failures (timestamp, raw_command, error_message, fallback_succeeded, project_path)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1454,6 +1560,8 @@ impl Tracker {
         rewritten_cmd: Option<&str>,
         rtk_version: &str,
     ) -> Result<()> {
+        let raw_cmd = redact_command(raw_cmd);
+        let rewritten_cmd = rewritten_cmd.map(redact_command);
         self.conn.execute(
             "INSERT INTO hook_decisions (timestamp, session_id, tool_use_id, project_path, raw_cmd, decision, rewritten_cmd, rtk_version)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1464,7 +1572,7 @@ impl Tracker {
                 project_path,
                 raw_cmd,
                 decision.as_str(),
-                rewritten_cmd,
+                rewritten_cmd.as_deref(),
                 rtk_version,
             ],
         )
@@ -6442,5 +6550,112 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM commands", [], |row| row.get(0))
             .expect("count should be readable");
         assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn test_redact_command_strips_secrets_and_preserves_safe_commands() {
+        let curl_hdr = redact_command(
+            "curl -H 'Authorization: Bearer my-secret-jwt-token' -H \"X-Api-Key: key12345\" https://api.example.com/v1",
+        );
+        assert!(!curl_hdr.contains("my-secret-jwt-token"), "{curl_hdr}");
+        assert!(!curl_hdr.contains("key12345"), "{curl_hdr}");
+        assert!(curl_hdr.contains("[REDACTED]"), "{curl_hdr}");
+
+        let curl_user = redact_command("curl -u alice:s3cr3t --user=bob:pw2 https://example.com");
+        assert!(!curl_user.contains("s3cr3t"), "{curl_user}");
+        assert!(!curl_user.contains("pw2"), "{curl_user}");
+
+        let psql_uri = redact_command("psql postgresql://admin:hunter2@db.internal:5432/prod");
+        assert!(!psql_uri.contains("hunter2"), "{psql_uri}");
+        assert!(psql_uri.contains("postgresql://[REDACTED]@db.internal:5432/prod"));
+
+        let psql_kv = redact_command(
+            "PGPASSWORD=topsecret psql \"host=db user=app password=pwsecret dbname=x\"",
+        );
+        assert!(!psql_kv.contains("topsecret"), "{psql_kv}");
+        assert!(!psql_kv.contains("pwsecret"), "{psql_kv}");
+
+        let wget_url = redact_url("https://alice:secret@example.com/file.zip?api_key=abc123");
+        assert!(!wget_url.contains("secret"), "{wget_url}");
+        assert!(!wget_url.contains("abc123"), "{wget_url}");
+        assert_eq!(
+            wget_url,
+            "https://[REDACTED]@example.com/file.zip?api_key=[REDACTED]"
+        );
+
+        let token_cmd =
+            redact_command("curl --token sk-ant-api03-abcdefghijklmnopqrstuvwxyz https://a.test");
+        assert!(!token_cmd.contains("sk-ant-api03"), "{token_cmd}");
+
+        // Non-secret commands stay untouched.
+        assert_eq!(
+            redact_command("git push -u origin main"),
+            "git push -u origin main"
+        );
+        assert_eq!(
+            redact_command("git clone git@github.com:org/repo.git"),
+            "git clone git@github.com:org/repo.git"
+        );
+        assert_eq!(
+            redact_command("psql -h localhost -U postgres mydb"),
+            "psql -h localhost -U postgres mydb"
+        );
+    }
+
+    #[test]
+    fn test_tracker_redacts_credentials_before_persisting() {
+        let tracker = Tracker::new_in_memory().expect("in-memory tracker");
+        tracker
+            .record(
+                "curl -H 'Authorization: Bearer topsecret123456' -u alice:pw123 https://u:p@example.com",
+                "rtk curl -H 'Authorization: Bearer topsecret123456' -u alice:pw123 https://u:p@example.com",
+                100,
+                20,
+                5,
+            )
+            .expect("record");
+
+        let (orig, rtk): (String, String) = tracker
+            .conn
+            .query_row(
+                "SELECT original_cmd, rtk_cmd FROM commands ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("query commands");
+        for stored in [&orig, &rtk] {
+            assert!(!stored.contains("topsecret123456"), "{stored}");
+            assert!(!stored.contains("pw123"), "{stored}");
+            assert!(!stored.contains("u:p@"), "{stored}");
+        }
+
+        tracker
+            .record_hook_decision(
+                "sess-1",
+                "tu-1",
+                "/proj",
+                "psql postgresql://admin:dbsecret@db.host/app",
+                HookOutcome::Allow,
+                Some("rtk psql postgresql://admin:dbsecret@db.host/app"),
+                "0.49.0",
+            )
+            .expect("record hook decision");
+
+        let (raw_cmd, rewritten): (String, Option<String>) = tracker
+            .conn
+            .query_row(
+                "SELECT raw_cmd, rewritten_cmd FROM hook_decisions WHERE tool_use_id = 'tu-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("query hook_decisions");
+        assert!(!raw_cmd.contains("dbsecret"), "{raw_cmd}");
+        assert!(
+            !rewritten
+                .as_deref()
+                .unwrap_or_default()
+                .contains("dbsecret"),
+            "{rewritten:?}"
+        );
     }
 }

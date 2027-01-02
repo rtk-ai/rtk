@@ -28,6 +28,38 @@ use tokio::sync::oneshot;
 /// Max length (bytes) of a captured upstream error body before truncation.
 const MAX_ERROR_BODY: usize = 4096;
 
+/// Max size (bytes) of a buffered upstream response body. Matches the request
+/// body ceiling so a runaway or malicious upstream cannot OOM the proxy.
+pub(crate) const MAX_UPSTREAM_RESPONSE_BYTES: usize = crate::server::BODY_LIMIT_BYTES;
+
+/// Read a `reqwest::Response` body up to `max_bytes`, failing before
+/// allocating unbounded memory when the upstream exceeds the cap.
+pub(crate) async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Bytes, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "upstream response exceeds {max_bytes} byte limit ({len} bytes)"
+            ));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("upstream response exceeds {max_bytes} byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(buf))
+}
+
 /// Transparent passthrough for provider API paths this proxy does not
 /// specifically intercept — `POST /v1/messages/count_tokens`, `GET /v1/models`,
 /// and anything else a client SDK calls on the same base URL.
@@ -77,7 +109,9 @@ pub async fn passthrough(
     let upstream = builder.send().await?;
     let status = upstream.status().as_u16();
     let headers = upstream.headers().clone();
-    let bytes = upstream.bytes().await?;
+    let bytes = read_bounded_body(upstream, MAX_UPSTREAM_RESPONSE_BYTES)
+        .await
+        .map_err(AppError::Upstream)?;
 
     let mut response = Response::builder().status(status);
     for (name, value) in headers.iter() {
@@ -431,7 +465,7 @@ async fn buffered_relay(
     let status = resp.status();
     let status_u16 = status.as_u16();
     let headers = resp.headers().clone();
-    let read = async { resp.bytes().await.map_err(|e| e.to_string()) };
+    let read = read_bounded_body(resp, MAX_UPSTREAM_RESPONSE_BYTES);
     let body = match deadline {
         Some(deadline) => {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1229,5 +1263,22 @@ mod tests {
         acc.feed(b"data: {\"type\":\"message_delta\",\"usage\":{\"out");
         acc.feed(b"put_tokens\":55}}\n\n");
         assert_eq!(acc.finish().output, 55);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_body_enforces_response_cap() {
+        let up = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("x".repeat(256)))
+            .mount(&up)
+            .await;
+
+        let client = reqwest::Client::new();
+        let ok = client.get(up.uri()).send().await.unwrap();
+        assert_eq!(read_bounded_body(ok, 256).await.unwrap().len(), 256);
+
+        let too_big = client.get(up.uri()).send().await.unwrap();
+        let err = read_bounded_body(too_big, 100).await.unwrap_err();
+        assert!(err.contains("exceeds 100 byte limit"), "{err}");
     }
 }

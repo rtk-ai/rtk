@@ -32,7 +32,10 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     }
 
     if verbose > 0 {
-        eprintln!("Running: curl -s {}", args.join(" "));
+        eprintln!(
+            "Running: {}",
+            tracking::redact_command(&format!("curl -s {}", display_args(args)))
+        );
     }
 
     // Forward our stdin: `Command::output()` gives the child an immediate-EOF
@@ -74,7 +77,7 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
         handle
             .write_all(&output.stdout)
             .context("Failed to write binary response to stdout")?;
-        let tracked = format!("curl {}", display_args(args));
+        let tracked = tracking::redact_command(&format!("curl {}", display_args(args)));
         timer.track_passthrough(&tracked, &format!("rtk {tracked}"));
         return Ok(exit_code);
     }
@@ -91,7 +94,7 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     let shown =
         crate::core::runner::emit_guarded(&filtered.content, filtered.tee_hint.as_deref(), &raw);
 
-    let tracked = format!("curl {}", display_args(args));
+    let tracked = tracking::redact_command(&format!("curl {}", display_args(args)));
     timer.track(&tracked, &format!("rtk {tracked}"), &raw, &shown);
 
     Ok(exit_code)

@@ -184,12 +184,17 @@ const MIGRATIONS: &[&str] = &[
 
 impl Store {
     /// Open (or create) the SQLite DB at `path` (`:memory:` for an ephemeral one)
-    /// and ensure the schema.
+    /// and ensure the schema. On Unix, file-backed databases are created and
+    /// kept owner-only (`0o600`).
     pub fn open(path: &str) -> anyhow::Result<Self> {
         let conn = if path == ":memory:" {
             Connection::open_in_memory()?
         } else {
-            Connection::open(path)?
+            let db_path = std::path::Path::new(path);
+            crate::ensure_private_file(db_path);
+            let conn = Connection::open(db_path)?;
+            crate::ensure_private_file(db_path);
+            conn
         };
         conn.execute_batch(SCHEMA)?;
         for stmt in MIGRATIONS {
@@ -919,5 +924,26 @@ mod tests {
             .query_row("SELECT pipeline FROM usage_records", [], |r| r.get(0))
             .unwrap();
         assert_eq!(pipe.as_deref(), Some("my-pipe"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_db_file_is_owner_only_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rtk-proxy.db");
+        let _store = Store::open(db.to_str().unwrap()).unwrap();
+        let mode = std::fs::metadata(&db).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "newly created rtk-proxy.db must be 0600");
+
+        // Tightens an already-existing world-readable DB on reopen.
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _store2 = Store::open(db.to_str().unwrap()).unwrap();
+        let mode2 = std::fs::metadata(&db).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode2, 0o600,
+            "existing rtk-proxy.db must be tightened to 0600"
+        );
     }
 }

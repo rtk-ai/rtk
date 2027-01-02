@@ -38,32 +38,11 @@ impl IcmMemory {
     /// three; an already-existing world-readable cache is tightened here too
     /// rather than left as it was found.
     pub fn open(path: &str) -> AppResult<IcmMemory> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let p = std::path::Path::new(path);
-            if !p.exists() {
-                if let Some(parent) = p.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                }
-                let _ = std::fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .write(true)
-                    .mode(0o600)
-                    .open(p);
-            } else if let Ok(meta) = std::fs::metadata(p) {
-                let mut perms = meta.permissions();
-                if perms.mode() & 0o077 != 0 {
-                    perms.set_mode(0o600);
-                    let _ = std::fs::set_permissions(p, perms);
-                }
-            }
-        }
-        let store = IcmStore::new(std::path::Path::new(path))
-            .map_err(|e| AppError::Memory(format!("open icm store: {e}")))?;
+        let p = std::path::Path::new(path);
+        crate::ensure_private_file(p);
+        let store =
+            IcmStore::new(p).map_err(|e| AppError::Memory(format!("open icm store: {e}")))?;
+        crate::ensure_private_file(p);
         Ok(IcmMemory {
             inner: Arc::new(Mutex::new(store)),
         })
