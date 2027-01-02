@@ -5,6 +5,7 @@ pub mod args_utils;
 pub mod ask;
 #[cfg(feature = "engine")]
 pub mod call_context;
+pub mod child_command;
 #[cfg(feature = "engine")]
 pub mod classify;
 pub mod config;

@@ -5,6 +5,7 @@
 //! through the user's own `gh`.
 
 use crate::core::ask::{interactive, prompt, select_menu};
+use crate::core::child_command::ChildCommand;
 use crate::core::http;
 use crate::core::pipeline_config;
 use anyhow::{Context, Result};
@@ -120,7 +121,7 @@ fn resolve_sha(src: &GithubSource) -> Option<String> {
     {
         return Some(sha.to_string());
     }
-    let out = std::process::Command::new("gh")
+    let out = ChildCommand::new("gh")
         .args(["api", &api, "--jq", ".sha"])
         .output()
         .ok()?;
@@ -430,7 +431,7 @@ fn repo_readme(card_md: &str, full: &str, headline: Option<&str>) -> String {
 }
 
 fn gh(args: &[String]) -> Result<String> {
-    let out = std::process::Command::new("gh")
+    let out = ChildCommand::new("gh")
         .args(args)
         .output()
         .context("run gh")?;

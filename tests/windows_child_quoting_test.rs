@@ -1,6 +1,6 @@
 #![cfg(windows)]
-//! Regression for #3727: an argument holding a quote but no space has to reach
-//! an MSYS/Cygwin child intact. Skipped when no Git for Windows grep is around.
+//! Regressions for #3727 and #5579: an argument has to reach an MSYS/Cygwin
+//! child intact. Skipped when no Git for Windows grep is around.
 
 use std::path::{Path, PathBuf};
 
@@ -30,8 +30,9 @@ fn imports_msys_runtime(exe: &Path) -> bool {
         .contains("msys-2.0.dll")
 }
 
-#[test]
-fn quoted_pattern_reaches_msys_grep_intact() {
+/// Assert what `rtk grep -c <pattern>` counts in `fixture` through Git for
+/// Windows' MSYS grep, with `msys` as the `MSYS` variable when given.
+fn assert_count(pattern: &str, fixture: &str, msys: Option<&str>, expected: &str) {
     let Some(grep) = msys_grep() else {
         eprintln!("skipping: no Git for Windows grep found");
         return;
@@ -41,11 +42,8 @@ fn quoted_pattern_reaches_msys_grep_intact() {
         return;
     }
 
-    let fixture = r#"{"type":"user","id":1}
-{"role":"assistant","id":2}
-"#;
     let dir = tempfile::tempdir().expect("temp dir");
-    std::fs::write(dir.path().join("q.jsonl"), fixture).expect("write fixture");
+    std::fs::write(dir.path().join("t.txt"), fixture).expect("write fixture");
 
     // Put that grep first on PATH so `rtk grep` resolves to the binary under
     // test whatever else the machine has installed.
@@ -54,23 +52,56 @@ fn quoted_pattern_reaches_msys_grep_intact() {
     path.push(";");
     path.push(std::env::var_os("PATH").unwrap_or_default());
 
-    let out = common::rtk_command()
-        .args(["grep", "-c", r#""type""#, "q.jsonl"])
+    let mut rtk = common::rtk_command();
+    rtk.args(["grep", "-c", pattern, "t.txt"])
         .current_dir(dir.path())
-        .env("PATH", &path)
-        .output()
-        .expect("failed to run rtk");
+        .env("PATH", &path);
+    if let Some(msys) = msys {
+        rtk.env("MSYS", msys);
+    }
+    let out = rtk.output().expect("failed to run rtk");
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
-        "rtk grep exited {:?}, expected 0\nstdout: {stdout:?}\nstderr: {stderr:?}",
+        "rtk grep -c {pattern} exited {:?}, expected 0\nstdout: {stdout:?}\nstderr: {stderr:?}",
         out.status.code()
     );
     assert_eq!(
         stdout.trim(),
-        "1",
-        "MSYS grep lost the quoted pattern\nstdout: {stdout:?}\nstderr: {stderr:?}"
+        expected,
+        "MSYS grep received a mangled {pattern}\nstdout: {stdout:?}\nstderr: {stderr:?}"
     );
+}
+
+const ESCAPES: &str = "axb\na*b\na?b\n(x)\n";
+
+#[test]
+fn quoted_pattern_reaches_msys_grep_intact() {
+    let jsonl = "{\"type\":\"user\",\"id\":1}\n{\"role\":\"assistant\",\"id\":2}\n";
+    assert_count(r#""type""#, jsonl, None, "1");
+}
+
+#[test]
+fn metacharacters_reach_msys_grep_intact() {
+    // Unquoted, MSYS would turn `a\*b` into `a*b` (3 lines), `\(x\)` into `(x)`
+    // (1 line) and glob `t*` into the file name.
+    assert_count(r"a\*b", ESCAPES, None, "1");
+    assert_count(r"\(x\)", ESCAPES, None, "2");
+    assert_count("t*", ESCAPES, None, "4");
+}
+
+#[test]
+fn a_backslash_pair_reaches_msys_grep_intact() {
+    // Inside quotes MSYS turns every `\\` into `\`: sent the libuv way, grep
+    // would get `C:\U*sers` and count nothing.
+    assert_count(r"C:\\U*sers", "C:\\Users\\x\n", None, "1");
+}
+
+#[test]
+fn noglob_msys_grep_gets_arguments_as_written() {
+    // Under `noglob` the runtime unescapes nothing.
+    assert_count(r"C:\\U*sers", "C:\\Users\\x\n", Some("noglob"), "1");
+    assert_count(r"a\.b", "a.b\naxb\n", Some("noglob"), "1");
 }
