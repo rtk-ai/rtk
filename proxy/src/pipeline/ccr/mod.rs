@@ -563,6 +563,73 @@ pub(super) fn compress_text(text: &str, session: &str) -> Option<Compressed> {
     compress_text_floor(text, session, compress_min_tokens())
 }
 
+/// What [`strategy::render`] produced for one block: the replacement body and
+/// its decision metadata.
+type RenderedBlock = (String, rtk_engine::strategy::DecisionMeta);
+
+/// Two-generation memo of [`strategy::render`], keyed by `(content_id, floor)`.
+///
+/// The client resends its whole history every turn, so the same blocks are
+/// rendered again and again. `render` is a pure function of the block's text and
+/// the floor (its token counter is the fixed [`crate::tokenizer::count`]), so
+/// the result is reusable verbatim. `content_id` is the id the retrieve marker
+/// already uses to name this exact content, so keying on it adds no collision
+/// risk beyond the one the marker design already carries.
+///
+/// When the current generation fills, it becomes the old one and the previous
+/// old generation is dropped, so one overflow does not make every live session
+/// cold at once. Entries are the rendered preview (a few KiB), never the
+/// original text.
+struct RenderCache {
+    cur: std::collections::HashMap<(String, usize), Option<RenderedBlock>>,
+    cur_bytes: usize,
+    old: std::collections::HashMap<(String, usize), Option<RenderedBlock>>,
+}
+
+/// A generation is rotated out at this many entries or bytes, whichever comes
+/// first, so the memo holds at most about twice `RENDER_CACHE_GEN_BYTES`.
+const RENDER_CACHE_GEN_ENTRIES: usize = 2048;
+const RENDER_CACHE_GEN_BYTES: usize = 4 << 20;
+/// A preview larger than this (a block of enormous lines) is not worth keeping.
+const RENDER_CACHE_MAX_ENTRY_BYTES: usize = 256 << 10;
+
+static RENDER_CACHE: std::sync::Mutex<Option<RenderCache>> = std::sync::Mutex::new(None);
+
+/// [`strategy::render`] for `text`, reusing an earlier result for the same
+/// `(id, floor)`. `None` (render declined) is cached too.
+fn render_cached(text: &str, id: &str, floor: usize) -> Option<RenderedBlock> {
+    let key = (id.to_string(), floor);
+    if let Ok(mut guard) = RENDER_CACHE.lock() {
+        let cache = guard.get_or_insert_with(|| RenderCache {
+            cur: Default::default(),
+            cur_bytes: 0,
+            old: Default::default(),
+        });
+        if let Some(hit) = cache.cur.get(&key).or_else(|| cache.old.get(&key)) {
+            return hit.clone();
+        }
+    }
+    let rendered = strategy::render(text, floor, crate::tokenizer::count).map(|r| (r.body, r.meta));
+    let bytes = rendered.as_ref().map_or(0, |(body, meta)| {
+        body.len() + meta.elided_ranges.len() + meta.normalisers.len() + 256
+    });
+    if bytes <= RENDER_CACHE_MAX_ENTRY_BYTES {
+        if let Ok(mut guard) = RENDER_CACHE.lock() {
+            if let Some(cache) = guard.as_mut() {
+                if cache.cur.len() >= RENDER_CACHE_GEN_ENTRIES
+                    || cache.cur_bytes + bytes > RENDER_CACHE_GEN_BYTES
+                {
+                    cache.old = std::mem::take(&mut cache.cur);
+                    cache.cur_bytes = 0;
+                }
+                cache.cur_bytes += bytes;
+                cache.cur.insert(key, rendered.clone());
+            }
+        }
+    }
+    rendered
+}
+
 /// [`compress_text`] with the floor supplied by the caller, so a tool_result
 /// can be judged by the recovery cost of the tool that produced it — see
 /// [`floor_for_tool`].
@@ -581,10 +648,8 @@ pub(super) fn compress_text_floor(text: &str, session: &str, floor: usize) -> Op
     {
         return None;
     }
-    let original_tokens = crate::tokenizer::count(text);
-    if original_tokens < floor {
-        return None;
-    }
+    // Length gate + one count (cached across turns): see `tokenizer::count_at_least`.
+    let original_tokens = crate::tokenizer::count_at_least(text, floor)?;
     let id = content_id(text);
     // The model has asked for this block back repeatedly; compressing it again
     // just buys another retrieve round-trip next turn. See
@@ -595,8 +660,8 @@ pub(super) fn compress_text_floor(text: &str, session: &str, floor: usize) -> Op
     let (body, meta) = if strategy_mode() == "headtail" {
         (preview(text), None)
     } else {
-        match strategy::render(text, floor, crate::tokenizer::count) {
-            Some(r) => (r.body, Some(r.meta)),
+        match render_cached(text, &id, floor) {
+            Some((body, meta)) => (body, Some(meta)),
             None => (preview(text), None),
         }
     };
@@ -640,10 +705,7 @@ pub(super) fn retire_to_pointer(text: &str, session: &str, path: &str) -> Option
     {
         return None;
     }
-    let original_tokens = crate::tokenizer::count(text);
-    if original_tokens < retire_min_tokens() {
-        return None;
-    }
+    let original_tokens = crate::tokenizer::count_at_least(text, retire_min_tokens())?;
     let id = content_id(text);
     // Same rule as [`compress_text_floor`]. A retrieved pointer means the
     // agent could not recover the body from the file, so re-pointing it is
@@ -755,7 +817,7 @@ pub fn retrieve_tool_present(provider: Provider, body: &serde_json::Value) -> bo
 /// means that block can't be retrieved later — the preview still went out).
 pub async fn store_entries(memory: &IcmMemory, entries: Vec<CacheEntry>) {
     for entry in entries {
-        if let Err(e) = memory.put_exact(entry.topic, entry.content).await {
+        if let Err(e) = memory.put_exact_cached(entry.topic, entry.content).await {
             tracing::warn!(error = %e, "ccr: failed to cache compressed block");
         }
     }
@@ -886,7 +948,14 @@ impl super::Transform for CcrTransform {
                         f_unique_ratio: d.f_unique_ratio,
                     })
                     .collect();
-                store.record_decisions(&agent, &ts, rows).await;
+                // Telemetry, documented best-effort and fail-open: nothing
+                // downstream reads it before the response, so it must not hold
+                // the request while SQLite commits. (`server.rs` records the
+                // usage row the same way.)
+                let store = store.clone();
+                tokio::spawn(async move {
+                    store.record_decisions(&agent, &ts, rows).await;
+                });
             }
             store_entries(memory, entries).await;
         } else {
@@ -1169,5 +1238,38 @@ mod tests {
             );
         }
         pins().forget_session(session);
+    }
+
+    fn rendered(r: Option<RenderedBlock>) -> Option<(String, &'static str, String)> {
+        r.map(|(body, meta)| (body, meta.strategy, meta.elided_ranges))
+    }
+
+    #[test]
+    fn cached_render_equals_a_fresh_render_and_is_stable() {
+        let text: String = (0..400)
+            .map(|i| format!("    let value_{i} = compute(&ctx, {i}); // step\n"))
+            .collect();
+        let id = content_id(&text);
+        for floor in [100, 1500] {
+            let fresh = rendered(
+                strategy::render(&text, floor, crate::tokenizer::count).map(|r| (r.body, r.meta)),
+            );
+            let first = rendered(render_cached(&text, &id, floor));
+            let second = rendered(render_cached(&text, &id, floor));
+            assert!(fresh.is_some(), "the fixture must render");
+            assert_eq!(fresh, first, "floor {floor}: first call");
+            assert_eq!(first, second, "floor {floor}: repeat call");
+        }
+    }
+
+    #[test]
+    fn cached_render_is_keyed_by_content() {
+        let a: String = (0..300).map(|i| format!("alpha line {i}\n")).collect();
+        let b: String = (0..300).map(|i| format!("beta line {i}\n")).collect();
+        let ra = rendered(render_cached(&a, &content_id(&a), 100));
+        let rb = rendered(render_cached(&b, &content_id(&b), 100));
+        assert_ne!(ra, rb, "different blocks must not share a cached preview");
+        assert!(ra.as_ref().is_some_and(|r| r.0.contains("alpha")));
+        assert!(rb.as_ref().is_some_and(|r| r.0.contains("beta")));
     }
 }
