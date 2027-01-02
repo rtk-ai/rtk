@@ -287,7 +287,6 @@ impl FilterStrategy for MinimalFilter {
         let patterns = lang.comment_patterns();
         let mut result = String::with_capacity(content.len());
         let mut in_block_comment = false;
-        let mut in_docstring = false;
 
         for line in content.lines() {
             let trimmed = line.trim();
@@ -296,8 +295,7 @@ impl FilterStrategy for MinimalFilter {
             if let (Some(start), Some(end)) = (patterns.block_start, patterns.block_end) {
                 // starts_with, not contains: `/*` inside a string literal or
                 // glob (e.g. "src/*.rs") must not open a comment block (#2385)
-                if !in_docstring
-                    && trimmed.starts_with(start)
+                if trimmed.starts_with(start)
                     && !trimmed.starts_with(patterns.doc_block_start.unwrap_or("###"))
                 {
                     in_block_comment = true;
@@ -308,20 +306,6 @@ impl FilterStrategy for MinimalFilter {
                     }
                     continue;
                 }
-            }
-
-            // Handle Python docstrings (keep them in minimal mode)
-            if *lang == Language::Python && trimmed.starts_with("\"\"\"") {
-                in_docstring = !in_docstring;
-                result.push_str(line);
-                result.push('\n');
-                continue;
-            }
-
-            if in_docstring {
-                result.push_str(line);
-                result.push('\n');
-                continue;
             }
 
             // Skip single-line comments (but keep doc comments)
@@ -617,6 +601,23 @@ x = 1
             result
         );
         assert!(result.contains("x = 1"));
+    }
+
+    #[test]
+    fn minimal_python_keeps_docstring_boundaries() {
+        for docstring in [
+            "\"\"\"one\n# literal text\nlast line\"\"\"",
+            "\"\"\"two\n# literal text\n\"\"\"  # trailing text",
+            "\"\"\"first\"\"\"\n\"\"\"second\"\"\"",
+            "\"\"\"\"\"\"",
+        ] {
+            let source = format!("{docstring}\n# outside the string\nx = 1\n");
+            assert_eq!(
+                MinimalFilter.filter(&source, &Language::Python),
+                format!("{docstring}\nx = 1"),
+                "docstring layout {docstring:?}"
+            );
+        }
     }
 
     #[test]
