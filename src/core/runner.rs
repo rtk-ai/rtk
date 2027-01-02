@@ -218,6 +218,9 @@ pub struct RunOptions<'a> {
     /// `[]`. See [`guard_stdout`]. Not consulted when `tee_label` is set.
     pub clean_outputs: &'a [&'a str],
     pub unguarded_help: bool,
+    /// User-equivalent stdout for token-savings tracking when rtk invokes the child with extra
+    /// flags (e.g. `rtk ls` running `ls -l`). Replaces `raw_stdout` while preserving `raw_stderr`.
+    pub tracking_baseline: Option<&'a str>,
 }
 
 impl<'a> RunOptions<'a> {
@@ -262,6 +265,11 @@ impl<'a> RunOptions<'a> {
 
     pub fn clean_outputs(mut self, outputs: &'a [&'a str]) -> Self {
         self.clean_outputs = outputs;
+        self
+    }
+
+    pub fn tracking_baseline(mut self, baseline: Option<&'a str>) -> Self {
+        self.tracking_baseline = baseline;
         self
     }
 }
@@ -369,8 +377,23 @@ where
         Some(text) => Cow::Owned(format!("{}{}", shown, text)),
         None => Cow::Borrowed(shown.as_str()),
     };
-    timer.track(cmd_label, &format!("rtk {}", cmd_label), raw, &emitted);
+    let tracked_raw = tracking_input(raw, &result.raw_stderr, opts.tracking_baseline);
+    timer.track(
+        cmd_label,
+        &format!("rtk {}", cmd_label),
+        &tracked_raw,
+        &emitted,
+    );
     Ok(exit_code)
+}
+
+/// Raw input for savings tracking: `raw`, or `baseline` in place of `raw_stdout` with `raw_stderr` kept.
+fn tracking_input<'a>(raw: &'a str, raw_stderr: &str, baseline: Option<&'a str>) -> Cow<'a, str> {
+    match baseline {
+        Some(base) if raw_stderr.is_empty() => Cow::Borrowed(base),
+        Some(base) => Cow::Owned(format!("{}{}", base, raw_stderr)),
+        None => Cow::Borrowed(raw),
+    }
 }
 
 /// How many stderr lines survive the cap. Warning-shaped data, so the warnings cap.
@@ -2557,5 +2580,78 @@ mod err_test_runner_tests {
         assert!(!is_bun_count_line("6 passing"));
         assert!(!is_bun_count_line("x fail"));
         assert!(!is_bun_count_line("10 expect() calls"));
+    }
+}
+
+#[cfg(test)]
+mod tracking_baseline_tests {
+    use super::*;
+
+    #[test]
+    fn tracking_baseline_builder_and_input_selection() {
+        assert_eq!(RunOptions::default().tracking_baseline, None);
+        let opts = RunOptions::stdout_only().tracking_baseline(Some("a\n"));
+        assert_eq!(opts.tracking_baseline, Some("a\n"));
+        assert_eq!(opts.tracking_baseline(None).tracking_baseline, None);
+
+        assert_eq!(
+            tracking_input("raw", "", Some("short")),
+            Cow::Borrowed("short")
+        );
+        assert_eq!(tracking_input("total 0\n", "", Some("")), Cow::Borrowed(""));
+        assert_eq!(
+            tracking_input("raw\nerr\n", "err\n", Some("s\n")),
+            "s\nerr\n"
+        );
+        assert_eq!(tracking_input("raw", "", None), "raw");
+        assert_eq!(tracking_input("raw\nerr\n", "err\n", None), "raw\nerr\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_captured_filter_books_baseline_with_and_without_stderr() {
+        use crate::core::test_isolation::{tempdir, with_root};
+        use crate::core::tracking::estimate_tokens;
+        use crate::core::user_env;
+
+        let root = tempdir();
+        let dir = root.path().join("sample");
+        std::fs::create_dir(&dir).expect("create sample dir");
+        std::fs::write(dir.join("alpha.txt"), "hello").expect("write file");
+        let base = "alpha.txt\n";
+
+        let run_case = |db_name: &str, extra: Option<&std::path::Path>, baseline: Option<&str>| {
+            let db = root.path().join(db_name);
+            let code = with_root(root.path(), || {
+                user_env::with_path("RTK_DB_PATH", Some(&db), || {
+                    let mut cmd = Command::new("ls");
+                    cmd.env("LC_ALL", "C").arg("-l").arg(&dir);
+                    if let Some(p) = extra {
+                        cmd.arg(p);
+                    }
+                    let opts = RunOptions::stdout_only()
+                        .no_trailing_newline()
+                        .tracking_baseline(baseline);
+                    run_filtered(cmd, "ls", db_name, |_| base.to_string(), opts).expect("run")
+                })
+            });
+            let conn = rusqlite::Connection::open(&db).expect("open db");
+            let sql = "SELECT input_tokens, output_tokens, saved_tokens FROM commands";
+            let row: (i64, i64, i64) = conn
+                .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .expect("query tracked row");
+            (code, row.0, row.1, row.2)
+        };
+
+        let base_tok = estimate_tokens(base) as i64;
+        assert_eq!(
+            run_case("t1.db", None, Some(base)),
+            (0, base_tok, base_tok, 0)
+        );
+        let (c2, in2, _, saved2) = run_case("t2.db", None, None);
+        assert!(c2 == 0 && in2 > base_tok && saved2 > 0);
+        let missing = root.path().join("nonexistent");
+        let (c3, in3, out3, saved3) = run_case("t3.db", Some(&missing), Some(base));
+        assert!(c3 != 0 && in3 > base_tok && in3 == out3 && saved3 == 0);
     }
 }

@@ -334,7 +334,9 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
             (_, Some((native, _))) => never_worse(native, raw).to_string(),
             (_, None) => raw.to_string(),
         },
-        RunOptions::stdout_only().no_trailing_newline(),
+        RunOptions::stdout_only()
+            .no_trailing_newline()
+            .tracking_baseline(listed),
     )
 }
 
