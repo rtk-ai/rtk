@@ -1,6 +1,6 @@
 ---
 title: Supported Agents
-description: How to integrate RTK with Claude Code, Cursor, Copilot, Cline, Windsurf, Codex, OpenCode, Hermes, Kilo Code, Antigravity, Factory Droid, Mistral Vibe, and Trae
+description: How to integrate RTK with Claude Code, Cursor, Copilot, Cline, Windsurf, Codex, OpenCode, Hermes, Kilo Code, Antigravity, Factory Droid, Mistral Vibe, Trae, and Wissetty
 sidebar:
   order: 3
 ---
@@ -30,6 +30,7 @@ Agent runs "cargo test"
 |-------|-----------------|---------------------------|
 | Claude Code | Rust binary (`PreToolUse`, `rtk hook claude`) | Yes |
 | Trae | Rust binary (`PreToolUse`, matcher `RunCommand`) | Yes |
+| Wissetty | Rust binary (`PreToolUse`, matcher `shell`) | Yes |
 | VS Code Copilot Chat | Rust binary (`PreToolUse`, `rtk hook copilot`) | Yes |
 | GitHub Copilot CLI | Rust binary (`PreToolUse`, `rtk hook copilot`) | Yes |
 | Cursor | Rust binary (`preToolUse`, `rtk hook cursor`) | Yes |
@@ -112,6 +113,24 @@ rtk init --uninstall --global --agent trae
 ```
 
 Uninstall removes only RTK-managed hook entries; unrelated Trae hooks and configuration are preserved.
+
+### Wissetty
+
+```bash
+rtk init --global --agent wissetty    # user-scoped (~/.wissetty/hooks.json)
+rtk init --agent wissetty             # project-scoped (.wissetty/hooks.json)
+```
+
+Restart Wissetty. It asks you to trust project hooks at the next start; user hooks need no confirmation. `$WISSETTY_CONFIG` replaces `~/.wissetty` when it is set.
+
+Both modes add `rtk hook wissetty` as a `PreToolUse` hook for the `shell` tool and keep your other hooks. The hook replaces only `command` and returns no `permissionDecision`: Wissetty checks its own permission rules against the original and the rewritten command.
+
+Uninstall:
+
+```bash
+rtk init --uninstall --global --agent wissetty
+rtk init --uninstall --agent wissetty
+```
 
 ### Cursor
 
@@ -350,13 +369,13 @@ Strips only RTK's `[[hooks]]` block and the `~/.vibe/prompts/rtk.md` file. Any o
 | **Plugin** | TypeScript, JavaScript, or Python in agent's plugin system | Transparent, in-place mutation when the agent allows it |
 | **Rules file** | Prompt-level instructions | Guidance only — agent is told to prefer `rtk <cmd>` |
 
-Rules file integrations (Cline, Windsurf, Kilo Code) rely on the model following instructions. Full hook integrations (Claude Code, Trae, Cursor, Gemini, Codex, Factory Droid, Antigravity) apply rewrites before execution whenever RTK supports and can safely attest the command. Plugin integrations (OpenCode, Pi, Hermes) use in-place mutation via the agent's extension or plugin API.
+Rules file integrations (Cline, Windsurf, Kilo Code) rely on the model following instructions. Full hook integrations (Claude Code, Trae, Wissetty, Cursor, Gemini, Codex, Factory Droid, Antigravity) apply rewrites before execution whenever RTK supports and can safely attest the command. Plugin integrations (OpenCode, Pi, Hermes) use in-place mutation via the agent's extension or plugin API.
 
 Building a harness of your own? A host can skip these hooks and call `rtk rewrite` from its own bash tool. [Embedding rtk in your own agent harness](embedding.md) covers the exit-code contract, where the call goes, the fail-open rules, and per-session accounting.
 
 ## Windows support
 
-Since v0.37.2 the hooks for Claude Code, Cursor, Copilot, Codex, Trae, Factory Droid and Mistral Vibe are native binary commands (`rtk hook <agent>`), so auto-rewrite works on native Windows — no Unix shell, bash or jq required. `rtk init -g` installs the native hook on Windows exactly as on Linux and macOS, and adds it to Claude Code's `settings.json` once you answer Yes (or pass `--auto-patch`).
+Since v0.37.2 the hooks for Claude Code, Cursor, Copilot, Codex, Trae, Wissetty, Factory Droid and Mistral Vibe are native binary commands (`rtk hook <agent>`), so auto-rewrite works on native Windows — no Unix shell, bash or jq required. `rtk init -g` installs the native hook on Windows exactly as on Linux and macOS, and adds it to Claude Code's `settings.json` once you answer Yes (or pass `--auto-patch`).
 
 The Gemini CLI hook is a small bash wrapper around `rtk hook gemini`, so it needs a bash available; [WSL](https://learn.microsoft.com/en-us/windows/wsl/install) behaves identically to Linux.
 

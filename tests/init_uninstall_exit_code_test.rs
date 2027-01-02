@@ -35,6 +35,7 @@ fn each_agent_uninstall_exits_0() {
         (&["--agent", "omp"], &["--auto-patch"]),
         (&["-g", "--agent", "vibe"], &["--auto-patch"]),
         (&["--agent", "trae"], &[]),
+        (&["--agent", "wissetty"], &[]),
         (&["--agent", "antigravity"], &[]),
         (&["--agent", "droid"], &[]),
         (&["--agent", "hermes"], &[]),

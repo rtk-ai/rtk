@@ -3,7 +3,7 @@
 //! Uses `writeln!(stdout, ...)` instead of `println!` — accidental stdout/stderr
 //! corrupts the JSON protocol (Claude Code bug #4669 silently disables the hook).
 
-use super::constants::PRE_TOOL_USE_KEY;
+use super::constants::{PRE_TOOL_USE_KEY, TRAE_RUN_COMMAND_MATCHER, WISSETTY_SHELL_MATCHER};
 use super::decision::{self, AskOwner, HookDecision};
 use super::permissions::{self, PermissionVerdict};
 use super::permissions_opencode;
@@ -890,16 +890,20 @@ fn run_claude_inner(input: &str) -> Option<String> {
     }
 }
 
-// ── Trae native hook ───────────────────────────────────────────
+// ── Trae and Wissetty native hooks ─────────────────────────────
 
-struct TraeRewrite {
+struct UpdatedInputRewrite {
     original: String,
     rewritten: String,
     output: Value,
 }
 
-fn process_trae_payload(v: &Value) -> Option<TraeRewrite> {
-    if v.get("tool_name").and_then(Value::as_str) != Some("RunCommand") {
+fn process_updated_input_payload(
+    v: &Value,
+    tool: &str,
+    host: permissions::Host,
+) -> Option<UpdatedInputRewrite> {
+    if v.get("tool_name").and_then(Value::as_str) != Some(tool) {
         return None;
     }
 
@@ -907,7 +911,7 @@ fn process_trae_payload(v: &Value) -> Option<TraeRewrite> {
         .pointer("/tool_input/command")
         .and_then(Value::as_str)
         .filter(|command| !command.is_empty())?;
-    let rewritten = match decide_hook_action(command, permissions::Host::Trae, None) {
+    let rewritten = match decide_hook_action(command, host, None) {
         HookDecision::AllowRewrite(rewritten) | HookDecision::AskRewrite(rewritten, _) => rewritten,
         HookDecision::Deny | HookDecision::Defer => return None,
     };
@@ -917,7 +921,7 @@ fn process_trae_payload(v: &Value) -> Option<TraeRewrite> {
         .as_object_mut()?
         .insert("command".into(), Value::String(rewritten.clone()));
 
-    Some(TraeRewrite {
+    Some(UpdatedInputRewrite {
         original: command.to_string(),
         rewritten,
         output: json!({
@@ -930,10 +934,18 @@ fn process_trae_payload(v: &Value) -> Option<TraeRewrite> {
 }
 
 /// Run the Trae PreToolUse hook natively.
-///
-/// Trae owns the command permission decision. RTK only returns an updated input
-/// when it can safely rewrite a `RunCommand` command.
 pub fn run_trae() -> Result<()> {
+    run_updated_input_hook(TRAE_RUN_COMMAND_MATCHER, permissions::Host::Trae)
+}
+
+/// Run the Wissetty PreToolUse hook natively.
+pub fn run_wissetty() -> Result<()> {
+    run_updated_input_hook(WISSETTY_SHELL_MATCHER, permissions::Host::Wissetty)
+}
+
+/// The host owns the command permission decision. RTK only returns an updated
+/// input when it can safely rewrite a command of the host's shell `tool`.
+fn run_updated_input_hook(tool: &str, host: permissions::Host) -> Result<()> {
     let input = read_stdin_limited()?;
     let input = strip_leading_bom(&input).trim();
     if input.is_empty() {
@@ -948,7 +960,7 @@ pub fn run_trae() -> Result<()> {
         }
     };
 
-    if let Some(rewrite) = process_trae_payload(&v) {
+    if let Some(rewrite) = process_updated_input_payload(&v, tool, host) {
         audit_log("rewrite", &rewrite.original, &rewrite.rewritten);
         let _ = writeln!(io::stdout(), "{}", rewrite.output);
     }
@@ -959,7 +971,15 @@ pub fn run_trae() -> Result<()> {
 #[cfg(test)]
 fn run_trae_inner(input: &str) -> Option<String> {
     let v: Value = serde_json::from_str(input).ok()?;
-    process_trae_payload(&v).map(|rewrite| rewrite.output.to_string())
+    process_updated_input_payload(&v, TRAE_RUN_COMMAND_MATCHER, permissions::Host::Trae)
+        .map(|rewrite| rewrite.output.to_string())
+}
+
+#[cfg(test)]
+fn run_wissetty_inner(input: &str) -> Option<Value> {
+    let v: Value = serde_json::from_str(input).ok()?;
+    process_updated_input_payload(&v, WISSETTY_SHELL_MATCHER, permissions::Host::Wissetty)
+        .map(|rewrite| rewrite.output)
 }
 
 // ── Codex CLI native hook ─────────────────────────────────────
@@ -2405,6 +2425,30 @@ mod tests {
         assert!(run_trae_inner(&trae_input("cat <<EOF\nhello\nEOF")).is_none());
         assert!(run_trae_inner(&trae_input("rtk git status")).is_none());
         assert!(run_trae_inner("not valid json {{{").is_none());
+    }
+
+    // --- Wissetty handler ---
+
+    #[test]
+    fn test_wissetty_rewrites_only_the_command_of_the_shell_tool() {
+        let input = |tool: &str, command: &str| {
+            json!({
+                "tool_name": tool,
+                "tool_input": { "command": command, "description": "Check status" }
+            })
+            .to_string()
+        };
+
+        assert_eq!(
+            run_wissetty_inner(&input("shell", "git status")),
+            Some(json!({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "updatedInput": { "command": "rtk git status", "description": "Check status" }
+            }}))
+        );
+        assert_eq!(run_wissetty_inner(&input("read", "git status")), None);
+        assert_eq!(run_wissetty_inner(&input("shell", "rtk git status")), None);
+        assert_eq!(run_wissetty_inner(&input("shell", "htop")), None);
     }
 
     // --- Codex handler ---

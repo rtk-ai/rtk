@@ -171,6 +171,11 @@ fn test_init_and_uninstall_cycle_for_all_global_agents() {
             &["-g", "--agent", "trae", "--uninstall"],
         ),
         (
+            "wissetty-global",
+            &["-g", "--agent", "wissetty"],
+            &["-g", "--agent", "wissetty", "--uninstall"],
+        ),
+        (
             "hermes-global",
             &["-g", "--agent", "hermes"],
             &["-g", "--agent", "hermes", "--uninstall"],
@@ -227,6 +232,11 @@ fn test_init_and_uninstall_cycle_for_all_project_scope_agents() {
             "trae-project",
             &["--agent", "trae"],
             &["--agent", "trae", "--uninstall"],
+        ),
+        (
+            "wissetty-project",
+            &["--agent", "wissetty"],
+            &["--agent", "wissetty", "--uninstall"],
         ),
         (
             "pi-project",

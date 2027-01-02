@@ -597,6 +597,7 @@ mod hook_check {
             "kilocode",
             "antigravity",
             "kimi",
+            "wissetty",
         ] {
             let (code, stdout, _) = sb.run(&["hook", "check", "--agent", agent, "git status"]);
             assert_eq!(

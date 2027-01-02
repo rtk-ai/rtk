@@ -31,6 +31,7 @@ const AGENT_PROBES: &[AgentProbe] = &[
     ("antigravity", super::init::antigravity::is_configured),
     ("droid", super::init::droid::is_configured),
     ("trae", super::init::trae::is_configured),
+    ("wissetty", super::init::wissetty::is_configured),
     ("hermes", super::init::hermes::is_configured),
     ("pi", super::init::pi::is_configured),
     ("copilot", super::init::copilot::is_configured),
@@ -640,6 +641,23 @@ mod tests {
             assert!(is_any_agent_configured(), "trae global");
             super::super::init::trae::uninstall_trae_mode(true, InitContext::default()).unwrap();
             assert!(!is_any_agent_configured(), "trae global uninstalled");
+        });
+
+        run_isolated(&|_home, _ws| {
+            for global in [false, true] {
+                super::super::init::wissetty::run_wissetty_mode(global, InitContext::default())
+                    .unwrap();
+                assert!(is_any_agent_configured(), "wissetty, global: {global}");
+                super::super::init::wissetty::uninstall_wissetty_mode(
+                    global,
+                    InitContext::default(),
+                )
+                .unwrap();
+                assert!(
+                    !is_any_agent_configured(),
+                    "wissetty uninstalled, global: {global}"
+                );
+            }
         });
 
         // 7. Hermes (full init/uninstall + individual arms)

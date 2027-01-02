@@ -4,7 +4,7 @@
 
 **Deployed hook artifacts** — the files and agent-specific configuration installed on user machines by `rtk init`. External scripts and plugins are thin delegates to `rtk rewrite`; native processors such as Codex call the same Rust rewrite registry directly. Zero filtering logic is duplicated in this directory.
 
-Contains per-agent hook scripts and configuration files for the supported agents (Claude Code, Copilot, Cursor, Cline, Windsurf, Codex, OpenCode, Hermes, Pi, Oh My Pi, Mistral Vibe, Trae, Google Antigravity). `rtk init` installs them.
+Contains per-agent hook scripts and configuration files for the supported agents (Claude Code, Copilot, Cursor, Cline, Windsurf, Codex, OpenCode, Hermes, Pi, Oh My Pi, Mistral Vibe, Trae, Wissetty, Google Antigravity). `rtk init` installs them.
 
 Does **not** own: hook installation/uninstallation (that's `src/hooks/init/`), the rewrite pattern registry (that's `discover/registry`), or integrity verification (that's `src/hooks/integrity.rs`).
 
@@ -59,6 +59,7 @@ Each agent subdirectory has its own README with hook-specific details:
 | GitHub Copilot CLI | Rust binary (`rtk hook copilot`) | Deny-with-suggestion | No (agent retries) |
 | Cursor | Rust binary | Transparent rewrite | Yes (`updated_input`) |
 | Trae | Rust binary (`rtk hook trae`) | Transparent rewrite | Yes (`updatedInput`) |
+| Wissetty | Rust binary (`rtk hook wissetty`) | Transparent rewrite | Yes (`updatedInput`) |
 | Google Antigravity | Rust binary (`rtk hook antigravity`) | Transparent rewrite | Yes (`overwrite.CommandLine`) |
 | Gemini CLI | Rust binary (`rtk hook gemini`) | Transparent rewrite | Yes (`hookSpecificOutput`) |
 | Cline / Roo Code | Custom instructions (rules file) | Prompt-level guidance | N/A |
@@ -136,6 +137,12 @@ Install with `rtk init --agent trae` for `.trae/hooks.json`, or `rtk init -g --a
 ```
 
 RTK deliberately does not set `permissionDecision`; Trae retains its own command-approval policy.
+
+### Wissetty (Rust Binary)
+
+Install with `rtk init -g --agent wissetty` for `~/.wissetty/hooks.json` (or `$WISSETTY_CONFIG/hooks.json`), or `rtk init --agent wissetty` for `.wissetty/hooks.json`.
+
+Input and output are those of Trae, with the tool name `shell`. RTK sets no `permissionDecision` here either; Wissetty checks its permission rules against both commands.
 
 ### Codex CLI (Rust Binary)
 

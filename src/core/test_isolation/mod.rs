@@ -504,7 +504,9 @@ const DIRECT_READS: [(&str, &str); 12] = [
 /// constant is looked up. `None` for anything else, such as a name built at
 /// run time.
 fn env_var_name(arg: &str) -> Option<String> {
-    use crate::hooks::constants::{COPILOT_HOME_ENV, DROID_HOME_ENV, PI_CODING_AGENT_DIR_ENV};
+    use crate::hooks::constants::{
+        COPILOT_HOME_ENV, DROID_HOME_ENV, PI_CODING_AGENT_DIR_ENV, WISSETTY_CONFIG_ENV,
+    };
     if let Some(literal) = arg.strip_prefix('"').and_then(|a| a.strip_suffix('"')) {
         return Some(literal.to_string());
     }
@@ -512,6 +514,7 @@ fn env_var_name(arg: &str) -> Option<String> {
         "COPILOT_HOME_ENV" => COPILOT_HOME_ENV,
         "DROID_HOME_ENV" => DROID_HOME_ENV,
         "PI_CODING_AGENT_DIR_ENV" => PI_CODING_AGENT_DIR_ENV,
+        "WISSETTY_CONFIG_ENV" => WISSETTY_CONFIG_ENV,
         "REWRITE_HOST_ENV" => crate::hooks::decision::REWRITE_HOST_ENV,
         "TELEMETRY_DISABLED_ENV" => crate::core::telemetry_cmd::TELEMETRY_DISABLED_ENV,
         _ => return None,
