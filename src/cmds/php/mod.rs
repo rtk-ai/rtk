@@ -1,4 +1,5 @@
 pub mod artisan_cmd;
+pub mod ddev_cmd;
 pub mod ecs_cmd;
 pub mod paratest_cmd;
 pub mod pest_cmd;

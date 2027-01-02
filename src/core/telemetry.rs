@@ -113,7 +113,7 @@ const PUBLIC_TOOL_NAMES: &str = "
     buildah bun bundle bundler bunx bypass bzip2 cabal cargo cat cc-economics cd cdk changeset
     checkov chmod choco chown clang clang++ claude clickhouse-client cmake cmd code codex composer
     compose conda config consul convert corepack cosign coverage cp crontab crystal csvkit ctags
-    ctest curl cursor cut cypress dart date defaults deno deps df diff dig direnv discover dlv
+    ctest curl cursor cut cypress dart date ddev defaults deno deps df diff dig direnv discover dlv
     dmesg dnf docker docker-buildx docker-compose doctl dotnet dpkg drush du duckdb echo ecs
     eksctl elixir emulator entr env erl err esbuild eslint exa expo export eza fail2ban-client
     fastlane fd ffmpeg find firebase fish flake8 flatpak flutter flux fly flyctl fnm

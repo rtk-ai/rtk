@@ -121,6 +121,7 @@ listing into `head`, `tail`, or `cat`.
 | Command | What changes |
 |---------|--------------|
 | `make` | Errors and warnings highlighted, noise stripped |
+| `ddev drush pm:list` | Less padding in the default extension table on noninteractive runs. Also supports Drush's `pml` and `pm-list` aliases. |
 
 ## Files and Search
 
