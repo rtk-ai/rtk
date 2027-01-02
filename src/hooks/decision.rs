@@ -28,7 +28,7 @@
 
 use super::permissions::{DenyRules, Host, PermissionVerdict};
 use crate::core::user_env;
-use crate::discover::registry::rewrite_command;
+use crate::discover::registry::{git_rm_exclusion, rewrite_command};
 
 /// What a hook should do with a command.
 ///
@@ -183,7 +183,9 @@ impl ApprovalOwner {
 ///    explicit `Allow`. Every other verdict — including `Default`, where no
 ///    rule matched at all — yields `AskRewrite`. `Default` must never reach
 ///    `AllowRewrite`: that would auto-approve every rewritable command on a
-///    machine with no permission rules configured (#1155).
+///    machine with no permission rules configured (#1155). Under an `Ask`,
+///    `git rm` stays as typed: the host would match the user's rule against
+///    `rtk git rm`, and the files would go without the prompt (#4644).
 ///
 /// An identity rewrite (`cmd` was already RTK-prefixed) is reported here as a
 /// normal rewrite. Callers that want it suppressed apply [`suppress_identity`].
@@ -290,7 +292,12 @@ fn decide_with_attestation(
         return HookDecision::Defer;
     }
 
-    match rewrite_command(cmd, excluded, transparent_prefixes) {
+    let mut excluded = excluded.to_vec();
+    if verdict == PermissionVerdict::Ask {
+        excluded.push(git_rm_exclusion());
+    }
+
+    match rewrite_command(cmd, &excluded, transparent_prefixes) {
         Some(rewritten) if verdict == PermissionVerdict::Allow => {
             HookDecision::AllowRewrite(rewritten)
         }
@@ -633,6 +640,41 @@ mod tests {
             ),
             HookDecision::AllowRewrite("rtk git status".into())
         );
+    }
+
+    // --- #4644: git rm under an ask rule ---
+
+    #[test]
+    fn an_ask_rule_keeps_git_rm_as_typed_and_nothing_else() {
+        let ask_rewrite = |cmd: &str| HookDecision::AskRewrite(cmd.into(), AskOwner::Host);
+        for (cmd, rule, expected) in [
+            ("git rm -r src", "git rm:*", HookDecision::Defer),
+            ("timeout 30 git rm old.rs", "git rm:*", HookDecision::Defer),
+            ("git -C ../other rm -rf src", "git:*", HookDecision::Defer),
+            (
+                "git status && git rm old.rs",
+                "git rm:*",
+                ask_rewrite("rtk git status && git rm old.rs"),
+            ),
+            (
+                "git push origin main",
+                "git push:*",
+                ask_rewrite("rtk git push origin main"),
+            ),
+        ] {
+            let verdict = crate::hooks::permissions::check_command_with_rules(
+                cmd,
+                &[],
+                &[rule.to_string()],
+                &["*".to_string()],
+            );
+            assert_eq!(verdict, PermissionVerdict::Ask, "{rule} covers {cmd}");
+            assert_eq!(
+                decide_with_params(cmd, verdict, &[], &[], DenyRules::Unattested),
+                expected,
+                "{cmd}"
+            );
+        }
     }
 
     /// The worktree exclusion is added to the user's `exclude_commands`, not

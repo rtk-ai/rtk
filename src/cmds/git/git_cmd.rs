@@ -4994,8 +4994,127 @@ fn run_ls_tree(args: &[String], verbose: u8, global_args: &[String]) -> Result<i
     }
 }
 
-/// Runs an unsupported git subcommand by passing it through directly
+/// The `git rm` flags that leave its output one `rm '<path>'` line per file, or nothing.
+const RM_LISTING_FLAGS: &[Flag] = &[
+    Flag::long("cached"),
+    Flag::pair("f", "force"),
+    Flag::long("ignore-unmatch"),
+    Flag::pair("n", "dry-run"),
+    Flag::pair("q", "quiet"),
+    Flag::short("r"),
+    Flag::long("sparse"),
+];
+
+/// The grammar `git rm`'s arguments are read with.
+const RM_GRAMMAR: Grammar = Grammar::new(Dialect::Posix, &[RM_LISTING_FLAGS]);
+
+/// True when `git rm` with `args` prints a plain list of removed paths. Any other flag, such as
+/// `--pathspec-from-file=-`, which reads stdin, leaves the command to git.
+pub(crate) fn rm_folds<T: AsRef<str>>(args: &[T]) -> bool {
+    arg_tokenizer::tokenize_grammar(args, &RM_GRAMMAR)
+        .iter()
+        .all(|t| match t.kind {
+            TokenKind::Positional | TokenKind::DashDash => true,
+            TokenKind::Short | TokenKind::Long => t.is_one_of(RM_LISTING_FLAGS),
+        })
+}
+
+/// The arguments of a `git rm` rtk folds, from the argv of a subcommand clap has no variant for.
+/// A variant would take them as `String`s, and a path that is not UTF-8 would abort rtk (#3025)
+/// where git removes the file.
+fn foldable_rm_args(args: &[OsString]) -> Option<Vec<String>> {
+    let (subcommand, rest) = args.split_first()?;
+    let rest = rest
+        .iter()
+        .map(|arg| arg.to_str().map(str::to_string))
+        .collect::<Option<Vec<_>>>()?;
+    (subcommand == "rm" && rm_folds(&rest)).then_some(rest)
+}
+
+/// Folds `git rm`'s `rm '<path>'` lines into one line per run of paths that share a directory,
+/// `rm 'src/{lib.rs,main.rs}'`. Runs follow git's order, so expanding the braces gives back
+/// git's lines one for one.
+///
+/// `None` when a line is not in that form, when a path holds a character the folded form uses
+/// itself, or when folding would not make the output smaller.
+fn fold_rm_paths(output: &str) -> Option<String> {
+    let mut runs: Vec<(&str, Vec<&str>)> = Vec::new();
+    for line in output.strip_suffix('\n')?.split('\n') {
+        let path = line.strip_prefix("rm '")?.strip_suffix('\'')?;
+        if path.contains(['{', '}', ',', '\'']) {
+            return None;
+        }
+        let (dir, name) = path.split_at(path.rfind('/').map_or(0, |slash| slash + 1));
+        match runs.last_mut() {
+            Some((run_dir, names)) if *run_dir == dir => names.push(name),
+            _ => runs.push((dir, vec![name])),
+        }
+    }
+
+    let mut out = String::with_capacity(output.len());
+    for (dir, names) in runs {
+        let (open, close) = if names.len() > 1 {
+            ("{", "}")
+        } else {
+            ("", "")
+        };
+        out.extend(["rm '", dir, open, &names.join(","), close, "'\n"]);
+    }
+    (out.len() < output.len()).then_some(out)
+}
+
+/// What rtk prints for a `git rm` that wrote `stdout`; `None` means git's bytes go out unchanged.
+fn render_rm(stdout: &[u8], success: bool) -> Option<String> {
+    if !success {
+        return None;
+    }
+    std::str::from_utf8(stdout).ok().and_then(fold_rm_paths)
+}
+
+fn run_rm(args: &[String], verbose: u8, global_args: &[String]) -> Result<i32> {
+    use std::io::Write;
+
+    let timer = tracking::TimedExecution::start();
+    if verbose > 0 {
+        eprintln!("git rm (paths folded by directory)");
+    }
+
+    let mut cmd = git_cmd(global_args);
+    cmd.arg("rm").args(args);
+    let result =
+        crate::core::stream::exec_capture_bytes(&mut cmd).context("Failed to run git rm")?;
+    std::io::stderr()
+        .write_all(&result.stderr)
+        .context("Failed to write git rm stderr")?;
+
+    let tracked = with_args("git rm", &display_args(args));
+    match render_rm(&result.stdout, result.success()) {
+        Some(folded) => {
+            std::io::stdout()
+                .lock()
+                .write_all(folded.as_bytes())
+                .context("Failed to write git rm output")?;
+            let raw = String::from_utf8_lossy(&result.stdout);
+            timer.track(&tracked, &format!("rtk {tracked}"), &raw, &folded);
+            Ok(result.exit_code)
+        }
+        None => emit_raw_bytes_passthrough(
+            &result.stdout,
+            &tracked,
+            &tracking::passthrough_label(&tracked),
+            &timer,
+            result.exit_code,
+        ),
+    }
+}
+
+/// Runs a git subcommand rtk has no variant for: `rm` through its filter, any other by passing
+/// it through directly
 pub fn run_passthrough(args: &[OsString], global_args: &[String], verbose: u8) -> Result<i32> {
+    if let Some(rm_args) = foldable_rm_args(args) {
+        return run_rm(&rm_args, verbose, global_args);
+    }
+
     let timer = tracking::TimedExecution::start();
 
     if verbose > 0 {
@@ -9553,6 +9672,121 @@ To https://github.com/foo/bar.git
         }
     }
 
+    /// Expands a folded `git rm` output back into git's lines.
+    fn unfold_rm(folded: &str) -> String {
+        let mut lines = String::new();
+        for line in folded.lines() {
+            match line.split_once('{') {
+                Some((dir, names)) => {
+                    for name in names.strip_suffix("}'").expect("closing brace").split(',') {
+                        lines.push_str(&format!("{dir}{name}'\n"));
+                    }
+                }
+                None => lines.push_str(&format!("{line}\n")),
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn rm_fold_keeps_every_path_and_saves_the_declared_figure() {
+        let raw = include_str!("../../../tests/fixtures/git/rm_recursive_raw.txt");
+        let folded = render_rm(raw.as_bytes(), true).expect("folds");
+        assert_eq!(unfold_rm(&folded), raw);
+
+        let savings = 100.0 - folded.len() as f64 / raw.len() as f64 * 100.0;
+        assert!(
+            savings >= 20.0,
+            "git rm fold: expected >=20%, got {savings:.1}%"
+        );
+        let declared = crate::discover::rules::RULES
+            .iter()
+            .find(|r| r.rtk_cmd == "rtk git")
+            .and_then(|r| r.subcmd_savings.iter().find(|(sub, _)| *sub == "rm"))
+            .map(|(_, pct)| *pct)
+            .expect("rm declares its savings");
+        assert!(
+            (savings - declared).abs() < 1.0,
+            "subcmd_savings says {declared}%, the captured run measures {savings:.1}%"
+        );
+    }
+
+    #[test]
+    fn rm_fold_follows_git_order_and_leaves_lone_paths_alone() {
+        let raw = concat!(
+            "rm 'Cargo.toml'\n",
+            "rm 'README.md'\n",
+            "rm 'docs/my notes.md'\n",
+            "rm 'docs/\u{e9}t\u{e9}.md'\n",
+            "rm 'src/a.rs'\n",
+            "rm 'src/cmds/x.rs'\n",
+            "rm 'src/cmds/y.rs'\n",
+            "rm 'src/lib.rs'\n",
+        );
+        let folded = render_rm(raw.as_bytes(), true).expect("folds");
+        assert_eq!(
+            folded,
+            concat!(
+                "rm '{Cargo.toml,README.md}'\n",
+                "rm 'docs/{my notes.md,\u{e9}t\u{e9}.md}'\n",
+                "rm 'src/a.rs'\n",
+                "rm 'src/cmds/{x.rs,y.rs}'\n",
+                "rm 'src/lib.rs'\n",
+            )
+        );
+        assert_eq!(unfold_rm(&folded), raw);
+    }
+
+    #[test]
+    fn rm_renders_git_bytes_unless_every_line_folds_back() {
+        let two = b"rm 'a/x'\nrm 'a/y'\n";
+        assert!(render_rm(two, true).is_some());
+        // git failed: some of these files may still be there.
+        assert_eq!(render_rm(two, false), None);
+        for verbatim in [
+            &b""[..],
+            b"rm 'a/x'\n",
+            b"rm 'a/x'\nrm 'b/x'\n",
+            // An unmerged path adds a line of its own.
+            b"a/x: needs merge\nrm 'a/x'\nrm 'a/y'\n",
+            b"rm 'a/x'\nrm 'a/y'",
+            b"rm 'a/\xff'\nrm 'a/y'\n",
+            // Read back from a fold, each of these would name other files.
+            b"rm 'a/{x,y}'\nrm 'a/y'\nrm 'a/z'\n",
+            b"rm 'a/x,y'\nrm 'a/y'\nrm 'a/z'\n",
+            b"rm 'a/it's'\nrm 'a/y'\nrm 'a/z'\n",
+        ] {
+            assert_eq!(
+                render_rm(verbatim, true),
+                None,
+                "{}",
+                String::from_utf8_lossy(verbatim)
+            );
+        }
+    }
+
+    #[test]
+    fn rm_folds_only_flags_that_leave_its_lines_alone() {
+        for folds in [
+            &["old.rs"][..],
+            &["-rf", "src", "docs"],
+            &["-r", "--cached", "--force", "--sparse", "src"],
+            &["-n", "--dry-run", "--ignore-unmatch", "--quiet", "old.rs"],
+            &["--", "--pathspec-from-file=list.txt", "-x"],
+        ] {
+            assert!(rm_folds(folds), "{folds:?} should fold");
+        }
+        for verbatim in [
+            &["--pathspec-from-file=-"][..],
+            &["--pathspec-from-file", "list.txt"],
+            &["-r", "--no-quiet", "src"],
+            &["--cach", "old.rs"],
+            &["-rx", "src"],
+        ] {
+            assert!(!rm_folds(verbatim), "{verbatim:?} must pass through");
+        }
+    }
+
     // --- Declared grammars: each checked against an explicit table of what it answers ---
 
     /// The revision-walk long flags `git log`, `diff` and `show` take a value for.
@@ -9785,6 +10019,28 @@ To https://github.com/foo/bar.git
                     None,
                 ),
                 (TokenKind::Short, &["d", "r", "t"], None),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_rm_grammar_matches_its_table() {
+        assert_takes_value_table(
+            &RM_GRAMMAR,
+            &[
+                (
+                    TokenKind::Long,
+                    &[
+                        "cached",
+                        "dry-run",
+                        "force",
+                        "ignore-unmatch",
+                        "quiet",
+                        "sparse",
+                    ],
+                    None,
+                ),
+                (TokenKind::Short, &["f", "n", "q", "r"], None),
             ],
         );
     }
