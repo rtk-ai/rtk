@@ -1,4 +1,4 @@
-use super::constants::{CONFIG_DIR, OPENCODE_SUBDIR};
+use super::constants::OPENCODE_SUBDIR;
 use super::permissions::PermissionVerdict;
 use crate::core::user_dirs;
 use crate::discover::lexer::{contains_unattestable_construct, split_for_permissions};
@@ -304,7 +304,7 @@ fn opencode_configs() -> Vec<Value> {
 }
 
 fn global_opencode_dir() -> Option<PathBuf> {
-    Some(user_dirs::home()?.join(CONFIG_DIR).join(OPENCODE_SUBDIR))
+    Some(user_dirs::xdg_config_home()?.join(OPENCODE_SUBDIR))
 }
 
 /// Does the agent's markdown file declare permission rules?
@@ -606,6 +606,7 @@ mod tests {
 
     // --- Config discovery (runs against the test scratch, never the
     // developer's own ~/.config/opencode or working directory) ---
+    use super::super::constants::CONFIG_DIR;
 
     use crate::core::test_isolation;
     use crate::core::user_env;
@@ -946,6 +947,27 @@ mod tests {
                     rules,
                     vec![rule("git *", Action::Ask)],
                     "rtk reads OPENCODE_CONFIG instead of the global file"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn global_config_is_read_from_xdg_config_home() {
+        let tmp = test_isolation::tempdir();
+        let home = tmp.path().join("home");
+        let xdg = tmp.path().join("xdg");
+        write_json(
+            &xdg.join(OPENCODE_SUBDIR).join("opencode.json"),
+            r#"{ "permission": { "bash": { "git *": "deny" } } }"#,
+        );
+
+        test_isolation::with_root(&home, || {
+            user_env::with_path("XDG_CONFIG_HOME", Some(&xdg), || {
+                assert_eq!(
+                    load_opencode_rules(None),
+                    vec![rule("git *", Action::Deny)],
+                    "rtk reads the global config OpenCode reads under $XDG_CONFIG_HOME"
                 );
             });
         });
