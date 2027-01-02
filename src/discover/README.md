@@ -122,3 +122,12 @@ Add an entry to `rules.rs`. Each rule has:
 - `subcmd_savings`, `subcmd_status` — per-subcommand overrides
 
 No other files need to change. The registry compiles the patterns at first use via `LazyLock`.
+
+## PowerShell Cmdlets
+
+`Get-ChildItem`, `Get-Content`, `Select-String` and their aliases are translated
+as whole commands in `powershell.rs`, not through `RULES`: their parameters are
+named, unordered and case-insensitive, so swapping the command name is not
+enough. `classify_command()` and the rewriter share the translation. A parameter
+or operand it does not know, a pipeline, or output redirected to a file leaves
+the command alone, and so does a missing `ls`, `tree` or `grep`.
