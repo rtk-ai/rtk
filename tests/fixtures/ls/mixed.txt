@@ -1,0 +1,32 @@
+5348196 0 -rwsr-xr-x 1 ubuntu ubuntu    0 Dec 21 03:16 s:
+
+  2 4.0K -rw-r--r-- 1 user staff 0 Jan  1 12:00 name:
+total 0
+5768916 0 -rw-r--r-- 1 ubuntu ubuntu 0 Dec 21 03:16 same:
+
+-rw-r--r--. 1 example:
+total 0
+5348195 0 -rw-r--r-- 1 ubuntu ubuntu 0 Dec 21 03:16 same:
+
+123 -rw-r--r-- 1 example:
+total 0
+5348193 0 -rw-r--r-- 1 ubuntu ubuntu 0 Dec 21 03:16 same:
+
+123 -rw-r--r-- 1x example:
+total 0
+5768918 0 -rw-r--r-- 1 ubuntu ubuntu 0 Dec 21 03:16 same:
+
+?rw-r--r-- 1 example:
+total 0
+5348194 0 -rw-r--r-- 1 ubuntu ubuntu 0 Dec 21 03:16 same:
+
+dir -rw-r--r-- 1 example:
+total 0
+5768917 0 -rw-r--r-- 1 ubuntu ubuntu 0 Dec 21 03:16 same:
+
+empty:
+total 0
+
+other:
+total 0
+5768919 0 -rw-r--r-- 1 ubuntu ubuntu 0 Dec 21 03:16 same:

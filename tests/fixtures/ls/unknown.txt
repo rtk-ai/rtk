@@ -1,0 +1,11 @@
+b:
+total 0
+-rw-r--r-- 1 ubuntu ubuntu 0 2026 Jan 1 12:00 anchor
+
+other:
+total 0
+-rw-r--r-- 1 ubuntu ubuntu 0 2026 same:
+
+unknown:
+total 4
+drwxr-xr-x 2 ubuntu ubuntu 4096 2026 notes.

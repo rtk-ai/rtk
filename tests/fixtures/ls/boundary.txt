@@ -1,0 +1,9 @@
+bound:
+total 0
+lrwxrwxrwx 1 ubuntu ubuntu 15 Dec 21 03:16 link -> tgt
+fake:
+next:
+
+other:
+total 0
+-rw-r--r-- 1 ubuntu ubuntu 0 Dec 21 03:16 same:

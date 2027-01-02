@@ -1,0 +1,16 @@
+  rec:
+  total 4
+  drwxr-xr-x 3 ubuntu ubuntu 4096 Dec 21 03:16 sub
+  -rw-r--r-- 1 ubuntu ubuntu    0 Dec 21 03:16 top
+
+  rec/sub:
+  total 4
+  drwxr-xr-x 2 ubuntu ubuntu 4096 Dec 21 03:16 deep
+  -rw-r--r-- 1 ubuntu ubuntu    0 Dec 21 03:16 leaf
+
+  rec/sub/deep:
+  total 0
+  -rw-r--r-- 1 ubuntu ubuntu 0 Dec 21 03:16 end
+//DIRED// 64 67 115 118 188 192 240 244 316 319
+//SUBDIRED// 2 5 122 129 248 260
+//DIRED-OPTIONS// --quoting-style=literal
