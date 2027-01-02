@@ -276,3 +276,41 @@ fn recall_to_full_device_returns_failure_without_recording_an_emission() {
         0
     );
 }
+
+#[test]
+fn list_does_not_guess_source_counts_for_legacy_cuts() {
+    let dir = common::tempdir();
+    seed_recall(dir.path());
+    let store = dir.path().join("recall.db");
+    let conn = Connection::open(&store).unwrap();
+    conn.execute_batch(
+        "PRAGMA application_id = 0x52544B02;
+        PRAGMA user_version = 2;
+        UPDATE recall SET truncated = 1;
+        INSERT INTO recall SELECT 'whole', 'full', cwd, exit_code, created_at,
+        total_lines, shown_upto, byte_size, 0, codec, blob, recalled FROM recall;",
+    )
+    .unwrap();
+    drop(conn);
+    let out = common::rtk_command()
+        .args(["recall", "--list"])
+        .env("RTK_RECALL_DB", &store)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mut lines = text.lines();
+    let header: Vec<_> = lines.next().unwrap().split_whitespace().collect();
+    let index = |field| header.iter().position(|&name| name == field).unwrap();
+    let rows: Vec<_> = lines
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row[index("LINES")], "3");
+        assert_eq!(row[index("HIDDEN")], "2");
+        let old_cut = row[0] == "abc123";
+        assert_eq!(row[index("SOURCE")], if old_cut { "-" } else { "3" });
+        assert_eq!(row[index("LOST")], if old_cut { "-" } else { "0" });
+    }
+}

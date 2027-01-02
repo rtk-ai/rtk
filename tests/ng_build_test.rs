@@ -455,7 +455,9 @@ fn compiler_only_failure_with_tee_has_no_recovery_hint() {
     // the smaller TypeScript fixture would never exercise the hint guards.
     let stdout = include_str!("fixtures/ng_build/template-error.stdout.txt");
     let stderr = include_str!("fixtures/ng_build/template-error.stderr.txt");
+    let store = dir.path().join("recall.db");
     let out = ng_command(dir.path(), &["build"], stdout, stderr, 1)
+        .env("RTK_RECALL_DB", &store)
         .env_remove("RTK_TEE")
         .output()
         .expect("run compiler failure with tee enabled");
@@ -463,4 +465,5 @@ fn compiler_only_failure_with_tee_has_no_recovery_hint() {
     assert_eq!(out.stdout, stdout.as_bytes());
     assert_eq!(out.stderr, stderr.as_bytes());
     assert!(!String::from_utf8_lossy(&out.stdout).contains("[full output"));
+    assert!(!store.exists());
 }

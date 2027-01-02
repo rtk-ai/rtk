@@ -2,7 +2,6 @@
 
 use crate::core::arg_tokenizer::{TokenKind, tokenize};
 use crate::core::args_utils::restore_double_dash;
-use crate::core::guard::never_worse;
 use crate::core::runner;
 use crate::core::shell::display_args;
 use crate::core::stream;
@@ -47,15 +46,13 @@ fn run_build(args: &[String], verbose: u8) -> Result<i32> {
     let result = stream::exec_capture_stdin_with_relay(&mut cmd).context("Failed to run ng")?;
     let raw = result.combined();
     let filtered = filter_build(&result.stdout);
-    let hint = crate::core::tee::tee_and_hint(&raw, "ng_build", result.exit_code);
-    let candidate = match hint {
-        Some(hint) if filtered != result.stdout => {
-            let separator = if filtered.ends_with('\n') { "" } else { "\n" };
-            format!("{filtered}{separator}{hint}\n")
-        }
-        _ => filtered,
-    };
-    let shown = never_worse(&result.stdout, &candidate);
+    let shown = runner::recovery_output(
+        &filtered,
+        &raw,
+        &result.stdout,
+        "ng_build",
+        result.exit_code,
+    );
     print!("{shown}");
     eprint!("{}", result.stderr);
     timer.track(

@@ -56,7 +56,7 @@ fn recall_says_the_store_is_unavailable_only_when_it_is() {
 
     // A failure on the entries of a store that is there is not that: a store stamped
     // at its last version, with no step left to add the columns `--list` needs.
-    common::recall_store(&store, 2, "CREATE TABLE recall (hash TEXT PRIMARY KEY);");
+    common::recall_store(&store, 3, "CREATE TABLE recall (hash TEXT PRIMARY KEY);");
     let output = list();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
@@ -70,7 +70,7 @@ fn recall_says_the_store_is_unavailable_only_when_it_is() {
 
 /// A store at its last version with a table gone, as a partial restore leaves it.
 fn store_without_its_table(store: &Path) {
-    common::recall_store(store, 2, "CREATE TABLE tee_reads (path TEXT PRIMARY KEY);");
+    common::recall_store(store, 3, "CREATE TABLE tee_reads (path TEXT PRIMARY KEY);");
 }
 
 const REPAIR_HINT: &str = "Run `rtk init` to recreate it.";

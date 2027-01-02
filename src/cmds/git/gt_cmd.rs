@@ -61,8 +61,8 @@ fn run_gt_filtered(
         filter_fn(&clean)
     };
 
-    let hint = crate::core::tee::tee_and_hint(&raw, tee_label, cmd_output.exit_code);
-    let shown = crate::core::runner::emit_guarded(&output, hint.as_deref(), &raw);
+    let shown =
+        crate::core::runner::print_with_hint(&output, &raw, &raw, tee_label, cmd_output.exit_code);
 
     if !cmd_output.stderr.trim().is_empty() {
         eprintln!("{}", cmd_output.stderr.trim());

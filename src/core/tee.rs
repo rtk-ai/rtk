@@ -14,6 +14,10 @@ fn active() -> Option<(RecoveryMode, RetrieverConfig)> {
     }
 }
 
+fn recall_hint(hash: &str) -> String {
+    format!("[full output: rtk recall {hash}]")
+}
+
 fn store_hint(
     cfg: &RetrieverConfig,
     content: &str,
@@ -21,7 +25,7 @@ fn store_hint(
     exit_code: Option<i32>,
 ) -> Option<String> {
     match retriever::store(cfg, content.as_bytes(), slug, exit_code, 1) {
-        Stored::Saved(s) => Some(format!("[full output: rtk recall {}]", s.hash)),
+        Stored::Saved(s) => Some(recall_hint(&s.hash)),
         Stored::Unavailable | Stored::Empty => None,
     }
 }
@@ -34,23 +38,19 @@ fn tee_and_hint_with(
     raw: &str,
     command_slug: &str,
     exit_code: i32,
+    accept: impl FnOnce(usize) -> bool,
 ) -> Option<String> {
+    if exit_code == 0 {
+        return (mode == RecoveryMode::Tee && cfg.tee_on_success)
+            .then(|| super::tee_file::force_tee_hint(cfg, raw, command_slug))
+            .flatten();
+    }
     match mode {
         RecoveryMode::Disabled => None,
-        // Legacy tee semantics, unchanged: `failures` writes on failure only,
-        // `always` also archives successful runs whose output the filter shrank.
-        RecoveryMode::Tee => {
-            if exit_code == 0 && !cfg.tee_on_success {
-                return None;
-            }
-            super::tee_file::tee_and_hint(cfg, raw, command_slug).inspect(|_| {
-                if exit_code != 0 {
-                    retriever::record_tee_elision(cfg, command_slug);
-                }
-            })
-        }
+        RecoveryMode::Tee => super::tee_file::tee_and_hint(cfg, raw, command_slug, accept)
+            .inspect(|_| retriever::record_tee_elision(cfg, command_slug)),
         RecoveryMode::Sqlite => {
-            if exit_code == 0 {
+            if !accept(recall_hint("").len() + retriever::HASH_HEX_LEN) {
                 return None;
             }
             store_hint(cfg, raw, command_slug, Some(exit_code))
@@ -59,11 +59,20 @@ fn tee_and_hint_with(
 }
 
 pub fn tee_and_hint(raw: &str, command_slug: &str, exit_code: i32) -> Option<String> {
+    tee_and_hint_if(raw, command_slug, exit_code, |_| true)
+}
+
+pub(super) fn tee_and_hint_if(
+    raw: &str,
+    command_slug: &str,
+    exit_code: i32,
+    accept: impl FnOnce(usize) -> bool,
+) -> Option<String> {
     if raw.len() < MIN_FAILURE_BYTES {
         return None;
     }
     let (mode, cfg) = active()?;
-    tee_and_hint_with(mode, &cfg, raw, command_slug, exit_code)
+    tee_and_hint_with(mode, &cfg, raw, command_slug, exit_code, accept)
 }
 
 pub fn force_tee_hint(content: &str, command_slug: &str) -> Option<String> {
@@ -84,7 +93,7 @@ pub fn force_tee_tail_hint(
     command_slug: &str,
     line_offset: usize,
 ) -> Option<String> {
-    if content.is_empty() {
+    if retriever::slice_from_line(content.as_bytes(), line_offset).is_empty() {
         return None;
     }
     let (mode, cfg) = active()?;
@@ -310,7 +319,7 @@ mod tests {
         };
         let big = "x".repeat(1000);
         assert!(
-            tee_and_hint_with(RecoveryMode::Sqlite, &cfg, &big, "cmd", 0).is_none(),
+            tee_and_hint_with(RecoveryMode::Sqlite, &cfg, &big, "cmd", 0, |_| true).is_none(),
             "the sqlite store only records failures and truncations"
         );
         assert!(!dir.path().join("s.db").exists());
@@ -326,7 +335,7 @@ mod tests {
         };
         let big = "x".repeat(1000);
         assert!(
-            tee_and_hint_with(RecoveryMode::Tee, &base, &big, "cmd", 0).is_none(),
+            tee_and_hint_with(RecoveryMode::Tee, &base, &big, "cmd", 0, |_| true).is_none(),
             "failures-only is the legacy default"
         );
         let always = RetrieverConfig {
@@ -334,7 +343,7 @@ mod tests {
             ..base
         };
         assert!(
-            tee_and_hint_with(RecoveryMode::Tee, &always, &big, "cmd", 0).is_some(),
+            tee_and_hint_with(RecoveryMode::Tee, &always, &big, "cmd", 0, |_| true).is_some(),
             "legacy always still archives successful runs"
         );
     }
@@ -343,7 +352,26 @@ mod tests {
     fn test_tee_and_hint_skips_success() {
         let big = "x".repeat(1000);
         let cfg = RetrieverConfig::default();
-        assert!(tee_and_hint_with(RecoveryMode::Sqlite, &cfg, &big, "cmd", 0).is_none());
+        assert!(tee_and_hint_with(RecoveryMode::Sqlite, &cfg, &big, "cmd", 0, |_| true).is_none());
+    }
+
+    #[test]
+    fn unguarded_failure_at_the_cutoff_has_a_readable_hint() {
+        use crate::core::test_isolation;
+        let tmp = test_isolation::tempdir();
+        test_isolation::with_root(tmp.path(), || {
+            let mut config = Config::default();
+            let store = tmp.path().join("recall.db");
+            config.retriever.database_path = Some(store.clone());
+            config.save().unwrap();
+            let raw = "x".repeat(MIN_FAILURE_BYTES);
+            let hint = tee_and_hint(&raw, "tool", 1).unwrap();
+            let conn = rusqlite::Connection::open(store).unwrap();
+            let hash: String = conn
+                .query_row("SELECT hash FROM recall", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(hint, format!("[full output: rtk recall {hash}]"));
+        });
     }
 
     #[test]
@@ -354,6 +382,29 @@ mod tests {
     #[test]
     fn test_force_tee_hint_skips_empty() {
         assert!(force_tee_hint("", "cmd").is_none());
+    }
+
+    #[test]
+    fn an_empty_tail_neither_archives_nor_counts() {
+        use crate::core::test_isolation;
+        for mode in [RecoveryMode::Sqlite, RecoveryMode::Tee] {
+            let tmp = test_isolation::tempdir();
+            test_isolation::with_root(tmp.path(), || {
+                let mut config = Config::default();
+                let store = tmp.path().join("recall.db");
+                let spool = tmp.path().join("tee");
+                config.retriever.mode = mode;
+                config.retriever.database_path = Some(store.clone());
+                config.retriever.tee_directory = Some(spool.clone());
+                config.save().unwrap();
+                for text in ["one\ntwo", "one\ntwo\n"] {
+                    assert!(force_tee_tail_hint(text, "cmd", 3).is_none());
+                    assert!(!store.exists());
+                    assert!(!spool.exists());
+                }
+                assert!(force_tee_tail_hint("one\ntwo", "cmd", 2).is_some());
+            });
+        }
     }
 
     #[test]
