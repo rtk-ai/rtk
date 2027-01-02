@@ -209,7 +209,10 @@ export RTK_TELEMETRY_DISABLED=1    # block telemetry regardless of config
 Add your own filters (or override built-ins) in either location:
 
 - **Project-local** — `.rtk/filters.toml` in your project root (committed with the repo)
-- **User-global** — `~/.config/rtk/filters.toml` (applies to every project)
+- **User-global** — `filters.toml` next to `config.toml` applies to every project. Run `rtk config` to see the config file path.
+  - Linux — `~/.config/rtk/filters.toml` by default, or `$XDG_CONFIG_HOME/rtk/filters.toml` if `XDG_CONFIG_HOME` is an absolute path
+  - macOS — `~/Library/Application Support/rtk/filters.toml`
+  - Windows — `%APPDATA%\rtk\filters.toml`
 
 See [`src/filters/README.md`](https://github.com/rtk-ai/rtk/blob/master/src/filters/README.md) for the full TOML DSL reference.
 
@@ -224,4 +227,4 @@ rtk untrust    # revokes trust
 
 `rtk init` also detects existing filters and lets you enable them — interactively, or non-interactively with `--trust-filters` / `--no-trust-filters`. Trust is tied to the file's contents (SHA-256), so editing a trusted file requires re-running `rtk trust`.
 
-> **Upgrading:** earlier versions applied `~/.config/rtk/filters.toml` without trust. After upgrading, the user-global file is gated like project filters — if you already relied on a global filter, run `rtk trust` once to re-enable it.
+> **Upgrading:** If you used a global filter before RTK required trust for it, run `rtk trust` once to re-enable it.
